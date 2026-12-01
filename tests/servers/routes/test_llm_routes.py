@@ -116,6 +116,7 @@ def test_llm_status_returns_registry_snapshot(client: TestClient) -> None:
     data = response.json()
     assert "capabilities" in data
     assert "text_generate" in data["capabilities"]
+    assert "vision_extract" not in data["capabilities"]
     providers = {
         binding["provider"] for binding in data["capabilities"]["text_generate"]["bindings"]
     }

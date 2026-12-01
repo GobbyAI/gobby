@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import importlib
 import inspect
 from typing import Any
 
 import pytest
 
+import gobby.ai
 from gobby.ai import (
     CANONICAL_AI_CAPABILITIES,
     AIAdapterStyle,
@@ -13,6 +15,7 @@ from gobby.ai import (
     CapabilityBinding,
     CapabilityUnavailableError,
     build_daemon_ai_capability_registry,
+    normalize_capability,
 )
 from gobby.ai._tool_chat_builder import _local_client_factory
 from gobby.config.ai import AIConfig, DecisionsConfig, GenerationConfig
@@ -48,6 +51,68 @@ def test_empty_registry_advertises_every_canonical_capability() -> None:
         assert status.to_dict()["state"] == "unavailable"
         assert status.reason is not None
         assert capability.value in status.reason
+
+
+def test_capability_vocabulary_has_no_image_extraction_member() -> None:
+    assert "VISION_EXTRACT" not in AICapability.__members__
+    assert "vision_extract" not in {capability.value for capability in AICapability}
+    assert "vision_extract" not in {capability.value for capability in CANONICAL_AI_CAPABILITIES}
+
+    with pytest.raises(ValueError, match="Unknown AI capability 'vision_extract'"):
+        normalize_capability("vision_extract")
+
+
+def test_ai_package_has_no_image_extraction_module_or_exports() -> None:
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("gobby.ai.vision")
+
+    removed = {
+        "vision",
+        "ClaudeVisionExtractAdapter",
+        "LocalVisionExtractAdapter",
+        "VisionExtractAdapter",
+        "VisionExtractRequest",
+        "VisionExtractResult",
+        "VisionExtractService",
+        "build_daemon_vision_extract_service",
+    }
+    assert removed.isdisjoint(gobby.ai.__all__)
+    assert removed.isdisjoint(vars(gobby.ai))
+
+
+def test_image_capable_endpoint_registry_reports_no_image_extraction_status() -> None:
+    registry = build_daemon_ai_capability_registry(
+        DaemonConfig(
+            ai=AIConfig(
+                generation=GenerationConfig(
+                    endpoints={
+                        "lm-studio": {
+                            "api_base": "http://localhost:1234/v1",
+                            "model": "llava",
+                            "probed_model": "llava",
+                            "input_modalities": ["text", "image"],
+                            "probed_json": True,
+                            "probed_tools": False,
+                        }
+                    }
+                )
+            ),
+        ),
+        provider_installed=lambda _entry: True,
+    )
+
+    capabilities = registry.status_snapshot()["capabilities"]
+
+    assert [name for name in capabilities if "vision" in name] == []
+    assert [
+        capability.value for capability in registry.capabilities if "vision" in capability
+    ] == []
+    with pytest.raises(ValueError, match="Unknown AI capability"):
+        registry.status("vision_extract")
+    # The image-capable endpoint still serves text generation.
+    text = registry.binding(AICapability.TEXT_GENERATE, "endpoint:lm-studio")
+    assert text is not None
+    assert text.available is True
 
 
 def test_registry_tracks_available_and_unavailable_bindings() -> None:

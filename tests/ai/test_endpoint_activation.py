@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from gobby.ai import endpoint_activation
 from gobby.ai._text_generation_service import image_candidate_eligible
@@ -1221,24 +1222,84 @@ async def test_responses_path_evidence_migration(monkeypatch: pytest.MonkeyPatch
     assert registry.binding(AICapability.VISION_EXTRACT, "endpoint:openrouter") is None
 
 
-def test_vision_extract_field_stripped_on_load() -> None:
-    endpoint = GenerationEndpointConfig.model_validate(
-        {
-            "api_base": "http://127.0.0.1:1234/v1",
-            "model": "llava",
-            "vision_extract": True,
-        }
+def test_endpoint_image_extraction_flag_is_rejected_on_load() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        GenerationEndpointConfig.model_validate(
+            {
+                "api_base": "http://127.0.0.1:1234/v1",
+                "model": "llava",
+                "vision_extract": True,
+            }
+        )
+
+    assert [(error["type"], error["loc"]) for error in exc_info.value.errors()] == [
+        ("extra_forbidden", ("vision_extract",))
+    ]
+
+
+@pytest.mark.asyncio
+async def test_responses_image_probe_builds_no_extraction_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The image probe still sets the image modality, using only the Responses turn."""
+
+    async def pass_probe(*_args: object) -> None:
+        return None
+
+    class _FakeCodexClient:
+        async def start(self) -> None:
+            return None
+
+        async def start_thread(self, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(id="probe-thread")
+
+        async def stop(self) -> None:
+            return None
+
+    turns: list[list[str] | None] = []
+
+    async def collect_turn(
+        _client: object,
+        _thread_id: str,
+        _prompt: str,
+        *,
+        images: list[str] | None = None,
+    ) -> tuple[str, bool, bool]:
+        turns.append(images)
+        return "Red.", False, False
+
+    built_adapters: list[tuple[object, ...]] = []
+
+    class _RecordingExtractionAdapter:
+        def __init__(self, *args: object) -> None:
+            built_adapters.append(args)
+
+        async def extract(self, _request: object) -> str:
+            return "red"
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(endpoint_activation, "_probe_text", pass_probe)
+    monkeypatch.setattr(endpoint_activation, "_probe_json", pass_probe)
+    monkeypatch.setattr(endpoint_activation, "_probe_tool_context_and_resume", pass_probe)
+    monkeypatch.setattr(endpoint_activation, "_client", lambda *_args: _FakeCodexClient())
+    monkeypatch.setattr(endpoint_activation, "_collect_turn", collect_turn)
+    # Absent once the extraction leg is gone; the recorder then stays unused.
+    monkeypatch.setattr(
+        endpoint_activation,
+        "CodexEndpointVisionExtractAdapter",
+        _RecordingExtractionAdapter,
+        raising=False,
     )
-    assert not hasattr(endpoint, "vision_extract")
-    assert endpoint.probed_model is None
-    assert endpoint.input_modalities is None
-    assert endpoint.probed_json is None
-    assert endpoint.probed_tools is None
-    registry = build_daemon_ai_capability_registry(
-        DaemonConfig(ai={"generation": {"endpoints": {"legacy": endpoint}}}),
-        provider_installed=lambda _entry: True,
-    )
-    assert registry.binding(AICapability.VISION_EXTRACT, "endpoint:legacy") is None
+
+    result = await probe_responses_endpoint("openrouter", _endpoint(), DaemonConfig())
+
+    assert result.endpoint.input_modalities == ["text", "image"]
+    assert "vision" not in result.diagnostics
+    assert len(turns) == 1
+    assert turns[0] is not None and len(turns[0]) == 1
+    assert built_adapters == []
 
 
 def test_activate_request_accepts_chat_completions_protocols() -> None:
