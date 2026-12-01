@@ -92,3 +92,48 @@ async fn restart_refuses_partial_signature_with_agent_bearer() {
     let case = Case::new(Script::default());
     partial_signature(case, bearer(RESTART_PATH, AGENT, "Bearer")).await;
 }
+
+#[tokio::test]
+async fn restart_refuses_partial_signature_alone() {
+    let case = Case::new(Script::default());
+    partial_signature(case, request(RESTART_PATH)).await;
+}
+
+#[tokio::test]
+async fn restart_refuses_a_signature_with_one_part_missing_or_empty() {
+    const PARTS: [&str; 3] = [
+        "x-gobby-signed-payload",
+        "x-gobby-signed-nonce",
+        "x-gobby-signed-mac",
+    ];
+    let case = Case::new(Script::default());
+    for broken in PARTS {
+        for empty in [false, true] {
+            let mut builder = request(RESTART_PATH);
+            for part in PARTS {
+                if part != broken {
+                    builder = builder.header(part, "fixture");
+                } else if empty {
+                    builder = builder.header(part, "");
+                }
+            }
+            assert_refusal(
+                &case,
+                builder.body(Body::empty()).unwrap(),
+                StatusCode::UNAUTHORIZED,
+                json!({"error":"Request rejected","code":"signed_request_rejected"}),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_without_a_signature_or_credential_is_refused() {
+    let case = Case::new(Script::default());
+    let response = case
+        .refuse(request(RESTART_PATH), StatusCode::UNAUTHORIZED)
+        .await;
+    assert_eq!(response["code"], "missing_auth");
+    case.assert_no_port_call();
+}

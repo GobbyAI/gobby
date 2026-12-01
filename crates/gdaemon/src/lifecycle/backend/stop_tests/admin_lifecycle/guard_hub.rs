@@ -24,9 +24,9 @@ use super::{AdminRun, ParkedMarkerRead, send};
 #[path = "guard_lease_order.rs"]
 mod guard_lease_order;
 
-const MACHINE: Uuid = Uuid::from_u128(1);
+pub(super) const MACHINE: Uuid = Uuid::from_u128(1);
 const OTHER_MACHINE: Uuid = Uuid::from_u128(2);
-const PROJECT: Uuid = Uuid::from_u128(3);
+pub(super) const PROJECT: Uuid = Uuid::from_u128(3);
 const OWNER: Uuid = Uuid::from_u128(4);
 const APPLICATION: &str = "gobby-gdaemon-handoff-guard-fixture";
 const LOCK_BLOCKED: &str = "Handoff staging or another shutdown is in progress";
@@ -47,7 +47,7 @@ with psycopg.connect(sys.argv[1], row_factory=dict_row) as conn:
         print("staging admitted")
 "#;
 
-async fn run_database() -> Result<Option<RunDatabase>> {
+pub(super) async fn run_database() -> Result<Option<RunDatabase>> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => return Ok(None),

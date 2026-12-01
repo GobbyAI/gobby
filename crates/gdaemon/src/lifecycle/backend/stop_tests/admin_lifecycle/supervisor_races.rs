@@ -27,6 +27,8 @@ use crate::lifecycle::stop::control::BeginError;
 mod guard_hub;
 #[path = "guard_release.rs"]
 mod guard_release;
+#[path = "signed_admission.rs"]
+mod signed_admission;
 
 struct AdminRun {
     home: tempfile::TempDir,

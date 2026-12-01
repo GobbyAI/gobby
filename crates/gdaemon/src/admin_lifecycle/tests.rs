@@ -43,6 +43,10 @@ pub(crate) fn admission(stage: AdmissionState) -> AdmissionHandle {
 }
 
 async fn assert_typed_503(state: FrontDoorState, path: &str) {
+    assert_request_typed_503(state, request(path).body(Body::empty()).unwrap()).await;
+}
+
+async fn assert_request_typed_503(state: FrontDoorState, request: axum::http::Request<Body>) {
     let mut expected = json!({
         "status": "unavailable",
         "backend": {"state": "down", "target": state.target.to_string()}
@@ -50,10 +54,11 @@ async fn assert_typed_503(state: FrontDoorState, path: &str) {
     if let Some(admission) = &state.admission {
         expected["backend"]["admission"] = admission.snapshot().report();
     }
+    let target = request.uri().clone();
     let response = AdminLifecycleFamily
-        .serve_claim(&state, peer(), request(path).body(Body::empty()).unwrap())
+        .serve_claim(&state, peer(), request)
         .await;
-    assert!(response.is_err(), "the Rust claim must refuse {path}");
+    assert!(response.is_err(), "the Rust claim must refuse {target}");
     let response = response.unwrap_err();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[RETRY_AFTER], "1");
@@ -111,6 +116,21 @@ async fn ports_extension_missing_in_rust_mode_answers_typed_503() {
     let mut state = state(target, context);
     state.admission = Some(admission(AdmissionState::Open));
     assert_typed_503(state, RESTART_PATH).await;
+}
+
+#[tokio::test]
+async fn signed_restart_without_ports_answers_typed_503() {
+    let target = stub_target().await;
+    let context = context(Path::new(""), RunnerMode::Rust, None);
+    let mut state = state(target, context);
+    state.admission = Some(admission(AdmissionState::Open));
+    let request = request(RESTART_PATH)
+        .header("x-gobby-signed-payload", "payload")
+        .header("x-gobby-signed-nonce", "nonce")
+        .header("x-gobby-signed-mac", "mac")
+        .body(Body::empty())
+        .unwrap();
+    assert_request_typed_503(state, request).await;
 }
 
 #[tokio::test]
