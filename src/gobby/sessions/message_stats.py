@@ -13,8 +13,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, TypedDict
 
 from gobby.sessions.transcripts.base import NON_MESSAGE_CONTENT_TYPES, ParsedToolEvent
+from gobby.utils.assistant_text import assistant_text_tail
 
-_LAST_ASSISTANT_CONTENT_LIMIT = 500
 TURN_BOUNDARY_CONTENT_TYPE = "turn_completed"
 TURN_BOUNDARY_SOURCES: frozenset[str] = frozenset({"agy", "grok"})
 
@@ -37,6 +37,20 @@ class MessageProtocol(Protocol):
 
 
 type StatsRecord = MessageProtocol | ParsedToolEvent
+
+
+def latest_assistant_text(messages: Sequence[StatsRecord]) -> str | None:
+    """Return the last nonblank assistant text block, with exterior whitespace removed."""
+    for message in reversed(messages):
+        if (
+            not isinstance(message, ParsedToolEvent)
+            and _message_attr(message, "role") == "assistant"
+            and _message_attr(message, "content_type") == "text"
+        ):
+            content = _message_attr(message, "content")
+            if isinstance(content, str) and (text := content.strip()):
+                return text
+    return None
 
 
 def compute_message_stats(
@@ -62,8 +76,6 @@ def compute_message_stats(
     turn_count = 0
     tool_call_count = 0
     agy_call_ids: set[str] = set()
-    last_assistant_content: str | None = None
-
     for msg in messages:
         if isinstance(msg, ParsedToolEvent):
             if (
@@ -89,9 +101,6 @@ def compute_message_stats(
         if role == "assistant" and content_type == "text":
             if _message_attr(msg, "source") not in TURN_BOUNDARY_SOURCES:
                 turn_count += 1
-            content = _message_attr(msg, "content")
-            if isinstance(content, str) and content.strip():
-                last_assistant_content = content.strip()[-_LAST_ASSISTANT_CONTENT_LIMIT:]
         if _message_attr(msg, "tool_name"):
             tool_call_count += 1
 
@@ -99,7 +108,7 @@ def compute_message_stats(
         message_count=message_count,
         turn_count=turn_count,
         tool_call_count=tool_call_count,
-        last_assistant_content=last_assistant_content,
+        last_assistant_content=assistant_text_tail(latest_assistant_text(messages)),
     )
 
 

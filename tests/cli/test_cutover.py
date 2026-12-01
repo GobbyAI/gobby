@@ -116,6 +116,8 @@ def test_catalog_freshness_command_binds_exact_candidate_assets(
     candidate = tmp_path / "gdaemon"
     monkeypatch.setattr(cutover_module, "probe_set_member_identity", lambda *_a: identity)
     monkeypatch.setenv("UPDATE_GCORE_SCHEMA_MANIFEST", "1")
+    monkeypatch.setenv("GOBBY_SCHEMA_TEST_DATABASE_URL", "postgresql://schema-test/db")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     run = Mock(
         return_value=subprocess.CompletedProcess(
             [], 0, stdout="test result: ok. 1 passed; 0 failed; 0 ignored; 16 filtered out;"
@@ -141,6 +143,8 @@ def test_catalog_freshness_command_binds_exact_candidate_assets(
     assert json.loads(run.call_args.kwargs["env"]["GOBBY_EXPECTED_SCHEMA_IDENTITY"]) == identity
     assert run.call_args.kwargs["timeout"] == 600
     assert "UPDATE_GCORE_SCHEMA_MANIFEST" not in run.call_args.kwargs["env"]
+    # The freshness test reads DATABASE_URL, so the proof hands it the schema-test database.
+    assert run.call_args.kwargs["env"]["DATABASE_URL"] == "postgresql://schema-test/db"
 
 
 def test_catalog_freshness_refuses_a_zero_test_success(

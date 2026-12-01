@@ -47,6 +47,7 @@ from gobby.storage.workspace_layout import LayoutSplit as LayoutSplit
 from gobby.storage.workspace_layout import WorkspaceNotFoundError as WorkspaceNotFoundError
 from gobby.storage.workspace_layout import layout_pane_ids as layout_pane_ids
 from gobby.storage.workspace_layout import validate_layout as validate_layout
+from gobby.storage.workspace_pane_labels import bare_pane_label
 from gobby.storage.workspace_panes import WorkspacePane as WorkspacePane
 from gobby.storage.workspace_panes import _optional_str
 from gobby.terminals.in_doubt import in_doubt_spawns
@@ -792,7 +793,7 @@ class WorkspaceManager:
     def rename_pane(self, pane_id: str, label: str | None) -> WorkspacePane:
         row = self.db.fetchone(
             "UPDATE workspace_panes SET label = %s, updated_at = now() WHERE id = %s RETURNING *",
-            (truncate_title(label), _uuid(pane_id)),
+            (truncate_title(bare_pane_label(label)), _uuid(pane_id)),
         )
         return WorkspacePane.from_row(_required(row, f"Pane {pane_id}"))
 

@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from gobby.agents.resume_metadata import dump_resume_metadata
 from gobby.storage.daemon_resume_keys import RESUME_PHASE_KEY
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.workspace_pane_labels import clear_pane_label
 from gobby.utils.datetime import utc_now
 
 from ._helpers import _positive_rowcount
@@ -314,14 +315,26 @@ class _AgentRunRuntimeMixin:
         """Update the child session ID for an agent run."""
         now = utc_now()
         with self.db.transaction() as conn:
-            cursor = conn.execute(
+            row = conn.execute(
                 """
-                UPDATE agent_runs
+                WITH prior AS (
+                    SELECT id, child_session_id FROM agent_runs WHERE id = %s FOR UPDATE
+                )
+                UPDATE agent_runs AS run
                 SET child_session_id = %s, updated_at = %s
-                WHERE id = %s
+                FROM prior WHERE run.id = prior.id
+                RETURNING (SELECT t.id FROM terminals t
+                           WHERE t.id = run.terminal_id AND t.agent_run_id = run.id
+                             AND t.state IN ('pending', 'live')) AS terminal_id,
+                          prior.child_session_id::text AS prior_session_id
                 """,
-                (child_session_id, now, run_id),
-            )
-        if not _positive_rowcount(cursor):
-            return None
+                (run_id, child_session_id, now),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["terminal_id"] is not None and row["prior_session_id"] not in (
+                None,
+                child_session_id,
+            ):
+                clear_pane_label(self.db, str(row["terminal_id"]))
         return self.get(run_id)

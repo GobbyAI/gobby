@@ -144,7 +144,8 @@ pub fn apply_rename<D: Daemon>(
         }
         RenameKind::Pane | RenameKind::Terminal => {
             if let Some(pane) = chrome.focused_pane() {
-                workspace.pane_mut(pane).label = (!value.is_empty()).then_some(value);
+                let title = bare_pane_label(&value);
+                workspace.pane_mut(pane).label = (!title.is_empty()).then(|| title.to_owned());
             }
         }
         RenameKind::Project(project_id) => {
@@ -157,6 +158,23 @@ pub fn apply_rename<D: Daemon>(
             persist_prefs(workspace.gobby_home(), chrome);
         }
     }
+}
+
+fn bare_pane_label(value: &str) -> &str {
+    let value = value.trim();
+    if let Some((prefix, title)) = value.split_once(':') {
+        if let Some((project, digits)) = prefix.rsplit_once('#') {
+            if !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && project
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            {
+                return title.trim();
+            }
+        }
+    }
+    value
 }
 
 /// A printable character typed without control or alt.

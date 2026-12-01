@@ -33,7 +33,6 @@ from gobby.providers.version_gate import (
     ensure_agy_support,
     peek_agy_support,
 )
-from gobby.sessions.display_labels import definition_display_name
 from gobby.storage.sessions._constants import TURN_ENDED_SESSION_STATUSES
 from gobby.terminals.workspace_agent_panes import AgentPaneReserver
 from gobby.utils.git import run_thread_to_completion, run_to_completion
@@ -424,7 +423,6 @@ async def spawn_agent_impl(
         project_context_authoritative=project_context_authoritative,
         session_manager=session_manager,
         agent_name=requested_agent_name,
-        seat_title=definition_display_name(agent_body.name) if agent_body is not None else None,
         resume_session_id=resume_session_id,
         replaces_tab=replaces_tab,
         spawn_timeout=effective_timeout,

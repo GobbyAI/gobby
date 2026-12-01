@@ -101,7 +101,7 @@ pub fn attention_label<W: WorkspaceView>(ws: &W, entry_id: &str) -> String {
     let name = pane.display_name();
     match terminal_address(ws, &pane.terminal_id) {
         Some(address) => format!("{name} {address}"),
-        None => name.to_string(),
+        None => name.into_owned(),
     }
 }
 
@@ -120,7 +120,7 @@ pub fn terminal_address<W: WorkspaceView>(ws: &W, terminal_id: &str) -> Option<S
 /// covers the rest.
 pub fn terminal_label<W: WorkspaceView>(ws: &W, terminal_id: &str) -> String {
     if let Some(pane) = ws.pane_for_terminal(terminal_id) {
-        return ws.pane(pane).display_name().to_string();
+        return ws.pane(pane).display_name().into_owned();
     }
     agent_for_terminal(ws, terminal_id).map_or_else(
         || short_terminal_id(terminal_id).to_string(),

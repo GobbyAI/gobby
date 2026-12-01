@@ -215,7 +215,7 @@ fn apply_scripted_mouse_outcome(
         }
         MouseOutcome::FocusAgent(entry_id) => {
             if let Some(pane) = attention_pane(&*workspace, &entry_id) {
-                chrome.reveal_pane(pane, workspace.pane(pane).display_name());
+                chrome.reveal_pane(pane, workspace.pane(pane).display_name().as_ref());
                 scripted_focus(workspace, chrome, pane);
             }
         }
@@ -309,7 +309,7 @@ fn apply_scripted_modal_outcome(
         }
         ModalOutcome::FocusTerminal(terminal_id) => {
             if let Some(pane) = workspace.pane_for_terminal(&terminal_id) {
-                chrome.reveal_pane(pane, workspace.pane(pane).display_name());
+                chrome.reveal_pane(pane, workspace.pane(pane).display_name().as_ref());
                 scripted_focus(workspace, chrome, pane);
             }
         }
@@ -319,7 +319,7 @@ fn apply_scripted_modal_outcome(
         ModalOutcome::OpenWorktree(_) => {}
         ModalOutcome::FocusAgent(entry_id) => {
             if let Some(pane) = attention_pane(&*workspace, &entry_id) {
-                chrome.reveal_pane(pane, workspace.pane(pane).display_name());
+                chrome.reveal_pane(pane, workspace.pane(pane).display_name().as_ref());
                 scripted_focus(workspace, chrome, pane);
             }
         }

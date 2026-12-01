@@ -53,7 +53,7 @@ SELECTORS = (
 )
 PROOF_SHAPE_PINS = {
     ("tests/contracts/v3/grant_encoding.json", "/header"): (
-        "0cd89eccd41e9298cc012b1379b97944e61c9380873e91b64632aafb88015a8a"
+        "dd032705599a1c51965159a1cb8b517d5b36195aa47246451dbde45dd6ab8a49"
     ),
     ("tests/contracts/comms/edge/teams.json", "/routes/0/body/keys/0/n"): (
         "65d77d62b015eec21694341a2da40b5b510482088e48d26209fca7e2db0263e3"

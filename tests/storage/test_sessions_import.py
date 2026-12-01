@@ -255,7 +255,8 @@ EXPECTED_PUBLIC_METHOD_SIGNATURES = {
     "update_stats": (
         "(self, session_id: 'str', message_count: 'int | None' = None, turn_count: 'int |"
         " None' = None, tool_call_count: 'int | None' = None, last_assistant_content: 'st"
-        "r | None' = None) -> 'Session | None'"
+        "r | None' = None, *, new_assistant_content: 'str | None' = None, refreshed_assistan"
+        "t_content: 'str | None' = None) -> 'Session | None'"
     ),
     "update_status": ("(self, session_id: 'str', status: 'str') -> 'Session | None'"),
     "update_status_from_activity": ("(self, session_id: 'str', status: 'str') -> 'Session | None'"),

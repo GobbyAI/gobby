@@ -501,7 +501,8 @@ class TestSessionLifecycleTransitions:
 class TestAgentRunCompletion:
     """Test agent run completion logic."""
 
-    def test_complete_agent_run_with_terminal_uses_session_result(self) -> None:
+    @pytest.mark.parametrize("use_summary", [False, True])
+    def test_complete_agent_run_with_terminal_uses_session_result(self, use_summary: bool) -> None:
         mock_agent_run_manager = MagicMock()
         mock_agent_run_manager.db.fetchone.return_value = None
         running = SimpleNamespace(
@@ -522,11 +523,13 @@ class TestAgentRunCompletion:
 
         mock_agent_run_manager.complete.side_effect = complete_run
         coordinator = SessionCoordinator(agent_run_manager=mock_agent_run_manager)
+        tail = " " + "é" * 499
+        expected = "Finished work" if use_summary else tail
         session = SimpleNamespace(
             id="session-id",
             agent_run_id="run-id",
-            summary_markdown="Finished work",
-            last_assistant_content=None,
+            summary_markdown="Finished work" if use_summary else None,
+            last_assistant_content="Earlier text." + tail,
             tool_call_count=1,
             turn_count=1,
         )
@@ -534,10 +537,10 @@ class TestAgentRunCompletion:
         coordinator.complete_agent_run(session)
 
         assert running.status == "completed"
-        assert running.result == "Finished work"
+        assert running.result == expected
         mock_agent_run_manager.complete.assert_called_once_with(
             run_id="run-id",
-            result="Finished work",
+            result=expected,
             tool_calls_count=1,
             turns_used=1,
         )
@@ -545,7 +548,8 @@ class TestAgentRunCompletion:
         mock_agent_run_manager.replace_capture_slot.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_complete_agent_run_flushes_stats_before_refresh(self) -> None:
+    @pytest.mark.parametrize("use_summary", [False, True])
+    async def test_complete_agent_run_flushes_stats_before_refresh(self, use_summary: bool) -> None:
         """A short run uses stats and result persisted by the awaited flush."""
         agent_run_manager = MagicMock()
         agent_run_manager.get.return_value = MagicMock(status="running", terminal_id=None)
@@ -561,11 +565,12 @@ class TestAgentRunCompletion:
             flush_completed = True
 
         message_processor.flush_session = AsyncMock(side_effect=flush_session)
+        tail = " " + "é" * 499
         refreshed_session = SimpleNamespace(
             id="sess-short",
             agent_run_id="run-short",
-            summary_markdown="Fresh summary",
-            last_assistant_content="",
+            summary_markdown="Fresh summary" if use_summary else None,
+            last_assistant_content="Earlier text." + tail,
             tool_call_count=2,
             turn_count=1,
         )
@@ -600,7 +605,7 @@ class TestAgentRunCompletion:
         agent_run_manager.fail.assert_not_called()
         agent_run_manager.complete.assert_called_once_with(
             run_id="run-short",
-            result="Fresh summary",
+            result="Fresh summary" if use_summary else tail,
             tool_calls_count=2,
             turns_used=1,
         )

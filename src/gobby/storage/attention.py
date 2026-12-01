@@ -234,13 +234,9 @@ class AttentionRosterRow:
 
 
 def _activity_line(status_line: object, last_message: object) -> str | None:
-    """The seat's own status line, else the last non-blank line of its latest message."""
-    if status_line is not None:
-        return str(status_line)
-    if last_message is None:
-        return None
-    lines = [line.strip() for line in str(last_message).splitlines()]
-    return next((line for line in reversed(lines) if line), None)
+    """The temporary override, otherwise the latest assistant message."""
+    line = status_line if status_line is not None else last_message
+    return line if isinstance(line, str) and line.strip() else None
 
 
 def _timestamp(value: object) -> str | None:
@@ -318,9 +314,14 @@ class AttentionStateManager:
         rows = self.db.fetchall(
             """
             WITH eligible_runs AS MATERIALIZED (
-                SELECT id FROM agent_runs WHERE status IN ('queued', 'running', 'pending')
+                SELECT id, child_session_id FROM agent_runs
+                WHERE status IN ('queued', 'running', 'pending')
             ), eligible_sessions AS MATERIALIZED (
-                SELECT id FROM sessions WHERE status = ANY(%s)
+                SELECT seat.id FROM sessions seat
+                WHERE seat.status = ANY(%s)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM eligible_runs run WHERE run.child_session_id = seat.id
+                    )
             )
             SELECT
                 'run' AS roster_kind,

@@ -222,6 +222,9 @@ class _BulkUpdateMixin:
         turn_count: int | None = None,
         tool_call_count: int | None = None,
         last_assistant_content: str | None = None,
+        *,
+        new_assistant_content: str | None = None,
+        refreshed_assistant_content: str | None = None,
     ) -> Session | None:
         """Update session stats columns.
 
@@ -230,7 +233,9 @@ class _BulkUpdateMixin:
             message_count: Total message count (optional)
             turn_count: Assistant turn count (optional)
             tool_call_count: Tool call count (optional)
-            last_assistant_content: Last assistant text content (optional)
+            last_assistant_content: Historical text to seed an empty row (optional)
+            new_assistant_content: Newly ingested assistant text, which clears an override
+            refreshed_assistant_content: Transcript text reread without clearing an override
 
         Returns:
             Updated session or None if not found
@@ -242,10 +247,10 @@ class _BulkUpdateMixin:
             values["turn_count"] = turn_count
         if tool_call_count is not None:
             values["tool_call_count"] = tool_call_count
-        if last_assistant_content is not None:
-            values["last_assistant_content"] = last_assistant_content
-
-        if not values:
+        if not values and all(
+            text is None
+            for text in (last_assistant_content, new_assistant_content, refreshed_assistant_content)
+        ):
             return self.get(session_id)
 
         values["updated_at"] = utc_now()
@@ -258,8 +263,37 @@ class _BulkUpdateMixin:
             or (tool_call_count is not None and tool_call_count > (current.tool_call_count or 0))
         ):
             values["last_activity"] = values["updated_at"]
-        with self.db.transaction():
+        with self.db.transaction() as conn:
             self.db.safe_update("sessions", values, "id = %s", (session_id,))
+            if new_assistant_content is not None:
+                changed = conn.execute(
+                    """
+                    UPDATE sessions SET last_assistant_content = %s, status_line = NULL
+                    WHERE id = %s
+                        AND (last_assistant_content IS DISTINCT FROM %s OR status_line IS NOT NULL)
+                    """,
+                    (new_assistant_content, session_id, new_assistant_content),
+                ).rowcount
+            elif refreshed_assistant_content is not None:
+                changed = conn.execute(
+                    """
+                    UPDATE sessions SET last_assistant_content = %s
+                    WHERE id = %s AND last_assistant_content IS DISTINCT FROM %s
+                    """,
+                    (refreshed_assistant_content, session_id, refreshed_assistant_content),
+                ).rowcount
+            elif last_assistant_content is not None:
+                changed = conn.execute(
+                    """
+                    UPDATE sessions SET last_assistant_content = %s
+                    WHERE id = %s AND last_assistant_content IS NULL
+                    """,
+                    (last_assistant_content, session_id),
+                ).rowcount
+            else:
+                changed = 0
+            if changed > 0:
+                self._notify_session_change("session_activity_line_changed", session_id)
         return self.get(session_id)
 
 

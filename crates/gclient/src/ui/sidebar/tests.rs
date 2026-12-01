@@ -52,6 +52,7 @@ fn scripted_workspace() -> Workspace {
         "seq": 1,
         "entries": [{
             "entry_id": "run:term-alpha",
+            "session_id": "sess-alpha",
             "provider": "codex",
             "model": "gpt-6-sol",
             "terminal": {"terminal_id": "term-alpha", "backend": "native"},
@@ -60,7 +61,8 @@ fn scripted_workspace() -> Workspace {
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().unwrap();
-    ws.open_terminal("term-alpha", "native", "epoch").unwrap();
+    let alpha = ws.open_terminal("term-alpha", "native", "epoch").unwrap();
+    ws.pane_mut(alpha).label = None;
     ws.open_terminal("term-beta", "native", "epoch").unwrap();
     ws
 }
@@ -78,6 +80,22 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
         .map(|row| row.concat())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn navigator_draws_the_safe_terminal_and_attention_names() {
+    let mut ws = scripted_workspace();
+    let pane = ws.pane_for_terminal("term-alpha").unwrap();
+    ws.pane_mut(pane).label = Some("Review\t\u{202e}\u{1b}notes".into());
+    ws.reconcile_subscribe_first().unwrap();
+    let chrome = current_project_chrome();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::navigator::render_navigator(frame, frame.area(), &ws, &chrome))
+        .unwrap();
+
+    let text = screen(&terminal);
+    assert_eq!(text.matches("Review notes").count(), 3, "{text}");
 }
 
 #[test]
@@ -539,6 +557,47 @@ fn list_scroll_clamps_to_the_last_page() {
     assert_eq!(metrics.offset_from_bottom, 0);
     assert_eq!(metrics.viewport_rows, 4);
     assert!(!should_show_scrollbar(list_metrics(3, 4, 0)));
+}
+
+#[test]
+fn full_multiline_agent_message_scrolls_across_one_rendered_line() {
+    use crate::ui::sidebar_rows::{TICKER_PAUSE, TICKER_STEP};
+
+    let mut chrome = current_project_chrome();
+    let row = SidebarRow {
+        id: "assistant-message".into(),
+        definition: "Synthetic".into(),
+        kind: RowKind::Agent,
+        status_line: Some(format!(
+            "Start\r\nnext\nblock{} finished",
+            " testing".repeat(80)
+        )),
+        ..SidebarRow::default()
+    };
+    let area = Rect::new(0, 0, 30, 5);
+    let draw = |chrome: &Chrome| {
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_section_rows(
+                    frame,
+                    area,
+                    SidebarSection::Agents,
+                    std::slice::from_ref(&row),
+                    chrome,
+                    &mut SidebarHits::default(),
+                );
+            })
+            .unwrap();
+        screen(&terminal)
+    };
+    let at_start = draw(&chrome);
+    let status_width = "Start next block finished".len() + " testing".len() * 80;
+    let status_budget = usize::from(area.width) - 3;
+    chrome.ticker = (TICKER_PAUSE + (status_width - status_budget) as u64) * TICKER_STEP;
+    let at_end = draw(&chrome);
+    assert!(at_start.contains("Start next block"), "{at_start}");
+    assert!(at_end.contains("testing finished"), "{at_end}");
 }
 
 /// Every drawn cell of an agent's quiet lines (its status line, the
