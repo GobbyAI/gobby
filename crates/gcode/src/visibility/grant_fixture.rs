@@ -96,15 +96,15 @@ impl RegisteredWorktree {
         worktree_path: &str,
     ) -> anyhow::Result<Self> {
         let parent_id = db::id_param(parent_id)?;
+        owner.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, $2)",
+            &[&parent_id, &format!("gcode-clear-claim-{parent_id}")],
+        )?;
         let registered = Self {
             owner_database_url: owner_database_url.to_string(),
             worktree_id: uuid::Uuid::new_v4(),
             parent_row: Some(parent_id),
         };
-        owner.execute(
-            "INSERT INTO projects (id, name) VALUES ($1, $2)",
-            &[&parent_id, &format!("gcode-clear-claim-{parent_id}")],
-        )?;
         registered.insert_worktree(owner, parent_id, worktree_path)?;
         Ok(registered)
     }
