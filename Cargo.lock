@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.148"
+version = "0.1.149"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.125"
+version = "1.9.126"
 dependencies = [
  "anyhow",
  "chrono",
