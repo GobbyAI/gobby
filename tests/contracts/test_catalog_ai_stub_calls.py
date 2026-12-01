@@ -16,7 +16,10 @@ from tests.contracts.catalog.fakes.stubs import STUB_CALLS_CHANNEL, stub_calls_p
 pytestmark = pytest.mark.unit
 
 V3 = Path(__file__).resolve().parent / "v3"
-# Each case and the stubs its request calls.
+TOOL_CHAT = ("gcode", "grok")
+PROVIDERS = ("claude", "codex", "droid", "grok", "agy")
+# Each case and the stubs whose calls it captures. The tool_timeout case is left out: its tool is
+# killed 1 ms after the spawn, so a stub may or may not log its call first.
 CASES: dict[str, tuple[str, ...]] = {
     "catalog_ai_decisions_transport_failure": ("lms",),
     "catalog_ai_embeddings_lmstudio_down_cooldown": ("lms",),
@@ -27,6 +30,43 @@ CASES: dict[str, tuple[str, ...]] = {
     "catalog_ai_chat_claude_tool_callback": ("claude", "gcode"),
     "catalog_ai_chat_codex_events": ("codex",),
     "catalog_ai_chat_droid_text": ("droid",),
+    "catalog_ai_chat_error_mapping": TOOL_CHAT,
+    "catalog_ai_chat_explicit_routing": TOOL_CHAT,
+    "catalog_ai_chat_grok_stop_reason": TOOL_CHAT,
+    "catalog_ai_chat_invalid_tool_policy": TOOL_CHAT,
+    "catalog_ai_chat_limits": TOOL_CHAT,
+    "catalog_ai_chat_managed_lease_adapter_failure": TOOL_CHAT,
+    "catalog_ai_chat_managed_lease_overlay_mismatch": TOOL_CHAT,
+    "catalog_ai_chat_managed_lease_success": TOOL_CHAT,
+    "catalog_ai_chat_max_tool_calls": TOOL_CHAT,
+    "catalog_ai_chat_max_turns": TOOL_CHAT,
+    "catalog_ai_chat_missing_message_content": TOOL_CHAT,
+    "catalog_ai_chat_provider_errors": TOOL_CHAT,
+    "catalog_ai_chat_read_only_tool_call": TOOL_CHAT,
+    "catalog_ai_chat_tool_result_cap": TOOL_CHAT,
+    "catalog_ai_providers_all_installed": PROVIDERS,
+    "catalog_ai_providers_health_available": PROVIDERS,
+    "catalog_ai_providers_health_error": PROVIDERS,
+}
+# The stubs a case calls, where they are not every stub it captures.
+CALLED: dict[str, tuple[str, ...]] = {
+    "catalog_ai_chat_error_mapping": (),
+    "catalog_ai_chat_explicit_routing": (),
+    "catalog_ai_chat_grok_stop_reason": ("grok",),
+    "catalog_ai_chat_invalid_tool_policy": (),
+    "catalog_ai_chat_limits": ("gcode",),
+    "catalog_ai_chat_managed_lease_adapter_failure": (),
+    "catalog_ai_chat_managed_lease_overlay_mismatch": (),
+    "catalog_ai_chat_managed_lease_success": ("gcode",),
+    "catalog_ai_chat_max_tool_calls": ("gcode",),
+    "catalog_ai_chat_max_turns": ("gcode",),
+    "catalog_ai_chat_missing_message_content": (),
+    "catalog_ai_chat_provider_errors": (),
+    "catalog_ai_chat_read_only_tool_call": ("gcode",),
+    "catalog_ai_chat_tool_result_cap": ("gcode",),
+    "catalog_ai_providers_all_installed": (),
+    "catalog_ai_providers_health_available": (),
+    "catalog_ai_providers_health_error": (),
 }
 
 
@@ -36,7 +76,7 @@ def _declared(case: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _match(name: str) -> dict[str, Any]:
-    """Return the case's match. The calls of two stubs are compared sorted by argv."""
+    """Return the case's match. The calls of two or more stubs are compared sorted by argv."""
     stubs = list(CASES[name])
     return {"stubs": stubs} if len(stubs) == 1 else {"stubs": stubs, "order": "argv"}
 
@@ -66,6 +106,6 @@ def test_a_recording_holds_its_stub_calls(name: str) -> None:
     assert effect["match"] == _match(name), f"{name} captures {effect['match']}"
     recorded = effect["recorded"]
     called = {call["name"] for call in recorded}
-    # A cooldown request calls no lms, but a chat case calls every stub it declares.
+    # A cooldown request calls no lms.
     quiet = CASES[name] == ("lms",) and not called
-    assert quiet or called == {*CASES[name]}, f"{name} recorded {recorded}"
+    assert quiet or called == {*CALLED.get(name, CASES[name])}, f"{name} recorded {recorded}"
