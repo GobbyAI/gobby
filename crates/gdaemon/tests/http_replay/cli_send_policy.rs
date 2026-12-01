@@ -76,6 +76,8 @@ pub(super) const PLAN_KEY: &str = "plan";
 pub(super) const RESET_SERVICE_START_KEY: &str = "reset_service_start";
 pub(super) const TRANSCRIPT_ARCHIVE_KEY: &str = "transcript_archive";
 pub(super) const AGED_BUILD_CACHE_KEY: &str = "aged_build_cache";
+/// Runs the case in its own sealed home with no install: no `bootstrap.yaml` and no `bin/gdaemon`.
+pub(super) const UNINSTALLED_HOME_KEY: &str = "uninstalled_home";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
 const INVOCATION_KEYS: [&str; 10] = [
     "argv",

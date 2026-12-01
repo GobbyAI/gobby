@@ -164,6 +164,14 @@ fn publish_shared_gdaemon() -> std::io::Result<PathBuf> {
     }
 }
 
+/// Remove the install a case's `uninstalled_home` key asks to remove from its sealed `home`, as
+/// Python's `uninstall_case_home` does. Only `bootstrap.yaml` and `bin/gdaemon` of `home` are
+/// ever removed.
+pub(super) fn uninstall_case_home(home: &Path, invocation: &Value) -> Result<(), String> {
+    let _ = (home, invocation);
+    Ok(())
+}
+
 /// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`: the isolated daemon's own
 /// machine, which `tests/contracts/cli_machine_identity.json` pins for both sides.
 const SANDBOX_MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";

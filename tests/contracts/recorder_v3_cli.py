@@ -509,6 +509,14 @@ def open_cli_sandbox(
     )
 
 
+def uninstall_case_home(sandbox: CliSandbox, invocation: Mapping[str, Any]) -> None:
+    """Remove the install a case's ``uninstalled_home`` key asks to remove from its sealed home.
+
+    Only ``bootstrap.yaml`` and ``bin/gdaemon`` of ``sandbox.home`` are ever removed.
+    """
+    return
+
+
 def cli_run_text(sandbox: CliSandbox, *, archive: Path | None = None) -> RunText:
     """What a CLI case's output may name that differs per run: the sandbox's roots and ports,
     and the run database's name and hub user, read from the sandbox's database URL.

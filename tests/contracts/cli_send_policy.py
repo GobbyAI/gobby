@@ -81,6 +81,8 @@ TRANSCRIPT_ARCHIVE_KEY = "transcript_archive"
 TRANSCRIPT_ARCHIVE_VARIANTS = frozenset(_CWD_DOCUMENT[TRANSCRIPT_ARCHIVE_KEY]["variants"])
 AGED_BUILD_CACHE_KEY = "aged_build_cache"
 AGED_BUILD_CACHE_VARIANTS = frozenset(_CWD_DOCUMENT[AGED_BUILD_CACHE_KEY]["variants"])
+# Runs the case in its own sealed home with no install: no bootstrap.yaml and no bin/gdaemon.
+UNINSTALLED_HOME_KEY = "uninstalled_home"
 # The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
 INVOCATION_KEYS = frozenset(
     {

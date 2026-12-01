@@ -521,3 +521,68 @@ fn an_argv_that_is_not_a_list_of_strings_is_refused() {
         assert!(refused.reason.contains("argv"), "{refused}");
     }
 }
+
+/// Values that are not the uninstalled home key's one admitted value, path-shaped ones among
+/// them, as Python's `MALFORMED` in `tests/contracts/test_cli_uninstalled_home.py`.
+fn malformed_uninstalled_homes() -> [Value; 10] {
+    [
+        json!(false),
+        json!(null),
+        json!(1),
+        json!("true"),
+        json!("/etc"),
+        json!(".."),
+        json!("../home/bootstrap.yaml"),
+        json!("bootstrap.yaml"),
+        json!(["bootstrap.yaml", "bin/gdaemon"]),
+        json!({"path": "bin/gdaemon"}),
+    ]
+}
+
+fn uninstalled(value: Value) -> Value {
+    let mut probe = live(json!(["install"]));
+    probe["invocation"][super::UNINSTALLED_HOME_KEY] = value;
+    probe
+}
+
+#[test]
+fn the_uninstalled_home_key_is_a_declared_cli_invocation_key() {
+    assert!(
+        super::INVOCATION_KEYS.contains(&super::UNINSTALLED_HOME_KEY),
+        "the CLI send policy does not declare the uninstalled home key"
+    );
+    let admitted = check_in(&roots(), &uninstalled(json!(true)), &policy());
+    assert!(
+        admitted.is_ok(),
+        "the declared uninstalled home is refused: {admitted:?}"
+    );
+    for near_miss in [
+        "uninstalled-home",
+        "uninstall_home",
+        "uninstalledHome",
+        "home_uninstalled",
+    ] {
+        let mut probe = live(json!(["install"]));
+        probe["invocation"][near_miss] = json!(true);
+        let refused = refusal(&roots(), &probe, &policy());
+        assert!(
+            refused
+                .reason
+                .contains("which a cli invocation does not have"),
+            "the undeclared key {near_miss:?} is not refused as such: {refused}"
+        );
+    }
+}
+
+#[test]
+fn the_policy_refuses_an_uninstalled_home_that_is_not_true() {
+    for value in malformed_uninstalled_homes() {
+        let refused = check_in(&roots(), &uninstalled(value.clone()), &policy());
+        assert!(
+            refused.as_ref().is_err_and(|refused| refused
+                .reason
+                .contains(&format!("{} must be true", super::UNINSTALLED_HOME_KEY))),
+            "the uninstalled home {value} is not refused as a malformed key: {refused:?}"
+        );
+    }
+}

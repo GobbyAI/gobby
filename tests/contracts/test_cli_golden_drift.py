@@ -117,7 +117,7 @@ def test_a_seed_the_recording_head_lacks_makes_the_golden_stale(
     _git(repo, "commit", "-q", "-m", "synthetic later seed")
     head = golden["tags"][0].removeprefix("head:")
     assert input_drift(golden, v3_dir=v3_dir, repo_root=repo) == (
-        f"seed {later_seed} not committed as it is now at its head {head}"
+        f"seed {later_seed} is not in its head {head}"
     )
 
 
@@ -157,14 +157,40 @@ def test_another_family_startup_change_leaves_the_golden_current(
     assert input_drift(golden, v3_dir=v3_dir, repo_root=repo) is None
 
 
-def test_a_head_that_is_not_in_the_checkout_makes_the_golden_stale(
+def test_a_head_that_is_not_in_the_checkout_is_reported_as_not_in_this_clone(
     corpus: tuple[Path, Path],
 ) -> None:
     repo, v3_dir = corpus
     absent = "0" * 40
     golden = {**TEMPLATE, "tags": [f"head:{absent}"]}
     assert input_drift(golden, v3_dir=v3_dir, repo_root=repo) == (
-        f"template not committed as it is now at its head {absent}"
+        f"recording head {absent} is not in this clone"
+    )
+
+
+def test_a_template_the_present_head_lacks_is_reported_as_not_in_its_head(
+    corpus: tuple[Path, Path],
+) -> None:
+    repo, v3_dir = corpus
+    _git(repo, "rm", "-q", "--cached", "--", f"v3/templates/{NAME}.json")
+    _git(repo, "commit", "-q", "-m", "synthetic head without the template")
+    golden = _golden(repo)
+    head = golden["tags"][0].removeprefix("head:")
+    assert input_drift(golden, v3_dir=v3_dir, repo_root=repo) == (
+        f"template is not in its head {head}"
+    )
+
+
+def test_a_template_git_cannot_read_at_a_present_head_stays_stale(
+    corpus: tuple[Path, Path],
+) -> None:
+    repo, v3_dir = corpus
+    golden = _golden(repo)
+    head = golden["tags"][0].removeprefix("head:")
+    blob = _git(repo, "rev-parse", f"{head}:v3/templates/{NAME}.json")
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    assert input_drift(golden, v3_dir=v3_dir, repo_root=repo) == (
+        f"git cannot read v3/templates/{NAME}.json at its head {head}"
     )
 
 

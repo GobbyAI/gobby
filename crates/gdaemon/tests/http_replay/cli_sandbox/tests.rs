@@ -406,3 +406,141 @@ fn a_case_timeout_comes_from_its_invocation() {
         );
     }
 }
+
+/// The files the uninstalled home key removes, relative to the sealed home.
+const UNINSTALLED: [&str; 2] = ["bootstrap.yaml", "bin/gdaemon"];
+/// The home files the key never removes.
+const KEPT: [&str; 2] = ["machine_id", ".gobby/bin/gdaemon"];
+
+/// A sealed home laid out as the sealed run lays it out: its bootstrap, its machine id, and one
+/// gdaemon file linked into both bin directories. The run root is `dir`'s canonical path.
+fn installed_home(dir: &Path) -> PathBuf {
+    let home = dir.canonicalize().expect("canonical run root").join("home");
+    for relative in ["bin", ".gobby/bin"] {
+        std::fs::create_dir_all(home.join(relative)).expect("bin directory");
+    }
+    std::fs::write(home.join("bootstrap.yaml"), "bind_host: 127.0.0.1\n").expect("bootstrap");
+    std::fs::write(home.join("machine_id"), "machine\n").expect("machine id");
+    std::fs::write(home.join(".gobby/bin/gdaemon"), "#!/bin/sh\nexit 0\n").expect("gdaemon");
+    std::fs::hard_link(home.join(".gobby/bin/gdaemon"), home.join("bin/gdaemon"))
+        .expect("install link");
+    home
+}
+
+/// Which of `relatives` exist under `home`, links included.
+fn present(home: &Path, relatives: &[&'static str]) -> Vec<&'static str> {
+    relatives
+        .iter()
+        .copied()
+        .filter(|relative| std::fs::symlink_metadata(home.join(relative)).is_ok())
+        .collect()
+}
+
+fn uninstall_invocation(value: Value) -> Value {
+    json!({"argv": ["install"], "stdin": null, "uninstalled_home": value})
+}
+
+#[test]
+fn the_uninstalled_home_key_removes_only_the_install_files_of_the_case_home() {
+    let dir = tempfile::tempdir().expect("run root");
+    let home = installed_home(dir.path());
+    let kept = super::uninstall_case_home(&home, &json!({"argv": ["install"], "stdin": null}));
+    assert!(kept.is_ok(), "a case without the key is refused: {kept:?}");
+    assert_eq!(
+        present(&home, &UNINSTALLED),
+        UNINSTALLED,
+        "a case without the key lost its install"
+    );
+    let removed = super::uninstall_case_home(&home, &uninstall_invocation(json!(true)));
+    assert!(removed.is_ok(), "the declared key is refused: {removed:?}");
+    assert_eq!(
+        present(&home, &UNINSTALLED),
+        Vec::<&str>::new(),
+        "the uninstalled home still holds an install"
+    );
+    assert_eq!(
+        present(&home, &KEPT),
+        KEPT,
+        "the key removed a home file other than the install"
+    );
+}
+
+#[test]
+fn the_sandbox_refuses_a_malformed_uninstalled_home() {
+    for value in [
+        json!(false),
+        json!(null),
+        json!(1),
+        json!("true"),
+        json!("/etc"),
+        json!(".."),
+        json!("../home/bootstrap.yaml"),
+        json!("bootstrap.yaml"),
+        json!(["bootstrap.yaml", "bin/gdaemon"]),
+        json!({"path": "bin/gdaemon"}),
+    ] {
+        let dir = tempfile::tempdir().expect("run root");
+        let home = installed_home(dir.path());
+        let refused = super::uninstall_case_home(&home, &uninstall_invocation(value.clone()));
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.contains("uninstalled_home")),
+            "the uninstalled home {value} is not refused: {refused:?}"
+        );
+        assert_eq!(present(&home, &UNINSTALLED), UNINSTALLED, "{value}");
+    }
+}
+
+#[test]
+fn the_sandbox_refuses_to_uninstall_through_a_link() {
+    for linked in ["bin", "bootstrap.yaml", "bin/gdaemon"] {
+        let dir = tempfile::tempdir().expect("run root");
+        let home = installed_home(dir.path());
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("bin")).expect("outside directory");
+        for target in ["bootstrap.yaml", "gdaemon", "bin/gdaemon"] {
+            std::fs::write(outside.join(target), "outside the case home\n").expect("outside file");
+        }
+        let planted = home.join(linked);
+        if planted.is_dir() {
+            std::fs::remove_dir_all(&planted).expect("remove the bin directory");
+        } else {
+            std::fs::remove_file(&planted).expect("remove the install file");
+        }
+        let name = Path::new(linked).file_name().expect("a file name");
+        std::os::unix::fs::symlink(outside.join(name), &planted).expect("plant the link");
+        let refused = super::uninstall_case_home(&home, &uninstall_invocation(json!(true)));
+        assert!(
+            refused.as_ref().is_err_and(|error| error.contains("link")),
+            "the uninstall through the {linked} link is not refused: {refused:?}"
+        );
+        for target in ["bootstrap.yaml", "gdaemon", "bin/gdaemon"] {
+            assert!(
+                outside.join(target).is_file(),
+                "the refused uninstall through {linked} removed the outside file {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_uninstalled_home_case_runs_in_a_sealed_home_with_neither_install_file() {
+    let body = "for f in bootstrap.yaml bin/gdaemon .gobby/bin/gdaemon; do\n\
+                if [ -e \"$GOBBY_HOME/$f\" ]; then printf '%s=present\\n' \"$f\"; \
+                else printf '%s=absent\\n' \"$f\"; fi\n\
+                done\n";
+    let dir = tempfile::tempdir().expect("probe dir");
+    let case = case_with(json!({"argv": ["schema", "--help"], "uninstalled_home": true}));
+    let run = run_sealed_with_database(
+        &case,
+        &probe(dir.path(), body),
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+    );
+    let expected = json!("bootstrap.yaml=absent\nbin/gdaemon=absent\n.gobby/bin/gdaemon=present\n");
+    assert!(
+        matches!(&run, Ok(run) if run.response["stdout"] == expected),
+        "the uninstalled home case does not run without its install: {run:?}"
+    );
+}
