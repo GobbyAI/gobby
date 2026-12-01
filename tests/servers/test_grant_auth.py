@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Literal
 
@@ -110,6 +111,26 @@ def test_present_or_reject_does_not_leak_decode_errors() -> None:
     assert decision.code == "invalid_signature"
     assert decision.message == "invalid grant"
     assert raw not in (decision.message or "")
+
+
+def test_present_or_reject_refuses_signed_grant_carrying_image_extraction_capability() -> None:
+    from tests.runtime_grants.support import (
+        GOLDEN_SECRET,
+        grant_header_for_wire,
+        signed_wire_with_capability,
+    )
+
+    golden = Path(__file__).resolve().parents[1] / "runtime_grants/golden/direct_datastores.json"
+    wire = json.loads(golden.read_bytes())
+    raw = signed_wire_with_capability(wire, "vision_extract", {"mode": "daemon"}, GOLDEN_SECRET)
+    decision = present_or_reject(
+        _NeverPresenter(), grant_header_for_wire(raw), now=0, required=None
+    )
+    assert isinstance(decision, AuthDecision)
+    assert decision.allowed is False
+    assert decision.code == "invalid_signature"
+    assert decision.status_code == 401
+    assert decision.message == "invalid grant"
 
 
 def test_removed_savings_route_has_no_grant_entry() -> None:

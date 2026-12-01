@@ -40,6 +40,27 @@ fn ai_routing_per_capability_precedence() {
 }
 
 #[test]
+fn image_extraction_is_not_an_ai_capability_or_config_key() {
+    assert_eq!(
+        "audio_transcribe".parse::<AiCapability>().ok(),
+        Some(AiCapability::AudioTranscribe)
+    );
+    assert!(
+        "vision_extract".parse::<AiCapability>().is_err(),
+        "vision_extract must not parse as an AI capability"
+    );
+    let image_keys: Vec<&str> = ai_keys::all()
+        .iter()
+        .copied()
+        .filter(|key| key.starts_with("ai.vision_extract"))
+        .collect();
+    assert!(
+        image_keys.is_empty(),
+        "no ai.vision_extract key may remain: {image_keys:?}"
+    );
+}
+
+#[test]
 fn text_generate_resolves_verify_overrides() {
     let _env = EnvGuard::new();
     let mut source = TestSource::with_values([

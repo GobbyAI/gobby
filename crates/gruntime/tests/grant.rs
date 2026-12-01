@@ -513,6 +513,44 @@ async fn malformed_and_missing_grant_headers_are_forwarded() -> Result<()> {
 }
 
 #[tokio::test]
+async fn grant_carrying_image_extraction_capability_is_malformed() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
+    let token = deployment_token(home.path());
+    let mut wire = serde_json::to_value(interactive(&token, Uuid::new_v4(), Uuid::new_v4()))?;
+    assert!(
+        claims(
+            &family,
+            &config_parts(Some(b64url(wire.to_string().as_bytes())))
+        ),
+        "the raw header encoding is claimed for an interactive grant"
+    );
+    wire["capabilities"]
+        .as_object_mut()
+        .expect("capabilities")
+        .insert("vision_extract".into(), json!({"mode": "daemon"}));
+    let header = b64url(wire.to_string().as_bytes());
+
+    assert!(
+        !claims(&family, &config_parts(Some(header.clone()))),
+        "a grant carrying vision_extract is malformed and forwarded"
+    );
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/runtime/config")
+        .extension(api_key_admission())
+        .header(GRANT_HEADER, header)
+        .body(Body::empty())?;
+    let response = call(&family, request).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await,
+        json!({"detail": "malformed grant"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn presentation_rejections_follow_python_order_without_the_backend() -> Result<()> {
     database_case(async |db| {
         let home = tempfile::tempdir()?;

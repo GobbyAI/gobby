@@ -37,6 +37,8 @@ from tests.runtime_grants.support import (
     StaticRuntime,
     config_snapshot,
     daemon_config,
+    grant_header_for_wire,
+    signed_wire_with_capability,
 )
 from tests.servers.conftest import create_http_server
 
@@ -314,6 +316,37 @@ def test_config_revision_in_response(tmp_path: Path) -> None:
     assert body["config_revision"] == 41
     assert body["config_revision"] == grant.config_revision
     assert "settings" in body
+
+
+def test_grant_carrying_image_extraction_capability_is_malformed(tmp_path: Path) -> None:
+    client, _grants, handshake = _client(tmp_path, daemon_config())
+    wire = handshake.issue_for_operator(
+        machine_id=LOCAL_MACHINE_ID,
+        forwarded_machine_id=LOCAL_MACHINE_ID,
+        project_id=PROJECT_ID,
+        session_id=SESSION_ID,
+    ).model_dump(mode="json")
+
+    def fetch(raw: bytes) -> Any:
+        return client.get(
+            "/api/runtime/config",
+            headers={**_OPERATOR_IDENTITY, "X-Gobby-Runtime-Grant": grant_header_for_wire(raw)},
+        )
+
+    # The raw signer yields a presentable grant when every capability key is known.
+    known = fetch(
+        signed_wire_with_capability(wire, "audio_transcribe", {"mode": "daemon"}, GOLDEN_SECRET)
+    )
+    assert known.status_code == 200, known.text
+    skewed = fetch(json.dumps({**wire, "future_capability_probe": 1}).encode())
+    assert skewed.status_code == 400, skewed.text
+    assert skewed.json()["detail"] == "malformed grant"
+
+    refused = fetch(
+        signed_wire_with_capability(wire, "vision_extract", {"mode": "daemon"}, GOLDEN_SECRET)
+    )
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["detail"] == "malformed grant"
 
 
 _FRONT_DOOR_SECRET = "runtime-config-front-door-secret"

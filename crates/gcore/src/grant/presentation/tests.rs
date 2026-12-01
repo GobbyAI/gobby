@@ -168,3 +168,31 @@ fn checks_run_in_python_order() {
         assert_eq!(rejection.code(), code, "{name}");
     }
 }
+
+fn header_for(value: &serde_json::Value) -> String {
+    openssl::base64::encode_block(value.to_string().as_bytes())
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+#[test]
+fn header_carrying_image_extraction_capability_is_malformed() {
+    let mut wire = serde_json::to_value(resigned(|_| {})).expect("json");
+    assert!(
+        decode_grant_header(&header_for(&wire)).is_ok(),
+        "the raw header encoding decodes a presentable grant"
+    );
+    wire["capabilities"]
+        .as_object_mut()
+        .expect("capabilities")
+        .insert("vision_extract".into(), json!({"mode": "daemon"}));
+    match decode_grant_header(&header_for(&wire)) {
+        Err(GrantError::Malformed(detail)) => assert!(
+            detail.contains("vision_extract"),
+            "the refusal must name the refused capability: {detail}"
+        ),
+        other => panic!("expected Malformed, got {other:?}"),
+    }
+}

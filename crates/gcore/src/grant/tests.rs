@@ -845,6 +845,57 @@ fn unknown_grant_field_with_matching_contract_is_payload_skew() {
     );
 }
 
+fn sorted_json(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, sorted_json(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sorted_json).collect()),
+        other => other,
+    }
+}
+
+/// The fixture grant as wire JSON that also carries `capabilities.vision_extract`, with
+/// the payload checksum recomputed over the edited payload so only the key can fail.
+fn grant_json_with_image_extraction_capability(grant: &GrantBundle) -> Vec<u8> {
+    let mut value = serde_json::to_value(grant).expect("json");
+    value["capabilities"]
+        .as_object_mut()
+        .expect("capabilities")
+        .insert("vision_extract".into(), json!({"mode": "daemon"}));
+    let mut payload = value.clone();
+    let object = payload.as_object_mut().expect("object");
+    object.remove("payload_checksum");
+    object.remove("signature");
+    let canonical = serde_json::to_vec(&sorted_json(payload)).expect("canonical");
+    value["payload_checksum"] = json!(hex_encode(&sha256(&canonical)));
+    serde_json::to_vec(&value).expect("serialize")
+}
+
+#[test]
+fn image_extraction_capability_with_matching_contract_is_payload_skew() {
+    let raw =
+        grant_json_with_image_extraction_capability(&fixture_grant(PrincipalKind::Interactive));
+    let error = parse_grant_json(&raw)
+        .err()
+        .unwrap_or_else(|| panic!("a grant carrying vision_extract must not parse"));
+    let GrantError::PayloadSkew { detail } = &error else {
+        panic!("expected PayloadSkew, got {error:?}");
+    };
+    assert!(
+        detail.contains("vision_extract"),
+        "the skew must name the refused capability: {detail}"
+    );
+    assert_eq!(error.cli_code(), "payload_skew");
+}
+
 #[test]
 fn wrong_api_contract_parses_to_enriched_mismatch() {
     let mut grant = fixture_grant(PrincipalKind::Interactive);
