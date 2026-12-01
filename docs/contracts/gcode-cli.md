@@ -9,6 +9,8 @@ The machine-readable contract lives at `tests/contracts/gcode.contract.json`.
 
 Version 14 adds `graph projects`, which lists every project id that has a
 namespace in the code graph. Its JSON is `{"project_ids": [...]}`, sorted. It
+runs through a checkout by default. Maintenance can use `--project-id <ID>`
+with a grant for that ID to list namespaces without resolving a checkout. It
 runs one label-anchored read per code-index node label and changes no graph
 data. It connects through the required-core graph connection path, the only
 graph connection path that restores the snapshot `save` schedule: before its

@@ -491,7 +491,10 @@ pub fn contract() -> CliContract {
             CommandContract {
                 daemon_consumed: true,
                 positionals: vec![],
-                flags: vec![format_flag()],
+                flags: vec![
+                    FlagContract::value("--project-id", "PROJECT_ID"),
+                    format_flag(),
+                ],
                 json_output_keys: graph_projects_keys(),
                 ..CommandContract::new(
                     "graph projects",

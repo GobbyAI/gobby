@@ -124,8 +124,8 @@ async def _run_maintenance(
     if gcode_gateway is not None and factory is None:
         logger.error("Maintenance reindex skipped: launch factory is not configured")
 
-    # The graph's namespaces are listed once per pass, inside the first active project's
-    # launch, and compared with the hub only after the loop.
+    # List namespaces once per pass. Prefer an active project's launch and otherwise use
+    # a maintenance target that can be opened without a checkout.
     list_graph_projects = bool(context.config.graph_enabled)
     graph_project_ids: list[str] = []
 
@@ -240,8 +240,29 @@ async def _run_maintenance(
                 community_label_batch_size,
             )
 
+    if list_graph_projects:
+        graph_project_ids = await _list_graph_projects_without_root(context)
     if graph_project_ids:
         await _adopt_unknown_graph_projects(context, graph_project_ids)
+
+
+async def _list_graph_projects_without_root(context: CodeIndexContext) -> list[str]:
+    gateway = context.gcode_gateway
+    factory = context.launch_factory
+    if gateway is None or factory is None:
+        return []
+    project_id = await context.run_db(context.storage.graph_listing_maintenance_target)
+    if project_id is None:
+        logger.warning("Skipping graph namespace listing: no admitted maintenance target")
+        return []
+    try:
+        async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
+            return await gateway.graph_projects_for_id(project_id, env=launch.env)
+    except Exception as error:
+        logger.warning(
+            "Listing code-index graph projects failed; adopting none this pass: %s", error
+        )
+        return []
 
 
 async def _list_graph_projects(

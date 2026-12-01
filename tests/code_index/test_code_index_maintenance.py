@@ -391,6 +391,9 @@ async def test_maintenance_retries_pending_vector_projection_cleanup(tmp_path: P
         def list_orphaned_index_projects(self) -> list[str]:
             return []
 
+        def graph_listing_maintenance_target(self) -> str:
+            return "proj-retry"
+
         def get_project_stats(self, project_id: str) -> IndexedProject:
             assert project_id == "proj-retry"
             return IndexedProject(

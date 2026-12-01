@@ -269,6 +269,20 @@ fn dispatch_early_command(cli: &Cli, format: output::Format) -> anyhow::Result<b
             commands::graph::clear(&ctx, format)?;
             Ok(true)
         }
+        Command::Graph {
+            command:
+                GraphCommand::Projects {
+                    project_id: Some(project_id),
+                },
+        } => {
+            let ctx = config::Context::resolve_for_project_id_with_services(
+                project_id,
+                cli.quiet,
+                config::ServiceConfigSelection::falkordb_only(),
+            )?;
+            commands::graph::projects(&ctx, format)?;
+            Ok(true)
+        }
         Command::Vector {
             command:
                 VectorCommand::Clear {
@@ -503,7 +517,7 @@ fn run() -> anyhow::Result<()> {
             command: GraphCommand::CleanupOrphans,
         } => commands::graph::cleanup_orphans(&ctx, format),
         Command::Graph {
-            command: GraphCommand::Projects,
+            command: GraphCommand::Projects { .. },
         } => commands::graph::projects(&ctx, format),
         Command::Graph {
             command: GraphCommand::Report { top_n },

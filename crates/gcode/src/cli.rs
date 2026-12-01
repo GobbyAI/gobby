@@ -479,7 +479,11 @@ pub(crate) enum GraphCommand {
     /// Remove project-wide orphaned graph nodes (run periodically; not on every file sync)
     CleanupOrphans,
     /// List every project namespace the code-index graph holds
-    Projects,
+    Projects {
+        /// Use a maintenance target without resolving a checkout
+        #[arg(long, conflicts_with = "project")]
+        project_id: Option<String>,
+    },
     /// Generate a project graph report
     Report {
         /// Number of top hotspot and target rows to include

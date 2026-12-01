@@ -90,6 +90,18 @@ class CodeIndexProjectStorageMixin:
         )
         return [IndexedProject.from_row(r) for r in rows]
 
+    def graph_listing_maintenance_target(self) -> str | None:
+        """Choose a row that admits a maintenance launch without a checkout."""
+        row = self.db.fetchone(
+            """SELECT id::text AS id FROM (
+                   SELECT id FROM code_indexed_projects
+                   UNION ALL
+                   SELECT id FROM projects WHERE deleted_at IS NOT NULL
+               ) AS targets
+               ORDER BY id LIMIT 1""",
+        )
+        return str(row["id"]) if row is not None else None
+
     def get_registry_project(self, project_id: str) -> tuple[bool, bool]:
         """Return (exists, deleted) for the hub projects row."""
         row = self.db.fetchone(
