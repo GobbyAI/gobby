@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import functools
-import inspect
 import logging
 import re
 import uuid
@@ -44,19 +42,33 @@ def test_graph_name_matches_the_rust_code_graph_name() -> None:
     assert CODE_GRAPH_NAME == match[1]
 
 
-def test_wired_lister_reads_the_code_graph_of_the_configured_store() -> None:
+@pytest.mark.asyncio
+async def test_wired_lister_reads_the_code_graph_of_the_configured_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert graph_namespace_lister(DatabasesConfig()) is None, "FalkorDB off lists nothing"
 
+    project_id = str(uuid.uuid4())
+    store = _StubStore({"CodeModule": [[project_id]]})
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
     databases = DatabasesConfig(
         falkordb=FalkorConfig(host="127.0.0.1", port=26379, password="secret")
     )
     lister = graph_namespace_lister(databases)
-    assert isinstance(lister, functools.partial)
-    assert lister.func is list_graph_namespaces
-    assert lister.keywords == {"host": "127.0.0.1", "port": 26379, "password": "secret"}
-    assert inspect.signature(list_graph_namespaces).parameters["graph_name"].default == (
-        CODE_GRAPH_NAME
-    )
+    assert lister is not None
+
+    assert await lister() == [project_id]
+    assert {key: store.connect_kwargs[key] for key in ("host", "port", "password")} == {
+        "host": "127.0.0.1",
+        "port": 26379,
+        "password": "secret",
+    }
+    assert store.selected == [CODE_GRAPH_NAME]
+    assert store.queries == [
+        f"MATCH (n:{label}) WHERE n.project IS NOT NULL RETURN DISTINCT n.project"
+        for label in CODE_GRAPH_NODE_LABELS
+    ]
+    assert store.closed
 
 
 class _StubResult:
