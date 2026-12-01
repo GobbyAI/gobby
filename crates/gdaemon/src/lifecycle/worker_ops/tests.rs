@@ -28,7 +28,7 @@ const TURNS: usize = 1000;
 
 /// How the fake answers one frame.
 #[derive(Debug, Clone)]
-enum Answer {
+pub(crate) enum Answer {
     /// A result envelope with this payload.
     Reply(Value),
     /// An error envelope with this code and message.
@@ -46,13 +46,13 @@ struct FakeState {
 }
 
 #[derive(Clone)]
-struct FakeWorker {
+pub(crate) struct FakeWorker {
     state: Arc<Mutex<FakeState>>,
     gate: Arc<Semaphore>,
 }
 
 impl FakeWorker {
-    fn answering(answers: impl IntoIterator<Item = Answer>) -> Self {
+    pub(crate) fn answering(answers: impl IntoIterator<Item = Answer>) -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeState {
                 frames: Vec::new(),
@@ -62,16 +62,16 @@ impl FakeWorker {
         }
     }
 
-    fn ops(&self) -> Vec<String> {
+    pub(crate) fn ops(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
         state.frames.iter().map(|(op, _)| op.clone()).collect()
     }
 
-    fn frames(&self) -> Vec<(String, Value)> {
+    pub(crate) fn frames(&self) -> Vec<(String, Value)> {
         self.state.lock().unwrap().frames.clone()
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.gate.add_permits(1);
     }
 }
@@ -126,15 +126,15 @@ impl WorkerChannel for FakeWorker {
     }
 }
 
-struct Rig {
-    worker: FakeWorker,
-    driver: ExchangeDriver,
-    ops: WorkerOpClient<FakeWorker>,
-    stop: StopFlag,
-    retires: mpsc::UnboundedReceiver<Retire>,
+pub(crate) struct Rig {
+    pub(crate) worker: FakeWorker,
+    pub(crate) driver: ExchangeDriver,
+    pub(crate) ops: WorkerOpClient<FakeWorker>,
+    pub(crate) stop: StopFlag,
+    pub(crate) retires: mpsc::UnboundedReceiver<Retire>,
 }
 
-fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
+pub(crate) fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
     rig_at(GENERATION, answers)
 }
 

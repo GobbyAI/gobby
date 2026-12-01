@@ -230,4 +230,4 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
 
 #[cfg(test)]
 #[path = "worker_ops/tests.rs"]
-mod tests;
+pub(crate) mod tests;

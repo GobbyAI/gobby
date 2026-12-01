@@ -26,7 +26,7 @@ use support::{Script, context, native_door, peer, ports, request, state};
 const FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[&AdminLifecycleFamily];
 const ROWS: [&str; 3] = [RESTART_PATH, SHUTDOWN_PATH, LEASE_HANDOFF_PATH];
 
-fn admission(stage: AdmissionState) -> AdmissionHandle {
+pub(crate) fn admission(stage: AdmissionState) -> AdmissionHandle {
     let (writer, handle) = AdmissionWriter::new();
     writer.reset(1);
     if stage != AdmissionState::Unbound {

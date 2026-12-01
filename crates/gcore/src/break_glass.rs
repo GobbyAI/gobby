@@ -80,6 +80,12 @@ pub fn matches(path: &Path, presented: &str) -> bool {
     }
 }
 
+/// The credential at `path`, for this daemon's own loopback calls: None unless it is an
+/// owner-only regular file with a non-empty credential.
+pub fn credential(_path: &Path) -> Option<String> {
+    None
+}
+
 /// Compares two byte strings in time that depends only on the longer length: every byte up to
 /// that length is folded in, with the length difference, and nothing returns early.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

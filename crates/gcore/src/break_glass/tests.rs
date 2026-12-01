@@ -127,6 +127,27 @@ mod unix {
     }
 
     #[test]
+    fn break_glass_credential_reads_what_matches_accepts_and_nothing_else() {
+        let home = home();
+        let file = path(home.path());
+        write_credential(&file, &format!("{VALID}\n"), 0o600);
+        assert_eq!(credential(&file).as_deref(), Some(VALID));
+        assert!(matches(&file, VALID));
+        for (content, mode) in [(VALID, 0o640), ("", 0o600), (" \n", 0o600)] {
+            fs::remove_file(&file).expect("remove the credential");
+            write_credential(&file, content, mode);
+            assert_eq!(credential(&file), None, "{content:?} at {mode:o}");
+            assert!(!matches(&file, content.trim()));
+        }
+        fs::remove_file(&file).expect("remove the credential");
+        assert_eq!(credential(&file), None, "no file");
+        let other = home.path().join("other");
+        write_credential(&other, VALID, 0o600);
+        symlink(&other, &file).expect("link the credential");
+        assert_eq!(credential(&file), None, "a symlink is not followed");
+    }
+
+    #[test]
     fn break_glass_ensure_accepts_an_owner_only_0400_credential() {
         let home = home();
         let credential = path(home.path());

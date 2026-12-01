@@ -318,6 +318,16 @@ where
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
         }
+        if let Some(ports) = admin_ports::build(
+            runner,
+            supervisor.stop_control(),
+            supervisor.worker_ops(),
+            SocketAddr::from(([127, 0, 0, 1], backend_http)),
+            home,
+            &pool,
+        ) {
+            extensions.insert(ports);
+        }
         // The hub answers node admission for the Projects family, which reads the authority
         // when it starts and the hub's machine from the home. Without a readable hub machine id
         // the family refuses a node's question as admission unavailable.
@@ -881,6 +891,8 @@ async fn serve_with_runtime(
     result
 }
 
+#[cfg(unix)]
+mod admin_ports;
 mod doors;
 
 #[cfg(test)]
