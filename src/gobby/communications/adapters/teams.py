@@ -287,7 +287,7 @@ class TeamsAdapter(BaseChannelAdapter):
             self._conversation_refs[channel_id] = conv_ref
 
         msg = CommsMessage(
-            id=message_id or "",
+            id="",
             channel_id="",
             direction="inbound",
             content=text,

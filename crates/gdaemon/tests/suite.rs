@@ -88,6 +88,43 @@ mod logging;
 #[path = "loopback_network.rs"]
 mod loopback_network;
 
+#[path = "mcp_caller_sessions.rs"]
+mod mcp_caller_sessions;
+
+#[path = "mcp_cancel.rs"]
+mod mcp_cancel;
+
+#[path = "mcp_discovery.rs"]
+#[cfg(unix)]
+mod mcp_discovery;
+
+#[path = "mcp_gateway.rs"]
+mod mcp_gateway;
+
+#[path = "mcp_guards.rs"]
+mod mcp_guards;
+
+#[path = "mcp_hosts.rs"]
+mod mcp_hosts;
+
+#[path = "mcp_intercept.rs"]
+#[cfg(unix)]
+mod mcp_intercept;
+
+#[path = "mcp_mount.rs"]
+#[cfg(unix)]
+mod mcp_mount;
+
+#[path = "mcp_routing.rs"]
+mod mcp_routing;
+
+#[path = "mcp_runtime.rs"]
+mod mcp_runtime;
+
+#[path = "mcp_session.rs"]
+#[cfg(unix)]
+mod mcp_session;
+
 #[path = "native_ws_transport.rs"]
 mod native_ws_transport;
 
@@ -121,6 +158,12 @@ mod pid_file_golden;
 #[path = "pool_budget.rs"]
 mod pool_budget;
 
+#[path = "project_admission.rs"]
+mod project_admission;
+
+#[path = "projects_browser_admission.rs"]
+mod projects_browser_admission;
+
 #[path = "recovery_crash_points.rs"]
 mod recovery_crash_points;
 
@@ -138,6 +181,13 @@ mod run_modes;
 
 #[path = "schema_cli.rs"]
 mod schema_cli;
+
+#[path = "service_drain/mod.rs"]
+#[cfg(unix)]
+mod service_drain;
+
+#[path = "service_lifecycle/mod.rs"]
+mod service_lifecycle;
 
 #[path = "startup_hub.rs"]
 mod startup_hub;

@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_review_task_memories",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "review_task_memories",
+      "project_id": "86ba03b9-6ca2-51ea-8063-8c5e88a66413"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"review_task_memories\",\n    \"description\": \"Search project/global memories related to a task closed by the calling session or one of its spawned descendants, or reviewed by an operator coordinator. Accepts <project>#N and UUIDs across authorized local projects. Returns candidates for optional cleanup or durable capture; never writes memories. Reviewing a closure acknowledges it for every session awaiting that closure. Reviewing every queued closure releases the post-close stop/compact review gate.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\"\n        },\n        \"changes_summary\": {\n          \"type\": \"string\"\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"changes_summary\",\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "review_task_memories",
+          "description": "Search project/global memories related to a task closed by the calling session or one of its spawned descendants, or reviewed by an operator coordinator. Accepts <project>#N and UUIDs across authorized local projects. Returns candidates for optional cleanup or durable capture; never writes memories. Reviewing a closure acknowledges it for every session awaiting that closure. Reviewing every queued closure releases the post-close stop/compact review gate.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string"
+              },
+              "changes_summary": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "task_id",
+              "changes_summary",
+              "session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,128 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_dream_job_is_restart_protected",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:797471ed5753ddc33e4a8fea36b42c0ee048d2be"
+  ],
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "jobs": [
+        "@mask@",
+        {
+          "id": "@uuid:1@",
+          "project_id": "00000000-0000-0000-0000-000000060887",
+          "name": "gobby:agent-workspaces",
+          "display_name": "Agent workspaces",
+          "description": "Commit agent workspace changes to the daemon-owned repository",
+          "schedule_type": "cron",
+          "cron_expr": "30 3 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "@mask@",
+          "action_type": "handler",
+          "action_config": {
+            "handler": "agent.workspaces"
+          },
+          "enabled": true,
+          "is_system": true,
+          "next_run_at": "@mask@",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "@mask@",
+          "updated_at": "@mask@"
+        },
+        {
+          "id": "@uuid:2@",
+          "project_id": "00000000-0000-0000-0000-000000000e2e",
+          "name": "gobby:memory-dream",
+          "display_name": "Memory dream",
+          "description": "@mask@",
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "@mask@",
+          "action_type": "handler",
+          "action_config": {
+            "handler": "memory.dream",
+            "restart_protected": true,
+            "timeout_seconds": 16200.0
+          },
+          "enabled": true,
+          "is_system": true,
+          "next_run_at": "@mask@",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "@mask@",
+          "updated_at": "@mask@"
+        },
+        {
+          "id": "@uuid:3@",
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "name": "gobby:project-purge",
+          "display_name": "Project purge",
+          "description": "Purge project state retained beyond the soft-delete window",
+          "schedule_type": "interval",
+          "cron_expr": null,
+          "interval_seconds": 86400,
+          "run_at": null,
+          "timezone": "@mask@",
+          "action_type": "handler",
+          "action_config": {
+            "handler": "projects:purge-expired",
+            "purpose": "Purge project state retained beyond the soft-delete window"
+          },
+          "enabled": true,
+          "is_system": true,
+          "next_run_at": "@mask@",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "@mask@",
+          "updated_at": "@mask@"
+        }
+      ],
+      "count": 4
+    }
+  },
+  "normalizers": {
+    "/response/body/jobs/1/id": "uuid_ordinal",
+    "/response/body/jobs/2/id": "uuid_ordinal",
+    "/response/body/jobs/3/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/jobs/0",
+    "/response/body/jobs/1/created_at",
+    "/response/body/jobs/1/updated_at",
+    "/response/body/jobs/1/next_run_at",
+    "/response/body/jobs/1/timezone",
+    "/response/body/jobs/2/description",
+    "/response/body/jobs/2/created_at",
+    "/response/body/jobs/2/updated_at",
+    "/response/body/jobs/2/next_run_at",
+    "/response/body/jobs/2/timezone",
+    "/response/body/jobs/3/created_at",
+    "/response/body/jobs/3/updated_at",
+    "/response/body/jobs/3/next_run_at",
+    "/response/body/jobs/3/timezone"
+  ]
+}

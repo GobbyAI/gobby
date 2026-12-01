@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "memory_delete_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-delete.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP DELETE /api/memories/{memory_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/memories/b698f8f7-fea4-549f-be69-342a2dec04c0",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_delete_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

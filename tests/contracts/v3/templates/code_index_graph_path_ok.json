@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_path_ok",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/code-index/graph/path",
+  "request": {
+    "method": "GET",
+    "path": "/api/code-index/graph/path",
+    "query": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9",
+      "symbol_a": "main",
+      "symbol_b": "normalize"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

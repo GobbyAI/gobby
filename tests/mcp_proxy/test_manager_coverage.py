@@ -26,6 +26,7 @@ from gobby.mcp_proxy.manager import MCPClientManager
 from gobby.mcp_proxy.models import (
     ConnectionState,
     HealthState,
+    MCPConnectFailed,
     MCPConnectionHealth,
     MCPError,
     MCPServerConfig,
@@ -1278,9 +1279,13 @@ class TestMCPClientManagerEnsureConnected:
         async def slow_connect(cfg: MCPServerConfig) -> None:
             await wait_forever()
 
+        server_id = _id(manager, "test-server")
         with patch.object(manager, "_connect_server", side_effect=slow_connect):
-            with pytest.raises(MCPError, match="Connection timeout"):
-                await manager.ensure_connected(_id(manager, "test-server"))
+            with pytest.raises(MCPConnectFailed, match="after 1 attempts"):
+                await manager.ensure_connected(server_id)
+        # The attempt's own cause stays in the connector's diagnostics.
+        state = manager._lazy_connector.get_state(server_id)
+        assert state is not None and "Connection timeout" in str(state.last_error)
 
 
 class TestMCPClientManagerConnectServer:
@@ -1960,7 +1965,7 @@ class TestMCPClientManagerHealthCheck:
 
     @pytest.mark.asyncio
     async def test_health_check_all_formats_raised_failure(self) -> None:
-        """Unexpected probe exceptions retain their type and normalized message."""
+        """Unexpected probe exceptions retain their type, never their text."""
         config = MCPServerConfig(
             name="test-server",
             project_id="test-project",
@@ -1980,10 +1985,7 @@ class TestMCPClientManagerHealthCheck:
         result = await manager.health_check_all()
 
         assert result[config.id] is False
-        assert (
-            manager.health[_id(manager, "test-server")].last_error
-            == "RuntimeError: probe failed hard"
-        )
+        assert manager.health[_id(manager, "test-server")].last_error == "RuntimeError"
 
 
 class TestMCPClientManagerReconnect:
@@ -2785,9 +2787,12 @@ class TestMCPClientManagerNullSession:
         )
 
         # Return None from connect
+        server_id = _id(manager, "test-server")
         with patch.object(manager, "_connect_server", return_value=None):
-            with pytest.raises(MCPError, match="Connection returned no session"):
-                await manager.ensure_connected(_id(manager, "test-server"))
+            with pytest.raises(MCPConnectFailed, match="after 1 attempts"):
+                await manager.ensure_connected(server_id)
+        state = manager._lazy_connector.get_state(server_id)
+        assert state is not None and "Connection returned no session" in str(state.last_error)
 
 
 class TestMCPClientManagerGetClientSession:

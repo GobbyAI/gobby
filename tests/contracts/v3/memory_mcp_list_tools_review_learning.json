@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_list_tools_review_learning",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "project_id": "ef7907b0-cada-58ae-a460-08227f41c24c"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"recall_review_context\",\n      \"brief\": \"Recall project memories and review lessons relevant to review findings. Requires: findings\"\n    },\n    {\n      \"name\": \"recall_review_lessons_for_files\",\n      \"brief\": \"Recall compact confirmed review lessons relevant to touched files.\"\n    },\n    {\n      \"name\": \"recall_review_lessons_by_class\",\n      \"brief\": \"Recall confirmed review lessons for a domain-qualified lesson class. Requires: lesson_domain, les...\"\n    },\n    {\n      \"name\": \"list_check_keys\",\n      \"brief\": \"List all check-key identities recorded for a review-lesson class. Requires: lesson_domain, lesson...\"\n    },\n    {\n      \"name\": \"retire_review_lesson\",\n      \"brief\": \"Retire an obsolete review lesson and report its open guardrail tasks. Requires: pattern_id, evidence\"\n    },\n    {\n      \"name\": \"record_review_lesson\",\n      \"brief\": \"Record a confirmed or no-fix-policy review lesson for later recall. Requires: source_kind, source...\"\n    }\n  ],\n  \"tool_count\": 6\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tools": [
+          {
+            "name": "recall_review_context",
+            "brief": "Recall project memories and review lessons relevant to review findings. Requires: findings"
+          },
+          {
+            "name": "recall_review_lessons_for_files",
+            "brief": "Recall compact confirmed review lessons relevant to touched files."
+          },
+          {
+            "name": "recall_review_lessons_by_class",
+            "brief": "Recall confirmed review lessons for a domain-qualified lesson class. Requires: lesson_domain, les..."
+          },
+          {
+            "name": "list_check_keys",
+            "brief": "List all check-key identities recorded for a review-lesson class. Requires: lesson_domain, lesson..."
+          },
+          {
+            "name": "retire_review_lesson",
+            "brief": "Retire an obsolete review lesson and report its open guardrail tasks. Requires: pattern_id, evidence"
+          },
+          {
+            "name": "record_review_lesson",
+            "brief": "Record a confirmed or no-fix-policy review lesson for later recall. Requires: source_kind, source..."
+          }
+        ],
+        "tool_count": 6
+      }
+    }
+  },
+  "mask": []
+}

@@ -2567,6 +2567,8 @@ dependencies = [
  "postgres",
  "rand 0.8.6",
  "rcgen",
+ "ring",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2581,6 +2583,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "unicode-properties",
  "uuid",
 ]
 

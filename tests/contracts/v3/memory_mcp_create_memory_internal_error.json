@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_create_memory_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.mcp-create-memory.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:create_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "create_memory",
+    "arguments": {
+      "content": "Corpus memory for the memory_mcp_create_memory_internal_error case.",
+      "rationale": "Recorded by the memory corpus."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_create_memory_internal_error.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "corpus fault: corpus_refuse_mcp_create_memory_write refuses the write\nCONTEXT:  PL/pgSQL function corpus_refuse_mcp_create_memory_write() line 3 at RAISE"
+  },
+  "mask": []
+}

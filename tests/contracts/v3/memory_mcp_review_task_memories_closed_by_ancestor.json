@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_review_task_memories_closed_by_ancestor",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:review_task_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "review_task_memories",
+    "arguments": {
+      "task_id": "#1",
+      "changes_summary": "Synthetic corpus change summary.",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "parent",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_review_task_memories_closed_by_ancestor.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "foreign_session_closure",
+    "message": "Task #1 was not closed by the calling session or one of its spawned descendants."
+  },
+  "mask": []
+}

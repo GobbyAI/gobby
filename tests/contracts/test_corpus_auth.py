@@ -29,7 +29,8 @@ SIGN_IN = "HTTP GET /api/auth/sign-in"
 SIGN_IN_LINK = "HTTP POST /api/auth/sign-in-link"
 ROWS = (REVOKE, LIST, MINT, BOOTSTRAP, LOGIN, LOGOUT, STATUS, SIGN_IN, SIGN_IN_LINK)
 # Rows whose route answers 200 to every caller that reaches it; their refusal is the
-# unauthenticated answer. The front door still refuses a garbage bearer before the route.
+# unauthenticated answer. On these public paths the front door forwards a garbage bearer to
+# the route, which answers it as no credential.
 ANSWERS_EVERY_CALLER = frozenset({LOGOUT, STATUS})
 CASES: dict[str, tuple[str, int]] = {
     "auth_keys_revoke_cookie": (REVOKE, 200),
@@ -62,7 +63,7 @@ CASES: dict[str, tuple[str, int]] = {
     "auth_status_cookie": (STATUS, 200),
     "auth_status_cookie_revoked": (STATUS, 200),
     "auth_status_browser": (STATUS, 200),
-    "auth_status_invalid_bearer_garbage": (STATUS, 401),
+    "auth_status_invalid_bearer_garbage": (STATUS, 200),
     "auth_sign_in_link_exchange": (SIGN_IN, 303),
     "auth_sign_in_consumed_link": (SIGN_IN, 401),
     "auth_sign_in_short_token": (SIGN_IN, 401),

@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_status_after_prompt_override",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompt_overrides",
+  "tags": [
+    "debt:memory.http-graph-rebuild-status.unsupported-prompt-syntax"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/rebuild/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/rebuild/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_engines_graph_queue_settled.sql"
+    },
+    {
+      "sql": "memory_graph_rebuild_status_after_prompt_override.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/memories/graph/rebuild",
+        "credential": "operator",
+        "query": {
+          "project_id": "d4202b4f-942c-559d-8fc9-51dcd57c65b7"
+        }
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_prompt_override_graph.json"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/job_id",
+    "/response/body/started_at",
+    "/response/body/updated_at",
+    "/response/body/completed_at"
+  ]
+}

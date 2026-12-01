@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_memory_dream_status_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:memory_dream_status",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "memory_dream_status",
+    "arguments": {
+      "run_id": "c4abfebe-323e-5dbb-b317-a68efaa672ff"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_memory_dream_status_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run": {
+        "id": "c4abfebe-323e-5dbb-b317-a68efaa672ff",
+        "project_id": "de9a3d1f-d264-5261-9743-b909e1545ee2",
+        "status": "completed",
+        "dry_run": false,
+        "options": {},
+        "plan": null,
+        "summary": null,
+        "checkpoint": null,
+        "error": null,
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "completed_at": "2026-01-01T00:00:00+00:00",
+        "reverted_at": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00"
+      }
+    }
+  },
+  "mask": []
+}

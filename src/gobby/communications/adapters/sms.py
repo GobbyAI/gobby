@@ -7,7 +7,6 @@ import functools
 import hashlib
 import hmac
 import logging
-import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -215,7 +214,7 @@ class SMSAdapter(BaseChannelAdapter):
 
         return [
             CommsMessage(
-                id=message_sid or f"sms_{time.time()}",
+                id="",
                 channel_id="",
                 direction="inbound",
                 content=body,

@@ -12,6 +12,7 @@ import base64
 import binascii
 import re
 import secrets
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
@@ -33,6 +34,7 @@ from gobby.runtime_grants.signed_request import (
 from gobby.runtime_grants.signing import sign_grant, signature_matches
 from gobby.utils import api_key_format, local_token
 from gobby.utils.break_glass import break_glass_path
+from tests.contracts.pilot_key_set import RunKey, issue_token
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_seeds import EXECUTIONS_DIR, Principal
 
@@ -54,6 +56,7 @@ CREDENTIAL_KINDS = frozenset(
         "managed",
         "signed",
         "grant_for",
+        "issued",
     }
 )
 # The invalid forms that present the operator bearer with a grant the daemon mints and then
@@ -118,6 +121,8 @@ CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER = "@consumed_sign_in_token@"
 BOOTSTRAP_LABEL = "bootstrap"
 # Kinds whose label names a key minted in the run database rather than a seeded principal.
 MINTED_KEY_KINDS = frozenset({"api_key", "machine"})
+# The registry kind of an issued token, so a recording holds ``@redacted:issued_token@``.
+ISSUED_TOKEN_KIND = "issued_token"
 # How far before its original issue time an expired grant form's re-signed expiry falls.
 EXPIRED_GRANT_MARGIN_SECONDS = 60
 # The reason the revoked grant form records for its revocation.
@@ -148,6 +153,9 @@ class RecipeContext:
     principals: Mapping[str, Principal] = field(default_factory=dict)
     project_id: str = ""
     owned: dict[str, str] = field(default_factory=dict, repr=False)
+    # Every family's issued token declarations and the run's key for each, by block name.
+    issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    issued_keys: Mapping[str, RunKey] = field(default_factory=dict, repr=False)
 
 
 def parse_credential(name: str) -> Credential:
@@ -704,6 +712,38 @@ def signed_headers(
     }
 
 
+def issued_headers(
+    context: RecipeContext, label: str, request: Mapping[str, Any] | None
+) -> dict[str, str]:
+    """The bearer a family's issued token declaration names, minted at send time.
+
+    The token is issued with the run's own key for the block, the one the provider edge serves
+    as the key set the daemon fetches, over the wire body the case sends, so its body claims
+    hold the values the daemon reads. Building the body sends nothing. The token is registered
+    when it is made, so a recording holds only its placeholder.
+    """
+    declaration = context.issued_tokens.get(label)
+    if declaration is None:
+        raise CredentialError(f"no issued token {label!r} is declared")
+    key = context.issued_keys.get(label)
+    if key is None:
+        raise CredentialError(f"the run holds no key for the issued token {label}")
+    if request is None:
+        raise CredentialError("the issued recipe needs the request its token is issued over")
+    built = context.client.build_request(
+        str(request.get("method", "POST")).upper(),
+        str(request.get("path", "")),
+        params=request.get("query") or {},
+        json=request.get("body"),
+    )
+    try:
+        token = issue_token(declaration, key, body=built.read(), now=int(time.time()))
+    except ValueError as error:
+        raise CredentialError(f"the issued token {label} cannot be issued: {error}") from error
+    context.registry.register(token, ISSUED_TOKEN_KIND)
+    return {str(declaration["header"]): str(declaration["value"]).replace("{token}", token)}
+
+
 def credential_headers(
     credential: str,
     *,
@@ -734,6 +774,8 @@ def credential_headers(
         return _bearer(context.operator)
     if kind in MINTED_KEY_KINDS:
         return _bearer(_minted_key(context, parsed.label or ""))
+    if kind == "issued":
+        return issued_headers(context, parsed.label or "", request)
     principal = _principal(context, parsed)
     # A bound credential names its caller project, as the hook and CLI clients send it: an
     # identity-binding route refuses a token whose caller project or session is not named.

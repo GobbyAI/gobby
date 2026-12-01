@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_decision_answer_claim",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/comms/webhooks/{channel_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/webhooks/corpus-telegram",
+    "query": {},
+    "headers": {},
+    "body": {
+      "update_id": 880002,
+      "callback_query": {
+        "id": "corpus-callback-0002",
+        "from": {"id": 700001, "is_bot": false, "first_name": "corpus", "username": "corpus_asker"},
+        "message": {"message_id": 5001, "date": 1700000000, "chat": {"id": 700001, "type": "private"}},
+        "chat_instance": "corpus-chat-instance",
+        "data": "@decision_token@"
+      }
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "asker", "agent": "synthetic-comms-seat", "source": "comms", "fixed_session": true}},
+    {"sql": "comms_ext_decision_answer_claim.sql"},
+    {"http": {"method": "PUT", "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002", "credential": "operator", "body": {"config": {"allow_from": ["700001"], "responder": {"enabled": true, "agent": "synthetic-comms-responder", "provider": "claude"}}}}},
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-communications/tools/send_message",
+        "credential": "session:asker",
+        "body": {
+          "channel": "corpus-telegram",
+          "content": "corpus decision: ship the release?",
+          "inline_keyboard": [[{"text": "Ship", "value": "ship"}, {"text": "Hold", "value": "hold"}]]
+        },
+        "capture_edge": {
+          "host": "api.telegram.org",
+          "fields": {"/reply_markup/inline_keyboard/0/0/callback_data": "@decision_token@"}
+        }
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": ["id"],
+      "columns": ["id", "channel_id", "direction", "content", "content_type", "session_id", "status", "metadata_json"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "set"
+    },
+    {
+      "table": "inter_session_messages",
+      "key": ["id"],
+      "columns": ["id", "from_session", "to_session", "content", "message_type", "metadata_json", "delivered_at"],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "delivered_at": "ts_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {"script": "comms_ext_decision_answer_claim.json", "settle": "comms_ext_decision_answer_claim_settled.sql"}
+    },
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["communications_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/message/id": "uuid_ordinal",
+        "/message/created_at": "ts_rank",
+        "/message/metadata_json/callback_decision_id": "uuid_ordinal",
+        "/message/metadata_json/callback_source_id": "uuid_ordinal"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": [
+    "/db_delta/0/recorded/added/0/metadata_json/answer_epoch",
+    "/db_delta/0/recorded/added/0/metadata_json/callback_source_id",
+    "/db_delta/0/recorded/added/0/metadata_json/callback_decision_id",
+    "/db_delta/0/recorded/changed/0/after/callback_answer_id",
+    "/db_delta/1/recorded/added/0/metadata_json/comms_answer_id",
+    "/db_delta/1/recorded/added/0/metadata_json/comms_decision_id",
+    "/db_delta/1/recorded/added/0/content"
+  ]
+}

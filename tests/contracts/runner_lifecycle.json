@@ -3269,6 +3269,15 @@
     },
     {
       "raised_by": {
+        "module": "gobby.runner",
+        "qualname": "run_gobby"
+      },
+      "exception": "SystemExit",
+      "exit_code": null,
+      "effect": "crash exit 1"
+    },
+    {
+      "raised_by": {
         "module": "gobby.runner_lifecycle",
         "qualname": "run_daemon"
       },
@@ -3670,13 +3679,6 @@
       "stop_owner": "gobby.runner_gate:acquire_runner_gate",
       "request_driven": false,
       "timing_dependent": false,
-      "debt": null
-    },
-    {
-      "key": "thread|gobby.tasks.transcript_evidence_pool:prewarm_transcript_evidence_pool.<locals>.submit_probes|concurrent.futures.process:_ExecutorManagerThread.run",
-      "stop_owner": "gobby.runner_lifecycle_shutdown:_shutdown_child_processes",
-      "request_driven": false,
-      "timing_dependent": true,
       "debt": null
     },
     {

@@ -2305,6 +2305,7 @@ class TestStatusCommand:
             assert "Stopped" in result.output
             assert "Uptime:" not in result.output
 
+    @patch("gobby.cli.daemon_health.fetch_admission_status", return_value=None)
     @patch("gobby.utils.deps.check_config_mismatches", return_value=[])
     @patch(
         "gobby.utils.deps.collect_all_deps",
@@ -2329,6 +2330,7 @@ class TestStatusCommand:
         mock_probe: MagicMock,
         mock_collect_deps: MagicMock,
         mock_check_mismatches: MagicMock,
+        mock_fetch_admission: MagicMock,
         runner: CliRunner,
         mock_daemon_config: MagicMock,
         temp_dir: Path,
@@ -2369,7 +2371,9 @@ class TestStatusCommand:
             in result.output
         )
         mock_psutil_process.assert_called_once_with(listener_pid)
+        mock_fetch_admission.assert_awaited_once_with(mock_daemon_config.daemon_port)
 
+    @patch("gobby.cli.daemon_health.fetch_admission_status", return_value=None)
     @patch("gobby.utils.deps.check_config_mismatches", return_value=[])
     @patch(
         "gobby.utils.deps.collect_all_deps",
@@ -2394,6 +2398,7 @@ class TestStatusCommand:
         mock_probe: MagicMock,
         mock_collect_deps: MagicMock,
         mock_check_mismatches: MagicMock,
+        mock_fetch_admission: MagicMock,
         runner: CliRunner,
         mock_daemon_config: MagicMock,
         temp_dir: Path,
@@ -2428,6 +2433,7 @@ class TestStatusCommand:
         assert f"Running (PID: {runner_pid})" in result.output
         assert "PID mismatch" not in result.output
         assert mock_psutil_process.call_args_list[-1].args == (runner_pid,)
+        mock_fetch_admission.assert_awaited_once_with(mock_daemon_config.daemon_port)
 
     @patch("gobby.cli.daemon_lifecycle._is_process_alive", return_value=False)
     @patch("gobby.cli.daemon_lifecycle.get_gobby_home")
@@ -2459,6 +2465,7 @@ class TestStatusCommand:
             assert "Stopped" in result.output
             mock_is_process_alive.assert_not_called()
 
+    @patch("gobby.cli.daemon_health.fetch_admission_status", return_value=None)
     @patch("gobby.utils.deps.check_config_mismatches", return_value=[])
     @patch(
         "gobby.utils.deps.collect_all_deps",
@@ -2478,6 +2485,7 @@ class TestStatusCommand:
         mock_probe: MagicMock,
         mock_collect_deps: MagicMock,
         mock_check_mismatches: MagicMock,
+        mock_fetch_admission: MagicMock,
         runner: CliRunner,
         mock_daemon_config: MagicMock,
         temp_dir: Path,
@@ -2518,7 +2526,9 @@ class TestStatusCommand:
             assert "Running" in result.output
             assert "PID mismatch" not in result.output
             mock_fetch_status.assert_called_once()
+            mock_fetch_admission.assert_awaited_once_with(mock_daemon_config.daemon_port)
 
+    @patch("gobby.cli.daemon_health.fetch_admission_status", return_value=None)
     @patch("gobby.utils.deps.check_config_mismatches", return_value=[])
     @patch(
         "gobby.utils.deps.collect_all_deps",
@@ -2538,6 +2548,7 @@ class TestStatusCommand:
         mock_probe: MagicMock,
         mock_collect_deps: MagicMock,
         mock_check_mismatches: MagicMock,
+        mock_fetch_admission: MagicMock,
         runner: CliRunner,
         mock_daemon_config: MagicMock,
         temp_dir: Path,
@@ -2574,6 +2585,7 @@ class TestStatusCommand:
             assert result.exit_code == 0
             assert "Running" in result.output
             mock_is_process_alive.assert_called_once_with(os.getpid())
+            mock_fetch_admission.assert_awaited_once_with(mock_daemon_config.daemon_port)
 
 
 class TestDaemonCommandsIntegration:
@@ -2857,6 +2869,7 @@ class TestEdgeCases:
             assert result.exit_code == 1
             assert "Error starting daemon" in result.output
 
+    @patch("gobby.cli.daemon_health.fetch_admission_status", return_value=None)
     @patch("gobby.utils.deps.check_config_mismatches", return_value=[])
     @patch(
         "gobby.utils.deps.collect_all_deps",
@@ -2874,6 +2887,7 @@ class TestEdgeCases:
         mock_probe: MagicMock,
         mock_collect_deps: MagicMock,
         mock_check_mismatches: MagicMock,
+        mock_fetch_admission: MagicMock,
         runner: CliRunner,
         mock_daemon_config: MagicMock,
         temp_dir: Path,
@@ -2938,6 +2952,7 @@ class TestEdgeCases:
             assert "postgresql://" not in result.output
             assert "secret" not in result.output
             mock_fetch_status.assert_called_once_with(mock_daemon_config.daemon_port, timeout=3.0)
+            mock_fetch_admission.assert_awaited_once_with(mock_daemon_config.daemon_port)
 
 
 class TestCommandBuilding:

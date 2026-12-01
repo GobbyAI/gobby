@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_rebuild_crossrefs_store_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.mcp-rebuild-crossrefs.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:rebuild_crossrefs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "rebuild_crossrefs",
+    "arguments": {
+      "project_id": "209fbfb9-8068-5713-8dcd-c64705c9f97a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_rebuild_crossrefs_store_internal_error.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "timestamp too large (after year 10K): 'infinity'"
+  },
+  "mask": []
+}

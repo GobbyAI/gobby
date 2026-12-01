@@ -330,10 +330,11 @@ class ToolProxyService:
         *,
         project_id: str | None = None,
         scope: str | None = None,
+        server_id: str | None = None,
     ) -> dict[str, Any]:
-        """Get full schema for a specific tool."""
+        """Get full schema for a specific tool, pinned to ``server_id`` when given."""
         return await get_tool_schema_impl(
-            self, server_name, tool_name, project_id=project_id, scope=scope
+            self, server_name, tool_name, project_id=project_id, scope=scope, server_id=server_id
         )
 
     def find_tool_server(self, tool_name: str, *, project_id: str | None = None) -> str | None:

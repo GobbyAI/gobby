@@ -32,6 +32,10 @@ Normalizers (names are exact):
   in unit order (one counter per unit, separate from ``uuid_ordinal``). A UUID fails.
 - ``run_home``: each isolated replay home prefix in a string becomes ``@run@``. The path suffix
   and surrounding text stay as written. Values other than strings fail.
+- ``seconds_text``: inside a string, every decimal seconds figure (digits, a point, digits and
+  ``s``, standing alone as a word) becomes ``@secs@``, so a message that reports a remaining time
+  keeps its words. A string with no figure fails, unless it already holds ``@secs@``: the rule
+  is idempotent on its own token, so a replay reads a recorded value back through it.
 - ``pattern``, declared ``{"name": "pattern", "pattern": "<regex>", "sample": "<text>"}``: every
   match of the regex inside a string value becomes ``@pattern@``, and the rest of the string is
   kept as it is. A value that is not a string fails, and so does a string the regex does not
@@ -75,10 +79,13 @@ FIELD_NORMALIZERS = frozenset(
         "seq_rank",
         "alias",
         "run_home",
+        "seconds_text",
     }
 )
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 RANKED = frozenset({"ts_rank", "seq_rank"})
+SECONDS_TOKEN = "@secs@"
+_SECONDS_FIGURE = re.compile(r"(?<![0-9A-Za-z_.])[0-9]+\.[0-9]+s(?![0-9A-Za-z_])")
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
 PATTERN = "pattern"
@@ -349,6 +356,13 @@ def _replacement(
         if not isinstance(value, str):
             raise NormalizationError(f"run_home needs a string at {where}")
         return _RUN_HOME_PATH.sub("@run@", value)
+    if name == "seconds_text":
+        if not isinstance(value, str):
+            raise NormalizationError(f"seconds_text needs a string at {where}")
+        replaced, count = _SECONDS_FIGURE.subn(SECONDS_TOKEN, value)
+        if count == 0 and SECONDS_TOKEN not in value:
+            raise NormalizationError(f"seconds_text finds no seconds figure at {where}")
+        return replaced
     return value
 
 

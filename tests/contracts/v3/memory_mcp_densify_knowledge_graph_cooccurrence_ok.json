@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_densify_knowledge_graph_cooccurrence_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:densify_knowledge_graph_cooccurrence",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "densify_knowledge_graph_cooccurrence",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "project_id": "fd15e316-ddb3-5c4e-ac1d-c5491b5b7fbe",
+      "weighted": false,
+      "memories_scanned": 0,
+      "entities_with_embedding": 0,
+      "pairs_total": 0,
+      "pairs_skipped_no_embedding": 0,
+      "pairs_merged": 0,
+      "batches": 0,
+      "edges_before": 0,
+      "edges_after": 0
+    }
+  },
+  "mask": []
+}

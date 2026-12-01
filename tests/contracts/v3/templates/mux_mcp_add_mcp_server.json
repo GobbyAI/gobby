@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_add_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:add_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "add_mcp_server",
+    "arguments": {"name": "mux-stdio-added", "transport": "stdio", "command": "mux-stdio", "scope": "global"}
+  },
+  "normalizers": {
+    "/response/result/content/0/text": "alias",
+    "/response/result/structuredContent/id": "uuid_ordinal"
+  },
+  "mask": []
+}

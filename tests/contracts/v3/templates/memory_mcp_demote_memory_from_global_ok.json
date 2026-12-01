@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_demote_memory_from_global_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp_global",
+  "ledger_key": "MCP gobby-memory:demote_memory_from_global",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "demote_memory_from_global",
+    "arguments": {
+      "memory_id": "b8ccbbb6-3554-5d99-8392-7db388716e0e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_demote_memory_from_global_ok.sql"
+    }
+  ],
+  "mask": []
+}

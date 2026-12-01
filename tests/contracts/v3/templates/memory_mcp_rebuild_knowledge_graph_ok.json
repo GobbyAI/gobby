@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_rebuild_knowledge_graph_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:rebuild_knowledge_graph",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "rebuild_knowledge_graph",
+    "arguments": {
+      "project_id": "e307c5a0-d763-5523-b9d2-b772e4d4fc10"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "mask": []
+}

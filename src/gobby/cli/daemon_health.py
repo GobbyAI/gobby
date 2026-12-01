@@ -23,6 +23,43 @@ from .utils import _is_process_alive, format_uptime, get_gobby_home
 logger = logging.getLogger(__name__)
 
 
+def _health_payload(response: httpx.Response) -> object:
+    try:
+        return response.json()
+    except (TypeError, ValueError):
+        return None
+
+
+def admission_status_line(payload: object) -> str | None:
+    native = payload.get("gdaemon") if isinstance(payload, dict) else None
+    admission = native.get("admission") if isinstance(native, dict) else None
+    if not isinstance(admission, dict):
+        return None
+    state = admission.get("state")
+    generation = admission.get("generation")
+    incomplete = admission.get("incomplete_generations")
+    if (
+        not isinstance(state, str)
+        or not isinstance(generation, int)
+        or not isinstance(incomplete, int)
+    ):
+        return None
+    line = f"  Worker admission {state} (generation {generation}, {incomplete} incomplete)"
+    failing_slot = admission.get("failing_slot")
+    if isinstance(failing_slot, str):
+        line += f", failing slot {failing_slot}"
+    return line
+
+
+async def fetch_admission_status(http_port: int) -> str | None:
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(f"http://127.0.0.1:{http_port}/api/health", timeout=2.0)
+    except httpx.RequestError:
+        return None
+    return admission_status_line(_health_payload(response))
+
+
 def report_managed_health(ctx: click.Context) -> None:
     """Report daemon API health without opening the managed seat's restricted hub."""
     from gobby.cli.runtime import get_cli_runtime
@@ -37,16 +74,15 @@ def report_managed_health(ctx: click.Context) -> None:
         click.echo("Gobby daemon: not responding")
         ctx.exit(1)
 
+    payload = _health_payload(response)
+    if admission_line := admission_status_line(payload):
+        click.echo(admission_line)
     if response.status_code != 200:
         from gobby.utils.status import native_runtime_refusal
 
         refusal = native_runtime_refusal(response)
         click.echo(f"Gobby daemon: {refusal or f'unhealthy (HTTP {response.status_code})'}")
         ctx.exit(1)
-    try:
-        payload = response.json()
-    except (TypeError, ValueError):
-        payload = None
     if not isinstance(payload, dict) or payload.get("status") not in ("ok", "degraded"):
         click.echo("Gobby daemon: invalid health response")
         ctx.exit(1)
@@ -104,11 +140,10 @@ def health(ctx: click.Context) -> None:
 
     try:
         response = httpx.get(f"http://localhost:{http_port}/api/health", timeout=2.0)
+        health_payload = _health_payload(response)
+        if admission_line := admission_status_line(health_payload):
+            click.echo(admission_line)
         if response.status_code == 200:
-            try:
-                health_payload = response.json()
-            except (TypeError, ValueError):
-                health_payload = {}
             if isinstance(health_payload, dict) and health_payload.get("status") == "degraded":
                 hook_runtime = health_payload.get("hook_runtime")
                 runtime_state = (

@@ -343,6 +343,9 @@ class GobbyRunner:
         # dispatch uses it to keep fire-and-forget work off short-lived loops.
         self.main_loop: asyncio.AbstractEventLoop | None = None
         self.http_bound_at_ms: int | None = None
+        # Set by a marked worker's message_processor start op. Until then a worker-form
+        # activate() leaves the processor constructed and stopped.
+        self.processor_start_admitted: bool = False
 
     def _initialize_storage(self, config_path: Path | None, verbose: bool) -> None:
         from gobby.runner_init import init_storage_and_config
@@ -441,9 +444,39 @@ async def run_gobby(
         raise
     if worker is not None:
         # A marked start serves the worker and owns no lifecycle: no PID claim, no runner.
+        if bootstrap.database_url is None:
+            raise RuntimeError("bootstrap database_url is required for runtime authority")
+        # Python mode's read-only view of gdaemon's lease: the worker acquires nothing, and
+        # serve_worker binds the view and the front-door secret to the runner at READY.
+        worker_lease = RuntimeLeaseView(
+            bootstrap.database_url,
+            machine_id=require_machine_id(),
+            deployment_token=deployment_token(),
+        )
         from gobby.worker.channel import serve_worker
+        from gobby.worker.services import listener_lost
 
-        await serve_worker(worker, config_path=config_path, verbose=verbose)
+        # The worker binds no daemon bootstrap, so name the credential's home as Python mode's
+        # bound bootstrap would: the directory of the resolved bootstrap file.
+        credential_home = resolve_bootstrap_path(str(config_path) if config_path else None).parent
+        try:
+            await asyncio.to_thread(ensure_break_glass_credential, credential_home)
+        except Exception:
+            logger.warning("Could not create break-glass credential", exc_info=True)
+        try:
+            await asyncio.to_thread(worker_lease.bind)
+            await serve_worker(worker, config_path=config_path, verbose=verbose, lease=worker_lease)
+        except asyncio.CancelledError:
+            # http_serve cancels this task when its bound listener ends unannounced. That
+            # cancel exits the worker 1, as Python mode exits on listener loss; any other
+            # cancel stays a cancel.
+            serving = asyncio.current_task()
+            if serving is None or not listener_lost(serving):
+                raise
+            serving.uncancel()
+            raise SystemExit(1) from None
+        finally:
+            worker_lease.release()
         return
     if ownership_resolution is None:
         if supervisor_fd() is not None:

@@ -1,0 +1,2 @@
+-- One dream run of the case project whose snapshots were forfeited, so its revert is refused.
+INSERT INTO memory_dream_runs (id, project_id, status, dry_run, options, started_at, completed_at, created_at, updated_at) VALUES ('56b16c30-4840-52f4-a2c0-0fb246946616', '3e57ebd9-2878-5bcb-b101-471b8c4eec5d', 'revert_forfeited', false, '{}'::jsonb, '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00');

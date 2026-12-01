@@ -101,6 +101,11 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    /// The API key resolver the hub reads keys through, when one is configured.
+    pub(crate) fn key_resolver(&self) -> Option<Arc<dyn KeyResolver>> {
+        self.resolver.clone()
+    }
+
     pub(crate) fn backend_secret_matches(&self, candidate: &[u8]) -> bool {
         let secret = self.secret.as_bytes();
         candidate.len() == secret.len()
@@ -141,7 +146,25 @@ impl AuthState {
     /// A class B candidate skips bearer resolution: Python reads the class B cookie before
     /// it looks at Authorization, so only the stamped headers are stripped, and
     /// Authorization reaches Python, or the native class B decision, unchanged.
+    ///
+    /// On a public path a plain request is never refused for its credential: one that does
+    /// not resolve goes on with no identity and its `Authorization` unchanged, as Python's
+    /// middleware passes public paths before it examines a credential.
     pub async fn authenticate<B>(
+        &self,
+        request: &mut Request<B>,
+    ) -> Result<(), Box<Response<Body>>> {
+        let public = !super::ws::is_upgrade(request.headers())
+            && is_public_path(&super::request_path::of(request));
+        match self.resolve_identity(request).await {
+            Err(_) if public => Ok(()),
+            result => result,
+        }
+    }
+
+    /// The resolution `authenticate` describes. A refusal stamps nothing, since the client's
+    /// identity and proof headers are removed first and stamping is the last step.
+    async fn resolve_identity<B>(
         &self,
         request: &mut Request<B>,
     ) -> Result<(), Box<Response<Body>>> {
@@ -208,6 +231,31 @@ impl AuthState {
         }
         true
     }
+}
+
+/// The path prefixes the backend serves without authentication. A prefix matches the
+/// path itself and any path continuing it past a `/`.
+pub const PUBLIC_PREFIXES: [&str; 3] = ["/api/auth", "/api/comms/webhooks", "/assets"];
+
+/// The exact paths the backend serves without authentication.
+pub const PUBLIC_PATHS: [&str; 7] = [
+    "/",
+    "/api/health",
+    "/api/admin/startup-progress",
+    "/api/runtime/handshake/challenge",
+    "/api/runtime/signed-request/nonce",
+    "/favicon.ico",
+    "/logo.png",
+];
+
+/// Whether the request path, as Python decodes it, is one the backend serves without
+/// authentication.
+pub fn is_public_path(path: &str) -> bool {
+    PUBLIC_PATHS.contains(&path)
+        || PUBLIC_PREFIXES.iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
 }
 
 /// The identity of the API key `authenticate` resolved for this request. Only

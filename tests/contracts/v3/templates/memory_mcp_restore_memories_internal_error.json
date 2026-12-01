@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_restore_memories_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction_restore",
+  "tags": [
+    "debt:memory.mcp-restore-memories.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:restore_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "restore_memories",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_restore_memories_internal_error_backed_up.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-memory/tools/backup_memories",
+        "credential": "session:caller",
+        "body": {}
+      }
+    },
+    {
+      "sql": "memory_mcp_restore_memories_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

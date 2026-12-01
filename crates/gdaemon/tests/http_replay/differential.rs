@@ -42,6 +42,7 @@ use super::backend::{
 use super::compare::{first_difference, normalized_document};
 use super::corpus::{Case, Kind};
 use super::corpus_pilot::{MULTIPART_KEY, multipart_body};
+use super::mcp_session;
 use super::normalize::{NormalizeError, Window};
 
 /// The longest a leg may take to answer.
@@ -167,11 +168,14 @@ pub async fn run_leg(
     home: &Path,
     extras: Extras,
 ) -> Result<Observation, DifferentialError> {
-    if case.kind != Kind::Http {
+    if !mcp_session::differential_admits(case) {
         return Err(DifferentialError::Unsupported {
             case: case.name.clone(),
             kind: case.kind,
         });
+    }
+    if case.kind == Kind::Mcp {
+        return mcp_session::session_leg(case, families, backend, target, home, extras).await;
     }
     let request = case
         .request
@@ -198,7 +202,7 @@ pub async fn run_differential(
     proxy: Extras,
     native: Extras,
 ) -> Result<Verdict, DifferentialError> {
-    if case.kind != Kind::Http {
+    if !mcp_session::differential_admits(case) {
         return Err(DifferentialError::Unsupported {
             case: case.name.clone(),
             kind: case.kind,
@@ -266,6 +270,18 @@ impl RecordedTarget {
             )),
         }
     }
+
+    /// Wait until the accept task has ended, as it does once an accept fails, so a test that
+    /// stops the target afterwards reads that accept's error instead of aborting the task first.
+    pub(super) async fn accept_ended(&self) {
+        tokio::time::timeout(TIMEOUT, async {
+            while !self.accept.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the accept task ends in time");
+    }
 }
 
 impl Drop for RecordedTarget {
@@ -276,9 +292,25 @@ impl Drop for RecordedTarget {
 
 /// What a recorded target accepts its connections from: a bound listener, or in a test one
 /// whose accept fails.
-trait Accept: Send + 'static {
+pub(super) trait Accept: Send + 'static {
     fn addr(&self) -> std::io::Result<SocketAddr>;
     fn accept(&mut self) -> impl Future<Output = std::io::Result<TcpStream>> + Send;
+}
+
+/// A listener whose accept fails once, as an exhausted descriptor table would.
+pub(super) struct FailingAccept(pub(super) Option<std::io::Error>);
+
+impl Accept for FailingAccept {
+    fn addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+    }
+
+    async fn accept(&mut self) -> std::io::Result<TcpStream> {
+        match self.0.take() {
+            Some(error) => Err(error),
+            None => std::future::pending().await,
+        }
+    }
 }
 
 impl Accept for tokio::net::TcpListener {
@@ -327,6 +359,17 @@ where
         accept,
         errors,
     }
+}
+
+/// A recorded target on `listener` whose connections are each served by `serve`, with the accept
+/// and serve errors kept for [`RecordedTarget::stop`].
+pub(super) fn spawn_listener_target<L, F, Fut>(listener: L, serve: F) -> RecordedTarget
+where
+    L: Accept,
+    F: Fn(TcpStream) -> Fut + Send + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    spawn_target(listener, serve)
 }
 
 /// A stub backend that answers every request with the status, content type and body of
@@ -841,22 +884,6 @@ mod tests {
         assert_eq!(error.to_string(), "injected serve error");
     }
 
-    /// A listener whose accept fails once, as an exhausted descriptor table would.
-    struct FailingAccept(Option<std::io::Error>);
-
-    impl Accept for FailingAccept {
-        fn addr(&self) -> std::io::Result<SocketAddr> {
-            Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
-        }
-
-        async fn accept(&mut self) -> std::io::Result<TcpStream> {
-            match self.0.take() {
-                Some(error) => Err(error),
-                None => std::future::pending().await,
-            }
-        }
-    }
-
     #[tokio::test]
     async fn an_accept_error_in_the_recorded_target_fails_its_leg() {
         let target = spawn_target(
@@ -864,13 +891,7 @@ mod tests {
             |_stream| async { Ok(()) },
         );
         // The accept task ends once its accept has failed; stop must still report why.
-        tokio::time::timeout(TIMEOUT, async {
-            while !target.accept.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the failing accept ends the accept task in time");
+        target.accept_ended().await;
         let error = Leg(Vec::new())
             .stop(Some(target))
             .await

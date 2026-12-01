@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_move_memory_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:move_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "move_memory",
+    "arguments": {
+      "memory_id": "73009324-d042-5204-9eb4-79969b61e394",
+      "new_project_id": "ed1cad9c-f7cb-58d4-abef-8ccea4e5bd92"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_move_memory_ok.sql"
+    }
+  ],
+  "mask": []
+}

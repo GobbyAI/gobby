@@ -68,8 +68,10 @@ class WorkerFacade:
         create: Create | None = None,
         config_path: Path | None = None,
         verbose: bool = False,
+        on_ready: Callable[[object], None] | None = None,
     ) -> None:
         self._credential = credential
+        self._on_ready = on_ready
         self._ops = ops
         factory = runner_create_factory(config_path, verbose) if create is None else create
         self._driver = PhaseDriver(factory)
@@ -140,6 +142,10 @@ class WorkerFacade:
             error_type=outcome.error_type,
         )
         payload = result.model_dump(mode="json")
+        if self._on_ready is not None and outcome.next_phase is None and self._driver.ready:
+            # READY: the callback runs before the final reply is built, so it runs before the
+            # reply's bytes are written.
+            self._on_ready(self._driver.runner)
         if phase is InitPhase.STORAGE_AND_CONFIG:
             # The first phase's reply reports the worker's install directory, whatever its status.
             payload["install_dir"] = str(get_install_dir())

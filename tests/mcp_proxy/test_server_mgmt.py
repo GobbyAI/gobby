@@ -228,6 +228,61 @@ class TestServerManagementServiceImport:
         assert result["success"] is False
         assert "configuration not available" in result["error"]
 
+    async def test_import_targets_the_caller_project_over_the_ambient_one(
+        self, service: ServerManagementService
+    ) -> None:
+        """An explicit caller project receives the import, not the ambient project."""
+        mock_importer = MagicMock()
+        mock_importer.import_from_project = AsyncMock(
+            return_value={"success": True, "imported": ["server1"]}
+        )
+
+        with (
+            patch(
+                "gobby.utils.project_context.get_project_context",
+                return_value={"id": "ambient-project"},
+            ),
+            patch(
+                "gobby.mcp_proxy.importer.MCPServerImporter",
+                return_value=mock_importer,
+            ) as importer_cls,
+        ):
+            result = await service.import_server(
+                from_project="source-project", project_id="caller-project"
+            )
+
+        assert result["success"] is True
+        assert importer_cls.call_count == 1
+        assert importer_cls.call_args.kwargs.get("current_project_id") == "caller-project"
+
+    async def test_import_uses_the_caller_project_without_project_context(
+        self, service: ServerManagementService
+    ) -> None:
+        """A caller project is enough to import when there is no ambient project."""
+        mock_importer = MagicMock()
+        mock_importer.import_from_project = AsyncMock(
+            return_value={"success": True, "imported": ["server1"]}
+        )
+
+        with (
+            patch(
+                "gobby.utils.project_context.get_project_context",
+                return_value=None,
+            ),
+            patch(
+                "gobby.mcp_proxy.importer.MCPServerImporter",
+                return_value=mock_importer,
+            ) as importer_cls,
+        ):
+            result = await service.import_server(
+                from_project="source-project", project_id="caller-project"
+            )
+
+        assert result.get("error") is None
+        assert result["success"] is True
+        assert importer_cls.call_count == 1
+        assert importer_cls.call_args.kwargs.get("current_project_id") == "caller-project"
+
     async def test_import_without_project_context_fails(
         self, service: ServerManagementService
     ) -> None:

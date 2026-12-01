@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_chat_message_grok",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "WS message chat_message",
+  "invocation": {"frames": ["{\"type\": \"chat_message\", \"conversation_id\": \"chat-ws-grok\", \"request_id\": \"chat-ws-grok-request\", \"provider\": \"grok\", \"model\": \"grok-chat-ws\", \"content\": \"Say hello.\"}"], "until": {"type": "chat_stream", "done": true}},
+  "db_delta": [
+    {
+      "table": "chat_messages",
+      "key": ["conversation_id", "seq"],
+      "columns": ["conversation_id", "seq", "content"],
+      "normalizers": {"conversation_id": "uuid_ordinal"},
+      "order": "as_recorded",
+      "order_by": ["conversation_id", "seq"]
+    }
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal",
+    "/response/3/db_session_id": "uuid_ordinal",
+    "/response/3/session_ref": "alias",
+    "/response/4/message_id": "alias",
+    "/response/5/message_id": "alias",
+    "/response/5/session_ref": "alias"
+  },
+  "mask": []
+}

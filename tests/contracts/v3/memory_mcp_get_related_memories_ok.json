@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_get_related_memories_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:get_related_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "get_related_memories",
+    "arguments": {
+      "memory_id": "4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_get_related_memories_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memory_id": "4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4",
+      "related": [],
+      "count": 0
+    }
+  },
+  "mask": []
+}

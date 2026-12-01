@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_record_review_lesson",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "tool_name": "record_review_lesson",
+      "project_id": "8878678b-ee58-5929-a247-bf0ec556e1ef"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"record_review_lesson\",\n    \"description\": \"Record a confirmed or no-fix-policy review lesson for later recall. Finding requires non-empty title or message and non-empty principle or prevention.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"source_kind\": {\n          \"type\": \"string\"\n        },\n        \"source\": {\n          \"type\": \"string\"\n        },\n        \"source_review\": {\n          \"type\": \"string\"\n        },\n        \"decision\": {\n          \"type\": \"string\"\n        },\n        \"finding\": {\n          \"type\": \"object\"\n        },\n        \"evidence\": {\n          \"type\": \"object\"\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        },\n        \"repo\": {\n          \"type\": \"string\"\n        },\n        \"language\": {\n          \"type\": \"string\"\n        },\n        \"risk\": {\n          \"type\": \"string\",\n          \"default\": \"medium\"\n        }\n      },\n      \"required\": [\n        \"source_kind\",\n        \"source\",\n        \"source_review\",\n        \"decision\",\n        \"finding\",\n        \"evidence\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "record_review_lesson",
+          "description": "Record a confirmed or no-fix-policy review lesson for later recall. Finding requires non-empty title or message and non-empty principle or prevention.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "source_kind": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_review": {
+                "type": "string"
+              },
+              "decision": {
+                "type": "string"
+              },
+              "finding": {
+                "type": "object"
+              },
+              "evidence": {
+                "type": "object"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              },
+              "language": {
+                "type": "string"
+              },
+              "risk": {
+                "type": "string",
+                "default": "medium"
+              }
+            },
+            "required": [
+              "source_kind",
+              "source",
+              "source_review",
+              "decision",
+              "finding",
+              "evidence"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

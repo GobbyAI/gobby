@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_entities_limit_negative",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/entities",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/entities",
+    "query": {
+      "limit": "-1"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "greater_than_equal",
+          "loc": [
+            "query",
+            "limit"
+          ],
+          "msg": "Input should be greater than or equal to 0",
+          "input": "-1",
+          "ctx": {
+            "ge": 0
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

@@ -230,6 +230,7 @@ def _service(
         kg_service=None,
         crossref_service=MagicMock(),
         kg_rebuilder=AsyncMock(return_value={}),
+        kg_clearer=AsyncMock(return_value={}),
         cleanup_rowless=cleanup_rowless,
         run_db=run_db,
     )

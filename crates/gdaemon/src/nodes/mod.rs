@@ -1,4 +1,5 @@
 //! Hub-owned node channels and the reconnecting node client.
+pub mod admission_api;
 pub mod agents;
 pub mod channel;
 pub mod hooks;
