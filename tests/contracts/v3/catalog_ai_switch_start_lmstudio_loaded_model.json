@@ -7,7 +7,7 @@
   "credential": "operator",
   "group": "llm_switch_lms_loaded",
   "tags": [
-    "head:34460b111428038e3dd810069f18b5d6ce5ade67"
+    "head:0450f54d870b47d59c835b6ba4938e5e777f854b"
   ],
   "ledger_key": "HTTP POST /api/embeddings/switch/start",
   "request": {
@@ -86,6 +86,30 @@
             "model": "synthetic-lms-embed",
             "encoding_format": "base64"
           }
+        }
+      ]
+    },
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "lms"
+        ]
+      },
+      "recorded": [
+        {
+          "name": "lms",
+          "argv": [
+            "server",
+            "status"
+          ]
+        },
+        {
+          "name": "lms",
+          "argv": [
+            "server",
+            "start"
+          ]
         }
       ]
     }

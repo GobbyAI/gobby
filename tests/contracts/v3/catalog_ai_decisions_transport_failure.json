@@ -7,7 +7,7 @@
   "credential": "operator",
   "group": "llm_dec_transport_failure",
   "tags": [
-    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+    "head:0450f54d870b47d59c835b6ba4938e5e777f854b"
   ],
   "ledger_key": "MCP gobby-decisions:evaluate",
   "invocation": {
@@ -50,6 +50,15 @@
       "match": {
         "fakes": [
           "decision"
+        ]
+      },
+      "recorded": []
+    },
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "lms"
         ]
       },
       "recorded": []

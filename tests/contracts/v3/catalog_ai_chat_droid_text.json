@@ -1,0 +1,101 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_chat_droid_text",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "group": "llm_tool_chat_cli",
+  "tags": [
+    "head:2ca2649e4bf885fa96318c28d3daeb44d205bead"
+  ],
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Inspect the synthetic fixture."
+        }
+      ],
+      "project_path": "@checkout@",
+      "tool_policy": {
+        "cli": "gcode",
+        "tools": [
+          "search"
+        ],
+        "allow_mutation": false
+      },
+      "caller": "synthetic-tester",
+      "request_id": "11335577-1133-4133-8133-113355771133",
+      "provider": "droid",
+      "model": "synthetic-droid-model"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "choices": [
+        {
+          "message": {
+            "role": "assistant",
+            "content": "The synthetic fixture is ready."
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "model": "synthetic-droid-model",
+      "investigation": {
+        "caller": "synthetic-tester",
+        "request_id": "11335577-1133-4133-8133-113355771133",
+        "tool_use_count": 0,
+        "turns": 1,
+        "tools": {},
+        "adapter_style": "cli",
+        "stop_reason": "completed"
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "droid"
+        ]
+      },
+      "recorded": [
+        {
+          "name": "droid",
+          "argv": [
+            "exec",
+            "--input-format",
+            "stream-jsonrpc",
+            "--output-format",
+            "stream-jsonrpc"
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -7,7 +7,7 @@
   "credential": "grant",
   "group": "lms_cooldown",
   "tags": [
-    "head:15043b5870d461cfb9a31e0a7be1b5e5af0ab23d"
+    "head:0450f54d870b47d59c835b6ba4938e5e777f854b"
   ],
   "ledger_key": "HTTP POST /api/embeddings",
   "request": {
@@ -47,6 +47,15 @@
       "match": {
         "fakes": [
           "embedding"
+        ]
+      },
+      "recorded": []
+    },
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "lms"
         ]
       },
       "recorded": []

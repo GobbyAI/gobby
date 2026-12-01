@@ -165,4 +165,5 @@ CATALOG_TPL: tuple[str, ...] = (
     "catalog_tpl_mcp_delete_pipeline_missing.json",
     "catalog_tpl_mcp_export_pipeline_ok.json",
     "catalog_tpl_mcp_export_pipeline_missing.json",
+    "catalog_tpl_mcp_reload_cache_rule_refused.json",
 )
