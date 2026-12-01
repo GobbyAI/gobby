@@ -296,3 +296,20 @@ def test_a_store_issued_during_this_runs_startup_is_admitted(
         "run", "base", {"engines": {"memory": True}}, edge, run_root=tmp_path / "run"
     ):
         assert seen["launches"] == 1
+
+
+def test_the_default_vectors_url_survives_the_catalog_harness_wrapper() -> None:
+    daemon = recorder_daemon_v3.RecorderDaemon(
+        "http://127.0.0.1:10001",
+        10002,
+        Path("home"),
+        Path("root"),
+        101,
+        default_vectors_url="http://127.0.0.1:47001",
+    )
+    fake = LoopbackProvider("synthetic-fake", [])
+    wrapped = daemon_cases.with_fakes(
+        daemon, daemon_cases.StartedHarness(fakes={"synthetic-fake": fake})
+    )
+    assert isinstance(wrapped, daemon_cases.CatalogRecorderDaemon)
+    assert wrapped.default_vectors_url == "http://127.0.0.1:47001"
