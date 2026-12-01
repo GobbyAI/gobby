@@ -13,6 +13,8 @@ mod late_marker;
 mod python_mode;
 mod sighup;
 mod start_op;
+mod stop_entry;
+mod stop_phases;
 mod stop_restart;
 mod streaming;
 
