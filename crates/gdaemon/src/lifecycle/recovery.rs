@@ -97,13 +97,14 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
         Some("recovery.worktree_delete_recovery"),
         &["task:worktree-delete-recovery"],
     ),
-    reserved(
-        RecoverySlot::CommunicationsStart,
-        "R5",
-        &["phase:communications_start"],
-        true,
-        false,
-    ),
+    SlotSpec {
+        slot: RecoverySlot::CommunicationsStart,
+        python_op: Some("services.communications_start"),
+        owner: SlotOwner::Reserved("R5"),
+        census: &["phase:communications_start"],
+        hub_only: true,
+        node_only: false,
+    },
     r3(
         RecoverySlot::HookInboxDrain,
         Some("recovery.hook_inbox_drain"),

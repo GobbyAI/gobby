@@ -262,6 +262,26 @@ def test_op_table_at_this_head() -> None:
         "periodic.schedule",
         "periodic.start",
         "periodic.poll",
+        # One start op per entry of the compiled worker start list.
+        "services.start.message_processor",
+        "services.start.owner_loop_bindings",
+        "services.start.coordination_waits",
+        "services.start.http_serve",
+        "services.start.web_chat_runtime",
+        "services.start.generation_endpoint_health",
+        "services.start.terminal_host",
+        "services.start.websocket_server",
+        "services.start.mcp_connections",
+        "services.start.code_index_bm25",
+        "services.start.embedding_check",
+        "services.start.expansion_cleanup",
+        "services.start.vector_store",
+        "services.start.code_index_tasks",
+        "services.start.ui_development_server",
+        "services.start.startup_ready",
+        # The communications slot of the recovery order and its inbound open.
+        "services.communications_start",
+        "services.communications_inbound_open",
     }
 
 

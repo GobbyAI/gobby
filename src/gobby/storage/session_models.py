@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Any
 
 from gobby.terminal_ownership import TERMINAL_OWNER_STATUSES
+from gobby.utils.assistant_text import assistant_text_tail
 from gobby.utils.datetime import normalize_datetime_model
 
 logger = logging.getLogger(__name__)
@@ -335,7 +336,7 @@ class Session:
             "message_count": self.message_count,
             "turn_count": self.turn_count,
             "tool_call_count": self.tool_call_count,
-            "last_assistant_content": self.last_assistant_content,
+            "last_assistant_content": assistant_text_tail(self.last_assistant_content),
             "approved_tools_json": self.approved_tools_json,
             "session_type": self.session_type,
             "sandbox_enabled": self.sandbox_enabled,

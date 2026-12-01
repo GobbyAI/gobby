@@ -48,9 +48,21 @@ pub fn unavailable_waiting(
     state: BackendState,
     wait: Option<&str>,
 ) -> Response<Body> {
+    unavailable_with_admission(target, state, wait, None)
+}
+
+pub(crate) fn unavailable_with_admission(
+    target: impl std::fmt::Display,
+    state: BackendState,
+    wait: Option<&str>,
+    admission: Option<super::worker_admission::Admission>,
+) -> Response<Body> {
     let mut backend = json!({"state": state.as_str(), "target": target.to_string()});
     if let Some(wait) = wait {
         backend["wait"] = json!(wait);
+    }
+    if let Some(admission) = admission {
+        backend["admission"] = admission.report();
     }
     let body = json!({"status": "unavailable", "backend": backend});
     json_response(StatusCode::SERVICE_UNAVAILABLE, body, true)
@@ -134,6 +146,37 @@ async fn native_health(State(state): State<FrontDoorState>, request: Request) ->
         .headers_mut()
         .insert(SERVED_BY_HEADER, HeaderValue::from_static("gdaemon"));
     response
+}
+
+/// Adds native diagnostics to the public health response after any Compare diff.
+pub(super) async fn with_admission_report(
+    response: Response<Body>,
+    admission: &super::worker_admission::AdmissionHandle,
+    degraded: &gobby_core::family::DegradedServices,
+) -> Response<Body> {
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(error) => return bad_gateway("worker health", error),
+    };
+    let Ok(serde_json::Value::Object(mut payload)) = serde_json::from_slice(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let sealed_report = payload
+        .get("backend")
+        .and_then(|backend| backend.get("admission"))
+        .cloned()
+        .unwrap_or_else(|| admission.snapshot().report());
+    payload.insert(
+        "gdaemon".to_owned(),
+        json!({"admission": sealed_report, "degraded": degraded.names()}),
+    );
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.remove(axum::http::header::ETAG);
+    Response::from_parts(
+        parts,
+        Body::from(serde_json::Value::Object(payload).to_string()),
+    )
 }
 
 #[cfg(test)]

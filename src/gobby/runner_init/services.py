@@ -524,14 +524,22 @@ def _build_message_processor(
         if hook_manager is not None:
             processor.set_hook_manager(hook_manager)
         runner.message_processor = processor
-        future = asyncio.run_coroutine_threadsafe(processor.start(), loop)
-        try:
-            future.result(timeout=4.5)
-        except BaseException:
-            future.cancel()
-            if runner.message_processor is processor:
-                runner.message_processor = None
-            raise
+        # A marked worker starts its processor from the message_processor start op. Until
+        # that op admits it, the processor stays constructed and stopped. The flag is read
+        # after the processor is published, so the op starts any revision this one races.
+        deferred = (
+            getattr(runner, "worker_form", False) is True
+            and getattr(runner, "processor_start_admitted", False) is not True
+        )
+        if not deferred:
+            future = asyncio.run_coroutine_threadsafe(processor.start(), loop)
+            try:
+                future.result(timeout=4.5)
+            except BaseException:
+                future.cancel()
+                if runner.message_processor is processor:
+                    runner.message_processor = None
+                raise
         if hook_manager is not None:
             hook_manager._session_coordinator.reregister_active_sessions(
                 message_processor=processor

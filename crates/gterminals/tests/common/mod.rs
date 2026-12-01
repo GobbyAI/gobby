@@ -98,6 +98,10 @@ impl Hub {
             ))?;
             let epochs = include_str!("../../../gcore/assets/schema/migrations/468_terminal_host_epochs.sql");
             admin.batch_execute(&epochs.replace("public.", &format!("{owned_schema}.")))?;
+            let pane_binding = include_str!(
+                "../../../gcore/assets/schema/migrations/504_terminal_last_bound_session.sql"
+            );
+            admin.batch_execute(&format!("SET search_path TO {owned_schema};\n{pane_binding}"))?;
             anyhow::Ok(())
         })
         .await??;

@@ -21,7 +21,7 @@ use crate::ui::scrollbar::{render_scrollbar, scrolled_recently, should_show_scro
 use crate::ui::settings::SidebarSide;
 use crate::ui::settings::TitleScrolling;
 use crate::ui::sidebar_rows::{
-    project_rows, row_fourth_line_with_travel, row_line_with_scrolling, row_second_line,
+    project_rows, row_fourth_line, row_line_with_scrolling, row_second_line,
     row_third_line_with_travel, row_travel, worktree_glyph_offset, RowKind, SidebarRow,
 };
 use crate::ui::text::{display_width_u16, truncate_end};
@@ -411,10 +411,7 @@ pub(super) fn render_section_rows(
             }
             if height > 3 {
                 frame.render_widget(
-                    Paragraph::new(row_fourth_line_with_travel(
-                        row, body.width, chrome, max_travel,
-                    ))
-                    .style(row_style),
+                    Paragraph::new(row_fourth_line(row, body.width, chrome)).style(row_style),
                     Rect::new(body.x, y + 3, body.width, 1),
                 );
             }

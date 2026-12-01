@@ -560,9 +560,16 @@ async def _resolve_prompt_detector(
         live_session_statuses=LIVE_SESSION_STATUS_ORDER,
     )
     for row in rows:
-        if (row.kind == "run" and row.source_id == state.run_id) or (
-            row.kind == "session" and row.source_id == state.session_id
+        if row.kind == "run" and (
+            row.source_id == state.run_id
+            or (
+                state.run_id is None
+                and state.session_id is not None
+                and row.session_id == state.session_id
+            )
         ):
+            return detector_root.for_provider(row.provider)
+        if row.kind == "session" and row.source_id == state.session_id:
             return detector_root.for_provider(row.provider)
     return None
 

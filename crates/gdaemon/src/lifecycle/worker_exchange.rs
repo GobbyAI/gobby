@@ -66,6 +66,9 @@ pub enum ExchangeState {
     Open,
     /// Admission is closed and the one in-flight request is finishing.
     Draining,
+    /// Admission is closed because the worker is stopping. The in-flight request runs to its
+    /// own deadline and the link stays open until a drain or lease loss ends the driver.
+    Stopping,
     /// The driver ended after a drain with no ambiguous outcome.
     Closed,
     /// An ambiguous outcome or lease loss ended the generation; a [`Retire`] was sent.
@@ -336,6 +339,8 @@ fn classify(error: WorkerCallError, periodic: bool) -> (ExchangeError, bool) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
     Run,
+    /// The worker is stopping: admit nothing more, keep the link.
+    Stop,
     Drain,
     LeaseLost,
 }
@@ -367,6 +372,13 @@ impl<C> Core<C> {
         while let Ok(item) = self.queue.try_recv() {
             // An unbegun item's reply answers `Closed` as it drops.
             drop(item);
+        }
+    }
+
+    /// Closes admission for a stopping worker. A later drain or lease loss still ends the driver.
+    fn stop_admission(&mut self) {
+        if read(&self.state) == ExchangeState::Open {
+            self.close_admission(ExchangeState::Stopping);
         }
     }
 
@@ -411,6 +423,7 @@ impl<C> Core<C> {
                             }
                             cut = cut.min(Instant::now() + DRAIN_BOUND);
                         }
+                        Control::Stop => self.stop_admission(),
                         Control::Run => {}
                     }
                 }
@@ -436,12 +449,19 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
                     return ExchangeState::Closed;
                 }
                 Control::LeaseLost => return self.core.retire_generation(),
+                Control::Stop => self.core.stop_admission(),
                 Control::Run => {}
             }
             let item = tokio::select! {
                 biased;
                 _ = self.core.control.changed() => continue,
                 item = self.core.queue.recv(), if !clients_gone => match item {
+                    // A send that held its permit through the stop's drain lands afterwards; it
+                    // answers `Closed` as it drops and writes nothing.
+                    Some(item) if read(&self.core.state) != ExchangeState::Open => {
+                        drop(item);
+                        continue;
+                    }
                     Some(item) => item,
                     None => {
                         clients_gone = true;
@@ -587,12 +607,26 @@ impl ExchangeDriver {
         read(&self.state)
     }
 
+    /// Closes admission because the worker is stopping: every unbegun request answers `Closed`
+    /// and no new request is taken, so no further frame is written. The in-flight request runs
+    /// to its own deadline, and the driver keeps the link until [`Self::drain`] or
+    /// [`Self::lease_lost`], because the worker reads a closed link as its end.
+    pub fn stop_admission(&self) {
+        self.control.send_if_modified(|mode| {
+            let running = *mode == Control::Run;
+            if running {
+                *mode = Control::Stop;
+            }
+            running
+        });
+    }
+
     /// Closes admission, answers every unbegun request `Closed`, holds the in-flight request
     /// to the earlier of its deadline and [`DRAIN_BOUND`], and joins the driver task. Returns
     /// the final state: `Closed`, or `Retired` when the in-flight request was cut.
     pub async fn drain(mut self) -> ExchangeState {
         self.control.send_if_modified(|mode| {
-            let running = *mode == Control::Run;
+            let running = matches!(*mode, Control::Run | Control::Stop);
             if running {
                 *mode = Control::Drain;
             }

@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -295,37 +295,6 @@ def test_missing_transcript_exception_preserves_process_pool() -> None:
         assert worker_pid != os.getpid()
 
 
-class _StalledPrewarmExecutor:
-    """Pool whose probes never start, as on a host too loaded to start workers in time."""
-
-    def __init__(self) -> None:
-        self.shutdown_calls = 0
-
-    def submit(self, function: object, /, *args: object) -> Future[None]:
-        return Future()
-
-    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-        self.shutdown_calls += 1
-
-
-async def test_prewarm_miss_keeps_the_pool_in_service(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    stalled = _StalledPrewarmExecutor()
-    pool = cast(ProcessPoolExecutor, stalled)
-    monkeypatch.setattr(transcript_evidence_pool, "_pool", pool)
-    monkeypatch.setattr(transcript_evidence_pool, "_POOL_PREWARM_WAIT_SECONDS", 0.05)
-
-    with caplog.at_level(logging.WARNING, logger="gobby.tasks.transcript_evidence_pool"):
-        await transcript_evidence_pool.prewarm_transcript_evidence_pool()
-
-    # A slow host misses the barrier while its workers are still starting. The pool is
-    # not torn down: the same executor keeps serving derivations.
-    assert transcript_evidence_pool._pool is pool
-    assert stalled.shutdown_calls == 0
-    assert "prewarm did not finish" in caplog.text
-
-
 def _concurrent_pool_probe(directory: str) -> int:
     pid = os.getpid()
     root = Path(directory)
@@ -339,13 +308,14 @@ def _concurrent_pool_probe(directory: str) -> int:
 
 
 @pytest.mark.slow
-async def test_prewarmed_pool_runs_four_first_stops_concurrently(tmp_path: Path) -> None:
+async def test_cold_pool_runs_four_first_stops_concurrently(tmp_path: Path) -> None:
     try:
         os.sysconf("SC_SEM_NSEMS_MAX")
     except OSError as exc:
         pytest.skip(f"nested-SRT sandbox denies process-pool semaphore probe: {exc}")
+    # No startup prewarm: four first stops each start their own worker.
+    transcript_evidence_pool.shutdown_transcript_evidence_pool(timeout=60.0)
     try:
-        await transcript_evidence_pool.prewarm_transcript_evidence_pool()
         pids = await asyncio.gather(
             *(
                 transcript_evidence_pool.run_in_transcript_evidence_pool(
@@ -523,12 +493,14 @@ def _resource_tracker_pid() -> int | None:
 
 
 _POOL_OWNER = """
-import asyncio, time
+import time
 from multiprocessing import resource_tracker
 from gobby.tasks import transcript_evidence_pool
 
-asyncio.run(transcript_evidence_pool.prewarm_transcript_evidence_pool())
 pool = transcript_evidence_pool._get_pool()
+# With no idle worker, each submission starts one more, up to the pool's four.
+for started in [pool.submit(time.sleep, 0.5) for _ in range(4)]:
+    started.result()
 pids = [proc.pid for proc in pool._processes.values()]
 pids.append(resource_tracker._resource_tracker._pid)
 print(" ".join(str(pid) for pid in pids), flush=True)
@@ -599,6 +571,65 @@ def _zombie(pid: int) -> bool:
         return bool(psutil.Process(pid).status() == psutil.STATUS_ZOMBIE)
     except psutil.NoSuchProcess:
         return True
+
+
+_SLOW_EXIT_OWNER = """
+import ctypes, ctypes.util, errno, json, os, time
+from multiprocessing import resource_tracker
+from gobby.tasks import transcript_evidence_pool
+
+pool = transcript_evidence_pool._get_pool()
+blocked = pool.submit(time.sleep, 60)
+while not blocked.running():
+    time.sleep(0.01)
+queues = (pool._call_queue, pool._result_queue)
+locks = [queues[0]._rlock, queues[0]._wlock, queues[0]._sem, queues[1]._rlock, queues[1]._wlock]
+names = [lock._semlock.name for lock in locks]
+tracker = resource_tracker._resource_tracker._pid
+
+transcript_evidence_pool.shutdown_transcript_evidence_pool(timeout=0.05)
+
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+libc.sem_open.restype = ctypes.c_void_p
+libc.sem_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+libc.sem_close.argtypes = [ctypes.c_void_p]
+present = []
+for name in names:
+    handle = libc.sem_open(name.encode(), 0)
+    if handle not in (None, ctypes.c_void_p(-1).value):
+        libc.sem_close(handle)
+        present.append(name)
+    elif ctypes.get_errno() != errno.ENOENT:
+        present.append(name)
+try:
+    tracker_running = os.waitpid(tracker, os.WNOHANG) == (0, 0)
+except ChildProcessError:
+    tracker_running = False
+print(json.dumps({"names": len(names), "present": present, "tracker_running": tracker_running}))
+"""
+
+
+def test_shutdown_past_its_exit_budget_unlinks_the_pool_semaphores() -> None:
+    # A daemon killed right after shutdown must own no named semaphore: once the killed
+    # workers are reaped, the tracker sees EOF, unlinks the names and exits.
+    try:
+        os.sysconf("SC_SEM_NSEMS_MAX")
+    except OSError as exc:
+        pytest.skip(f"nested-SRT sandbox denies process-pool semaphore probe: {exc}")
+    owner = subprocess.run(
+        [sys.executable, "-c", _SLOW_EXIT_OWNER],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+
+    report = json.loads(owner.stdout.strip().splitlines()[-1])
+
+    assert report["names"] == 5
+    assert report["present"] == []
+    assert report["tracker_running"] is False
 
 
 def test_shutdown_stops_resource_tracker_for_real_pool() -> None:
@@ -3605,7 +3636,7 @@ async def test_derivation_yields_to_event_loop_between_record_chunks(
     session = _session("claude", transcript)
     # Workers started before the spies below keep the unpatched codec, so only the
     # daemon-side cooperative steps are observed.
-    await transcript_evidence_pool.prewarm_transcript_evidence_pool()
+    assert await transcript_evidence_pool.run_in_transcript_evidence_pool(os.getpid) != os.getpid()
     real_pool = transcript_evidence_pool.run_in_transcript_evidence_pool
     crossed: list[object] = []
 

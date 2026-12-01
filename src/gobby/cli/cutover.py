@@ -321,6 +321,11 @@ def _prove_catalog_freshness(root: Path, candidate: Path) -> None:
         identity = probe_set_member_identity(candidate, "gdaemon")
         env = {**os.environ, "GOBBY_EXPECTED_SCHEMA_IDENTITY": json.dumps(identity)}
         env.pop("UPDATE_GCORE_SCHEMA_MANIFEST", None)
+        # The freshness test reads DATABASE_URL. A cutover run sets only the schema-test URL,
+        # so that isolated database stands in when the caller named none.
+        schema_test_url = os.environ.get("GOBBY_SCHEMA_TEST_DATABASE_URL")
+        if schema_test_url:
+            env.setdefault("DATABASE_URL", schema_test_url)
         result = _run(
             [
                 "cargo",

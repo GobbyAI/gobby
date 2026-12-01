@@ -16,10 +16,15 @@ import os
 import socket
 import stat
 import struct
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from gobby.runner_init import StartRefusal
+
+if TYPE_CHECKING:
+    from gobby.runtime_grants.lease_view import RuntimeLeaseView
 
 logger = logging.getLogger(__name__)
 
@@ -136,31 +141,146 @@ def encode_frame(payload: bytes) -> bytes:
 
 
 async def serve_worker(
-    boot: WorkerBoot, *, config_path: Path | None = None, verbose: bool = False
+    boot: WorkerBoot,
+    *,
+    config_path: Path | None = None,
+    verbose: bool = False,
+    lease: RuntimeLeaseView | None = None,
 ) -> None:
     """Serve the worker facade over the channel until the peer closes it or breaks framing.
 
     The facade's phases run the real GobbyRunner.create with ``config_path`` and ``verbose``.
-    Each request frame gets exactly one reply frame. The channel is closed on return.
+    Each request frame gets exactly one reply frame, except the frame a stop abandons. At READY
+    ``lease`` becomes the runner's daemon lease and its runtime grants and front-door secret are
+    bound, as Python mode binds them after create; then the stop is armed
+    (``gobby.worker.stop``). Once it is stopping, a frame gets
+    ``worker_unusable``, and the stop closes the channel when Python's shutdown has run. The
+    channel is closed on return.
     """
     # Imported here so that a start which takes no worker boot never loads the facade chain.
+    from gobby.worker import stop
     from gobby.worker.facade import WorkerFacade
     from gobby.worker.gate import clear_in_worker, mark_in_worker
 
     # Set before the facade runs any create phase, so create-time starters read it.
     mark_in_worker()
     try:
-        facade = WorkerFacade(credential=boot.credential, config_path=config_path, verbose=verbose)
         reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=boot.channel_fd))
+        serving = _Serving(writer, lease)
+        facade = WorkerFacade(
+            credential=boot.credential,
+            config_path=config_path,
+            verbose=verbose,
+            on_ready=serving.arm,
+        )
         try:
             while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
-                writer.write(encode_frame(await facade.handle(request)))
-                await writer.drain()
+                await serving.serve_frame(facade.handle, request)
         except (FrameError, ConnectionError) as exc:
             logger.warning("worker channel closed: %s", exc)
+        except asyncio.CancelledError:
+            # The stop cancels an abandoned frame when it closes the channel; that cancel ends
+            # serving. Any other cancel stays a cancel.
+            current = asyncio.current_task()
+            if not serving.closing or current is None:
+                raise
+            current.uncancel()
         finally:
+            if serving.runner is not None:
+                await stop.settle_stop(serving.runner)
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
     finally:
         clear_in_worker()
+
+
+class _Serving:
+    """The serve loop's side of the stop: the frame lock, the armed runner and the close."""
+
+    def __init__(self, writer: asyncio.StreamWriter, lease: RuntimeLeaseView | None) -> None:
+        self._writer = writer
+        self._lease = lease
+        self._task = asyncio.current_task()
+        self.frame_lock = asyncio.Lock()
+        self.runner: object | None = None
+        self.closing = False
+        self._in_frame = False
+
+    def arm(self, runner: object) -> None:
+        """The facade's READY callback: bind the lease's runtime grants, then arm the stop."""
+        from gobby.worker import stop
+
+        if self._lease is not None:
+            from gobby.runner_init.servers import _bind_runtime_grants
+
+            target: Any = runner
+            target.daemon_lease = self._lease
+            _bind_runtime_grants(target.http_server, target)
+        stop.arm_stop(runner, self.frame_lock, self.close)
+        self.runner = runner
+
+    def close(self) -> None:
+        """Close the channel for the stop, cancelling the frame in flight if there is one."""
+        self.closing = True
+        self._writer.close()
+        if self._in_frame and self._task is not None:
+            self._task.cancel()
+
+    async def serve_frame(
+        self, handle: Callable[[bytes], Awaitable[bytes]], request: bytes
+    ) -> None:
+        """Answer one frame under the frame lock, or refuse it once the stop has begun."""
+        if self._stopping():
+            await self._write(_unusable_reply(request))
+            return
+        async with self.frame_lock:
+            if self._stopping():
+                await self._write(_unusable_reply(request))
+                return
+            self._in_frame = True
+            try:
+                reply = await handle(request)
+            finally:
+                self._in_frame = False
+            if self._abandoned():
+                return
+            await self._write(reply)
+
+    def _stopping(self) -> bool:
+        from gobby.worker import stop
+
+        return self.runner is not None and stop.is_stopping(self.runner)
+
+    def _abandoned(self) -> bool:
+        from gobby.worker import stop
+
+        return self.runner is not None and stop.frame_abandoned(self.runner)
+
+    async def _write(self, reply: bytes) -> None:
+        if self.closing:
+            return
+        self._writer.write(encode_frame(reply))
+        await self._writer.drain()
+
+
+def _unusable_reply(raw: bytes) -> bytes:
+    """The ``worker_unusable`` reply for a frame that arrives once the stop has begun."""
+    from gobby.worker.encode import UnencodableValue
+    from gobby.worker.protocol import ErrorCode, ProtocolError, decode_request, encode_response
+
+    try:
+        request = decode_request(raw)
+    except ProtocolError as exc:
+        generation, operation_id = exc.generation, exc.operation_id
+    else:
+        generation, operation_id = request.generation, request.operation_id
+    refusal = ProtocolError(
+        ErrorCode.WORKER_UNUSABLE, generation=generation, operation_id=operation_id
+    )
+    try:
+        return encode_response(refusal.to_response())
+    except UnencodableValue:
+        # An echoed operation id that UTF-8 cannot write is dropped, as the facade drops it.
+        refusal.operation_id = None
+        return encode_response(refusal.to_response())

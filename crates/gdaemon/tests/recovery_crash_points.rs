@@ -1,7 +1,9 @@
 //! The recovery crash-point corpus (`tests/contracts/recovery_crash_points.json`):
 //! each case seeds a temporary home and run database, starts the full daemon with the park
 //! bootstrap, parks, raises or kills at one recovery slot, relaunches after a kill, waits for the
-//! end of the order, and snapshots the seeded tables, the inbox and the startup-progress row.
+//! end of the order, and snapshots the seeded tables, the inbox and the startup-progress row. A
+//! stop-kill case lets the order end first, then kills before a stop or where the stop parked in
+//! Python's shutdown sequence, and relaunches.
 //!
 //! The Python leg is the real gdaemon at its default, whose backend is the full runner; its end
 //! state is recorded by the ignored `record_recovery_crash_points`. The Rust leg serves the
@@ -51,6 +53,10 @@ const POLL: Duration = Duration::from_millis(100);
 /// The slots whose outcome the later slots consume.
 const BARRIER_SLOTS: [&str; 2] = ["hook_inbox_drain", "hook_barrier_classification"];
 const READY_SLOT: &str = "recovery_ready";
+/// A case killed around a stop once the order has ended: before any SIGTERM, or after gdaemon's
+/// SIGTERM where the worker parked in Python's shutdown sequence.
+const STOP_KILL: &str = "stop_kill";
+const BEFORE_SIGTERM: &str = "before_sigterm";
 /// Each need and the later port chunk that owns it.
 const NEED_OWNERS: [(&str, &str); 4] = [
     ("hook_route", "R5"),
@@ -66,56 +72,11 @@ struct OwnedLater {
     slot: &'static str,
     owner: &'static str,
 }
-/// The cases a storage seed cannot bring to their named end state on the Python leg, so the
-/// chunk that owns the terminal host authors them. The reasons, in code:
-/// - The harness installs gterm for both backends
-///   (`crates/gtest-support/src/full_daemon/mod.rs:378-379`), and the terminal host takes a fresh
-///   epoch at each start (`crates/gterminal/src/host/mod.rs:189-192`), so startup reconcile
-///   orphans a seeded `live` terminal row of another epoch and interrupts its run
-///   (`src/gobby/terminals/host_reconcile.py:368-377`).
-/// - A seeded `pending` terminal row is fenced rather than refreshed
-///   (`src/gobby/runner_lifecycle_reconcile.py:229-238`).
-/// - A completion wake finds no live pane, so it is not delivered and the subscriber row stays
-///   (`src/gobby/runner_lifecycle_agents.py:118-137`).
-/// - The wake replay only dispatches a live wake and never writes `delivered_at`
-///   (`src/gobby/events/wake_recovery.py:128-141`).
-/// - A seeded terminal reads an unknown composer from Python's composer ledger, so the session
-///   step does not idle it, and a redelivered handoff settles only on a live pane.
-const OWNED_LATER: [OwnedLater; 5] = [
-    OwnedLater {
-        case: "sessions-stale-with-terminal-idled",
-        checkpoint: 2,
-        slot: "restart_session_reconciliation",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "handoff-dead-dispatch-redelivered",
-        checkpoint: 2,
-        slot: "dead_handoff_resume",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "wake-undelivered-replayed",
-        checkpoint: 2,
-        slot: "wake_replay_open",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "agent-run-with-terminal-refreshed",
-        checkpoint: 3,
-        slot: "agent_run_reconciliation",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "completion-subscriber-notified",
-        checkpoint: 3,
-        slot: "completion_subscriber_recovery",
-        owner: "R5",
-    },
-];
-/// The checkpoint-3 cases: the 24 planned cases the corpus records, the two no-live-transport
-/// cases (the raise case and its recorded control) and the two planned cases a later chunk
-/// owns, 28 in all.
+/// The cases a later chunk owns. None remain: the terminal-backed cases run against a real pane
+/// that the bootstrap opens on the started terminal host, so the corpus records them.
+const OWNED_LATER: [OwnedLater; 0] = [];
+/// The checkpoint-3 cases: the 26 planned cases the corpus records and the two no-live-transport
+/// cases (the raise case and its recorded control), 28 in all.
 const CHECKPOINT_3_CASES: usize = 28;
 /// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
 /// pending timeout has passed for a run created two hours before seeding.
@@ -125,8 +86,8 @@ const SYNTHETIC_AGENT: &str = "r3-probe-agent";
 const MONITOR_CONTROL: &str = "monitor-stale-pending-kill-before-startup";
 const RESUME_KEYS: [&str; 2] = ["reconciliation_pending", "daemon_stop_resume_phase"];
 /// The path a case names in `characterizes` when it pins a completion whose recipient has no live
-/// transport: the notification is persisted without a wake request, nothing is sent, and the
-/// subscriber row is removed.
+/// transport: the notification is persisted without a wake request and nothing is sent. The
+/// worker keeps the subscriber row for a later startup pass; the full runner removes it.
 const NO_LIVE_TRANSPORT: &str = "no_live_transport";
 /// A residue envelope lies at least an hour before seeding, a live one a day after it.
 const RESIDUE_BEFORE_MS: i64 = 3_600_000;
@@ -239,6 +200,19 @@ fn needs_nothing(case: &Value) -> bool {
     case["needs"].as_array().is_some_and(Vec::is_empty)
 }
 
+/// The needs the Rust leg's worker provides: it runs the real Python worker, so its runner starts
+/// the terminal host and the hook manager as the full runner does.
+const RUST_LEG_PROVIDES: [&str; 2] = ["terminal_host", "hook_manager"];
+
+/// Whether the Rust leg can replay the case: every need it names is one the Rust leg provides.
+fn rust_leg_serves(case: &Value) -> bool {
+    case["needs"].as_array().is_some_and(|needs| {
+        needs.iter().all(|need| {
+            need.as_str()
+                .is_some_and(|need| RUST_LEG_PROVIDES.contains(&need))
+        })
+    })
+}
 fn point_kind(case: &Value) -> &str {
     case["point"]["kind"].as_str().unwrap_or("none")
 }
@@ -265,6 +239,20 @@ fn fails_run_lookup(case: &Value) -> bool {
 
 fn characterizes_no_live_transport(case: &Value) -> bool {
     case["characterizes"]["path"] == json!(NO_LIVE_TRANSPORT)
+}
+
+/// The end state a recorded case expects on the Rust leg: its Python recording with each table
+/// its `rust_leg` names replaced, and its pane log when `rust_leg` names one, where the worker's
+/// result differs from the full runner's.
+fn rust_leg_expected(case: &Value) -> Value {
+    let mut expected = case["expected"].clone();
+    for (table, rows) in case["rust_leg"]["tables"].as_object().into_iter().flatten() {
+        expected["tables"][table] = rows.clone();
+    }
+    if let Some(panes) = case["rust_leg"].get("panes") {
+        expected["panes"] = panes.clone();
+    }
+    expected
 }
 
 fn python_command(script: &Path, home: &Path) -> Command {
@@ -520,6 +508,29 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     let mut failures = Vec::new();
     let mut launches = 1;
 
+    // A stop kill: the order ends, then the worker is killed before a stop, or gdaemon is asked
+    // to stop and the worker is killed where it parked in Python's shutdown sequence.
+    if kind == STOP_KILL {
+        if !wait_until(RECOVERY_WAIT, || row_pending(&daemon) == Some(false)) {
+            return Err(format!(
+                "the order ended before the stop: the row did not report \
+                 restart_recovery_pending false within {RECOVERY_WAIT:?}{}",
+                boots_note(&home, launches)
+            ));
+        }
+        if step != BEFORE_SIGTERM {
+            daemon
+                .request_stop()
+                .map_err(|error| format!("request_stop: {error}"))?;
+            if !wait_until(RECOVERY_WAIT, || home.join(PARKED).exists()) {
+                return Err(format!(
+                    "the stop parked at {step}: no {PARKED} within {RECOVERY_WAIT:?}{}",
+                    boots_note(&home, launches)
+                ));
+            }
+        }
+    }
+
     // Step 2: the park, the raise or the lookup failure happened, unless the order ran past it.
     let signal = match kind {
         "kill" | "park" => Some(PARKED),
@@ -549,7 +560,7 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         }
     }
     // Step 3: kill, clear the directive and the signals, relaunch.
-    if kind == "kill" {
+    if kind == "kill" || kind == STOP_KILL {
         daemon
             .kill_hard()
             .map_err(|error| format!("kill_hard: {error}"))?;
@@ -666,11 +677,16 @@ fn rust_serve() -> PathBuf {
 }
 
 /// Replays one case's recorded end state on `leg`; returns the failures, prefixed by the case.
+/// The Rust leg expects the recording with the case's `rust_leg` tables in place.
 fn replay_recorded(case: &Value, leg: Leg) -> Vec<String> {
     let label = format!("{} ({} leg)", name(case), leg.name());
     if case["expected"].is_null() {
         return vec![format!("{label}: no recorded end state")];
     }
+    let expected = match leg {
+        Leg::Python => case["expected"].clone(),
+        Leg::Rust => rust_leg_expected(case),
+    };
     match run_case(case, leg, None) {
         Err(failure) => vec![format!("{label}: {failure}")],
         Ok(run) => {
@@ -679,10 +695,11 @@ fn replay_recorded(case: &Value, leg: Leg) -> Vec<String> {
                 .into_iter()
                 .map(|failure| format!("{label}: {failure}"))
                 .collect();
-            if run.snapshot != case["expected"] {
+            if run.snapshot != expected {
                 failures.push(format!(
-                    "{label}: the end state equals the recording\n  recorded: {}\n  observed: {}",
-                    case["expected"], run.snapshot
+                    "{label}: the end state equals the recording\n  recorded: {expected}\n  \
+                     observed: {}",
+                    run.snapshot
                 ));
             }
             failures
@@ -726,9 +743,11 @@ fn replay_expect(case: &Value) -> Vec<String> {
                 let recorded = corpus
                     .iter()
                     .find(|other| name(other) == recorded_case)
-                    .map_or(&Value::Null, |other| &other["expected"]["tables"][table]);
+                    .map_or(Value::Null, |other| {
+                        rust_leg_expected(other)["tables"][table].clone()
+                    });
                 let observed = &run.snapshot["tables"][table];
-                if recorded.is_null() || recorded != observed {
+                if recorded.is_null() || &recorded != observed {
                     failures.push(format!(
                         "{label}: {table} is as {recorded_case} recorded it\n  recorded: \
                          {recorded}\n  observed: {observed}"
@@ -817,14 +836,15 @@ fn python_leg_matches_the_recorded_end_state() {
     );
 }
 
-/// Every two-leg case with empty `needs` ends on the Rust leg as the Python leg recorded it.
+/// Every two-leg case whose needs the Rust leg provides ends on the Rust leg as the Python leg
+/// recorded it.
 #[test]
 fn rust_leg_matches_the_recorded_end_state() {
     let Some(_url) = test_hub() else { return };
     let failures: Vec<String> = selected_cases()
         .iter()
         .filter(|case| has_leg(case, Leg::Python) && has_leg(case, Leg::Rust))
-        .filter(|case| needs_nothing(case))
+        .filter(|case| rust_leg_serves(case))
         .flat_map(|case| replay_recorded(case, Leg::Rust))
         .collect();
     assert!(
@@ -1000,6 +1020,43 @@ fn later_chunk_cases_are_owned_and_not_in_the_corpus() {
         CHECKPOINT_3_CASES,
         "checkpoint 3 is {recorded} recorded plus {owned} owned later"
     );
+}
+
+/// The stop points a stop-kill case is killed at: before any SIGTERM, after Python's HTTP admission
+/// close, and inside the terminal delivery finalizers.
+const STOP_POINTS: [&str; 3] = [
+    BEFORE_SIGTERM,
+    "admission_closed",
+    "terminal_delivery_finalizers",
+];
+
+/// Every stop point has a stop-kill case, and each such case runs on both legs with needs the Rust
+/// leg provides, so the Rust leg replays the end state the full runner recorded.
+#[test]
+fn every_stop_point_has_a_stop_kill_case_on_both_legs() {
+    let cases = cases();
+    let stop_kills: Vec<&Value> = cases
+        .iter()
+        .filter(|case| point_kind(case) == STOP_KILL)
+        .collect();
+    for point in STOP_POINTS {
+        assert!(
+            stop_kills.iter().any(|case| point_step(case) == point),
+            "a stop-kill case is killed at {point}"
+        );
+    }
+    for case in stop_kills {
+        let label = name(case);
+        assert!(
+            STOP_POINTS.contains(&point_step(case)),
+            "{label} is killed at a known stop point: {}",
+            point_step(case)
+        );
+        assert!(
+            has_leg(case, Leg::Python) && has_leg(case, Leg::Rust) && rust_leg_serves(case),
+            "{label} runs on both legs with needs the Rust leg provides"
+        );
+    }
 }
 
 /// The drain and the classification each have a Rust-only case that raises there.
@@ -1328,8 +1385,10 @@ fn every_once_case_expects_a_replacement_and_a_delivery() {
 /// gives its reason and fails only its first attempt. It records no transport and expects no
 /// send, acknowledgement or live wake. It seeds a completion subscriber and no wake-requested
 /// message, and expects the replacement to reach readiness. It takes its subscriber and
-/// notification rows from one two-leg case with the same seed, whose recorded end state has each
-/// subscriber row gone and one notification for it that asks for no wake.
+/// notification rows from the Rust-leg end state of one two-leg case with the same seed. Both legs
+/// of that case expect one notification per subscriber that asks for no wake. The Python
+/// recording has each subscriber row gone, and the Rust leg, whose `rust_leg` gives its reason,
+/// expects each row kept.
 fn assert_holds_the_no_live_transport_end_state(case: &Value, cases: &[Value]) {
     let label = name(case);
     let expect = &case["expect"];
@@ -1407,41 +1466,56 @@ fn assert_holds_the_no_live_transport_end_state(case: &Value, cases: &[Value]) {
         control["seed"], case["seed"],
         "{label}: the recorded case {control_name} seeds the same rows"
     );
-    let recorded = &control["expected"]["tables"];
     assert!(
-        recorded["completion_subscribers"].is_array(),
-        "{label}: {control_name} recorded the subscriber rows"
+        control["rust_leg"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty()),
+        "{label}: {control_name} gives the reason its Rust leg differs from the recording"
     );
-    let rows = recorded["completion_subscribers"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let notifications = recorded["completion_notifications"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    for subscriber in &subscribers {
-        let row = json!({"completion": subscriber["run"], "session": subscriber["session"]});
+    let recorded = control["expected"]["tables"].clone();
+    let native = rust_leg_expected(control)["tables"].clone();
+    for (leg, tables) in [(Leg::Python, &recorded), (Leg::Rust, &native)] {
+        let leg_name = leg.name();
         assert!(
-            !rows.contains(&row),
-            "{label}: {control_name} recorded the subscriber {row} gone: {rows:?}"
+            tables["completion_subscribers"].is_array(),
+            "{label}: {control_name} expects subscriber rows on the {leg_name} leg"
         );
-        let persisted: Vec<&Value> = notifications
-            .iter()
-            .filter(|notice| {
-                notice["session"] == subscriber["session"]
-                    && notice["completion"] == subscriber["run"]
-            })
-            .collect();
-        assert_eq!(
-            persisted,
-            [&json!({
-                "session": subscriber["session"],
-                "completion": subscriber["run"],
-                "wake_requested": false,
-            })],
-            "{label}: {control_name} recorded one notification for {row}, with no wake request"
-        );
+        let rows = tables["completion_subscribers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let notifications = tables["completion_notifications"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for subscriber in &subscribers {
+            let row = json!({"completion": subscriber["run"], "session": subscriber["session"]});
+            // The full runner removes the row; the worker keeps it for a later startup pass.
+            let kept = leg == Leg::Rust;
+            assert_eq!(
+                rows.contains(&row),
+                kept,
+                "{label}: on the {leg_name} leg {control_name} expects the subscriber {row} \
+                 kept: {kept}, rows {rows:?}"
+            );
+            let persisted: Vec<&Value> = notifications
+                .iter()
+                .filter(|notice| {
+                    notice["session"] == subscriber["session"]
+                        && notice["completion"] == subscriber["run"]
+                })
+                .collect();
+            assert_eq!(
+                persisted,
+                [&json!({
+                    "session": subscriber["session"],
+                    "completion": subscriber["run"],
+                    "wake_requested": false,
+                })],
+                "{label}: on the {leg_name} leg {control_name} expects one notification for \
+                 {row}, with no wake request"
+            );
+        }
     }
 }
 

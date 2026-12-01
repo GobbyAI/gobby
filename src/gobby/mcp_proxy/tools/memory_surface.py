@@ -12,6 +12,7 @@ from gobby.mcp_proxy.tools.memory_session import resolve_session
 from gobby.memory import stage_timing
 from gobby.memory.prompt_triage import is_substantive_prompt
 from gobby.memory.push_exclusion import PUSH_EXCLUDED_TAGS
+from gobby.utils.assistant_text import assistant_text_tail
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -135,7 +136,9 @@ def register_memory_surface_tools(
                 return _empty(trigger)
 
             if fall_back:
-                assistant_text = getattr(session, "last_assistant_content", None)
+                assistant_text = assistant_text_tail(
+                    getattr(session, "last_assistant_content", None)
+                )
                 query = assistant_text[:MAX_QUERY_CHARS] if isinstance(assistant_text, str) else ""
                 if not query.strip():
                     return _empty(trigger)

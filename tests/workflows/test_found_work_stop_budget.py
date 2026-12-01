@@ -23,8 +23,9 @@ from typing import Any
 
 import pytest
 
+from gobby.config.tasks import DEFAULT_WORKFLOW_TIMEOUT_SECONDS
 from gobby.storage.session_models import Session
-from gobby.tasks import transcript_evidence
+from gobby.tasks import transcript_evidence, transcript_evidence_pool
 from gobby.workflows.found_work_gate import FoundWorkStopAnalyzer
 from tests.tasks.test_transcript_evidence import (
     BASE_TIME,
@@ -326,6 +327,43 @@ async def test_latest_turn_terminal_failure_is_reported_after_a_large_prior_tran
     _append_latest_red(transcript, at=3 * WARM_TURNS + 10)
 
     assert await _stop_failures(_analyzer(session), session, tmp_path, variables) == (LATEST_RED,)
+
+
+@pytest.mark.slow
+async def test_first_stop_on_a_cold_worker_pool_reports_within_the_hook_budget(
+    tmp_path: Path,
+) -> None:
+    # Startup creates no worker pool, so the first stop of a daemon's life pays one worker's
+    # spawn and import. That wait must fit the hook's workflow budget, and the derivation
+    # must run in the pool: an error is swallowed by the gate and reads as no failures.
+    transcript_evidence_pool.shutdown_transcript_evidence_pool(timeout=60.0)
+    transcript = tmp_path / "claude.jsonl"
+    _write_jsonl(
+        transcript,
+        _turn(
+            prompt="latest prompt",
+            command=LATEST_RED,
+            call_id="latest-red",
+            result={"exit_code": 1, "stdout": "1 failed"},
+            at=0,
+        ),
+    )
+    session = _session("claude", transcript)
+    try:
+        started = time.monotonic()
+        failures = await asyncio.wait_for(
+            _stop_failures(_analyzer(session), session, tmp_path, {}),
+            timeout=DEFAULT_WORKFLOW_TIMEOUT_SECONDS,
+        )
+        elapsed = time.monotonic() - started
+
+        assert failures == (LATEST_RED,)
+        assert elapsed < DEFAULT_WORKFLOW_TIMEOUT_SECONDS
+        # A pool that failed to start or broke is discarded before the thread fallback.
+        assert transcript_evidence_pool._pool is not None
+    finally:
+        # A drain that outlives its test can stop the tracker under later tests' pools.
+        transcript_evidence_pool.shutdown_transcript_evidence_pool(timeout=60.0)
 
 
 async def test_stop_resumes_from_the_boundary_stored_in_session_variables(
