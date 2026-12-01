@@ -77,7 +77,7 @@ async fn drain_sweeps_group_and_returns_when_leader_exits_before_deadline() -> a
     let started = Instant::now();
     let drained = timeout(
         DRAIN_CAP,
-        backend.drain_until(|sigterm_at| sigterm_at + budget::WORKER_WAIT),
+        backend.drain_until(|sigterm_at| sigterm_at + budget::WORKER_WAIT, || {}),
     )
     .await;
     let elapsed = started.elapsed();
@@ -109,7 +109,7 @@ async fn early_leader_exit_kills_surviving_same_group_descendant() -> anyhow::Re
     let started = Instant::now();
     let drained = timeout(
         DRAIN_CAP,
-        backend.drain_until(|sigterm_at| sigterm_at + budget::WORKER_WAIT),
+        backend.drain_until(|sigterm_at| sigterm_at + budget::WORKER_WAIT, || {}),
     )
     .await;
     let elapsed = started.elapsed();
@@ -138,7 +138,7 @@ async fn rust_mode_drain_kills_term_ignoring_worker_at_its_deadline() -> anyhow:
     let started = Instant::now();
     let drained = timeout(
         DRAIN_CAP,
-        backend.drain_until(|sigterm_at| sigterm_at + wait),
+        backend.drain_until(|sigterm_at| sigterm_at + wait, || {}),
     )
     .await;
     let elapsed = started.elapsed();
@@ -169,7 +169,7 @@ async fn no_group_wait_is_bounded() -> anyhow::Result<()> {
     let started = Instant::now();
     let drained = timeout(
         DRAIN_CAP,
-        backend.drain_until(|sigterm_at| sigterm_at + wait),
+        backend.drain_until(|sigterm_at| sigterm_at + wait, || {}),
     )
     .await;
     let elapsed = started.elapsed();
@@ -192,7 +192,7 @@ async fn rust_mode_supervisor_drains_with_the_rust_mode_drain() -> anyhow::Resul
     let mut backend = spawn_shell(home.path(), TERM_EXITS).await?;
     written_pid(&home.path().join("ready")).await?;
     let started = Instant::now();
-    let drained = timeout(DRAIN_CAP, supervisor.drain_child(&mut backend)).await;
+    let drained = timeout(DRAIN_CAP, supervisor.drain_child(&mut backend, || {})).await;
     let elapsed = started.elapsed();
     assert!(matches!(drained, Ok(Ok(_))), "the drain ends: {drained:?}");
     assert!(
@@ -216,7 +216,7 @@ async fn python_mode_drain_keeps_seventeen_second_sleep() -> anyhow::Result<()> 
     let mut backend = spawn_shell(home.path(), TERM_EXITS).await?;
     written_pid(&home.path().join("ready")).await?;
     let started = Instant::now();
-    let drained = timeout(DRAIN_CAP, supervisor.drain_child(&mut backend)).await;
+    let drained = timeout(DRAIN_CAP, supervisor.drain_child(&mut backend, || {})).await;
     let elapsed = started.elapsed();
     assert!(matches!(drained, Ok(Ok(_))), "the drain ends: {drained:?}");
     assert!(
@@ -240,7 +240,7 @@ async fn reap_and_stderr_settle_share_the_kill_reap_window() -> anyhow::Result<(
     let started = Instant::now();
     let drained = timeout(
         DRAIN_CAP,
-        backend.drain_until(|sigterm_at| sigterm_at + wait),
+        backend.drain_until(|sigterm_at| sigterm_at + wait, || {}),
     )
     .await;
     let elapsed = started.elapsed();

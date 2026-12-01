@@ -613,7 +613,7 @@ Two communications ops sit outside the list:
 
 Admission exists in Rust mode only. gdaemon's front door keeps one admission state for each worker
 round. The state decides which requests reach the worker. Python mode has no state, so nothing is
-gated. The state and the gate are in `crates/gdaemon/src/front_door/admission.rs`.
+gated. The state and the gate are in `crates/gdaemon/src/front_door/worker_admission.rs`.
 
 ### States
 

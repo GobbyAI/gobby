@@ -169,15 +169,17 @@ fn shapes() -> Vec<Shape> {
             vec![("authorization", value("Basic c3ludGhldGlj"))],
             Door::Passes,
         ),
+        // A bearer the front door cannot resolve as an API key is Python's to answer, so it
+        // meets the gate like any other credential the door passes.
         shape(
             "bare bearer",
             vec![("authorization", value("Bearer"))],
-            Door::Refuses,
+            Door::Passes,
         ),
         shape(
             "unparseable bearer",
             vec![("authorization", value("Bearer synthetic-not-a-key"))],
-            Door::Refuses,
+            Door::Passes,
         ),
         shape(
             "non-utf8 authorization",
@@ -185,7 +187,7 @@ fn shapes() -> Vec<Shape> {
                 "authorization",
                 HeaderValue::from_bytes(b"Bearer \xff").unwrap(),
             )],
-            Door::Refuses,
+            Door::Passes,
         ),
         Shape {
             key_lookups: 1,

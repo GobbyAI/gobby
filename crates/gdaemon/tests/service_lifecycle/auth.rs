@@ -161,7 +161,8 @@ fn cases() -> Vec<AuthCase> {
                 )]
             },
             pending: true,
-            expected: answer(401, Some("missing_auth"), 0),
+            // 0.9.0's front door forwards a bearer it cannot parse, and Python refuses it.
+            expected: answer(401, Some("invalid_token"), 0),
         },
         AuthCase {
             name: "forged capability",

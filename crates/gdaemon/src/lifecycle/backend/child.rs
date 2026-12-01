@@ -3,7 +3,7 @@
 
 use super::{
     BackendConfig,
-    group_exit::{GROUP_EXIT_WAIT, end_group_blocking, end_group_then_reap},
+    group_exit::{self, GROUP_EXIT_WAIT, end_group_blocking, end_group_then_reap},
     spawn::{SPAWN_DEADLINE, seal_inherited_descriptors, seal_plan, spawn_bounded},
 };
 use crate::lease::{NamedGuard, NamedLock};
@@ -238,10 +238,17 @@ impl BackendChild {
         }
     }
 
-    pub(super) async fn drain(&mut self, deadline: Duration) -> Result<Drained> {
+    /// Drains the backend. `on_exit` runs once: at the leader's observed exit when a Rust-mode
+    /// worker leaves inside the grace, otherwise once the leader is reaped.
+    pub(super) async fn drain(
+        &mut self,
+        deadline: Duration,
+        on_exit: impl FnOnce(),
+    ) -> Result<Drained> {
         if !self.signal_owned_group(libc::SIGTERM)? {
             self.group = None;
             let status = self.child.wait().await?;
+            on_exit();
             self.finish_stderr().await;
             return Ok(Drained {
                 status,
@@ -256,48 +263,83 @@ impl BackendChild {
             sleep_until(Instant::now() + deadline).await;
             let sent = self.kill_group()?;
             let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
+            on_exit();
             self.finish_stderr().await;
             return Ok(Drained {
                 status,
-                leader_killed: sent && status.signal() == Some(libc::SIGKILL),
+                leader_killed: drain_killed_leader(sent, true, status),
             });
         }
-        // A Rust-mode drain returns when the leader exits inside the grace, so its caller closes
-        // admission at the exit. Any descendant it left is killed at once, as the wait loop kills
-        // a group whose leader exited on its own; the group ID stays reserved while a member
-        // lives. A leader still alive at the grace's end is killed with its group and reaped.
-        let exited = tokio::select! {
-            status = self.child.wait() => Some(status?),
-            () = sleep_until(Instant::now() + deadline) => None,
+        // A Rust-mode drain runs `on_exit` when the leader exits inside the grace, so admission
+        // closes at the exit. The exit is observed without reaping, so the exited leader still
+        // holds the group ID while members leaving on their own get the bounded group wait before
+        // the kill. A leader still alive at the grace's end is killed with its group. Either way
+        // the leader is reaped only after the kill.
+        let leader_exit = self.group.map(group_exit::leader_exit);
+        let exited = async move {
+            match leader_exit {
+                Some(exit) => exit.await.map(drop),
+                None => Ok(()),
+            }
         };
-        // A kill that found no group to signal sent nothing, so it ended no leader.
-        let leader_killed = self.kill_group()? && exited.is_none();
-        let status = match exited {
-            Some(status) => status,
-            None => timeout(Duration::from_secs(5), self.child.wait()).await??,
+        let past_grace = tokio::select! {
+            exited = exited => {
+                exited?;
+                false
+            }
+            () = sleep_until(Instant::now() + deadline) => true,
         };
+        if !past_grace {
+            on_exit();
+            let end = group_exit::end_group_then_reap(
+                &mut self.child,
+                &mut self.group,
+                group_exit::GROUP_EXIT_WAIT,
+            );
+            let status = timeout(Duration::from_secs(5), end).await??;
+            self.finish_stderr().await;
+            return Ok(Drained {
+                status,
+                leader_killed: false,
+            });
+        }
+        let sent = self.kill_group()?;
+        let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
+        on_exit();
         self.finish_stderr().await;
         Ok(Drained {
             status,
-            leader_killed,
+            leader_killed: drain_killed_leader(sent, true, status),
         })
     }
 
     /// The Rust-mode drain: SIGTERM to the owned group, a wait for the leader until
     /// `worker_deadline(sigterm_at)`, then always a sweep of the group, with the reap and the
-    /// stderr settle inside `KILL_REAP` of it (W3).
+    /// stderr settle inside `KILL_REAP` of it (W3). `on_exit` runs once: at the leader's
+    /// observed exit inside the wait, before the sweep, otherwise once the leader is reaped.
     pub(super) async fn drain_until(
         &mut self,
         worker_deadline: impl FnOnce(Instant) -> Instant,
+        on_exit: impl FnOnce(),
     ) -> Result<Drained> {
         let signalled = self.signal_owned_group(libc::SIGTERM)?;
         let grouped = signalled && self.group.is_some();
         let deadline = worker_deadline(Instant::now());
         let exited = self.await_leader(signalled, deadline).await?;
+        let on_reap = if exited {
+            on_exit();
+            None
+        } else {
+            Some(on_exit)
+        };
         let reap_end = Instant::now() + KILL_REAP;
         // A leader alive at the deadline was killed by the sweep, or alone by `await_leader`.
         let swept = self.kill_group()?;
-        let status = self.reap_by(reap_end).await?;
+        let status = timeout_at(reap_end - STDERR_SETTLE, self.child.wait()).await??;
+        if let Some(on_exit) = on_reap {
+            on_exit();
+        }
+        self.finish_stderr().await;
         Ok(Drained {
             status,
             leader_killed: !exited && (swept || !grouped),
@@ -343,10 +385,17 @@ impl BackendChild {
         self.reap_by(reap_end).await
     }
 
+    /// Signals the owned group. Returns whether the signal was delivered. Once the leader is no
+    /// longer this process's unreaped child, its PID and the group ID may name an unrelated
+    /// process, so ownership ends there and nothing is signalled.
     pub(super) fn signal_owned_group(&mut self, signal: i32) -> io::Result<bool> {
         let Some(group) = self.group else {
             return Ok(false);
         };
+        if !group_exit::leader_unreaped(group)? {
+            self.group = None;
+            return Ok(false);
+        }
         match signal_group(group, signal) {
             // Darwin reports EPERM when every group member is a zombie, and also when a live
             // member refuses the signal. Accept that completion only when the leader has exited
@@ -398,6 +447,14 @@ impl BackendChild {
         self.group = None;
         signalled
     }
+}
+
+/// Whether a drain's SIGKILL ended the group leader. A kill that found no group sent nothing,
+/// and a leader reaped inside the grace was not running when it was sent. A leader that exited
+/// on its own just as the grace ended, with a descendant left in the group, takes the delivered
+/// kill as a zombie and keeps its own status.
+pub(super) fn drain_killed_leader(sent: bool, past_grace: bool, status: ExitStatus) -> bool {
+    sent && past_grace && status.signal() == Some(libc::SIGKILL)
 }
 
 impl Drop for BackendChild {

@@ -1,8 +1,12 @@
 //! Admission for one Rust-managed worker generation.
 
+use std::io;
+use std::net::SocketAddr;
+
 use axum::http::{HeaderMap, Method, header::UPGRADE};
 use gobby_core::recovery_step::RecoverySlot;
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -206,24 +210,75 @@ impl AdmissionWriter {
     }
 }
 
-/// The single worker-leg predicate. Paths come from `Uri::path` before any decoding.
+/// The generation a gate decision was made under, carried to the leg it admitted.
+///
+/// Every spawn resets the watch to its new generation before the worker starts, so while the
+/// generation is unchanged and not retired, the only worker that can hold the target address
+/// is the one the decision admitted. A leg connected after that stops holding may have reached
+/// a later worker, which the decision never admitted.
+#[derive(Clone, Debug)]
+pub(crate) struct LegFence {
+    handle: AdmissionHandle,
+    generation: u64,
+}
+
+impl LegFence {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether the admitted generation's worker is still the one at the target.
+    pub(crate) fn holds(&self) -> bool {
+        let now = self.handle.snapshot();
+        now.generation == self.generation && now.state != AdmissionState::Unbound
+    }
+}
+
+/// Connects a worker leg admitted under `fence`, refusing it when the admitted generation
+/// ended before the connection was made.
+pub(crate) async fn connect_leg(
+    target: SocketAddr,
+    fence: Option<&LegFence>,
+) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect(target).await?;
+    if fence.is_some_and(|fence| !fence.holds()) {
+        return Err(generation_ended());
+    }
+    Ok(stream)
+}
+
+/// The connect error for a leg whose admitted generation ended before it connected.
+pub(crate) fn generation_ended() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        "the admitted worker generation ended before the leg connected",
+    )
+}
+
+/// The single worker-leg predicate. Paths come from `Uri::path` before any decoding. An
+/// admitted request gets the fence its leg must hold, or `None` when no watch gates the door.
 pub(crate) fn admit(
     handle: Option<&AdmissionHandle>,
     method: &Method,
     raw_path: &str,
     headers: &HeaderMap,
-) -> Result<(), Admission> {
-    let Some(snapshot) = handle.map(AdmissionHandle::snapshot) else {
-        return Ok(());
+) -> Result<Option<LegFence>, Admission> {
+    let Some(handle) = handle else {
+        return Ok(None);
     };
+    let snapshot = handle.snapshot();
+    let fence = Some(LegFence {
+        handle: handle.clone(),
+        generation: snapshot.generation,
+    });
     if snapshot.is_open() {
-        return Ok(());
+        return Ok(fence);
     }
     if snapshot.state == AdmissionState::Unbound || headers.contains_key(UPGRADE) {
         return Err(snapshot);
     }
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        return Ok(());
+        return Ok(fence);
     }
     if snapshot.state == AdmissionState::Pending
         && *method == Method::POST
@@ -231,7 +286,7 @@ pub(crate) fn admit(
     {
         let mut marker = headers.get_all("x-gobby-hook-replay").iter();
         if marker.next().is_some_and(|value| value.as_bytes() == b"1") && marker.next().is_none() {
-            return Ok(());
+            return Ok(fence);
         }
     }
     Err(snapshot)

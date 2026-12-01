@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -40,8 +41,9 @@ def main(argv: list[str]) -> None:
 
     from gobby.cli import cli, daemon_lifecycle
     from gobby.cli._daemon_services import ServiceStartResult
+    from gobby.cli.utils_shutdown import stop_daemon
 
-    def recorded(kind: str, send: Any) -> Any:
+    def recorded(kind: str, send: Callable[..., httpx.Response]) -> Callable[..., httpx.Response]:
         def call(url: str, *args: Any, **kwargs: Any) -> httpx.Response:
             path = urlsplit(url).path
             try:
@@ -62,11 +64,9 @@ def main(argv: list[str]) -> None:
 
         return call
 
-    signal_stop = daemon_lifecycle.stop_daemon_util
-
-    def recorded_signal_stop(*args: Any, **kwargs: Any) -> Any:
+    def recorded_signal_stop(*args: Any, **kwargs: Any) -> bool:
         _append(home, {"kind": "signal_stop"})
-        return signal_stop(*args, **kwargs)
+        return stop_daemon(*args, **kwargs)
 
     def recorded_launch(*args: Any, **kwargs: Any) -> None:
         _append(home, {"kind": "start_launch"})

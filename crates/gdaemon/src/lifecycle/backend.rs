@@ -286,11 +286,17 @@ impl BackendSupervisor {
 
     /// Drains a child outside a stop: at a shutdown, a lease loss or a lingering announced exit.
     /// Every such drain goes through here. Rust mode waits for the leader up to 28 s from SIGTERM
-    /// and always sweeps the group; Python mode keeps its whole `drain_timeout` sleep.
-    async fn drain_child(&self, backend: &mut BackendChild) -> Result<child::Drained> {
+    /// and always sweeps the group; Python mode keeps its whole `drain_timeout` sleep. `on_exit`
+    /// runs once: at the leader's observed exit inside the Rust-mode wait, otherwise once the
+    /// leader is reaped.
+    async fn drain_child(
+        &self,
+        backend: &mut BackendChild,
+        on_exit: impl FnOnce(),
+    ) -> Result<child::Drained> {
         match self.mode {
-            RunnerMode::Rust => backend.drain_until(budget::from_sigterm).await,
-            RunnerMode::Python => backend.drain(self.config.drain_timeout).await,
+            RunnerMode::Rust => backend.drain_until(budget::from_sigterm, on_exit).await,
+            RunnerMode::Python => backend.drain(self.config.drain_timeout, on_exit).await,
         }
     }
 
@@ -465,8 +471,9 @@ impl BackendSupervisor {
                 driver.note_child_exited(&**shared());
             }
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
-            pulse.through(exit, scoped.end(exit)).await;
+            // The drivers drain and join before the scoped end.
             pulse.through(exit, self.end_lease_work(exit)).await;
+            pulse.through(exit, scoped.end(exit)).await;
             // No heartbeat is left in flight past this point, on any exit.
             if let Err(error) = pulse.settle().await {
                 tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
@@ -658,6 +665,8 @@ impl BackendSupervisor {
             // The leader's exit is observed without reaping it, so its group ID stays reserved
             // while the rest of the group is ended. One wait per spawn, polled across the loop.
             let mut leader_exit = std::pin::pin!(group_exit::leader_exit(i32::try_from(pid)?));
+            // Whether the exited worker's admission and generation were already ended.
+            let mut fenced = false;
             // `retired_at` is the wall-clock second of a Retire's SIGTERM, when one ended it.
             let (status, reaped, retired_at): (ExitStatus, bool, Option<f64>) = loop {
                 tokio::select! { biased;
@@ -691,7 +700,8 @@ impl BackendSupervisor {
                     }
                     exited = &mut leader_exit => {
                         exited?;
-                        let end = backend.wait_and_sweep();
+                        fenced = true;
+                        let end = self.end_exited_worker(&mut backend);
                         break (pulse.through(None, end).await?, false, None);
                     }
                     beaten = pulse.next() => {
@@ -703,7 +713,7 @@ impl BackendSupervisor {
                             self.reset_admission();
                             // The link is retired before the worker is drained.
                             self.end_generation();
-                            self.drain_child(&mut backend).await?;
+                            self.drain_child(&mut backend, || {}).await?;
                             self.worker_reaped();
                             self.state.send_replace(BackendStatus::Stopped);
                             return Ok(SupervisorExit::LeaseLost);
@@ -721,7 +731,9 @@ impl BackendSupervisor {
                         if let Some((_, seen)) = announced
                             && seen.elapsed() >= self.config.exit_grace
                         {
-                            let drain = self.drain_child(&mut backend);
+                            fenced = true;
+                            let drain =
+                                self.drain_child(&mut backend, || self.fence_exited_worker());
                             break (pulse.through(None, drain).await?.status, true, None);
                         }
                     }
@@ -757,12 +769,9 @@ impl BackendSupervisor {
             };
             // The child is reaped, so it no longer holds the supervisor's wait.
             self.wait.send_replace(None);
-            // The row never reports a dead worker's readiness, through any backoff.
-            if let Some(driver) = self.recovery_driver() {
-                driver.note_child_exited(&**shared());
+            if !fenced {
+                self.fence_exited_worker();
             }
-            // No caller reaches the dead worker's generation through any backoff.
-            self.end_generation();
             if !reaped {
                 // The leader may exit while descendants retain sockets or stderr.
                 // `wait_and_sweep` ended its group before the reap, including exit 78.
@@ -833,6 +842,23 @@ impl BackendSupervisor {
         }
     }
 
+    /// Ends an exited worker's admission and generation: the row never reports a dead worker's
+    /// readiness, and no caller reaches its generation, through any backoff.
+    fn fence_exited_worker(&self) {
+        if let Some(driver) = self.recovery_driver() {
+            driver.note_child_exited(&**shared());
+        }
+        self.end_generation();
+    }
+
+    /// Ends a worker whose leader exited on its own. Its admission and generation end at the
+    /// observed exit, before the group wait; `wait_and_sweep` gives members leaving on their own
+    /// the bounded wait before the kill and reaps the leader last, exit 78 included.
+    async fn end_exited_worker(&self, backend: &mut BackendChild) -> Result<ExitStatus> {
+        self.fence_exited_worker();
+        backend.wait_and_sweep().await
+    }
+
     /// Call only after an exit status was read for the round's child.
     fn worker_reaped(&self) {
         if let Some(driver) = self.recovery_driver() {
@@ -848,14 +874,15 @@ impl BackendSupervisor {
         pulse: &mut Pulse<'_>,
     ) -> Result<SupervisorExit> {
         // The generation stays Open through the worker's grace, so the Stop hooks it sends then
-        // are forwarded; Python closes its own admission inside that grace. Admission closes once
-        // the worker is reaped. A drain that fails returns to run_ending, whose
-        // note_child_exited closes it.
+        // are forwarded; Python closes its own admission inside that grace. Admission closes at
+        // the worker's observed exit inside the grace, otherwise once it is reaped. A drain that
+        // fails returns to run_ending, whose note_child_exited closes it.
         // The worker gets no frame once its stop begins; its link stays open through the grace.
         self.stop_generation_frames();
         let pid = backend.child.id();
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
-        let drained = pulse.through(None, self.drain_child(backend)).await?;
+        let drain = self.drain_child(backend, || self.reset_admission());
+        let drained = pulse.through(None, drain).await?;
         tracing::info!(
             target: "gobby.lifecycle",
             pid,
@@ -865,7 +892,6 @@ impl BackendSupervisor {
             leader_killed = drained.leader_killed,
             "stop drain: worker drained"
         );
-        self.reset_admission();
         self.worker_reaped();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         if matches!(

@@ -422,12 +422,18 @@ def _worker_imports(tree: ast.Module, package: str) -> Iterator[tuple[str, str]]
 
 STORAGE_MODULE = "src/gobby/runner_init/storage.py"
 SERVICES_MODULE = "src/gobby/runner_init/services.py"
+CRON_ROUTE_MODULE = "src/gobby/servers/routes/cron.py"
+CRON_TOOL_MODULE = "src/gobby/mcp_proxy/tools/cron.py"
 
 
 def _may_import_worker(rel: str) -> bool:
-    return rel in ("src/gobby/runner.py", STORAGE_MODULE, SERVICES_MODULE) or rel.startswith(
-        "src/gobby/worker/"
-    )
+    return rel in (
+        "src/gobby/runner.py",
+        STORAGE_MODULE,
+        SERVICES_MODULE,
+        CRON_ROUTE_MODULE,
+        CRON_TOOL_MODULE,
+    ) or rel.startswith("src/gobby/worker/")
 
 
 def test_only_runner_imports_worker() -> None:
@@ -467,6 +473,12 @@ def test_only_runner_imports_worker() -> None:
     # create-time OAuth keepalive unscheduled in a marked worker.
     services_hits = {(module, scope) for rel, module, scope in hits if rel == SERVICES_MODULE}
     assert services_hits == {("gobby.worker.gate", "_build_mcp_manager")}
+    # The two callers of the scheduler's run_now read the cron module's manual-run gate at
+    # call time, in the one handler each that starts a manual run.
+    route_hits = {(module, scope) for rel, module, scope in hits if rel == CRON_ROUTE_MODULE}
+    assert route_hits == {("gobby.worker.periodic.cron", "create_cron_router.run_job_now")}
+    tool_hits = {(module, scope) for rel, module, scope in hits if rel == CRON_TOOL_MODULE}
+    assert tool_hits == {("gobby.worker.periodic.cron", "create_cron_registry.run_cron_job")}
 
 
 _PROBE = """

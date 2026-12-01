@@ -16,6 +16,8 @@ use gobby_core::recovery_step::RecoverySlot;
 
 #[path = "auth_order.rs"]
 mod auth_order;
+#[path = "fence.rs"]
+mod fence;
 
 struct Worker {
     state: FrontDoorState,
@@ -854,7 +856,7 @@ mod recovery_publication {
 
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn periodic_admission_waits_for_open_and_superseded_generations_start_no_group() {
+async fn periodic_admission_waits_for_open_and_sealed_or_superseded_generations_start_no_group() {
     use crate::lifecycle::worker_handshake::RunnerMode;
     use crate::periodic::{
         self, AdmissionDeps, Attachment, Cadence, Delivered, GroupSpec, PeriodicRequest, PortError,
@@ -907,15 +909,26 @@ async fn periodic_admission_waits_for_open_and_superseded_generations_start_no_g
     )
     .unwrap();
     let (tx, mut requests) = mpsc::unbounded_channel();
-    for generation in [1, 2] {
+    // Generation 1 seals with an incomplete barrier and never opens; generation 2 seals
+    // complete but is superseded before a slot opens it; generation 3 opens.
+    for generation in [1, 2, 3] {
         writer.reset(generation);
         writer.bound(generation);
-        writer.carry_set(generation, true, None);
+        if generation == 1 {
+            writer.carry_set(
+                generation,
+                false,
+                Some(RecoverySlot::HookBarrierClassification),
+            );
+        } else {
+            writer.carry_set(generation, true, None);
+        }
         driver.attach_after_open(
             Attachment {
                 generation,
                 port: Arc::new(Port(tx.clone())),
                 succeeded: Default::default(),
+                held: Default::default(),
             },
             handle.clone(),
             generation,
@@ -926,6 +939,20 @@ async fn periodic_admission_waits_for_open_and_superseded_generations_start_no_g
                 .is_err()
         );
         if generation == 1 {
+            assert!(!writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+            assert!(
+                timeout(Duration::from_secs(60), requests.recv())
+                    .await
+                    .is_err(),
+                "a sealed generation sends no periodic.schedule or periodic.start"
+            );
+            driver.detach(generation);
+            assert!(
+                timeout(Duration::from_millis(10), requests.recv())
+                    .await
+                    .is_err()
+            );
+        } else if generation == 2 {
             writer.reset(generation);
             assert!(handle.wait_open(generation).await.is_err());
             driver.detach(generation);
@@ -938,7 +965,7 @@ async fn periodic_admission_waits_for_open_and_superseded_generations_start_no_g
             assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
             assert!(matches!(
                 requests.recv().await,
-                Some(PeriodicRequest::Schedule { generation: 2, .. })
+                Some(PeriodicRequest::Schedule { generation: 3, .. })
             ));
             assert!(matches!(
                 requests.recv().await,

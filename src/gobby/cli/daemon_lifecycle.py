@@ -868,7 +868,7 @@ def status(ctx: click.Context) -> None:
                     pass
 
     # Fetch API status data
-    async def fetch_status() -> RichStatusProbe:
+    async def fetch_status_and_admission() -> RichStatusProbe:
         rich, admission = await asyncio.gather(
             fetch_rich_status(http_port, timeout=3.0), fetch_admission_status(http_port)
         )
@@ -876,7 +876,7 @@ def status(ctx: click.Context) -> None:
             click.echo(admission)
         return rich
 
-    status_probe = asyncio.run(fetch_status())
+    status_probe = asyncio.run(fetch_status_and_admission())
     api_data = status_probe.api_data
     control_plane_error = None
     status_details_error = None

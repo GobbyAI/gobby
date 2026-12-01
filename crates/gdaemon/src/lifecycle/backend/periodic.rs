@@ -96,22 +96,27 @@ impl LeaseWork {
 
 /// The daemon's lease: the loop-list table with each native step built over the database URL
 /// in `home`'s bootstrap file, and whether the bootstrap mode is a hub (anything but a node).
-/// A missing or unreadable bootstrap leaves the native steps unbound; the op groups still run.
+/// A missing bootstrap is the default mode, a hub, with the native steps unbound. A bootstrap
+/// that does not read or parse fails closed: no native step is bound and the lease is not a
+/// hub, so no hub-only group is admitted.
 fn daemon_lease(home: &Path) -> (Arc<Registry>, AdmissionDeps) {
-    let bootstrap =
-        read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)).unwrap_or_else(|error| {
+    let registry = Arc::new(Registry::new(steps::groups()));
+    let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => {
             tracing::warn!(
                 target: "gobby.lifecycle",
-                "periodic natives unbound: the bootstrap file did not read: {error:#}"
+                "periodic natives unbound and no hub-only group admitted: the bootstrap file \
+                 did not read: {error:#}"
             );
-            None
-        });
+            return (registry, AdmissionDeps { hub: false });
+        }
+    };
     let deps = AdmissionDeps {
         hub: bootstrap
             .as_ref()
             .is_none_or(|bootstrap| bootstrap.mode != RunMode::Node),
     };
-    let registry = Arc::new(Registry::new(steps::groups()));
     let Some(database_url) = bootstrap.and_then(|bootstrap| bootstrap.database_url) else {
         tracing::warn!(
             target: "gobby.lifecycle",
@@ -190,7 +195,8 @@ impl BackendSupervisor {
 
     /// The `Ready` arm: moves the generation's link and session into a new exchange driver,
     /// publishes its client, and attaches the generation to the periodic driver with this
-    /// spawn's succeeded recovery slots. A child that serves no worker attaches nothing.
+    /// spawn's succeeded recovery slots and the runs they held. A child that serves no worker
+    /// attaches nothing.
     pub(super) fn attach_generation(&self, worker: WorkerAttachment, flag: StopFlag) {
         let WorkerAttachment { link, session, .. } = worker;
         let generation = session.generation();
@@ -212,12 +218,14 @@ impl BackendSupervisor {
         )));
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
             let recovery = self.recovery_driver();
+            let (succeeded, held) = recovery
+                .map(|recovery| (recovery.succeeded(), recovery.held()))
+                .unwrap_or_default();
             let attachment = Attachment {
                 generation,
                 port: Arc::new(client),
-                succeeded: recovery
-                    .map(|recovery| recovery.succeeded())
-                    .unwrap_or_default(),
+                succeeded,
+                held,
             };
             if let Some((admission, round)) =
                 recovery.and_then(|recovery| recovery.admission_for_round())

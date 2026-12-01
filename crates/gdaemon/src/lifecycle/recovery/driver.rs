@@ -1,7 +1,8 @@
 //! The recovery driver: it captures each spawn's round before the spawn and runs the worker
 //! order over the worker channel once the initialize phases are done.
-//!
-use std::collections::{BTreeSet, HashSet};
+//! The order itself lives in `order`, with the barrier's two slots and the cron slot below it.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -10,20 +11,17 @@ use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{ActivationEntry, SpawnKind, StartFailure, run_after_healthy};
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot, Registration, StepTiming};
 use gobby_core::startup_step::StepOutcome;
-use serde_json::json;
 
 use super::SlotSpec;
-use super::carry::{classification_params, decode_drain, decode_outcome};
 use crate::front_door::FrontDoorState;
 use crate::front_door::worker_admission::{AdmissionHandle, AdmissionWriter};
 use crate::lifecycle::backend::SupervisorExit;
-use crate::lifecycle::worker_handshake::{
-    ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
-};
 use crate::startup::progress::StartupProgress;
 
 #[path = "order.rs"]
 mod order;
+
+pub use order::reclassify_fenced_runs;
 
 #[cfg(test)]
 pub(crate) use order::has_no_work;
@@ -57,6 +55,8 @@ pub struct RecoveryDriver {
     current_horizon: AtomicI64,
     /// The lease lifetimes released in this process.
     lifetimes_released: AtomicU64,
+    /// The runs a slot's step held instead of settling, by slot, with the spawn that held them.
+    held: Mutex<(u64, BTreeMap<RecoverySlot, Vec<String>>)>,
 }
 
 /// One spawn's number, kind and restart horizon, captured before the spawn.
@@ -145,6 +145,7 @@ impl RecoveryDriver {
             completion_sent: AtomicBool::new(false),
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetimes_released: AtomicU64::new(0),
+            held: Mutex::new((0, BTreeMap::new())),
         }
     }
 
@@ -223,6 +224,25 @@ impl RecoveryDriver {
         self.current_horizon.load(Ordering::SeqCst)
     }
 
+    /// The runs each slot of the stored round's spawn held instead of settling, as status
+    /// lines; empty when no slot of that spawn held a run.
+    pub fn held(&self) -> BTreeMap<RecoverySlot, Vec<String>> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.0 != self.round().n {
+            return BTreeMap::new();
+        }
+        held.1.clone()
+    }
+
+    /// Records the runs `slot` held in spawn `n`, replacing what an earlier spawn recorded.
+    fn record_held(&self, n: u64, slot: RecoverySlot, lines: Vec<String>) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.0 != n {
+            *held = (n, BTreeMap::new());
+        }
+        held.1.insert(slot, lines);
+    }
+
     /// Counts a spawned child; the stored round is not touched.
     pub fn note_spawned(&self) {
         self.spawned.fetch_add(1, Ordering::SeqCst);
@@ -282,50 +302,4 @@ impl RecoveryDriver {
                 .insert(slot);
         }
     }
-}
-
-/// Runs one periodic reconciliation pass over the worker's fenced runs.
-pub async fn reclassify_fenced_runs<C: WorkerChannel>(
-    driver: &RecoveryDriver,
-    channel: &mut C,
-    session: &mut WorkerSession,
-) -> Result<u64, WorkerCallError> {
-    let fenced =
-        perform_recovery_invoke(channel, session, "recovery.fenced_run_ids", json!({})).await?;
-    let run_ids: Vec<String> = serde_json::from_value(fenced)
-        .map_err(|_| WorkerCallError::Protocol(ProtocolViolation::Malformed))?;
-    if run_ids.is_empty() {
-        return Ok(0);
-    }
-
-    let drain = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.hook_inbox_drain",
-        json!({ "restart_horizon_ms": driver.current_horizon() }),
-    )
-    .await?;
-    let drain = decode_drain(&drain).map_err(WorkerCallError::Protocol)?;
-    let outcome = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.hook_barrier_classification",
-        classification_params(&drain),
-    )
-    .await?;
-    let outcome = decode_outcome(&outcome).map_err(WorkerCallError::Protocol)?;
-    if !outcome.settled {
-        return Ok(0);
-    }
-
-    let reconciled = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.agent_run_reconciliation",
-        json!({ "run_ids": run_ids, "excluded_run_ids": [] }),
-    )
-    .await?;
-    reconciled
-        .as_u64()
-        .ok_or(WorkerCallError::Protocol(ProtocolViolation::Malformed))
 }

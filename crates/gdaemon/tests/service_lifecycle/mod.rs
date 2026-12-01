@@ -18,6 +18,7 @@ use super::full_daemon::python_seed;
 
 mod auth;
 mod census;
+mod cron_gate;
 mod listener;
 mod serving;
 mod wakes;

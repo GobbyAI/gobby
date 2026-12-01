@@ -3,8 +3,8 @@ use axum::http::{Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::front_door::FrontDoorState;
-use crate::front_door::worker_admission::AdmissionHandle;
 use crate::front_door::health::{json_response, unavailable_with_admission};
+use crate::front_door::worker_admission::AdmissionHandle;
 
 pub const LOGIN_GUIDANCE: &str = "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.";
 pub const MANAGED_ACTIVATION_REFUSED: &str = "managed_activation_refused: managed callers may not stop, start, restart or cut over the daemon unless their definition holds activate_daemon; activation follows the configured owner";

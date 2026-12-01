@@ -5,6 +5,15 @@
 //! the barrier's provenance and its one completeness value. A crash-class call error or a
 //! native fatal error ends the order at once; an incomplete barrier ends the attempt only
 //! after every slot was processed.
+//!
+//! The barrier's two slots live in `barrier`, and the cron slot in `cron_slot`.
+
+#[path = "driver/barrier.rs"]
+mod barrier;
+#[path = "driver/cron_slot.rs"]
+mod cron_slot;
+
+pub use barrier::reclassify_fenced_runs;
 
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,9 +33,8 @@ use super::{OrderReport, RecoveryDriver, RecoveryRow, Round};
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::carry::{
-    CallClass, StepRecords, agent_run_params, barrier_complete_params, classification_params,
-    classify, decode_drain, decode_outcome, decode_ready, decode_records, hold_params,
-    queued_hold_params, session_params,
+    CallClass, StepRecords, agent_run_params, barrier_complete_params, classify, decode_ready,
+    decode_records, hold_params, queued_hold_params, session_params,
 };
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
@@ -370,6 +378,9 @@ impl RecoveryDriver {
                     self.classification_slot(entry, channel, session, &mut order)
                         .await?;
                 }
+                RecoverySlot::CronScheduler => {
+                    self.cron_slot(entry, channel, session, &mut order).await?;
+                }
                 RecoverySlot::RecoveryReady => {
                     self.ready_slot(entry, channel, session, &mut order, row)
                         .await?;
@@ -482,108 +493,6 @@ impl RecoveryDriver {
         if !order.failed.contains(&slot) {
             order.failed.push(slot);
         }
-    }
-
-    /// The drain slot: its fields are kept for the classification.
-    async fn drain_slot<C: WorkerChannel>(
-        &self,
-        entry: &SlotSpec,
-        channel: &mut C,
-        session: &mut WorkerSession,
-        order: &mut OrderState,
-    ) -> Result<(), WorkerStartError> {
-        let slot = entry.slot;
-        let params = json!({ "restart_horizon_ms": order.horizon });
-        match self
-            .run_slot(entry, channel, session, order.input(), params)
-            .await?
-        {
-            Ran::Native(StepOutput::Drain(drain)) => {
-                order.drain = Some(drain);
-                self.progress.succeed(order.n, slot);
-            }
-            Ran::Python(value) => {
-                let op = entry.python_op.unwrap_or(slot.name());
-                let drain = decode_drain(&value).map_err(|violation| undecodable(op, violation))?;
-                order.drain = Some(drain);
-                self.progress.succeed(order.n, slot);
-            }
-            Ran::Native(_) => self.fail(order, slot, WRONG_OUTPUT),
-            Ran::Failed(reason) => self.fail(order, slot, &reason),
-            Ran::Skipped => self.progress.publish(order.n, slot),
-        }
-        Ok(())
-    }
-
-    /// The classification slot: it runs only on the drain's fields, and its processing sets
-    /// the carry and the barrier's degraded mark.
-    async fn classification_slot<C: WorkerChannel>(
-        &self,
-        entry: &SlotSpec,
-        channel: &mut C,
-        session: &mut WorkerSession,
-        order: &mut OrderState,
-    ) -> Result<(), WorkerStartError> {
-        let slot = entry.slot;
-        let ran = match order.drain.as_ref() {
-            Some(drain) => {
-                let params = classification_params(drain);
-                self.run_slot(entry, channel, session, order.input(), params)
-                    .await?
-            }
-            None => Ran::Skipped,
-        };
-        let carry = match ran {
-            Ran::Native(StepOutput::Outcome(outcome)) => Some(Carry::returned(outcome)),
-            Ran::Python(value) => {
-                let op = entry.python_op.unwrap_or(slot.name());
-                let outcome =
-                    decode_outcome(&value).map_err(|violation| undecodable(op, violation))?;
-                Some(Carry::returned(outcome))
-            }
-            Ran::Native(_) => {
-                self.fail(order, slot, WRONG_OUTPUT);
-                None
-            }
-            Ran::Failed(reason) => {
-                self.fail(order, slot, &reason);
-                None
-            }
-            Ran::Skipped => {
-                self.progress.publish(order.n, slot);
-                None
-            }
-        };
-        let carry = match carry {
-            Some(carry) if carry.complete => {
-                self.progress.succeed(order.n, slot);
-                carry
-            }
-            Some(carry) => {
-                self.fail(
-                    order,
-                    slot,
-                    "the hook replay barrier is incomplete: an unresolved lookup failed",
-                );
-                carry
-            }
-            None => Carry::failed(),
-        };
-        if carry.complete {
-            self.ctx.degraded().clear(BARRIER_DEGRADED);
-        } else {
-            self.ctx.degraded().mark(BARRIER_DEGRADED);
-        }
-        if let Some(writer) = &self.admission {
-            let cause = (!carry.complete).then_some(if order.drain.is_some() {
-                slot
-            } else {
-                RecoverySlot::HookInboxDrain
-            });
-            writer.carry_set(order.n, carry.complete, cause);
-        }
-        order.carry = Some(carry);
-        Ok(())
     }
 
     /// The readiness slot: the row is marked ready only when the op set the flag and no slot

@@ -5,7 +5,7 @@
 //! task per op group. It never awaits a worker reply itself. Each group task holds that
 //! group's cursor: the attempt, the segment plan, the poll timer, and the next start.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -102,6 +102,8 @@ pub struct Attachment {
     pub port: Arc<dyn WorkerPort>,
     /// This spawn's succeeded recovery slots.
     pub succeeded: BTreeSet<RecoverySlot>,
+    /// The runs this spawn's recovery slots held instead of settling, as status lines.
+    pub held: BTreeMap<RecoverySlot, Vec<String>>,
 }
 
 /// The busy retry and poll wait: 100 ms, doubling to 2 s.
@@ -349,8 +351,10 @@ impl Lease {
             generation,
             port,
             succeeded,
+            held,
         } = attachment;
         self.registry.set_generation(Some(generation));
+        self.registry.show_held(&held);
         let registry = Arc::clone(&self.registry);
         let deps = self.deps;
         let admitted = self.admitted.clone();

@@ -1,6 +1,6 @@
 //! The periodic group table, native bindings and group statuses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -283,6 +283,7 @@ impl Registry {
                 status.enabled = false;
                 status.withheld = None;
                 status.refused = None;
+                status.held.clear();
             }
         }
     }
@@ -291,6 +292,28 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn generation(&self) -> Option<u64> {
         self.state().generation
+    }
+
+    /// Shows the runs each recovery slot held on every op group gated on that slot, until the
+    /// generation changes.
+    pub(crate) fn show_held(&self, held: &BTreeMap<RecoverySlot, Vec<String>>) {
+        let mut state = self.state();
+        for (spec, status) in self.groups.iter().zip(state.statuses.iter_mut()) {
+            if spec.is_native_only() {
+                continue;
+            }
+            let gates: BTreeSet<&RecoverySlot> = spec
+                .slots
+                .iter()
+                .chain(spec.node_slots.iter().flatten())
+                .collect();
+            status.held = gates
+                .into_iter()
+                .filter_map(|slot| held.get(slot))
+                .flatten()
+                .cloned()
+                .collect();
+        }
     }
 
     /// Edits group `index`'s status. With `generation`, the edit applies only while that

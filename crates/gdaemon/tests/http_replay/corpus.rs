@@ -58,7 +58,8 @@ const CREDENTIALS: [&str; 13] = [
     "cookie_expired",
     "browser_cookie_live",
     "agent_bearer",
-    "signed_restart",     "signed_restart_bad_mac",
+    "signed_restart",
+    "signed_restart_bad_mac",
     "holder_bearer",
 ];
 const CHANNELS: [&str; 6] = [
@@ -353,7 +354,10 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
 /// One key of a known kind, or a git step's keys (Python `_is_seed_step`); a fixture step names
 /// its recorder fixture as a non-empty string.
 fn is_case_seed_step(step: &Value) -> bool {
-    match step.as_object().and_then(|map| map.get("fixture").map(|v| (map.len(), v))) {
+    match step
+        .as_object()
+        .and_then(|map| map.get("fixture").map(|v| (map.len(), v)))
+    {
         Some((len, fixture)) => len == 1 && fixture.as_str().is_some_and(|name| !name.is_empty()),
         None => is_seed_step(step),
     }
@@ -1958,7 +1962,8 @@ mod loader_rule_tests {
         "cookie_expired",
         "browser_cookie_live",
         "agent_bearer",
-        "signed_restart",         "signed_restart_bad_mac",
+        "signed_restart",
+        "signed_restart_bad_mac",
         "holder_bearer",
     ];
 

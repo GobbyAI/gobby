@@ -2503,12 +2503,12 @@ fn backend_dials_follow_the_start_form_check() {
         (
             include_str!("../src/front_door/proxy.rs"),
             "pub async fn try_forward(",
-            ".http.request(",
+            "http.request(",
         ),
         (
             include_str!("../src/front_door/ws.rs"),
             "pub async fn splice(",
-            "TcpStream::connect(",
+            "worker_admission::connect_leg(",
         ),
     ] {
         let text: String = item_text(source, signature).split_whitespace().collect();

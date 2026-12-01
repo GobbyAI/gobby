@@ -204,7 +204,7 @@ pub struct FrontDoor {
 #[derive(Clone)]
 enum Door {
     Backend {
-        state: Box<FrontDoorState>,
+        state: Arc<FrontDoorState>,
         table: Arc<RouteTable>,
     },
     #[cfg(unix)]
@@ -218,7 +218,7 @@ impl FrontDoor {
     pub fn new(state: FrontDoorState, table: RouteTable) -> Self {
         Self {
             door: Door::Backend {
-                state: Box::new(state),
+                state: Arc::new(state),
                 table: Arc::new(table),
             },
         }
@@ -349,8 +349,8 @@ async fn serve_backend(
         }
     } else if state.ws_listener {
         upgrade_required()
-    } else if request.uri().path() == "/api/health"
-        && request.method() == axum::http::Method::GET
+    } else if request.method() == axum::http::Method::GET
+        && request_path::of(&request) == "/api/health"
         && let Some(admission) = &state.admission
     {
         let mut request = request;

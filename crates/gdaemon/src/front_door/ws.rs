@@ -6,12 +6,11 @@ use axum::http::{HeaderMap, Request, Response, StatusCode, Uri};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 
 use super::FrontDoorState;
-use super::worker_admission;
 use super::health::bad_gateway;
 use super::proxy::filter_response;
+use super::worker_admission;
 
 /// True when the request asks to switch protocols (`Connection: upgrade` plus `Upgrade`).
 pub fn is_upgrade(headers: &HeaderMap) -> bool {
@@ -28,19 +27,19 @@ pub fn is_upgrade(headers: &HeaderMap) -> bool {
 /// answers 101, both legs are upgraded and bytes are copied verbatim until either
 /// side closes, so extensions, ping/pong, close codes and backpressure pass through.
 pub async fn splice(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
-    if !state.client.forwards()
-        || worker_admission::admit(
-            state.admission.as_ref(),
-            request.method(),
-            request.uri().path(),
-            request.headers(),
-        )
-        .is_err()
-    {
+    if !state.client.forwards() {
         return state.backend_unavailable();
     }
+    let Ok(fence) = worker_admission::admit(
+        state.admission.as_ref(),
+        request.method(),
+        request.uri().path(),
+        request.headers(),
+    ) else {
+        return state.backend_unavailable();
+    };
     let target = state.target;
-    let stream = match TcpStream::connect(target).await {
+    let stream = match worker_admission::connect_leg(target, fence.as_ref()).await {
         Ok(stream) => stream,
         Err(_) => return state.backend_unavailable(),
     };

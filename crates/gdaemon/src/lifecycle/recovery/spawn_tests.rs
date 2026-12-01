@@ -61,8 +61,10 @@ const COMPLETION: &str = "recovery.completion_subscriber_recovery";
 const MONITOR: &str = "recovery.agent_lifecycle_monitor";
 const PIPELINE: &str = "recovery.pipeline_recovery";
 const COMMUNICATIONS: &str = "services.communications_start";
+/// The cron slot's op, sent past a complete barrier and a succeeded agent run step.
+const CRON: &str = super::cron::CRON_RECONCILE_OP;
 /// The worker ops of the order at this head, in order.
-const ORDER_OPS: [&str; 15] = [
+const ORDER_OPS: [&str; 16] = [
     FEEDBACK,
     DREAM,
     WORKTREE,
@@ -76,6 +78,7 @@ const ORDER_OPS: [&str; 15] = [
     SANDBOX,
     COMPLETION,
     MONITOR,
+    CRON,
     PIPELINE,
     READY,
 ];
@@ -1650,10 +1653,12 @@ async fn a_job_gated_on_a_failed_slot_does_not_start_case() {
     );
 }
 
-/// A job gated on a reserved slot, which no spawn of this order succeeds, does not start.
+/// A job gated on a slot the driver withholds, publishing it with no call, does not start: the
+/// cron slot, after this spawn's agent run reconciliation failed. Every slot of the merged order
+/// has an op or no work, so no reserved slot stays unpublished.
 #[tokio::test]
-async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
-    let mut rig = Rig::rust(json!({}));
+async fn a_job_gated_on_a_withheld_slot_does_not_start() {
+    let mut rig = Rig::rust(json!({(AGENT_RUN): {"op_failed": "probe agent run failure"}}));
     let home = rig.home.path().to_path_buf();
     let job = gated_job(&rig.progress, &[RecoverySlot::CronScheduler], &home);
     let (reached, warnings) = capturing(supervise_past_readiness(&mut rig, NO_START_WATCH)).await;
@@ -1667,7 +1672,7 @@ async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
                 "recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started"
             ),
         )),
-        "the released job names the reserved slot and does not start"
+        "the released job names the withheld slot and does not start"
     );
     let logged =
         format!("recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started");
