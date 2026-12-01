@@ -542,14 +542,25 @@ pub fn check_git_delta(case: &str, effect: &Value) -> Result<(), CorpusError> {
                     .iter()
                     .all(|repo| repo.as_str().is_some_and(is_run_relative))
         });
-    if named {
-        Ok(())
-    } else {
-        Err(shape_error(
+    if !named {
+        return Err(shape_error(
             case,
             "a git_delta side effect needs a repos list of paths under the run root",
-        ))
+        ));
     }
+    if let Some(paths) = effect.pointer("/match/paths")
+        && !paths.as_array().is_some_and(|paths| {
+            paths
+                .iter()
+                .all(|path| path.as_str().is_some_and(is_run_relative))
+        })
+    {
+        return Err(shape_error(
+            case,
+            "a git_delta side effect's paths are relative paths in the repository",
+        ));
+    }
+    Ok(())
 }
 
 fn is_run_relative(path: &str) -> bool {
@@ -574,14 +585,23 @@ pub fn check_provider_loopback(case: &str, effect: &Value) -> Result<(), CorpusE
                     .iter()
                     .all(|fake| fake.as_str().is_some_and(|name| !name.is_empty()))
         });
-    if named {
-        Ok(())
-    } else {
-        Err(shape_error(
+    if !named {
+        return Err(shape_error(
             case,
             "a provider_loopback side effect needs a fakes list",
-        ))
+        ));
     }
+    if let Some(order) = effect.pointer("/match/order")
+        && order.as_str() != Some("request")
+    {
+        return Err(shape_error(
+            case,
+            format!(
+                "a provider_loopback side effect's order is absent or \"request\", not {order}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A request's `multipart` key (Python `http_corpus.check_multipart`): no body beside it, and each
