@@ -126,13 +126,15 @@ async fn the_foreground_command_names_a_terminal_with_no_name_of_its_own() {
     assert_eq!(named, labels);
 }
 
-/// A managed run still uses the terminal's foreground command as its row name.
-/// The provider belongs on the agent row, not the terminal row.
+/// A managed run can appear before its session binds. Its provider and
+/// definition metadata do not replace the name of the sessionless terminal.
 #[tokio::test]
 async fn a_managed_run_is_named_by_its_command_without_a_provider_token() {
+    let mut attention = entry_with_provider(AGENT, "native", "codex");
+    attention["definition"] = json!("review-build");
     let (roster, named) = sidebar(
         vec![titled_row(AGENT, json!("gobby-codex-d0"), json!("node"))],
-        vec![entry_with_provider(AGENT, "native", "codex")],
+        vec![attention],
     )
     .await;
 
@@ -223,11 +225,12 @@ async fn unnamed_terminals_use_distinct_short_ids_without_exposing_uuids() {
 async fn an_attention_row_keyed_by_session_names_the_terminal_that_hosts_it() {
     let mut row = titled_row(AGENT, json!("gobby-codex-d0"), json!("node"));
     row["session_id"] = json!(SESSION);
-    let (rows, _) = sidebar(
+    let (rows, labels) = sidebar(
         vec![row],
         vec![json!({
             "entry_id": format!("session:{SESSION}"),
             "terminal": {"terminal_id": AGENT, "backend": "native"},
+            "definition": "workshop-seat",
             "provider": "codex",
             "attention": {"attention_id": "att-1", "kind": "actionable", "fingerprint": "fp-1"}
         })],
@@ -235,9 +238,10 @@ async fn an_attention_row_keyed_by_session_names_the_terminal_that_hosts_it() {
     .await;
 
     assert_eq!(
-        rows[0].label, "node",
-        "the agent row is named by its terminal's command"
+        rows[0].label, "workshop-seat",
+        "the terminal's bound session uses the agent definition"
     );
+    assert_eq!(labels, ["workshop-seat"]);
     assert!(rows[0].reference.is_empty());
     assert_eq!(
         rows[0].state,

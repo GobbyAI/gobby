@@ -30,34 +30,19 @@ pub const TERMINAL_ROW: &str = "terminal:";
 /// Row id prefix of a project heading of the all-projects list.
 const GROUP_ROW: &str = "group:";
 
-/// What the row calls the entry: `#ref: title` for a session, the ref
-/// leading whether the daemon's title carried it (`gobby#12856: fix` reads
-/// `#12856: fix`) or not; otherwise the terminal name.
+/// What the chrome calls the entry, with a session reference when available.
 pub fn agent_label(agent: &AgentEntry) -> String {
-    match agent.session_ref.as_deref() {
-        Some(reference) => match agent.name.find(reference) {
-            Some(at) => agent.name[at..].to_string(),
-            None => format!("{reference}: {}", agent.name),
-        },
-        None => agent.name.clone(),
-    }
+    agent_name_parts(
+        agent.session_ref.as_deref().unwrap_or_default(),
+        &agent.name,
+    )
+    .concat()
 }
 
-fn agent_title(agent: &AgentEntry) -> String {
-    let Some(reference) = agent.session_ref.as_deref() else {
-        return agent.name.clone();
-    };
-    let Some(at) = agent.name.find(reference) else {
-        return agent.name.clone();
-    };
-    let title = agent.name[at + reference.len()..]
-        .trim_start_matches(':')
-        .trim();
-    if title.is_empty() {
-        agent.name.clone()
-    } else {
-        title.to_string()
-    }
+/// The three styled segments of a title shared by the pane and sidebar.
+pub(crate) fn agent_name_parts<'a>(reference: &'a str, title: &'a str) -> [&'a str; 3] {
+    let separator = if reference.is_empty() { "" } else { ": " };
+    [reference, separator, title]
 }
 
 fn short_session_ref(reference: &str) -> &str {
@@ -319,15 +304,16 @@ fn agent_candidate<W: WorkspaceView>(ws: &W, chrome: &Chrome, visible: Visible<'
     let Visible { agent, state, .. } = visible;
     let focused = chrome.focused_pane();
     let pane = ws.pane_for_terminal(&agent.terminal_id);
+    let title = agent.pane_title(pane.map(|id| ws.pane(id)));
     Candidate {
         row: SidebarRow {
             id: agent.entry_id.clone(),
-            definition: agent.definition_label(),
+            definition: title,
             reference: agent_reference(ws, chrome, agent),
             task: agent.task_ref.clone().zip(agent.task_title.clone()),
             status_line: agent.status_line.clone(),
             model_slug: agent.model_slug(),
-            label: agent_title(agent),
+            label: agent.name.clone(),
             kind: RowKind::Agent,
             state,
             active: focused.is_some() && pane == focused,

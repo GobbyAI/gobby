@@ -11,6 +11,7 @@ import logging
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
+from weakref import ref
 
 if TYPE_CHECKING:
     from gobby.scheduler.scheduler import CronScheduler
@@ -20,9 +21,11 @@ if TYPE_CHECKING:
         SessionStatusTransitionCallback,
     )
     from gobby.storage.cron_models import CronJob, CronRun
+    from gobby.storage.hub.protocol import HubDatabase
     from gobby.storage.sessions import SessionManager
     from gobby.storage.terminals import Terminal, TerminalManager
     from gobby.terminals.leases import LifecyclePublisher, TerminalLeaseRegistry
+    from gobby.terminals.workspace_ops import WorkspaceOps
     from gobby.workflows.pipeline_executor import PipelineExecutor
 
 logger = logging.getLogger(__name__)
@@ -134,6 +137,30 @@ def setup_terminal_lifecycle_broadcasting(
             )
 
     terminal_manager.set_transition_observer(observe)
+
+
+def setup_pane_label_broadcasting(
+    db: HubDatabase,
+    workspace_ops: WorkspaceOps,
+    *,
+    loop: asyncio.AbstractEventLoop,
+) -> None:
+    from gobby.storage.workspace_pane_labels import set_pane_label_observer
+
+    workspace_ops_ref = ref(workspace_ops)
+
+    def schedule(pane_id: str) -> None:
+        ops = workspace_ops_ref()
+        if ops is not None:
+            _schedule_agent_broadcast(ops._publish_pane_label(pane_id), event_type="pane.renamed")
+
+    def observe(pane_id: str) -> None:
+        try:
+            loop.call_soon_threadsafe(schedule, pane_id)
+        except RuntimeError:
+            logger.debug("Daemon loop closed while publishing pane rename %s", pane_id)
+
+    set_pane_label_observer(db, observe)
 
 
 def setup_agent_event_broadcasting(websocket_server: WebSocketServer) -> None:

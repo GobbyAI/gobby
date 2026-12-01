@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from gobby.sessions.summary_context import _source_hash_payload
 from gobby.sessions.summary_validity import (
     is_summary_markdown_valid,
     summary_markdown_validation_error,
@@ -19,6 +22,22 @@ until its commit is linked through the configured lifecycle transition.
 
 Commit the verified changes and close the task with the resulting commit SHA.
 """
+
+
+def test_latest_assistant_text_keeps_the_summary_source_hash_input_bounded() -> None:
+    tail = "é" * 500
+    previous = _source_hash_payload(
+        session=SimpleNamespace(last_assistant_content=tail),
+        summary_context={},
+        prompt_template=None,
+    )
+    current = _source_hash_payload(
+        session=SimpleNamespace(last_assistant_content="Earlier text." + tail),
+        summary_context={},
+        prompt_template=None,
+    )
+    assert current == previous
+    assert current["last_assistant_content"] == tail
 
 
 def test_accepts_substantive_structured_summary() -> None:

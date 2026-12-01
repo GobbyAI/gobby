@@ -118,6 +118,7 @@ fn a_seat_without_a_definition_reads_default() {
         "epoch": "e1", "seq": 1,
         "entries": [{
             "entry_id": "run:orphan",
+            "session_id": "sess-orphan",
             "provider": "claude_code",
             "terminal": {"terminal_id": "term-orphan", "backend": "native"}
         }]
@@ -138,7 +139,7 @@ fn renamed_agent_pane_shows_its_custom_name_and_clearing_restores_identity() {
     ws.pane_mut(pane).label = Some("Port work".into());
     assert_eq!(
         pane_corners(&ws, &chrome, ws.pane(pane), false).title,
-        "  Port work"
+        "  #14069: Port work"
     );
     ws.pane_mut(pane).label = None;
     assert_eq!(
@@ -210,7 +211,10 @@ fn rename_identity_uses_the_visible_session_instead_of_the_terminal_command() {
         "#14069: default"
     );
     ws.pane_mut(pane).label = Some("Port work".into());
-    assert_eq!(pane_identity(&ws, &chrome, ws.pane(pane)), "Port work");
+    assert_eq!(
+        pane_identity(&ws, &chrome, ws.pane(pane)),
+        "#14069: Port work"
+    );
 }
 
 #[test]
@@ -240,8 +244,7 @@ fn bare_shell_title_uses_its_command_instead_of_unknown_agent_identity() {
         "epoch": "e1",
         "seq": 1,
         "entries": [{
-            "entry_id": "session:shell",
-            "session_id": "shell",
+            "entry_id": "terminal:term-shell",
             "terminal": {"terminal_id": "term-shell", "backend": "native"}
         }]
     }));
@@ -262,6 +265,7 @@ fn a_seat_that_needs_you_reads_in_the_attention_tone() {
         "epoch": "e1", "seq": 1,
         "entries": [{
             "entry_id": "run:asking",
+            "session_id": "sess-asking",
             "provider": "codex",
             "terminal": {"terminal_id": "term-asking", "backend": "native"},
             "attention": {"attention_id": "att-1", "kind": "actionable"}

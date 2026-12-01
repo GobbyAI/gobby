@@ -192,13 +192,18 @@ fn projects_agents() -> (Workspace, Chrome) {
         "entries": [{
             "entry_id": "run:term-alpha",
             "run_id": "run-alpha",
+            "session_id": "sess-alpha",
             "terminal": {"terminal_id": "term-alpha", "backend": "native"},
             "attention": {"attention_id": "att-1", "kind": "actionable", "fingerprint": "fp-1"}
         }]
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().expect("install roster");
-    for terminal_id in ["term-alpha", "term-beta", "term-gamma"] {
+    let alpha = ws
+        .open_terminal("term-alpha", "native", "epoch")
+        .expect("open agent terminal");
+    ws.pane_mut(alpha).label = None;
+    for terminal_id in ["term-beta", "term-gamma"] {
         ws.open_terminal(terminal_id, "native", "epoch")
             .expect("open terminal");
     }
@@ -256,8 +261,10 @@ fn agent_rows() -> (Workspace, Chrome) {
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().expect("install roster");
-    ws.open_terminal("term-agent", "native", "epoch")
+    let agent = ws
+        .open_terminal("term-agent", "native", "epoch")
         .expect("open agent terminal");
+    ws.pane_mut(agent).label = None;
     ws.open_terminal("term-bare", "native", "epoch")
         .expect("open bare terminal");
     let bare = ws.pane_for_terminal("term-bare").expect("bare pane");
@@ -319,6 +326,7 @@ fn label_ladder() -> (Workspace, Chrome) {
         "seq": 1,
         "entries": [{
             "entry_id": "run:term-alpha",
+            "session_id": "sess-alpha",
             "terminal": {"terminal_id": "term-alpha", "backend": "native"},
             "provider": "codex"
         }]

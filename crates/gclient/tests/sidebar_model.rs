@@ -160,6 +160,7 @@ fn build_joins_projects_worktrees_and_agents() {
             PROJECT.to_string(),
             vec![RunRow {
                 run_id: "run-b".to_string(),
+                child_session_id: Some("sess-b".to_string()),
                 agent_name: Some("codex-worker".to_string()),
                 provider: Some("codex".to_string()),
                 model: Some("gpt-5-codex".to_string()),
@@ -583,10 +584,10 @@ fn build_resolves_sandbox_state_from_session_and_run_records() {
     );
 }
 
-/// #22805: a Grok pane's row is named like any provider's. A seat with no agent
-/// definition is named by the pane's foreground command ("grok"), joined or not.
+/// A regular agent seat falls back to the default definition across providers.
+/// A bare terminal uses its foreground command.
 #[test]
-fn grok_row_takes_the_pane_command_when_no_definition_names_it() {
+fn joined_seat_uses_default_and_bare_terminal_keeps_its_command() {
     let rows = SidebarRows {
         sessions: BTreeMap::from([(
             PROJECT.to_string(),
@@ -611,8 +612,8 @@ fn grok_row_takes_the_pane_command_when_no_definition_names_it() {
     let model = model(&rows, &[joined, unjoined], &[grok_pane, bare_pane]);
 
     assert_eq!(
-        model.agents[0].name, "grok",
-        "a joined seat with no definition is named by the pane command"
+        model.agents[0].name, "default",
+        "a joined seat with no definition shows the default definition"
     );
     assert_eq!(model.agents[0].provider, "grok");
     assert_eq!(
@@ -800,7 +801,7 @@ fn a_refresh_that_clears_the_status_line_clears_the_agent_row() {
 }
 
 #[test]
-fn a_seat_is_named_by_its_definition_beside_its_ref() {
+fn a_seat_retains_its_definition_when_its_pane_has_a_manual_name() {
     let mut seat = entry("session:s", Some("terminal-s"));
     seat.session_id = Some("s".into());
     seat.definition = Some("Lane 1 Worker".into());
@@ -814,8 +815,10 @@ fn a_seat_is_named_by_its_definition_beside_its_ref() {
             ..Default::default()
         }],
     );
-    let joined = model(&rows, std::slice::from_ref(&seat), &[]);
-    assert_eq!(joined.agents[0].name, "Lane 1 Worker");
+    let mut seat_pane = pane(1, "terminal-s", false, true);
+    seat_pane.label = Some("Field notes".into());
+    let joined = model(&rows, std::slice::from_ref(&seat), &[seat_pane]);
+    assert_eq!(joined.agents[0].name, "Field notes");
     assert_eq!(joined.agents[0].definition_label(), "Lane 1 Worker");
     assert_eq!(joined.agents[0].session_ref.as_deref(), Some("#14069"));
     let unjoined = model(&SidebarRows::default(), &[seat], &[]);

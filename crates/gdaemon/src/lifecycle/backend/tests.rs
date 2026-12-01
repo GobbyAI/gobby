@@ -496,10 +496,12 @@ struct ObservedDrain {
 #[tokio::test]
 async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> Result<()> {
     // The worker ignores SIGTERM, so it lives through the whole grace and is reaped only after
-    // the drain's kill.
-    let observed = observe_stop_drain(
-        r#"["/bin/sh","-c","trap '' TERM; sleep 60"]"#,
+    // the drain's kill. The stop waits for the trap: a SIGTERM that lands before it kills the
+    // shell at once, and admission then closes at that exit while the pid is still unreaped.
+    let observed = observe_armed_stop_drain(
+        r#"["/bin/sh","-c","trap '' TERM; : > \"$GOBBY_HOME/armed\"; sleep 60"]"#,
         Duration::from_secs(2),
+        Some("armed"),
     )
     .await?;
     assert!(

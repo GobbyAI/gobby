@@ -1,5 +1,6 @@
 //! Per-pane attach, lease, and copy-mode state.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use crate::daemon::Generation;
 use crate::frame_source::{
     AttachLocator, FrameError, FrameSource, PaneFrameSource, ScriptedFrameSource, Transport,
 };
+use crate::ui::text::sanitize_terminal_line;
 use gobby_terminal::input::KeyboardProtocol;
 use gobby_terminal::protocol::{ClientMessage, FrameData};
 use gobby_terminal::terminal_theme::ThemeDeclaration;
@@ -300,14 +302,22 @@ impl Pane {
     ///
     /// The ID fallback distinguishes unnamed terminals. The daemon's own
     /// `title` is no rung; the client uses the terminal name or foreground command.
-    pub fn display_name(&self) -> &str {
-        if let Some(label) = self.label.as_deref().filter(|name| !name.is_empty()) {
-            return label;
-        }
-        if let Some(command) = self.command.as_deref().filter(|name| !name.is_empty()) {
-            return command;
-        }
-        short_terminal_id(&self.terminal_id)
+    pub fn display_name(&self) -> Cow<'_, str> {
+        self.display_label()
+            .or_else(|| {
+                self.command
+                    .as_deref()
+                    .map(sanitize_terminal_line)
+                    .filter(|name| !name.is_empty())
+            })
+            .unwrap_or_else(|| Cow::Borrowed(short_terminal_id(&self.terminal_id)))
+    }
+
+    pub(crate) fn display_label(&self) -> Option<Cow<'_, str>> {
+        self.label
+            .as_deref()
+            .map(sanitize_terminal_line)
+            .filter(|name| !name.is_empty())
     }
 
     pub fn is_live(&self) -> bool {
