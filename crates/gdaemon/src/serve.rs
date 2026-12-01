@@ -64,7 +64,7 @@ use gobby_runtime::secrets::SecretStore;
 
 pub use doors::serve_doors;
 #[cfg(unix)]
-use doors::shutdown_signal;
+use doors::{shutdown_signal, signal_stop};
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
@@ -471,6 +471,7 @@ where
                 .with_admission(writer),
             ));
         }
+        let stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let (context, mut lifecycle) = match started {
             Ok(started) => (
@@ -494,7 +495,7 @@ where
             ),
         };
         let mut owner_result = None;
-        let shutdown = shutdown_signal(runner);
+        let shutdown = signal_stop(shutdown_signal(runner), stop_control);
         let result = serve_with_runtime(
             listeners,
             &bootstrap.front_door.routes,

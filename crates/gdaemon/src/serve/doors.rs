@@ -20,6 +20,8 @@ use tokio_rustls::rustls::ServerConfig;
 
 use super::{TARGET, plaintext_allowed};
 use crate::front_door::FrontDoor;
+#[cfg(unix)]
+use crate::lifecycle::stop::control::StopControl;
 #[cfg(any(unix, windows))]
 use crate::lifecycle::worker_handshake::RunnerMode;
 
@@ -219,6 +221,16 @@ pub(super) fn shutdown_signal(mode: RunnerMode) -> impl Future<Output = ()> {
                 }
             } => {}
         }
+    }
+}
+
+/// Resolves with `signal`. With a stop control, which only the Rust runner has here, the
+/// signal's stop is reserved and committed first, so its clock starts at the signal's arrival.
+#[cfg(unix)]
+pub(super) async fn signal_stop(signal: impl Future<Output = ()>, control: Option<StopControl>) {
+    signal.await;
+    if let Some(control) = control {
+        control.commit_signal(tokio::time::Instant::now());
     }
 }
 

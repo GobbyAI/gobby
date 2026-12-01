@@ -40,6 +40,7 @@ mod monitor;
 mod periodic;
 mod spawn;
 mod stop;
+mod teardown;
 
 pub(crate) use child::BackendChild;
 use child::lock_reporting;

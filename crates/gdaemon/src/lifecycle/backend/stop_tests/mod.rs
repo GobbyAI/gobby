@@ -30,6 +30,7 @@ mod marker;
 mod pre_ready;
 mod retire;
 mod signal;
+mod teardown;
 
 /// The worker phases' log lines, in order (plan 3.3).
 const PHASES: [&str; 6] = [

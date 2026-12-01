@@ -9,6 +9,7 @@ use crate::{
     lifecycle::{
         backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit},
         pid_file::{PidFileClaim, claim_from_environment},
+        stop::budget::T4_SERVICES,
         worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
     startup::gate::PgStartGate,
@@ -294,7 +295,8 @@ impl RuntimeState {
                 .terminal_route
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = None;
-            services.stop(drain).await?;
+            let end = supervisor.teardown_end(T4_SERVICES);
+            services.stop(drain, end).await?;
             match outcome? {
                 SupervisorExit::Stopped | SupervisorExit::StopTerminals => return Ok(()),
                 SupervisorExit::Refused => {

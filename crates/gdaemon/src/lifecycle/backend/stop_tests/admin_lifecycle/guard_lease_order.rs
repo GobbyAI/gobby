@@ -113,8 +113,6 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
     });
     supervisor.lease = Some(active.clone());
     supervisor.config.heartbeat_interval = Duration::from_secs(60);
-    let lease_lock_limit = Duration::from_millis(300);
-    supervisor.config.lease_lock_limit = lease_lock_limit;
     let status = supervisor.subscribe();
     let ops = supervisor.worker_ops();
     let (scope_ready, scope_entered) = tokio::sync::oneshot::channel();
@@ -136,6 +134,21 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
                 reply.status()
             );
             timeout(SPAWN_WAIT, scope_entered).await??;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        // Held from inside T1, so the release attempt waits through T2 while the order is read.
+        let scope_at = Instant::now();
+        let hold = match result {
+            Ok(()) => Some(
+                active
+                    .lock_as("guard fixture blocks daemon lease release")
+                    .await,
+            ),
+            Err(_) => None,
+        };
+        let result = async {
+            result?;
             ensure!(
                 witness.held().await?,
                 "lease must still be held at scoped teardown"
@@ -147,32 +160,16 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        // Keep the mutex held through run_ending so its actual release attempt fails.
-        let hold = if result.is_ok() && fail_lease_release {
-            Some(
-                active
-                    .lock_as("guard fixture blocks daemon lease release")
-                    .await,
-            )
-        } else {
-            None
-        };
-        let resumed_at = Instant::now();
+        // Keep the mutex held through run_ending so its actual release attempt times out.
+        let hold = hold.filter(|_| fail_lease_release);
         let _ = resume.send(());
         life.signal();
-        (result, hold, resumed_at)
+        (result, hold, scope_at)
     };
-    let (exit, (observed, mut hold, resumed_at)) = tokio::join!(lifetime, observer);
+    let (exit, (observed, mut hold, scope_at)) = tokio::join!(lifetime, observer);
     observed?;
-    if fail_lease_release {
-        let error = exit.expect_err("actual daemon lease release must fail");
-        ensure!(
-            format!("{error:#}").contains("guard fixture blocks daemon lease release"),
-            "unexpected release error: {error:#}"
-        );
-    } else {
-        assert_eq!(exit?, SupervisorExit::Stopped);
-    }
+    // A release that times out is logged, and the stop goes on.
+    assert_eq!(exit?, SupervisorExit::Stopped);
     let (released_at, lease_held) = witness
         .guard_release
         .lock()
@@ -181,8 +178,8 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
     assert_eq!(lease_held, fail_lease_release);
     if fail_lease_release {
         assert!(
-            released_at >= resumed_at + lease_lock_limit,
-            "guard released before the lease lock attempt timed out"
+            released_at >= scope_at + budget::T2_LEASE,
+            "guard released before the lease release timed out"
         );
     }
     assert_eq!(python_stage(&run, MACHINE).await?, "staging admitted");

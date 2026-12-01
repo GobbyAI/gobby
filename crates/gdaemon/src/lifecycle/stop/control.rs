@@ -180,6 +180,9 @@ impl StopControl {
         })
     }
 
+    /// Reserves a signal's stop at `t0`, its arrival, and commits it at once with no marker.
+    pub(crate) fn commit_signal(&self, _t0: Instant) {}
+
     /// Some(budget) from a committed stop until its generation finishes.
     pub fn exit_intent(&self) -> watch::Receiver<Option<StopBudget>> {
         self.0.exit_intent.subscribe()

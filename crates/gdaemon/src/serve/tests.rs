@@ -871,3 +871,67 @@ async fn rust_runner_shutdown_signal_handles_sighup_before_it_is_first_polled() 
         .await
         .expect("a SIGHUP delivered before the first poll must resolve the Rust runner's shutdown");
 }
+
+/// Sends this test's own process SIGTERM.
+#[cfg(unix)]
+fn raise_sigterm() {
+    // SAFETY: signals this test's own process; nextest runs each test in its own process.
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+}
+
+/// The signal task commits the stop itself, with no marker, as soon as the signal resolves.
+#[cfg(unix)]
+#[tokio::test]
+async fn signal_task_hands_off_at_once_with_no_marker() {
+    use crate::lifecycle::stop::control::{StopControl, StopIntent, StopRequest};
+    let (control, mut requests) = StopControl::new();
+    let task = signal_stop(shutdown_signal(RunnerMode::Rust), Some(control.clone()));
+    let sent = tokio::time::Instant::now();
+    raise_sigterm();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the signal resolves the task");
+    let resolved = tokio::time::Instant::now();
+    let stop = requests
+        .try_recv()
+        .expect("the signal's stop was handed off before the task resolved");
+    assert_eq!(
+        stop.request,
+        StopRequest {
+            intent: StopIntent::Stop,
+            drain_terminals: false,
+            source: "signal",
+            marker: None,
+        }
+    );
+    assert!(
+        stop.budget.t0 >= sent && resolved - stop.budget.t0 <= Duration::from_millis(10),
+        "the stop's clock started at the signal and its hand-off followed within 10 ms: {:?}",
+        resolved - stop.budget.t0
+    );
+    let committed = *control.exit_intent().borrow();
+    assert_eq!(committed.map(|budget| budget.t0), Some(stop.budget.t0));
+}
+
+/// A reservation another caller holds drops the signal's stop and stays that caller's; without
+/// a stop control, as under the Python runner, the signal commits nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn signal_task_leaves_a_held_reservation_and_python_mode_alone() {
+    use crate::lifecycle::stop::control::StopControl;
+    let (control, mut requests) = StopControl::new();
+    let held = control
+        .begin(tokio::time::Instant::now())
+        .expect("the idle control reserves");
+    signal_stop(std::future::ready(()), Some(control.clone())).await;
+    assert!(
+        requests.try_recv().is_none(),
+        "the held stop is not committed"
+    );
+    assert!(control.in_progress(), "the holder keeps its reservation");
+    drop(held);
+    assert!(!control.in_progress());
+
+    signal_stop(std::future::ready(()), None).await;
+    assert!(requests.try_recv().is_none() && !control.in_progress());
+}
