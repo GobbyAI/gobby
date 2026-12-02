@@ -26,13 +26,12 @@ pub(crate) fn expand_body_placeholders(
     Ok(large_body::expanded_exchange(&request, recording))
 }
 
-/// Whether [`expand_body_placeholders`] would change `request` or `recording`, or refuse them. A
-/// leg that sends a case as held, outside the pair, never runs such a case.
+/// Whether `request` or `recording` holds any placeholder, well formed or not, found without
+/// expanding one. A leg that sends a case as held, outside the pair, never runs such a case.
 pub(super) fn holds_body_placeholders(request: &Value, recording: &Value) -> bool {
-    match expand_body_placeholders(request, recording.clone()) {
-        Ok((sent, served, _)) => sent != *request || served != *recording,
-        Err(_) => true,
-    }
+    [request, recording]
+        .into_iter()
+        .any(|value| !large_body::sizes(value).is_empty() || b64_json::holds(value))
 }
 
 /// An observed `response` with each generated text of `lengths` made its placeholder again, then

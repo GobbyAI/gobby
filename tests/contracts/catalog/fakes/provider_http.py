@@ -370,19 +370,22 @@ class LoopbackProvider:
 
         class Handler(BaseHTTPRequestHandler):
             def _serve(self) -> None:
-                length = int(self.headers.get("content-length") or 0)
-                raw = self.rfile.read(length) if length else b""
                 arrival: int | None = None
                 reply: ScriptedReply | None = None
                 if not fake._requested_port or _in_own_tree(
                     self.client_address, self.connection.getsockname()
                 ):
+                    length = int(self.headers.get("content-length") or 0)
+                    raw = self.rfile.read(length) if length else b""
                     arrival, reply, dropped = fake._answer(
                         self.command, self.path, self.headers.get("content-type"), raw
                     )
                     if dropped:
                         self.close_connection = True
                         return
+                else:
+                    # An outside caller's body is never read, so its connection ends with the 404.
+                    self.close_connection = True
                 if reply is None:
                     status, body, headers = UNSCRIPTED_STATUS, UNSCRIPTED_BODY, {}
                 else:

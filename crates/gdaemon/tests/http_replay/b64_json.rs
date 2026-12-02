@@ -164,6 +164,15 @@ fn is_placeholder(map: &Map<String, Value>) -> bool {
     marker && !extra
 }
 
+/// Whether `value` holds a placeholder object anywhere.
+pub(super) fn holds(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => is_placeholder(map) || map.values().any(holds),
+        Value::Array(items) => items.iter().any(holds),
+        _ => false,
+    }
+}
+
 /// `value` with every placeholder replaced by its encoded text.
 pub(super) fn expand(value: Value) -> Result<Value, PlaceholderError> {
     Ok(match value {

@@ -353,8 +353,12 @@ def test_a_store_issued_during_this_runs_startup_is_admitted(
     edge = Mock(spec=FakeEdge)
     with recorder_daemon_v3.isolated_daemon(
         "run", "base", {"engines": {"memory": True}}, edge, run_root=tmp_path / "run"
-    ):
+    ) as daemon:
         assert seen["launches"] == 1
+        assert seen["read_before_launch"] is True
+        assert seen["fake_status_at_spawn"] == 200
+    assert recorder_v3_engines.issued_stores() == (earlier, own)
+    assert daemon.default_vectors_url == seen["seeded"]
 
 
 def test_the_default_vectors_url_survives_the_catalog_harness_wrapper() -> None:

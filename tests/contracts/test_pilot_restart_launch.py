@@ -126,4 +126,5 @@ def test_relaunch_reuses_the_watchdog_and_readiness_gates(
     ]
     assert websocket.call_count == popen.call_count == 2
     apply_schema.assert_called_once()
-    database.close.assert_called_once()
+    # Each pool is closed: the seed's, and the one that reads the vector URL before each spawn.
+    assert database.close.call_count == 3
