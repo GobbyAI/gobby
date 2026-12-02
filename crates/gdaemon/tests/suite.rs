@@ -134,6 +134,10 @@ mod mcp_policy_bind;
 #[path = "mcp_preflight.rs"]
 mod mcp_preflight;
 
+#[cfg(unix)]
+#[path = "mcp_proxy_compat.rs"]
+mod mcp_proxy_compat;
+
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
 

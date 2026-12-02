@@ -143,6 +143,22 @@ where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
+    run_form_with_runner_and_mount(form, runner, GatewayMount::default(), probes)
+}
+
+/// `gdaemon serve` as [`run_form_with_runner`], with the `/mcp` gateway under `mount`.
+/// Production passes the compiled default; isolated harnesses select the native mount.
+#[cfg(unix)]
+pub fn run_form_with_runner_and_mount<P, F>(
+    form: StartForm,
+    runner: RunnerMode,
+    mount: GatewayMount,
+    probes: F,
+) -> Result<()>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
     crate::startup::progress::shared();
@@ -177,7 +193,7 @@ where
         let home = path.parent().context("bootstrap has no parent directory")?;
         // The one family list of the process: routes, activation and start all read it.
         let families: &'static [&'static dyn RouteFamily<FrontDoorState>] = Box::leak(
-            GatewayMount::default()
+            mount
                 .families(&selectable(pool.as_ref(), home))
                 .into_boxed_slice(),
         );
@@ -331,9 +347,21 @@ where
             table,
             Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
         )
-        .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)));
+        .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)))
+        .with_post_dispatch(mcp::serve_completion(
+            WorkerHandle::new(supervisor.exchange_watch()),
+            Arc::clone(&pool),
+        ))
+        .with_proxy(mcp::serve_proxy(
+            WorkerHandle::new(supervisor.exchange_watch()),
+            mcp::serve_compat_client(
+                SocketAddr::from(([127, 0, 0, 1], backend_http)),
+                Arc::clone(&auth),
+                form,
+            ),
+        ));
         extensions.insert(tools);
-        extensions.insert(McpBindHost(bootstrap.bind_host.clone()));
+        extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
@@ -556,15 +584,12 @@ where
 }
 
 #[cfg(unix)]
-struct McpBindHost(String);
+struct McpBindHost(String, GatewayMount);
 
 #[cfg(unix)]
 pub(crate) async fn install_mcp_runtime(
     mut parts: gobby_core::family::ContextParts,
 ) -> gobby_core::family::ContextParts {
-    if GatewayMount::default() == GatewayMount::Proxy {
-        return parts;
-    }
     // Start with the prepared handles. The final context also owns the runtime itself.
     let ctx = FamilyContext::new(gobby_core::family::ContextParts {
         publisher: Arc::clone(&parts.publisher),
@@ -579,14 +604,11 @@ pub(crate) async fn install_mcp_runtime(
         startup: parts.startup.clone(),
         extensions: parts.extensions.clone(),
     });
-    if let Some(host) = ctx.extension::<McpBindHost>() {
-        let runtime = mcp::runtime::start(
-            &ctx,
-            &host.0,
-            GatewayMount::Native,
-            mcp::runtime::tailscale_node_name(),
-        )
-        .await;
+    if let Some(host) = ctx.extension::<McpBindHost>()
+        && host.1 == GatewayMount::Native
+    {
+        let runtime =
+            mcp::runtime::start(&ctx, &host.0, host.1, mcp::runtime::tailscale_node_name()).await;
         parts.extensions.insert(runtime);
     }
     parts

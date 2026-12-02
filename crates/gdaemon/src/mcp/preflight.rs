@@ -21,6 +21,7 @@ use super::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, Pr
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
 use crate::lifecycle::worker_handshake::WorkerChannel;
+use crate::periodic::driver::Backoff;
 
 /// How long a policy pass may take before the call answers that policy evaluation is
 /// unavailable.
@@ -70,9 +71,9 @@ impl<C> WorkerHandle<C> {
             .is_some_and(|client| client.is_open() && client.generation() == generation)
     }
 
-    /// The exchange published now, if any.
-    fn client(&self) -> Option<ExchangeClient<C>> {
-        self.current.borrow().clone()
+    /// A receiver of the published exchange that sees every later publish.
+    fn published(&self) -> watch::Receiver<Option<ExchangeClient<C>>> {
+        self.current.clone()
     }
 }
 
@@ -282,23 +283,63 @@ impl From<PreflightError> for PolicyError {
 }
 
 /// Invokes the op with `request` on the exchange published now, to be written only before
-/// `not_after`. Answers the reply and the generation of the exchange that carried it. A
-/// full queue answers at once; nothing waits for queue space.
+/// `not_after`. Answers the reply and the generation of the exchange that carried it.
+///
+/// A full queue is retried at the busy backoff until `not_after`, as the periodic driver
+/// retries one. The wait is fenced: once another generation is published, or none, or the
+/// exchange closes its admission, the request is queued nowhere and the call is unavailable.
+///
+/// Each attempt reads the published generation and queues under one borrow of the watch.
+/// A publish takes the watch's write lock, so it lands wholly before an attempt (which then
+/// sees it and queues nothing) or wholly after one (whose request was queued while its
+/// generation was still the published one). The borrow is released before every await.
 async fn invoke<C: WorkerChannel + Send + 'static>(
     worker: &WorkerHandle<C>,
     request: Json,
     not_after: Instant,
 ) -> Result<(Json, u64), PreflightError> {
-    let client = worker.client().ok_or(PreflightError::Unavailable)?;
-    let reply = client
-        .try_request(Request::Invoke {
-            op: POLICY_OP.to_owned(),
-            params: json!({"request": request}),
-            not_after: Some(not_after),
-        })
-        .map_err(|_| PreflightError::Unavailable)?;
+    let mut published = worker.published();
+    let generation = published
+        .borrow_and_update()
+        .as_ref()
+        .map(ExchangeClient::generation)
+        .ok_or(PreflightError::Unavailable)?;
+    let params = json!({"request": request});
+    let mut backoff = Backoff::new();
+    let reply = loop {
+        let queued = {
+            let current = published.borrow_and_update();
+            match current.as_ref() {
+                Some(client) if client.generation() == generation => {
+                    client.try_request(Request::Invoke {
+                        op: POLICY_OP.to_owned(),
+                        params: params.clone(),
+                        not_after: Some(not_after),
+                    })
+                }
+                _ => return Err(PreflightError::Unavailable),
+            }
+        };
+        match queued {
+            Ok(reply) => break reply,
+            Err(ExchangeError::Busy) => {}
+            Err(_) => return Err(PreflightError::Unavailable),
+        }
+        let retry_at = (Instant::now() + backoff.next_wait()).min(not_after);
+        tokio::select! {
+            () = tokio::time::sleep_until(retry_at) => {}
+            changed = published.changed() => {
+                if changed.is_err() {
+                    return Err(PreflightError::Unavailable);
+                }
+            }
+        }
+        if Instant::now() >= not_after {
+            return Err(PreflightError::Unavailable);
+        }
+    };
     match reply.await {
-        Ok(delivered) => Ok((delivered.reply, client.generation())),
+        Ok(delivered) => Ok((delivered.reply, generation)),
         Err(ExchangeError::Unsendable(reason)) => {
             tracing::warn!(reason = %reason, "preflight request not sent");
             Err(PreflightError::TooLarge)
@@ -381,12 +422,26 @@ pub fn pass_runs(served: Served, wrapper_marker: bool, caller: &Caller) -> bool 
 /// The preflight client as the gateway's policy seam.
 pub struct Preflight<C = WorkerLink> {
     worker: WorkerHandle<C>,
+    resolve: bool,
 }
 
 impl<C> Preflight<C> {
-    /// The client sending its passes on the exchange `worker` publishes.
+    /// The client sending its passes on the exchange `worker` publishes, for calls whose
+    /// decided target is dispatched in the gateway.
     pub fn new(worker: WorkerHandle<C>) -> Self {
-        Self { worker }
+        Self {
+            worker,
+            resolve: false,
+        }
+    }
+
+    /// The client for calls the compatibility endpoint dispatches: the op resolves every
+    /// decided target and issues the ticket the endpoint redeems.
+    pub fn resolving(worker: WorkerHandle<C>) -> Self {
+        Self {
+            worker,
+            resolve: true,
+        }
     }
 }
 
@@ -409,7 +464,7 @@ impl<C: WorkerChannel + Send + 'static> PreDispatch for Preflight<C> {
                 project_id: ctx.project_id.clone(),
                 authority: ctx.effect_authority.as_ref().map(|a| a.to_wire()),
                 cli_internal: false,
-                resolve: false,
+                resolve: self.resolve,
             };
             let (reply, generation) = before(&self.worker, &request, not_after).await?;
             let decided = outcome(&request, &reply)?;
