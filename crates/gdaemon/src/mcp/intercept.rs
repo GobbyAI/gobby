@@ -363,6 +363,7 @@ impl Call<'_> {
                         session_ref: reference,
                         project_ref: read.project_id.as_deref(),
                         timeout: guard.timeout,
+                        surface: proxy_backend::Surface::Mcp,
                     },
                     caller: &caller,
                     intent: read.intent.as_deref(),

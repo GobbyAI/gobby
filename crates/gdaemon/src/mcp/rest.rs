@@ -1,7 +1,49 @@
-//! The REST tool routes on the native mount: claim rows on the gateway surface.
+//! The REST tool routes on the native mount: claim rows on the gateway surface, answered
+//! through the call entry.
+//!
+//! The rows claim `GET /api/mcp/tools`, `POST /api/mcp/tools/call`,
+//! `POST /api/mcp/tools/schema`, `GET /api/mcp/{server}/tools` and
+//! `POST /api/mcp/{server}/tools/{tool}`. The list routes relay whole, and so does any
+//! request the native runtime cannot serve. A call is served in this order:
+//!
+//! 0. A caller class with no outbound form relays whole, as does a body only Python reads
+//!    as Python does: one that is not a JSON object, or that names a server by id.
+//! 1. The route's own checks: the inbound bound, Python's refusals, a stale wrapper's
+//!    wait-tool result, and the outbound bound.
+//! 2. Whether the policy pass runs: for a wrapper or a session-bound credential.
+//! 3. The caller context from the endpoint, on every Native call and on a Proxy call whose
+//!    pass runs. Python's refusal of it answers verbatim, and a pass with no caller session
+//!    relays whole. A Native call with no pass takes the context's pair as its scope; a
+//!    Proxy call with no pass takes the pair the endpoint dispatched in.
+//! 4. The call entry: the pass, the cancel step, the dispatch and completion.
+//! 5. Python's REST shape of the result, and the call counters.
 
-use axum::http::Method;
-use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::request::Parts;
+use axum::http::{Method, Request, Response, StatusCode};
+use bytes::Bytes;
+use gobby_core::admission::{self, Admission};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
+use serde_json::{Map, Value, json};
+
+use super::authority::{AuthorizedScope, EffectAuthority};
+use super::cancel::{CALL_ID_HEADER, CallEntry, Registry, RestEntryCall, Upstream};
+use super::compat_client::{
+    CallReq, CompatClient, CompatError, ContextReply, ContextReq, REQUEST_MAX_BYTES,
+};
+use super::dispatch::{CallContext, CanonicalCall};
+use super::intercept::NativeTools;
+use super::preflight::{self, Served};
+use super::proxy_backend::error_answer;
+use super::py_text::writes_an_integer_held_as_float;
+use super::rest_shapes::{self, Counter};
+use super::routing::Backend;
+use super::runtime::NativeRuntime;
+use super::surface::{Read, read_capped_to, resend};
+use crate::front_door::{FrontDoorState, proxy, request_path};
 
 /// `GET /api/mcp/tools`.
 pub const TOOLS_PATH: &str = "/api/mcp/tools";
@@ -13,6 +55,15 @@ pub const SCHEMA_PATH: &str = "/api/mcp/tools/schema";
 pub const SERVER_TOOLS_TEMPLATE: &str = "/api/mcp/{}/tools";
 /// `POST /api/mcp/{server_name}/tools/{tool_name}`.
 pub const PER_TOOL_TEMPLATE: &str = "/api/mcp/{}/tools/{}";
+
+/// The header a wrapper marks its calls with, carrying its protocol version.
+const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
+/// The header a CLI marks its internal calls with.
+const CLI_INTERNAL_HEADER: &str = "x-gobby-cli-internal";
+
+/// The room left in the outbound bound for what a policy decision adds to a call: the
+/// decided session and project ids and the op's ticket.
+const DECISION_HEADROOM: usize = 4096;
 
 /// A REST row: after the refusal gate and authentication, from any peer.
 const fn row(method: Option<Method>, path: PathMatch, kind: Kind) -> RouteClaim {
@@ -26,8 +77,7 @@ const fn row(method: Option<Method>, path: PathMatch, kind: Kind) -> RouteClaim 
     }
 }
 
-/// The five REST rows, each path's upgrade-only row first. Declared; no surface registers
-/// them yet.
+/// The five REST rows, each path's upgrade-only row first.
 pub static REST_CLAIMS: &[RouteClaim] = &[
     row(None, PathMatch::Exact(TOOLS_PATH), Kind::UpgradeOnly),
     row(Some(Method::GET), PathMatch::Exact(TOOLS_PATH), Kind::Any),
@@ -56,3 +106,419 @@ pub static REST_CLAIMS: &[RouteClaim] = &[
         Kind::Any,
     ),
 ];
+
+/// Whether a request that is not an upgrade is one a REST row claims.
+pub(super) fn claims(request: &Request<Body>) -> bool {
+    let path = request_path::of(request);
+    REST_CLAIMS
+        .iter()
+        .any(|claim| claim.kind == Kind::Any && claim.matches(request.method(), &path, false))
+}
+
+/// What the native runtime serves a REST call with.
+struct Ready<'a> {
+    tools: &'a Arc<NativeTools>,
+    cancel: &'a Arc<Registry>,
+    pool: &'a Arc<Pool>,
+    client: &'a CompatClient,
+}
+
+impl<'a> Ready<'a> {
+    /// The runtime's tools, cancel registry, serve pool and endpoint client, when it has
+    /// them all.
+    fn of(runtime: &'a NativeRuntime) -> Option<Self> {
+        let tools = runtime.tools()?;
+        Some(Self {
+            tools,
+            cancel: runtime.cancel()?,
+            pool: runtime.metrics_pool.as_ref()?,
+            client: tools.proxy()?.client(),
+        })
+    }
+}
+
+/// What a route made of one request.
+enum Outcome {
+    Answer(Response<Body>),
+    Relay,
+}
+
+/// Answers one request a REST row claimed. The list routes relay whole, as does every
+/// request when the native runtime cannot serve it.
+pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
+    let runtime = state.context.extension::<NativeRuntime>();
+    let ready = runtime.as_deref().and_then(Ready::of);
+    let Some(ready) = ready.filter(|_| request.method() == Method::POST) else {
+        return proxy::forward(state, request).await;
+    };
+    let path = request_path::of(&request).into_owned();
+    let (parts, body) = request.into_parts();
+    let (bytes, trailers) = match read_capped_to(body, REQUEST_MAX_BYTES).await {
+        Read::Whole { bytes, trailers } => (bytes, trailers),
+        Read::TooLarge => return rest_shapes::body_too_large(),
+        Read::Broken(body) => {
+            return proxy::forward(state, Request::from_parts(parts, body)).await;
+        }
+    };
+    let outcome = if path == SCHEMA_PATH {
+        schema(&ready, &parts, &bytes).await
+    } else {
+        call(state, &ready, &parts, &bytes, &path).await
+    };
+    match outcome {
+        Outcome::Answer(response) => response,
+        Outcome::Relay => {
+            proxy::forward(state, Request::from_parts(parts, resend(bytes, trailers))).await
+        }
+    }
+}
+
+/// The body as a JSON object, or `None` when only Python reads it as Python does: text
+/// that is not an object, or an integer serde_json holds as a float.
+fn object(bytes: &Bytes) -> Option<Map<String, Value>> {
+    if writes_an_integer_held_as_float(bytes) {
+        return None;
+    }
+    match serde_json::from_slice(bytes) {
+        Ok(Value::Object(body)) => Some(body),
+        _ => None,
+    }
+}
+
+/// Python's truth value of a JSON value.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(entries) => !entries.is_empty(),
+    }
+}
+
+/// The wrapper's protocol version: `Ok(None)` with no marker, and `Err` for a marker that
+/// is not text, which only Python reads.
+fn wrapper_version(parts: &Parts) -> Result<Option<&str>, ()> {
+    match parts.headers.get(WRAPPER_HEADER) {
+        None => Ok(None),
+        Some(value) => value.to_str().map(Some).map_err(|_| ()),
+    }
+}
+
+/// The per-tool route's `intent` query parameter as Starlette reads it: the last value,
+/// absent when empty. `None` for a query with escapes, which only Python decodes.
+fn query_intent(parts: &Parts) -> Option<Option<String>> {
+    let Some(query) = parts.uri.query() else {
+        return Some(None);
+    };
+    if query.contains(['%', '+']) {
+        return None;
+    }
+    let intent = query
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (key == "intent").then_some(value)
+        })
+        .next_back();
+    Some(intent.filter(|value| !value.is_empty()).map(str::to_owned))
+}
+
+/// One call a REST route serves.
+struct RestCall {
+    server: String,
+    tool: String,
+    arguments: Map<String, Value>,
+    offload: bool,
+    intent: Option<String>,
+}
+
+/// The call `POST /api/mcp/tools/call` names, the error of Python's 400 for one it refuses,
+/// or `None` for one only Python serves: a server named by id, a name that is not text, or
+/// arguments that are not an object.
+fn read_call(body: &Map<String, Value>) -> Result<Option<RestCall>, &'static str> {
+    let offload = match body.get("offload") {
+        None => true,
+        Some(Value::Bool(offload)) => *offload,
+        Some(_) => return Err("offload must be a boolean"),
+    };
+    let field = |name: &str| body.get(name).filter(|value| truthy(value));
+    let (server, server_id, tool) = (field("server_name"), field("server_id"), field("tool_name"));
+    if (server.is_none() && server_id.is_none()) || tool.is_none() {
+        return Err("Required fields: server_name or server_id, and tool_name");
+    }
+    let (Some(Value::String(server)), None, Some(Value::String(tool))) = (server, server_id, tool)
+    else {
+        return Ok(None);
+    };
+    let arguments = match body.get("arguments") {
+        None => Map::new(),
+        Some(Value::Object(arguments)) => arguments.clone(),
+        Some(_) => return Ok(None),
+    };
+    let intent = match body.get("intent") {
+        Some(Value::String(intent)) if !intent.is_empty() => Some(intent.clone()),
+        _ => None,
+    };
+    Ok(Some(RestCall {
+        server: server.clone(),
+        tool: tool.clone(),
+        arguments,
+        offload,
+        intent,
+    }))
+}
+
+/// The caller context the endpoint derives for a REST request with `arguments` and `body`:
+/// `Err` with Python's refusal answered verbatim, or with `None` when the request relays.
+async fn caller_context(
+    client: &CompatClient,
+    parts: &Parts,
+    arguments: Value,
+    body: &Value,
+) -> Result<ContextReply, Option<Response<Body>>> {
+    let request = ContextReq {
+        surface: "rest".to_owned(),
+        arguments,
+        body: Some(body.clone()),
+        session_id: None,
+        project_id: None,
+    };
+    match client.context(parts, request).await {
+        Ok(reply) => Ok(reply),
+        Err(CompatError::Status(status, refusal)) => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            Err(Some(rest_shapes::answer(status, &refusal)))
+        }
+        Err(_) => Err(None),
+    }
+}
+
+/// The bytes of the endpoint request a call would send, undecided.
+fn outbound_size(call: &RestCall, body: &Value, cli_internal: bool) -> usize {
+    let request = CallReq {
+        surface: "rest".to_owned(),
+        server_name: call.server.clone(),
+        tool_name: call.tool.clone(),
+        arguments: Value::Object(call.arguments.clone()),
+        body: Some(body.clone()),
+        session_id: None,
+        project_id: None,
+        decided: None,
+        prepared: None,
+        timeout: None,
+        cli_internal,
+    };
+    serde_json::to_vec(&request).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Serves `POST /api/mcp/tools/call` or the per-tool route at `path`.
+async fn call(
+    state: &FrontDoorState,
+    ready: &Ready<'_>,
+    parts: &Parts,
+    bytes: &Bytes,
+    path: &str,
+) -> Outcome {
+    let Ok(authority) = EffectAuthority::from_verified(parts, ready.pool).await else {
+        return Outcome::Relay;
+    };
+    let (Some(body), Ok(wrapper)) = (object(bytes), wrapper_version(parts)) else {
+        return Outcome::Relay;
+    };
+    let Admission::Admitted(caller) = admission::of(parts) else {
+        return Outcome::Relay;
+    };
+    let cli_internal = wrapper.is_none()
+        && parts
+            .headers
+            .get(CLI_INTERNAL_HEADER)
+            .is_some_and(|value| value.as_bytes() == b"1");
+    let per_tool = path != CALL_PATH;
+    let read = if per_tool {
+        // The per-tool row's template claimed exactly these six segments.
+        let segments: Vec<&str> = path.split('/').collect();
+        let ["", "api", "mcp", server, "tools", tool] = segments[..] else {
+            return Outcome::Relay;
+        };
+        query_intent(parts).map(|intent| RestCall {
+            server: server.to_owned(),
+            tool: tool.to_owned(),
+            arguments: body.clone(),
+            offload: !cli_internal,
+            intent,
+        })
+    } else {
+        match read_call(&body) {
+            Ok(read) => read,
+            Err(error) => {
+                rest_shapes::count(&state.context, Counter::Total);
+                return Outcome::Answer(rest_shapes::refused(StatusCode::BAD_REQUEST, error));
+            }
+        }
+    };
+    let Some(rest) = read else {
+        return Outcome::Relay;
+    };
+    if wrapper.is_some()
+        && let Some(stale) = rest_shapes::stale_wrapper(&rest.tool, wrapper)
+    {
+        rest_shapes::count(&state.context, Counter::Total);
+        return Outcome::Answer(rest_shapes::ok(&stale));
+    }
+    let body = Value::Object(body);
+    let served = if per_tool {
+        Served::RestPerTool
+    } else {
+        Served::RestCall
+    };
+    let pass_runs = preflight::pass_runs(served, wrapper.is_some(), caller);
+    // A call sent after the pass also carries the decision, so its request is checked with
+    // room for it, before any context request or op frame.
+    let size = outbound_size(&rest, &body, cli_internal);
+    let bound = if pass_runs {
+        REQUEST_MAX_BYTES - DECISION_HEADROOM
+    } else {
+        REQUEST_MAX_BYTES
+    };
+    if size > bound {
+        rest_shapes::count(&state.context, Counter::Total);
+        rest_shapes::count(&state.context, Counter::Failed);
+        let answer = rest_shapes::request_too_large(&rest.server, &rest.tool, size);
+        return Outcome::Answer(rest_shapes::ok(&answer));
+    }
+    let native = ready.tools.table().backend(&rest.server, &rest.tool) == Backend::Native;
+    let context = if native || pass_runs {
+        let arguments = Value::Object(rest.arguments.clone());
+        let reply = match caller_context(ready.client, parts, arguments, &body).await {
+            Ok(reply) => reply,
+            Err(Some(refusal)) => {
+                rest_shapes::count(&state.context, Counter::Total);
+                return Outcome::Answer(refusal);
+            }
+            Err(None) => return Outcome::Relay,
+        };
+        if pass_runs && reply.session_id.is_none() {
+            return Outcome::Relay;
+        }
+        let context = CallContext::new(
+            reply.session_id.clone().unwrap_or_default(),
+            reply.project_id.clone(),
+        )
+        .with_authority(authority.clone());
+        if !pass_runs {
+            let scope = AuthorizedScope::new(
+                authority,
+                reply.session_id,
+                reply.project_id,
+                reply.dispatch_project_id,
+            );
+            // A context built here has no scope before this one write.
+            let _ = context.authorized_scope.set(scope);
+        }
+        context
+    } else {
+        CallContext::new(String::new(), None).with_authority(authority)
+    };
+    rest_shapes::count(&state.context, Counter::Total);
+    let entry = CallEntry::new(
+        Arc::clone(ready.tools),
+        Arc::clone(ready.cancel),
+        Arc::new(NoUpstream),
+    )
+    .with_metrics_pool(Arc::clone(ready.pool));
+    let call_id = parts
+        .headers
+        .get(CALL_ID_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let answer = entry
+        .call_rest(RestEntryCall {
+            inbound: parts,
+            scope: None,
+            call_id,
+            context,
+            served,
+            pass_runs,
+            offload: rest.offload,
+            cli_internal,
+            intent: rest.intent.as_deref(),
+            body: &body,
+            call: CanonicalCall {
+                server: rest.server,
+                tool: rest.tool,
+                arguments: rest.arguments,
+            },
+        })
+        .await;
+    let shaped = rest_shapes::shaped(&state.context, answer.result, answer.tool_result);
+    Outcome::Answer(rest_shapes::ok(&shaped))
+}
+
+/// Serves `POST /api/mcp/tools/schema` for a Native tool named as written, with Python's
+/// shape and the schema lease under enforcement. Every other lookup relays whole.
+async fn schema(ready: &Ready<'_>, parts: &Parts, bytes: &Bytes) -> Outcome {
+    if EffectAuthority::from_verified(parts, ready.pool)
+        .await
+        .is_err()
+    {
+        return Outcome::Relay;
+    }
+    let (Some(body), Ok(wrapper)) = (object(bytes), wrapper_version(parts)) else {
+        return Outcome::Relay;
+    };
+    let Admission::Admitted(caller) = admission::of(parts) else {
+        return Outcome::Relay;
+    };
+    let (Some(Value::String(server)), Some(Value::String(tool))) =
+        (body.get("server_name"), body.get("tool_name"))
+    else {
+        return Outcome::Relay;
+    };
+    let plain = |name: &str| !name.is_empty() && name.trim() == name;
+    if body.get("server_id").is_some_and(truthy)
+        || !plain(server)
+        || !plain(tool)
+        || tool.starts_with("mcp__")
+        || ready.tools.table().backend(server, tool) != Backend::Native
+    {
+        return Outcome::Relay;
+    }
+    let Some(registered) = ready.tools.registry().tool(server, tool) else {
+        return Outcome::Relay;
+    };
+    let whole = Value::Object(body.clone());
+    let reply = match caller_context(ready.client, parts, whole.clone(), &whole).await {
+        Ok(reply) => reply,
+        Err(Some(refusal)) => return Outcome::Answer(refusal),
+        Err(None) => return Outcome::Relay,
+    };
+    let enforced = preflight::pass_runs(Served::RestCall, wrapper.is_some(), caller);
+    if enforced && let (Some(session), Some(leases)) = (&reply.session_id, ready.tools.leases()) {
+        leases.record(session, server, tool).await;
+    }
+    let mut described = Map::new();
+    described.insert("success".into(), json!(true));
+    described.insert("name".into(), json!(registered.name()));
+    described.insert("inputSchema".into(), registered.input_schema().clone());
+    described.insert("server".into(), json!(server));
+    if !registered.description().is_empty() {
+        described.insert("description".into(), json!(registered.description()));
+    }
+    Outcome::Answer(rest_shapes::ok(&Value::Object(described)))
+}
+
+/// The call entry's upstream leg on REST, which sends nothing: a REST call that is not
+/// Native goes through the Proxy backend.
+struct NoUpstream;
+
+impl Upstream for NoUpstream {
+    fn send<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        _context: &'a CallContext,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Value> {
+        Box::pin(async move { error_answer(call, &CompatError::Unavailable) })
+    }
+}

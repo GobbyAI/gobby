@@ -80,6 +80,7 @@ pub mod preflight;
 pub mod proxy_backend;
 mod py_text;
 pub mod rest;
+mod rest_shapes;
 pub mod routing;
 pub mod runtime;
 pub mod session;

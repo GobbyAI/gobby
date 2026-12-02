@@ -104,7 +104,15 @@ impl RouteClaim {
                 .strip_prefix(segment)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
             PathMatch::RawPrefix(prefix) => path.starts_with(prefix),
-            PathMatch::Template(_) => false,
+            PathMatch::Template(template) => {
+                let mut segments = path.split('/');
+                template.split('/').all(|expected| {
+                    segments.next().is_some_and(|segment| match expected {
+                        "{}" => !segment.is_empty(),
+                        literal => segment == literal,
+                    })
+                }) && segments.next().is_none()
+            }
             PathMatch::Any => true,
         };
         let kind_matches = match self.kind {

@@ -667,10 +667,13 @@ impl Fixture {
             .push_back(step);
     }
 
-    /// Publishes another worker generation while the next before phase is answered.
+    /// Publishes a new worker generation while the next before phase is answered.
     fn replace_while_deciding(&self) {
-        let (driver, replacement) = self.worker.generation(8);
-        self.drivers.lock().expect("the drivers").push(driver);
+        let mut drivers = self.drivers.lock().expect("the drivers");
+        let number = 7 + u64::try_from(drivers.len()).expect("a generation count");
+        let (driver, replacement) = self.worker.generation(number);
+        drivers.push(driver);
+        drop(drivers);
         let publish = self.publish.clone();
         *self.worker.armed.lock().expect("the armed action") = Some(Box::new(move || {
             publish.send_replace(Some(replacement));
@@ -748,9 +751,12 @@ impl Req {
         self
     }
 
-    /// The same request from the agent bearer bound to [`AGENT_SESSION`].
+    /// The same request from the agent bearer bound to [`AGENT_SESSION`], with the identity
+    /// headers these routes bind.
     fn agent(self) -> Self {
         self.set("authorization", &agent_bearer(&SIGNING_KEY))
+            .set("x-gobby-session-id", AGENT_SESSION)
+            .set("x-gobby-caller-project-id", CALLER_PROJECT)
     }
 
     /// The same request carrying the wrapper marker.
@@ -1222,7 +1228,7 @@ fn an_unmarked_call_offloads_and_a_cli_internal_per_tool_call_stays_inline() {
             (
                 offloaded.status,
                 &offloaded.body["success"],
-                &offloaded.body["result"]["offloaded"]
+                &offloaded.body["offloaded"]
             ),
             (200, &json!(true), &json!(true)),
             "{offloaded:?}"
@@ -1399,7 +1405,7 @@ fn a_native_schema_answers_natively_and_leases_only_under_enforcement() {
         let schema = ok(json!({
             "success": true,
             "name": "native_tool",
-            "inputSchema": {"type": "object"},
+            "inputSchema": {},
             "server": NATIVE,
             "description": "A REST fixture tool",
         }));
@@ -1439,7 +1445,7 @@ fn an_unmarked_proxy_call_is_sent_undecided_and_takes_the_endpoints_pair() {
             (
                 reply.status,
                 &reply.body["success"],
-                &reply.body["result"]["offloaded"]
+                &reply.body["offloaded"]
             ),
             (200, &json!(true), &json!(true)),
             "{reply:?}"
@@ -1519,14 +1525,19 @@ fn a_cli_internal_per_tool_proxy_call_is_sent_as_cli_internal() {
 }
 
 /// Python's REST failure shapes: a failed MCP tool result is wrapped with its error
-/// snippet and the result, and a failed dict answers itself with `success: false`.
+/// snippet and the result, null fields kept as Python's route serializes the model, and a
+/// failed dict answers itself with `success: false`.
 #[test]
 fn failed_results_answer_pythons_rest_failure_shapes() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         let fixture = Fixture::new(&hub).await;
-        let tool_result =
-            json!({"content": [{"type": "text", "text": "it broke"}], "isError": true});
+        let tool_result = json!({
+            "_meta": null,
+            "content": [{"type": "text", "text": "it broke"}],
+            "structuredContent": null,
+            "isError": true,
+        });
         fixture.endpoint(Ep::Tool(tool_result.clone()));
         let wrapped = fixture
             .send(&Req::per_tool(REMOTE, "remote_tool", json!({})))
