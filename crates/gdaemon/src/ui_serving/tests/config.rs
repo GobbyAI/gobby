@@ -74,7 +74,10 @@ fn explicit_values_read() {
 
 /// `is_loopback_bind_host` (`src/gobby/config/ui.py:32-55`) casefolds, drops one
 /// trailing dot and accepts `localhost` or a numeric loopback address, IPv4-mapped
-/// included; it does not trim or unbracket. `effective_ui_host`
+/// included; it does not trim or unbracket. A `%` scope suffix on an IPv6 address is
+/// accepted as `IPv6Address._split_scope_id` accepts it: split at the first `%`, the
+/// scope non-empty and free of `%`, its contents otherwise unchecked; an IPv4 address
+/// takes no scope. `effective_ui_host`
 /// (`src/gobby/config/ui.py:21-29`) swaps only an exact `localhost` UI host for a
 /// non-loopback bind host. Each vector was read from Python.
 #[test]
@@ -89,6 +92,24 @@ fn effective_host_vectors() {
         ("127.0.0.1.", true),
         ("::1", true),
         ("::ffff:127.0.0.1", true),
+        ("::1%0", true),
+        ("::1%eth0", true),
+        ("::1%EN0", true),
+        ("::1%lo0.", true),
+        ("::1%0..", true),
+        ("::1%0 ", true),
+        ("::1% x", true),
+        ("::ffff:127.0.0.1%1", true),
+        ("::2%0", false),
+        ("fe80::1%en0", false),
+        ("::1%", false),
+        ("::1%.", false),
+        ("::1%%0", false),
+        ("::1%0%1", false),
+        ("%0", false),
+        ("127.0.0.1%0", false),
+        ("[::1]%0", false),
+        ("[::1%0]", false),
         ("[::1]", false),
         (" localhost", false),
         ("localhost..", false),
@@ -107,6 +128,13 @@ fn effective_host_vectors() {
         ("localhost", "0.0.0.0", "0.0.0.0"),
         ("localhost", "192.168.1.5", "192.168.1.5"),
         ("localhost", "example.com", "example.com"),
+        ("localhost", "::1%0", "localhost"),
+        ("localhost", "::1%eth0", "localhost"),
+        ("localhost", "::1%", "::1%"),
+        ("localhost", "::1%%0", "::1%%0"),
+        ("localhost", "fe80::1%en0", "fe80::1%en0"),
+        ("localhost", "127.0.0.1%0", "127.0.0.1%0"),
+        ("::1%0", "0.0.0.0", "::1%0"),
         ("LOCALHOST", "0.0.0.0", "LOCALHOST"),
         ("localhost.", "0.0.0.0", "localhost."),
         ("0.0.0.0", "127.0.0.1", "0.0.0.0"),
@@ -162,6 +190,14 @@ fn lan_dev_ui_exact_localhost() {
         ("localhost.", "0.0.0.0", false),
         ("192.168.1.5", "127.0.0.1", true),
         ("127.0.0.1", "192.168.1.5", false),
+        ("localhost", "::1%0", false),
+        ("localhost", "::1%eth0", false),
+        ("localhost", "::1%", true),
+        ("localhost", "::1%%0", true),
+        ("localhost", "fe80::1%en0", true),
+        ("localhost", "127.0.0.1%0", true),
+        ("::1%0", "0.0.0.0", false),
+        ("fe80::1%en0", "127.0.0.1", true),
     ] {
         for enabled in [false, true] {
             for mode in [UiMode::Auto, UiMode::Production, UiMode::Dev] {

@@ -5,7 +5,7 @@
 //! `ui.web_dir`, `ui_exposure.mode`). `bind_host` is not a configuration key; it comes
 //! from bootstrap.yaml, so the functions that need it take it as an argument.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -99,19 +99,31 @@ pub fn effective_ui_host<'a>(ui_host: &'a str, bind_host: &'a str) -> &'a str {
 
 /// Whether a bind host is unambiguously local-only: the reserved `localhost` name or a
 /// numeric loopback address, with no hostname resolution.
+///
+/// An IPv6 address may carry a `%` scope suffix, accepted as Python's
+/// `IPv6Address._split_scope_id` accepts it: split at the first `%`, with a non-empty
+/// scope holding no further `%` and otherwise unchecked. An IPv4 address takes no scope.
 pub fn is_loopback_bind_host(host: &str) -> bool {
     let folded = casefold(host);
     let normalized = folded.strip_suffix('.').unwrap_or(&folded);
     if normalized == "localhost" {
         return true;
     }
+    if let Some((address, scope)) = normalized.split_once('%') {
+        if scope.is_empty() || scope.contains('%') {
+            return false;
+        }
+        return address.parse::<Ipv6Addr>().is_ok_and(is_loopback_v6);
+    }
     match normalized.parse::<IpAddr>() {
         Ok(IpAddr::V4(address)) => address.is_loopback(),
-        Ok(IpAddr::V6(address)) => {
-            address.is_loopback() || address.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
+        Ok(IpAddr::V6(address)) => is_loopback_v6(address),
         Err(_) => false,
     }
+}
+
+fn is_loopback_v6(address: Ipv6Addr) -> bool {
+    address.is_loopback() || address.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
 }
 
 /// Whether the dev UI listens on a non-loopback host, so every LAN browser reaches the
