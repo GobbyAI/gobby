@@ -35,7 +35,7 @@ struct Expected {
     result: Option<DateTime<Utc>>,
 }
 
-fn assert_recorded_cases(select: impl Fn(&str) -> bool) {
+fn check_recorded_cases(select: impl Fn(&str) -> bool) -> usize {
     let corpus: Corpus = serde_json::from_str(include_str!(
         "../../../tests/contracts/catalog/catalog_cron/schedules.json"
     ))
@@ -59,7 +59,7 @@ fn assert_recorded_cases(select: impl Fn(&str) -> bool) {
         );
         checked += 1;
     }
-    assert!(checked > 0, "selected Cron schedule cases");
+    checked
 }
 
 fn is_timezone_or_invalid_case(id: &str) -> bool {
@@ -68,7 +68,8 @@ fn is_timezone_or_invalid_case(id: &str) -> bool {
 
 #[test]
 fn recorded_schedules_match_at_fixed_instants() {
-    assert_recorded_cases(|id| !is_timezone_or_invalid_case(id));
+    let checked = check_recorded_cases(|id| !is_timezone_or_invalid_case(id));
+    assert!(checked > 0, "selected recorded schedules");
 }
 
 #[test]
@@ -87,5 +88,66 @@ fn timezone_transitions_and_invalid_fields_match_python() {
         };
         assert_eq!(compute_next_run(&spec, now), None, "{expression:?}");
     }
-    assert_recorded_cases(is_timezone_or_invalid_case);
+    let checked = check_recorded_cases(is_timezone_or_invalid_case);
+    assert!(checked > 0, "selected timezone and invalid schedule cases");
+}
+
+#[test]
+fn croniter_ranges_and_extended_day_selectors_keep_their_meaning() {
+    let now = "2027-01-15T10:20:30Z".parse().expect("fixed test instant");
+    // Checked with Python croniter 6.0.0, pinned in uv.lock.
+    let cases = [
+        ("0 9 * * FRI-MON", Some("2027-01-16T09:00:00Z")),
+        ("0 0 1 APR-JAN/3 *", Some("2027-04-01T00:00:00Z")),
+        ("0 9 * * MON-MON", Some("2027-01-16T09:00:00Z")),
+        ("0 0 * * L5", Some("2027-01-29T00:00:00Z")),
+        ("0 0 0 * * 0", Some("2027-02-01T00:00:00Z")),
+        ("0 0 1 1 * 0 2100", None),
+        ("0 0 30 2 1", None),
+        ("R(0-59)/1 9 * * *", Some("2027-01-16T09:00:00Z")),
+        ("0 0 1 12/9 *", Some("2027-10-01T00:00:00Z")),
+        ("0 0 1 12/2 *", Some("2027-03-01T00:00:00Z")),
+        ("0 0 31/2 * *", Some("2027-01-17T00:00:00Z")),
+        ("0 0 * * 6/8", Some("2027-01-17T00:00:00Z")),
+        ("0 0 * * * 59/3", Some("2027-01-16T00:00:00Z")),
+        ("0 0 L-3 * *", None),
+        ("0 0 3-L * *", Some("2027-01-16T00:00:00Z")),
+        ("0 0 13 * L5", None),
+        ("0 0 20 * L1", None),
+        ("0 0 13 * 1#4", None),
+        ("0 0 26 * L5", Some("2027-01-29T00:00:00Z")),
+        ("0 0 22 * 1#4", Some("2027-01-25T00:00:00Z")),
+    ];
+    for (expression, expected) in cases {
+        let spec = ScheduleSpec {
+            kind: ScheduleType::Cron,
+            expression: Some(expression),
+            interval_seconds: None,
+            run_at: None,
+            timezone: "UTC",
+            enabled: true,
+        };
+        assert_eq!(
+            compute_next_run(&spec, now),
+            expected.map(|date| date.parse().expect("expected UTC instant")),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn overflowing_day_of_month_keeps_croniter_rollover() {
+    let spec = ScheduleSpec {
+        kind: ScheduleType::Cron,
+        expression: Some("0 0 */15 * * *"),
+        interval_seconds: None,
+        run_at: None,
+        timezone: "UTC",
+        enabled: true,
+    };
+    let now = "2028-02-26T22:51:00Z".parse().expect("fixed test instant");
+    let expected = "2028-03-16T00:00:00Z"
+        .parse()
+        .expect("croniter 6.0.0 result");
+    assert_eq!(compute_next_run(&spec, now), Some(expected));
 }
