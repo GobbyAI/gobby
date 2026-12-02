@@ -584,7 +584,10 @@ async def test_prepared_lookup_connect_failure_uses_one_retry_budget(
         name=EXTERNAL, project_id=world.project_id, transport="stdio", command="unused"
     )
     world.manager.add_server_config(config)
+    monkeypatch.delattr(world.manager, "call_tool")
     monkeypatch.delattr(world.manager, "get_client_session")
+    get_client_session = AsyncMock(wraps=world.manager.get_client_session)
+    monkeypatch.setattr(world.manager, "get_client_session", get_client_session)
     monkeypatch.setattr(world.manager._lazy_connector.retry_config, "initial_delay", 0.0)
     attempts: list[str] = []
 
@@ -602,7 +605,7 @@ async def test_prepared_lookup_connect_failure_uses_one_retry_budget(
     body = reply.json()
     assert body["result"]["error"] == f"Failed to connect to '{EXTERNAL}' after 4 attempts"
     assert attempts == [config.id] * 4
-    assert world.probes.external == []
+    get_client_session.assert_awaited_once_with(config.id)
 
 
 async def test_a_replaced_internal_registry_is_not_dispatched(world: PreparedWorld) -> None:
