@@ -134,7 +134,9 @@ pub struct BackendSupervisor {
     lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
     /// Publishes the lease as lost without its lock; taken at each lifetime's standby check.
     loss: Option<LeaseLoss>,
-    pid_claim: Option<PidFileClaim>,
+    /// The machine claim. Each admitted marker writer holds a clone until it returns, so the
+    /// flock outlives a cut owner while that writer can still rename.
+    pid_claim: Option<Arc<PidFileClaim>>,
     config: BackendConfig,
     state: watch::Sender<BackendStatus>,
     /// The reason the supervisor is waiting now (a lease-lock holder or the backend's exit),
@@ -206,7 +208,7 @@ impl BackendSupervisor {
         Self {
             lease,
             loss: None,
-            pid_claim: Some(pid_claim),
+            pid_claim: Some(Arc::new(pid_claim)),
             config,
             state,
             wait,

@@ -321,34 +321,6 @@ pub fn close_slot(slot: &MarkerSlot, stop_id: u64) -> bool {
     pending
 }
 
-/// Drops `held` once no writer is inside its renames, and returns whether it had to wait. A free
-/// lock drops it now. A held lock hands it to a thread that waits for the lock, so `held` outlives
-/// the runtime and is freed when the writer leaves its renames or the process exits. A thread that
-/// cannot start keeps `held` until the process exits. Called after the stop's close, when no
-/// later writer can rename.
-pub fn drop_after_publication<T: Send + 'static>(slot: &Arc<MarkerSlot>, held: T) -> bool {
-    if !matches!(
-        slot.publish_lock.try_lock(),
-        Err(std::sync::TryLockError::WouldBlock)
-    ) {
-        drop(held);
-        return false;
-    }
-    let slot = Arc::clone(slot);
-    // Dropped unrun, the closure leaves `held` alive.
-    let held = std::mem::ManuallyDrop::new(held);
-    let waiter = std::thread::Builder::new()
-        .name("gdaemon-marker-publication".into())
-        .spawn(move || {
-            drop(slot.lock());
-            drop(std::mem::ManuallyDrop::into_inner(held));
-        });
-    if let Err(error) = waiter {
-        tracing::warn!(target: "gobby.daemon", "marker publication waiter: {error}");
-    }
-    true
-}
-
 const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
 const SOURCE_MARKER: &str = "shutdown_source.json";
 

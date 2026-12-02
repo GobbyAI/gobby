@@ -29,8 +29,8 @@ use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExi
 use crate::admin_lifecycle::handlers::RestartTicket;
 use crate::admin_lifecycle::ports::{HandoffGuard, Notice, NoticePort};
 use crate::lifecycle::shutdown_intent::{
-    Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, drop_after_publication,
-    open_slot, publish_intent,
+    Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, open_slot,
+    publish_intent,
 };
 use crate::lifecycle::stop::budget::{MARKER_IO, NOTICE, StopBudget, T3_GUARD};
 use crate::lifecycle::stop::control::{
@@ -504,8 +504,14 @@ impl BackendSupervisor {
         let publish = Arc::clone(&self.marker_publish);
         let home = self.config.home.clone();
         let (source, intent, details) = (spec.source, spec.intent, spec.details.clone());
+        // The writer holds the machine claim until it returns, so no replacement on this home
+        // starts under its rename, even when the owner is cut first. A closure the runtime
+        // drops unstarted wrote nothing and frees its clone.
+        let claim = self.pid_claim.clone();
         let mut writer = tokio::task::spawn_blocking(move || {
-            publish.publish(&home, &slot, stop_id, source, intent, Some(details))
+            let published = publish.publish(&home, &slot, stop_id, source, intent, Some(details));
+            drop(claim);
+            published
         });
         let deadline = budget.marker_deadline(driver_start);
         let failure = match pulse.through(None, timeout_at(deadline, &mut writer)).await {
@@ -532,12 +538,12 @@ impl BackendSupervisor {
         close_slot(self.stop.marker_slot(), stop_id)
     }
 
-    /// Releases the machine claim at the end of a lifetime. A marker writer still inside its
-    /// renames keeps it until the writer finishes or the process exits, so no replacement on this
-    /// home starts under a late rename. Its slot is already closed, so no other writer renames.
+    /// Releases the machine claim at the end of a lifetime. A marker writer still running holds
+    /// its own clone, so the flock stays until that writer returns or the process exits, and no
+    /// replacement on this home starts under a late rename.
     pub(super) fn release_machine_claim(&mut self) {
         if let Some(claim) = self.pid_claim.take()
-            && drop_after_publication(self.stop.marker_slot(), claim)
+            && Arc::try_unwrap(claim).is_err()
         {
             tracing::warn!(
                 target: "gobby.daemon",
