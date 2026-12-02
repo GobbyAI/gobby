@@ -2505,9 +2505,12 @@ dependencies = [
  "gobby-code",
  "gobby-core",
  "gobby-runtime",
+ "gobby-test-support",
  "log",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tower-service",
  "url",
 ]
 
