@@ -14,6 +14,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_projects::PROJECTS;
 use gobby_runtime::RuntimeFamily;
+use gobby_sessions::SESSIONS;
 
 use super::FrontDoorState;
 use super::health::HealthFamily;
@@ -31,6 +32,7 @@ use crate::startup::family::StartupProgressFamily;
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &HealthFamily,
     &PROJECTS,
+    &SESSIONS,
     &StartupProgressFamily,
     &TerminalFamily,
 ];

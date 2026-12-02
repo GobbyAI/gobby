@@ -3,6 +3,11 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::FamilyContext;
+use gobby_core::route_family::RouteFamily;
+use gobby_daemon::front_door::{FrontDoorState, registry};
+use gobby_sessions::SessionsFamily;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -229,6 +234,21 @@ fn sessions_contract_covers_policy_and_schema() {
 
 #[tokio::test]
 async fn sessions_defaults_preserve_proxy() {
+    let family = registry::FAMILIES
+        .iter()
+        .find(|family| family.name() == "sessions")
+        .expect("Sessions is registered");
+    assert_eq!(family.default_backend(), RouteBackend::Proxy);
+    assert!(!family.router().has_routes());
+    assert!(family.route_claims().is_empty());
+
+    let no_pool = FamilyContext::unconfigured();
+    let isolated_family = SessionsFamily::default();
+    RouteFamily::<FrontDoorState>::start(&isolated_family, &no_pool)
+        .await
+        .expect("Sessions starts without a pool");
+    assert!(isolated_family.services().is_none());
+
     let case = json!({
         "request": {
             "method": "GET",

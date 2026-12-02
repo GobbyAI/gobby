@@ -63,6 +63,10 @@
     "projects": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "sessions": {
+      "parity": "proxy",
+      "origin": "python"
     }
   }
 }

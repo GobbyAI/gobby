@@ -2554,6 +2554,7 @@ dependencies = [
  "gobby-core",
  "gobby-projects",
  "gobby-runtime",
+ "gobby-sessions",
  "gobby-terminals",
  "gobby-test-support",
  "hmac 0.12.1",
@@ -2676,6 +2677,18 @@ dependencies = [
  "tokio-postgres",
  "tower-service",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "gobby-sessions"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "gobby-core",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
