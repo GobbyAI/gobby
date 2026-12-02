@@ -124,6 +124,10 @@ mod mcp_intercept;
 #[cfg(unix)]
 mod mcp_mount;
 
+#[cfg(unix)]
+#[path = "mcp_policy_bind.rs"]
+mod mcp_policy_bind;
+
 #[path = "mcp_preflight.rs"]
 mod mcp_preflight;
 

@@ -1,6 +1,19 @@
 //! The native `/mcp` gateway: per-tool backend routing and the policy seam
 //! every Native dispatch passes through (docs/contracts/internal-mcp.md).
 
+use std::sync::Arc;
+
+use crate::lifecycle::worker_handshake::WorkerChannel;
+use dispatch::PreDispatch;
+use preflight::WorkerHandle;
+
+/// The policy bound by the production gateway constructor.
+pub fn serve_policy<C: WorkerChannel + Send + 'static>(
+    _worker: WorkerHandle<C>,
+) -> Option<Arc<dyn PreDispatch>> {
+    None
+}
+
 mod argument_check;
 pub mod authority;
 pub mod call_tool;
