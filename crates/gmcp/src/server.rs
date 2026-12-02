@@ -124,8 +124,14 @@ impl ServerHandler for WrapperServer {
                     }
                 }
             });
-            let answer =
-                crate::call_tool::call(dialer, Value::Object(arguments), progress, thread).await;
+            let answer = crate::call_tool::call(
+                dialer,
+                Value::Object(arguments),
+                progress,
+                thread,
+                context.ct.cancelled(),
+            )
+            .await;
             return Ok(CallToolResponse::from(tools::envelope(answer)));
         }
         let answer = tokio::task::spawn_blocking(move || {

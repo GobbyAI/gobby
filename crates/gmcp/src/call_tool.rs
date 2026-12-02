@@ -3,7 +3,7 @@
 use crate::{
     canonical,
     contract::WRAPPER_CONTRACT,
-    daemon::{Dialer, RequestOptions},
+    daemon::{CallDispatch, Dialer, RequestOptions},
     tools,
 };
 use serde_json::Value;
@@ -165,11 +165,16 @@ fn python_repr(value: &Value) -> String {
 }
 
 /// Run the prepared request through the shared daemon dialer.
+///
+/// When `cancelled` resolves first, the call stops admitting sends, and a call already
+/// sent gets one best-effort daemon cancel with its original caller context. The client
+/// wait returns at once; rmcp drops the answer for the cancelled request.
 pub async fn call<P, PF>(
     dialer: Arc<Dialer>,
     input: Value,
     progress: Option<P>,
     thread: Option<String>,
+    cancelled: impl Future<Output = ()>,
 ) -> Value
 where
     P: FnMut(Value) -> PF + Send + 'static,
@@ -185,8 +190,15 @@ where
             "error":"gobby-workflows:wait_for_completion was removed. Start the agent or pipeline, persist its run_id or execution_id, then resume from the daemon's durable completion notification and inspect get_task, get_agent_result, or get_pipeline_status."});
     }
     let request = Arc::clone(&prepared);
-    let result = guarded_call(
+    let dispatch = Arc::new(CallDispatch::new());
+    let worker_dispatch = Arc::clone(&dispatch);
+    let worker_dialer = Arc::clone(&dialer);
+    let worker_thread = thread.clone();
+    let guarded = guarded_call(
         async move {
+            let dialer = worker_dialer;
+            let thread = worker_thread;
+            let dispatch = worker_dispatch;
             match tokio::task::spawn_blocking(move || {
                 let timeout = dialer
                     .tool_timeout(&request.tool_name)
@@ -207,6 +219,8 @@ where
                             timeout,
                             preflight: request.preflight,
                             params: &params,
+                            call_id: Some(dispatch.call_id()),
+                            dispatch: Some(&dispatch),
                         },
                     )
                 })
@@ -220,9 +234,21 @@ where
         &prepared.tool_name,
         prepared.guard_timeout,
         progress,
-    )
-    .await;
-    prepared.finish(result)
+    );
+    // A finished call never cancels; dropping the guarded wait stops its heartbeat.
+    tokio::select! {
+        biased;
+        result = guarded => prepared.finish(result),
+        () = cancelled => {
+            if let Some(binding) = dispatch.cancel() {
+                let call_id = dispatch.call_id().to_owned();
+                drop(tokio::task::spawn_blocking(move || {
+                    crate::daemon::for_thread(thread, || dialer.cancel_call(&call_id, binding));
+                }));
+            }
+            crate::daemon::cancelled_call()
+        }
+    }
 }
 
 // The heartbeat belongs to the client wait, including cancellation of that wait.

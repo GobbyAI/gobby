@@ -17,6 +17,12 @@ type Headers = BTreeMap<String, String>;
 
 const RESTART_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
+/// The header naming a cancellable call's client-chosen id.
+const CALL_ID_HEADER: &str = "X-Gobby-Call-Id";
+
+/// The daemon route that cancels a call by its id in the caller's namespace.
+const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
+
 /// A daemon answer, or an unavailable answer for a request the daemon never received.
 enum Answer {
     Final(Value),
@@ -83,6 +89,10 @@ pub struct RequestOptions<'a> {
     pub timeout: Duration,
     pub preflight: bool,
     pub params: &'a [(&'a str, &'a str)],
+    /// The client-chosen id of a call the client can cancel, sent as its call-id header.
+    pub call_id: Option<&'a str>,
+    /// The cancellation state of that call; every send is admitted through it.
+    pub dispatch: Option<&'a CallDispatch>,
 }
 
 impl Default for RequestOptions<'_> {
@@ -93,8 +103,89 @@ impl Default for RequestOptions<'_> {
             timeout: Duration::from_secs(30),
             preflight: false,
             params: &[],
+            call_id: None,
+            dispatch: None,
         }
     }
+}
+
+/// The context one attempt of a cancellable call was sent with: its endpoint, caller
+/// headers and the credential it presented. A cancel reuses exactly this context.
+/// Deliberately not `Debug`: it holds the caller's bearer.
+pub(crate) struct CancelBinding {
+    base: String,
+    headers: Headers,
+    auth: Headers,
+    /// The shared-host thread binding the attempt presented, if any.
+    thread_binding: Option<(String, SessionCredential)>,
+}
+
+enum DispatchPhase {
+    /// Nothing has been sent yet.
+    Pending,
+    /// An attempt was admitted with this context.
+    Sent(CancelBinding),
+    Cancelled,
+}
+
+/// The per-call cancellation state shared by the call, its blocking worker and its
+/// cancel. Once cancelled, no further attempt of the call is admitted.
+pub struct CallDispatch {
+    call_id: String,
+    phase: Mutex<DispatchPhase>,
+}
+
+impl Default for CallDispatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CallDispatch {
+    pub fn new() -> Self {
+        Self {
+            call_id: uuid::Uuid::new_v4().to_string(),
+            phase: Mutex::new(DispatchPhase::Pending),
+        }
+    }
+
+    pub fn call_id(&self) -> &str {
+        &self.call_id
+    }
+
+    fn phase(&self) -> MutexGuard<'_, DispatchPhase> {
+        self.phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(*self.phase(), DispatchPhase::Cancelled)
+    }
+
+    /// Mark an attempt in flight with `binding`, unless the call was cancelled.
+    fn admit(&self, binding: CancelBinding) -> bool {
+        let mut phase = self.phase();
+        if matches!(*phase, DispatchPhase::Cancelled) {
+            return false;
+        }
+        *phase = DispatchPhase::Sent(binding);
+        true
+    }
+
+    /// Cancel the call. Returns the context of the attempt in flight the first time
+    /// only, and nothing when no attempt was ever sent.
+    pub(crate) fn cancel(&self) -> Option<CancelBinding> {
+        match std::mem::replace(&mut *self.phase(), DispatchPhase::Cancelled) {
+            DispatchPhase::Sent(binding) => Some(binding),
+            DispatchPhase::Pending | DispatchPhase::Cancelled => None,
+        }
+    }
+}
+
+/// The local answer for a call the client cancelled before it was sent. rmcp drops it.
+pub(crate) fn cancelled_call() -> Value {
+    json!({"success": false, "error": "the client cancelled this call"})
 }
 
 impl Dialer {
@@ -246,6 +337,10 @@ impl Dialer {
         body: Option<&Value>,
         options: &RequestOptions<'_>,
     ) -> anyhow::Result<Answer> {
+        // A cancelled call resolves no binding, exchanges nothing and sends nothing more.
+        if options.dispatch.is_some_and(CallDispatch::is_cancelled) {
+            return Ok(Answer::Final(cancelled_call()));
+        }
         // An unspawned client sends only its own session's credential. Without one it
         // refuses locally, before any connection, so the machine key never travels for it.
         let managed = session_credential::is_managed_environment();
@@ -351,6 +446,25 @@ impl Dialer {
             )]),
             None => self.cached()?.auth.clone(),
         };
+        // Publish the context of the attempt being dispatched; a cancelled call sends nothing.
+        // The cancel carries the caller headers without the call's own id header.
+        let cancel_headers = headers.clone();
+        let admit = |auth: &Headers| {
+            options.dispatch.is_none_or(|dispatch| {
+                dispatch.admit(CancelBinding {
+                    base: base.clone(),
+                    headers: cancel_headers.clone(),
+                    auth: auth.clone(),
+                    thread_binding: bound_thread.clone().zip(binding.clone()),
+                })
+            })
+        };
+        if !admit(&auth) {
+            return Ok(Answer::Final(cancelled_call()));
+        }
+        if let Some(call_id) = options.call_id {
+            headers.insert(CALL_ID_HEADER.into(), call_id.into());
+        }
         let mut response = self.send(
             method,
             &format!("{base}{path}"),
@@ -364,6 +478,9 @@ impl Dialer {
         if managed && matches!(&response, Ok(response) if response.status() == 401) {
             auth = auth_headers()?;
             self.cached()?.auth = auth.clone();
+            if !admit(&auth) {
+                return Ok(Answer::Final(cancelled_call()));
+            }
             response = self.send(
                 method,
                 &format!("{base}{path}"),
@@ -422,6 +539,31 @@ impl Dialer {
         Ok(Answer::Final(
             json!({"success": false, "error": format!("HTTP {status}: {text}")}),
         ))
+    }
+
+    /// Send at most one cancel for a call, with the exact context its attempt in flight
+    /// used. It never exchanges, refreshes, re-handshakes, preflights or retries. Under the
+    /// shared worker it sends nothing unless the call's thread binding is still the cached
+    /// one. The answer is discarded.
+    pub(crate) fn cancel_call(&self, call_id: &str, binding: CancelBinding) {
+        if let Some((thread, credential)) = &binding.thread_binding {
+            let current = self
+                .thread_credentials
+                .lock()
+                .ok()
+                .and_then(|credentials| credentials.get(thread).cloned());
+            if call_thread().as_ref() != Some(thread) || current.as_ref() != Some(credential) {
+                return;
+            }
+        }
+        let _ = self.send(
+            "POST",
+            &format!("{}{CANCEL_PATH}", binding.base),
+            Some(&json!({"call_id": call_id})),
+            &RequestOptions::default(),
+            &binding.headers,
+            &binding.auth,
+        );
     }
 
     fn send(
