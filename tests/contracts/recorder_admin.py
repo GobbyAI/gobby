@@ -42,6 +42,7 @@ from gobby.storage.auth import AuthStore
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.break_glass import BREAK_GLASS_FILENAME, BREAK_GLASS_HEADER
 from gobby.utils.local_token import issue_agent_api_token, read_managed_signing_key
+from tests.contracts.recorder_v3_isolation import NATIVE_BIN_NAME
 from tests.contracts.recorder_v3_support import (
     E2E_MACHINE_ID,
     E2E_PROJECT_ID,
@@ -414,14 +415,16 @@ def _protected_run(context: AdminContext) -> None:
 def _stub_schema_plan_refusal(context: AdminContext) -> None:
     """Make the run's installed gdaemon refuse ``schema plan`` while every other command runs.
 
-    The stub replaces the native-bin entry by a new inode, so the running front door keeps its
-    own binary, and the start proof reaches the plan step and is refused there.
+    The run's native bin sits beside its home (``isolated_daemon_env``) and holds a copy of the
+    checkout gdaemon. A hard link keeps that copy under a second name for the stub to run, and
+    the stub replaces the entry by a new inode, so the running front door keeps its own binary,
+    and the start proof reaches the plan step and is refused there.
     """
-    entries = sorted(context.home.glob("native-bin-*/gdaemon"))
-    if len(entries) != 1:
-        raise RecorderError(f"the run home has {len(entries)} native-bin gdaemon entries")
-    entry = entries[0]
-    real = entry.resolve()
+    entry = context.home.parent / NATIVE_BIN_NAME / "gdaemon"
+    if not entry.is_file() or entry.is_symlink():
+        raise RecorderError(f"the run has no copied native-bin gdaemon at {entry}")
+    real = entry.with_name(".gdaemon-corpus-real")
+    os.link(entry, real)
     script = (
         "#!/bin/sh\n"
         'if [ "$1" = "schema" ] && [ "$2" = "plan" ]; then\n'

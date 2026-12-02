@@ -1274,7 +1274,8 @@ ADMIN_LIFECYCLE_RECIPES = (
     "cookie_expired",
     "browser_cookie_live",
     "agent_bearer",
-    "signed_restart",     "signed_restart_bad_mac",
+    "signed_restart",
+    "signed_restart_bad_mac",
     "holder_bearer",
 )
 
@@ -1321,15 +1322,48 @@ def test_an_unknown_recorder_fixture_seed_step_fails_the_run() -> None:
 
 @pytest.mark.unit
 def test_the_dirty_content_escape_is_set_only_for_an_admin_lifecycle_daemon(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The bundled-content escape reaches only an admin lifecycle daemon, and is restored after."""
-    monkeypatch.delenv(recorder_admin.DIRTY_BUNDLED_CONTENT_ENV, raising=False)
+    """The bundled-content escape reaches only an admin lifecycle daemon's own environment, and
+    is restored after."""
+    from tests.contracts.recorder_v3_isolation import isolated_daemon_env
+
+    home = tmp_path / "run" / "home"
+    home.mkdir(parents=True)
+    escape = recorder_admin.DIRTY_BUNDLED_CONTENT_ENV
+    monkeypatch.delenv(escape, raising=False)
     with recorder_admin.admin_daemon_environment("config"):
-        assert recorder_admin.DIRTY_BUNDLED_CONTENT_ENV not in os.environ
+        assert escape not in os.environ
+        assert escape not in isolated_daemon_env(home), "a non-admin daemon got the escape"
     with recorder_admin.admin_daemon_environment(recorder_admin.ADMIN_FAMILY):
-        assert os.environ[recorder_admin.DIRTY_BUNDLED_CONTENT_ENV] == "1"
-    assert recorder_admin.DIRTY_BUNDLED_CONTENT_ENV not in os.environ
+        assert os.environ[escape] == "1"
+        assert isolated_daemon_env(home).get(escape) == "1", "the admin daemon lacks the escape"
+    assert escape not in os.environ
+    assert escape not in isolated_daemon_env(home), "the escape outlived the admin daemon"
+
+
+@pytest.mark.unit
+def test_the_schema_plan_stub_refuses_only_plan_in_the_runs_native_bin(tmp_path: Path) -> None:
+    """The stub replaces the run's copied gdaemon by a new inode that refuses ``schema plan``
+    and runs the original copy for every other command."""
+    from tests.contracts.recorder_v3_isolation import NATIVE_BIN_NAME
+
+    home = tmp_path / "home"
+    home.mkdir()
+    gdaemon = tmp_path / NATIVE_BIN_NAME / "gdaemon"
+    gdaemon.parent.mkdir()
+    gdaemon.write_text('#!/bin/sh\necho "real $*"\n')
+    gdaemon.chmod(0o755)
+    original = gdaemon.stat().st_ino
+    context = recorder_admin.AdminContext(
+        client=httpx.Client(), operator={}, home=home, database_url=""
+    )
+    recorder_admin.FIXTURES["stub_schema_plan_refusal"](context)
+    assert gdaemon.stat().st_ino != original, "the entry was rewritten in place"
+    plan = subprocess.run([gdaemon, "schema", "plan"], capture_output=True, text=True)
+    assert (plan.returncode, plan.stderr) == (1, "corpus stub: schema plan refused\n")
+    other = subprocess.run([gdaemon, "schema", "identity"], capture_output=True, text=True)
+    assert (other.returncode, other.stdout) == (0, "real schema identity\n")
 
 
 @pytest.mark.unit
