@@ -529,8 +529,9 @@ impl CallEntry {
         let authority = EffectAuthority::daemon_owned(call.authority);
         let context = CallContext::new(session.clone().unwrap_or_default(), project.clone())
             .with_authority(authority.clone());
-        // The authorized scope of an in-process call.
-        let scope = AuthorizedScope::new(authority, session, project, None);
+        // The authorized scope of an in-process call: the step's pair, and the step's
+        // project as the dispatch project of the Native handler.
+        let scope = AuthorizedScope::new(authority, session, project.clone(), project);
         if context.authorized_scope.set(scope).is_err() {
             return super::call_tool::failure("the in-process call has no single scope");
         }
@@ -552,10 +553,17 @@ impl CallEntry {
     }
 
     /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
-    /// post-dispatch hook runs only for a call past Python's own argument check.
+    /// handler is given the authorized scope's session and dispatch project when the call
+    /// carries a scope, else the context's pair, and that pair is what completion checks.
+    /// The post-dispatch hook runs only for a call past Python's own argument check.
     async fn native(&self, context: &CallContext, leg: NativeLeg<'_>) -> Value {
-        let (session_id, project_id) =
-            (Some(context.session_id.clone()), context.project_id.clone());
+        let (session_id, project_id) = match context.authorized_scope.get() {
+            Some(scope) => (
+                scope.session_id().map(str::to_owned),
+                scope.dispatch_project_id().map(str::to_owned),
+            ),
+            None => (Some(context.session_id.clone()), context.project_id.clone()),
+        };
         let tool_context = ToolContext {
             session_id: session_id.clone(),
             project_id: project_id.clone(),

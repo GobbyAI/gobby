@@ -14,13 +14,22 @@
 
 use std::sync::Arc;
 
+use gobby_core::json::{COMPACT, Json, dumps};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
+use gobby_core::tool_results::config::resolve;
+use gobby_core::tool_results::envelope::{
+    OffloadDecision, ResultForm, build_envelope, decide, too_large_envelope,
+};
+use gobby_core::tool_results::store::{
+    SaveRequest, StoreError, bounded_intent, intent_matches, read_config, save,
+};
+use serde_json::{Value, json};
 
 use super::authority::{AuthorizedScope, DispatchedPair};
 use super::dispatch::{CallContext, CanonicalCall, PostDispatch};
-use super::preflight::{Served, WorkerHandle};
+use super::preflight::{self, AfterRequest, Served, WorkerHandle};
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 
@@ -58,15 +67,7 @@ pub struct CompletionInput<'a> {
 /// The completion pipeline as the gateway's post-dispatch hook: the after phase over the
 /// worker exchange, and the offload store over the hub pool.
 pub struct Completion<C = WorkerLink> {
-    #[expect(
-        dead_code,
-        reason = "the after phase reads it once completion is implemented"
-    )]
     worker: WorkerHandle<C>,
-    #[expect(
-        dead_code,
-        reason = "the offload store reads it once completion is implemented"
-    )]
     pool: Arc<Pool>,
 }
 
@@ -78,7 +79,140 @@ impl<C> Completion<C> {
     }
 }
 
+impl<C: WorkerChannel + Send + 'static> Completion<C> {
+    /// Runs the op's after phase for `input` with its scope's pair and authority. Whatever
+    /// it answers, the result stands; a failure is logged.
+    async fn after_phase(&self, input: &CompletionInput<'_>) {
+        let request = AfterRequest {
+            caller: input.caller.clone(),
+            dispatched: input.fin.clone(),
+            scope: input.scope.clone(),
+            cli_internal: input.cli_internal,
+            result_type: if input.result.is_object() {
+                "dict"
+            } else {
+                "other"
+            }
+            .to_owned(),
+            result: input.result.clone(),
+        };
+        let failure = match preflight::after(&self.worker, &request).await {
+            Ok(reply) => reply.refused.or(reply.after_error),
+            Err(error) => Some(format!("{error:?}")),
+        };
+        if let Some(failure) = failure {
+            tracing::warn!(
+                server = %input.fin.server,
+                tool = %input.fin.tool,
+                failure = %failure,
+                "the after phase did not complete; the result stands"
+            );
+        }
+    }
+
+    /// The envelope that replaces `input`'s successful result, or `None` when it stays
+    /// inline: `_maybe_offload_sync` after its classification, storing in the scope's
+    /// dispatch project and session.
+    async fn offload(&self, input: &CompletionInput<'_>) -> Option<Value> {
+        let (server, tool) = (input.fin.server.as_str(), input.fin.tool.as_str());
+        let mut client = match self.pool.get().await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(%server, %tool, %error, "offload store unreachable; result inline");
+                return None;
+            }
+        };
+        let cfg = match read_config(&**client).await {
+            Ok(mut source) => resolve(&mut source).ok()?,
+            Err(error) => {
+                tracing::warn!(%server, %tool, %error, "offload config unreadable; result inline");
+                return None;
+            }
+        };
+        let result = Json::from(&input.result);
+        let envelope = match decide(&cfg, server, tool, &result, ResultForm::Plain, false) {
+            OffloadDecision::Inline => return None,
+            OffloadDecision::TooLarge(serialized) => {
+                let total = serialized.text.chars().count();
+                too_large_envelope(&cfg, server, tool, &serialized, total)
+            }
+            OffloadDecision::Store(serialized) => {
+                let total = serialized.text.chars().count();
+                let saved = match input.scope.dispatch_project_id() {
+                    Some(project_id) => {
+                        let request = SaveRequest {
+                            project_id,
+                            session_id: input.scope.session_id(),
+                            server_name: server,
+                            tool_name: tool,
+                            content: &serialized.text,
+                            content_kind: serialized.content_kind,
+                            total_chars: total,
+                            chunk_chars: cfg.chunk_chars,
+                        };
+                        save(&mut **client, &request).await
+                    }
+                    None => Err(StoreError::EmptyProject),
+                };
+                match saved {
+                    Ok(stored) => {
+                        let matches = match bounded_intent(input.intent) {
+                            Some(intent) => intent_matches(
+                                &**client,
+                                &stored.result_id,
+                                &intent,
+                                cfg.intent_match_limit,
+                            )
+                            .await
+                            .inspect_err(|error| {
+                                tracing::warn!(%server, %tool, %error, "intent search failed");
+                            })
+                            .ok(),
+                            None => None,
+                        };
+                        build_envelope(
+                            &cfg,
+                            server,
+                            tool,
+                            &serialized,
+                            total,
+                            total,
+                            Some(&stored.result_id),
+                            matches.as_deref(),
+                        )
+                    }
+                    Err(error) => {
+                        tracing::warn!(%server, %tool, %error, "result store failed");
+                        build_envelope(&cfg, server, tool, &serialized, total, 0, None, None)
+                    }
+                }
+            }
+        };
+        let decoded: Result<Value, String> = dumps(&envelope, COMPACT)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()));
+        decoded
+            .inspect_err(|error| {
+                tracing::warn!(%server, %tool, %error, "offload envelope not encodable; result inline");
+            })
+            .ok()
+    }
+}
+
+/// The failure a call answers when its dispatch ran with a pair other than the authorized
+/// one. It is not an argument refusal, so it latches no schema lease.
+fn scope_mismatch(call: &CanonicalCall) -> Value {
+    json!({
+        "success": false,
+        "error": "dispatch scope mismatch",
+        "error_code": DISPATCH_SCOPE_MISMATCH,
+        "server_name": call.server,
+        "tool_name": call.tool,
+    })
+}
+
 impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
+    /// Completion observes nothing outside [`PostDispatch::complete`].
     fn after<'a>(
         &'a self,
         _ctx: &'a CallContext,
@@ -89,7 +223,40 @@ impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
     }
 
     fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
-        Box::pin(async move { input.result })
+        Box::pin(async move {
+            if !input.dispatched {
+                return input.result;
+            }
+            // Nothing below reads the dispatched pair; every later step reads the scope.
+            if input
+                .scope
+                .check_dispatched(&input.dispatched_pair)
+                .is_err()
+            {
+                tracing::warn!(
+                    server = %input.fin.server,
+                    tool = %input.fin.tool,
+                    authorized_session = ?input.scope.session_id(),
+                    authorized_project = ?input.scope.dispatch_project_id(),
+                    dispatched_session = ?input.dispatched_pair.session_id,
+                    dispatched_project = ?input.dispatched_pair.project_id,
+                    "dispatch scope mismatch"
+                );
+                return scope_mismatch(input.fin);
+            }
+            if input.enforce {
+                self.after_phase(&input).await;
+            }
+            let failed =
+                classify_raw_tool_result(&input.result).status == ToolOutcomeStatus::Failed;
+            if input.offload
+                && !failed
+                && let Some(envelope) = self.offload(&input).await
+            {
+                return envelope;
+            }
+            input.result
+        })
     }
 }
 
