@@ -7,10 +7,13 @@
 
 use std::time::SystemTime;
 
+use anyhow::Context as _;
 use postgres::GenericClient;
 
+use crate::config::Context;
 use crate::db;
-use crate::graph::code_graph::CodeGraph;
+use crate::graph::code_graph::{self, CodeGraph};
+use crate::projection::retire;
 use crate::vector::code_symbols::{
     self, CodeSymbolVectorLifecycle, CodeSymbolVectorLifecycleOutput, VectorLifecycleError,
 };
@@ -185,18 +188,21 @@ pub(crate) enum PinnedVectorSync {
     /// the file stays pending for the newer index.
     SourceChanged,
     /// The pinned source left the checkout. Its pin row is retired, so no
-    /// later pass retries it; content GC then drops the unreferenced rows.
+    /// later pass retries it, and the copies of the path in the overlay's graph
+    /// namespace that nothing references any more are deleted with it; content
+    /// GC then drops the unreferenced rows.
     SourceMissing,
 }
 
-/// Projects the pinned source version into this overlay's vector namespace.
+/// Projects the pinned source version into the vector namespace of `ctx`'s overlay.
 pub(crate) fn sync_vector_attempt(
+    ctx: &Context,
     conn: &mut impl GenericClient,
-    overlay_project_id: &str,
     lifecycle: &mut CodeSymbolVectorLifecycle,
     file_path: &str,
     attempt: &PinAttempt,
 ) -> anyhow::Result<PinnedVectorSync> {
+    let overlay_project_id = ctx.project_id.as_str();
     let symbols = code_symbols::fetch_symbols_for_file_version(
         conn,
         &attempt.source_project_id,
@@ -209,13 +215,11 @@ pub(crate) fn sync_vector_attempt(
             return Ok(PinnedVectorSync::SourceChanged);
         }
         Err(VectorLifecycleError::IndexedSourceMissing { .. }) => {
-            return Ok(
-                if retire_missing_source(conn, overlay_project_id, file_path, attempt)? {
-                    PinnedVectorSync::SourceMissing
-                } else {
-                    PinnedVectorSync::Superseded
-                },
-            );
+            if !retire_missing_source(conn, overlay_project_id, file_path, attempt)? {
+                return Ok(PinnedVectorSync::Superseded);
+            }
+            retire_missing_source_copies(ctx, conn, file_path)?;
+            return Ok(PinnedVectorSync::SourceMissing);
         }
         Err(err) => return Err(err.into()),
     };
@@ -232,6 +236,22 @@ pub(crate) fn sync_vector_attempt(
         &symbols,
     )?;
     Ok(PinnedVectorSync::Synced(output))
+}
+
+/// Deletes the copies of `file_path` in the overlay's graph namespace that nothing references
+/// once its pin is gone. The caller holds the path's lock. A context with no graph has no copies.
+fn retire_missing_source_copies(
+    ctx: &Context,
+    conn: &mut impl GenericClient,
+    file_path: &str,
+) -> anyhow::Result<()> {
+    if ctx.falkordb.is_none() || !retire::retires_on_events(ctx) {
+        return Ok(());
+    }
+    code_graph::with_code_graph(ctx, |graph| {
+        retire::retire_after_event(ctx, graph, conn, file_path)
+    })
+    .with_context(|| format!("retire the graph copies of the missing pinned source {file_path}"))
 }
 
 /// Writes the pinned source version's graph facts into this overlay's graph
@@ -268,6 +288,11 @@ pub(crate) fn sync_graph_attempt(
         )?
     };
     if finish_attempt(conn, Stage::Graph, overlay_project_id, file_path, attempt)? {
+        // The pin may have moved since the path's last copy was written: the copies of versions
+        // nothing references any more leave the overlay's namespace. The caller holds the path's
+        // lock, and the pin just recorded keeps the version this attempt wrote.
+        retire::retire_unreferenced_path_versions(graph, conn, overlay_project_id, file_path)
+            .with_context(|| format!("retire the pinned copies {file_path} no longer names"))?;
         Ok(Some(PinnedGraphWrite {
             relationships_written,
             symbols_synced: facts.definitions.len(),

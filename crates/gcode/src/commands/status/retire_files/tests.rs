@@ -6,6 +6,45 @@ use std::fs;
 #[path = "tests/serial_db.rs"]
 mod serial_db;
 
+/// The graph store the projection tests reach, resolved from `lookup` (an environment reader)
+/// through the isolated-store helper, with a graph unique to this fixture. `Ok(None)` means the
+/// live projection tests skip. `serial_db::Fixture::enable_isolated_projections` takes its graph
+/// store from here, so this is the fixture's own rule, not a copy.
+fn isolated_graph_config(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<crate::config::FalkorConfig>> {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor_from(lookup)? else {
+        return Ok(None);
+    };
+    Ok(Some(crate::config::FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_retirement_test"),
+    }))
+}
+
+#[test]
+fn isolated_graph_config_refuses_live_port() {
+    let lookup = |name: &str| match name {
+        "GOBBY_TEST_FALKOR_PORT" => Some("16379".to_string()),
+        "GOBBY_TEST_FALKOR_PASSWORD" => Some("fixture-only".to_string()),
+        _ => None,
+    };
+    let result = isolated_graph_config(&lookup);
+    let refused = matches!(&result, Err(error) if error.to_string().contains("16379"));
+    // Describe the outcome without the password the config carries.
+    let outcome = match &result {
+        Ok(Some(config)) => format!("Ok(Some({}:{}))", config.host, config.port),
+        Ok(None) => "Ok(None)".to_string(),
+        Err(error) => format!("Err({error:#})"),
+    };
+    assert!(
+        refused,
+        "the projection tests must refuse the live store port 16379, got {outcome}"
+    );
+}
+
 fn sample_manifest(root: &Path) -> Manifest {
     Manifest {
         backends: backend::BackendIdentity {

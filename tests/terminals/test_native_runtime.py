@@ -21,7 +21,7 @@ import pytest
 from gobby.agents.constants import GOBBY_TERMINAL_ID
 from gobby.storage.terminals import AttachLocator, HostEpochMismatchError, native_locator_key
 from gobby.terminals import native_runtime as native_runtime_module
-from gobby.terminals.composer_ledger import ComposerLedger, LedgerRead
+from gobby.terminals.composer_ledger import ComposerLedger, LedgerRead, load_ledger
 from gobby.terminals.frame_client import decode_frame
 from gobby.terminals.host_client import (
     MAX_CONTROL_LINE,
@@ -1167,13 +1167,14 @@ async def test_sequence_holds_lock_across_steps_native(monkeypatch: pytest.Monke
 
 
 async def _prepared_ledger_spawn(
-    host: FakeHostClient, ledger: ComposerLedger
+    host: FakeHostClient, ledger: ComposerLedger, ledger_file: Path | None = None
 ) -> tuple[NativeTerminalRuntime, PreparedSpawn]:
     runtime = NativeTerminalRuntime(
         host,
         frame_host_epoch=host.host_epoch,
         frame_client=_RecordingFrame(),
         composer_ledger=ledger,
+        composer_ledger_file=ledger_file,
     )
     request = TerminalSpawnRequest(
         terminal_id=uuid4(),
@@ -1361,6 +1362,37 @@ async def test_committed_spawn_starts_with_an_empty_composer() -> None:
     await runtime.commit_spawn(prepared)
 
     assert ledger.read(terminal_id) == LedgerRead("empty")
+
+
+@pytest.mark.asyncio
+async def test_committed_spawn_is_on_disk_when_the_commit_returns(tmp_path: Path) -> None:
+    ledger_file = tmp_path / "composer-ledger.json"
+    runtime, prepared = await _prepared_ledger_spawn(
+        FakeHostClient(), ComposerLedger(), ledger_file
+    )
+
+    await runtime.commit_spawn(prepared)
+
+    restored = load_ledger(ledger_file)
+    assert restored.read(str(prepared.terminal_id)) == LedgerRead("empty")
+
+
+@pytest.mark.asyncio
+async def test_committed_spawn_survives_a_failed_ledger_write(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("", encoding="utf-8")
+    ledger = ComposerLedger()
+    runtime, prepared = await _prepared_ledger_spawn(
+        FakeHostClient(), ledger, blocker / "composer-ledger.json"
+    )
+
+    handle = await runtime.commit_spawn(prepared)
+
+    assert handle.terminal_id == prepared.terminal_id
+    assert ledger.read(str(prepared.terminal_id)) == LedgerRead("empty")
+    assert "composer ledger" in caplog.text.lower()
 
 
 @pytest.mark.asyncio

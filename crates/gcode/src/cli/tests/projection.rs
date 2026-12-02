@@ -127,7 +127,10 @@ fn parse_projection_lifecycle_commands() {
     assert!(matches!(
         cli.command,
         Command::Graph {
-            command: GraphCommand::Clear { project_id: None }
+            command: GraphCommand::Clear {
+                project_id: None,
+                orphan_only: false
+            }
         }
     ));
 
@@ -137,7 +140,8 @@ fn parse_projection_lifecycle_commands() {
         cli.command,
         Command::Graph {
             command: GraphCommand::Clear {
-                project_id: Some(project_id)
+                project_id: Some(project_id),
+                orphan_only: false,
             }
         } if project_id == "project-1"
     ));
@@ -280,6 +284,7 @@ fn parse_projection_lifecycle_commands() {
             command: VectorCommand::Clear {
                 project_id: None,
                 drop_collection: false,
+                orphan_only: false,
             }
         }
     ));
@@ -290,14 +295,16 @@ fn parse_projection_lifecycle_commands() {
         "--project-id",
         "11111111-1111-1111-1111-111111111111",
         "--drop-collection",
+        "--orphan-only",
     ])
-    .expect("vector clear --project-id --drop-collection parses");
+    .expect("vector clear --project-id --drop-collection --orphan-only parses");
     assert!(matches!(
         cli.command,
         Command::Vector {
             command: VectorCommand::Clear {
                 project_id: Some(_),
                 drop_collection: true,
+                orphan_only: true,
             }
         }
     ));
@@ -343,6 +350,43 @@ fn parse_projection_lifecycle_commands() {
         } => assert!(sync_projections),
         _ => panic!("expected index command"),
     }
+}
+
+#[test]
+fn graph_projects_parses() {
+    let matches = Cli::command().try_get_matches_from(["gcode", "graph", "projects"]);
+    let path = matches.as_ref().ok().and_then(|matches| {
+        let (group, graph) = matches.subcommand()?;
+        Some((group.to_owned(), graph.subcommand_name()?.to_owned()))
+    });
+    assert_eq!(
+        path,
+        Some(("graph".to_owned(), "projects".to_owned())),
+        "`gcode graph projects` is a graph subcommand that takes no arguments: {:?}",
+        matches.err().map(|error| error.kind())
+    );
+    assert!(
+        Cli::try_parse_from(["gcode", "--format", "json", "graph", "projects"]).is_ok(),
+        "`gcode graph projects` parses into a command with the global format flag"
+    );
+}
+
+#[test]
+fn graph_projects_accepts_a_rootless_maintenance_target() {
+    let parsed = Cli::try_parse_from([
+        "gcode",
+        "graph",
+        "projects",
+        "--project-id",
+        "11111111-1111-4111-8111-111111111111",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        parsed.is_ok(),
+        "graph projects accepts a maintenance target without resolving a checkout: {:?}",
+        parsed.err().map(|error| error.kind())
+    );
 }
 
 #[test]

@@ -632,6 +632,7 @@ fn match_clause(kind: GraphEdgeKind) -> &'static str {
 
 fn return_clause(kind: GraphEdgeKind) -> &'static str {
     match kind {
+        // gcode stores no provenance on the CALLS it extracts, so a missing one reads as EXTRACTED.
         GraphEdgeKind::Call => {
             "RETURN DISTINCT source.id AS source, target.id AS target, type(r) AS rel, \
              source.file_path AS source_file, target.file_path AS target_file, \
@@ -643,7 +644,7 @@ fn return_clause(kind: GraphEdgeKind) -> &'static str {
                   WHEN target:UnresolvedCallee THEN 'unresolved' ELSE 'symbol' END AS target_kind, \
              coalesce(r.file, source.file_path) AS owner_path, \
              coalesce(r.content_hash, '') AS owner_hash, \
-             coalesce(r.provenance, 'UNRESOLVED') AS provenance"
+             coalesce(r.provenance, 'EXTRACTED') AS provenance"
         }
         GraphEdgeKind::Inheritance => {
             "RETURN DISTINCT source.id AS source, target.id AS target, type(r) AS rel, \

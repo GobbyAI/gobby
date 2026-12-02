@@ -1,6 +1,6 @@
 {
   "tool": "gcode",
-  "contract_version": 13,
+  "contract_version": 14,
   "summary": "Fast code index CLI for Gobby.",
   "global_flags": [
     {
@@ -1963,6 +1963,14 @@
           "repeatable": false
         },
         {
+          "name": "--orphan-only",
+          "takes_value": false,
+          "value_name": null,
+          "allowed_values": [],
+          "required": false,
+          "repeatable": false
+        },
+        {
           "name": "--format",
           "takes_value": true,
           "value_name": "json|text",
@@ -2044,6 +2052,36 @@
         "project_id",
         "stale_graph_files_deleted",
         "graph_nodes_deleted"
+      ]
+    },
+    {
+      "name": "graph projects",
+      "summary": "List every project namespace the code-index graph holds.",
+      "daemon_consumed": true,
+      "positionals": [],
+      "flags": [
+        {
+          "name": "--project-id",
+          "takes_value": true,
+          "value_name": "PROJECT_ID",
+          "allowed_values": [],
+          "required": false,
+          "repeatable": false
+        },
+        {
+          "name": "--format",
+          "takes_value": true,
+          "value_name": "json|text",
+          "allowed_values": [
+            "json",
+            "text"
+          ],
+          "required": false,
+          "repeatable": false
+        }
+      ],
+      "json_output_keys": [
+        "project_ids"
       ]
     },
     {
@@ -2151,6 +2189,14 @@
         },
         {
           "name": "--drop-collection",
+          "takes_value": false,
+          "value_name": null,
+          "allowed_values": [],
+          "required": false,
+          "repeatable": false
+        },
+        {
+          "name": "--orphan-only",
           "takes_value": false,
           "value_name": null,
           "allowed_values": [],

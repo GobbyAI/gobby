@@ -2,10 +2,12 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use super::reconcile_deleted_file;
+use anyhow::Context as _;
+
+use super::{reconcile_deleted_file, retire};
 use crate::config::Context;
 use crate::db;
-use crate::graph::code_graph::{self, GraphReadError};
+use crate::graph::code_graph::{self, BatchGate, GraphReadError, SnapshotHold};
 use crate::vector::code_symbols::{
     self, CodeSymbolVectorLifecycle, VectorLifecycleError, embedding_source_from_context,
 };
@@ -184,13 +186,24 @@ pub fn pending_after_code_fact_write(request: ProjectionSyncRequest) -> Projecti
     }
 }
 
+#[cfg(test)]
 pub fn sync_after_index(
     ctx: &Context,
     graph_file_paths: &[String],
     vector_file_paths: &[String],
     progress: &mut dyn ProjectionProgressSink,
 ) -> anyhow::Result<ProjectionSyncReports> {
-    let graph = sync_graph_files(ctx, graph_file_paths, Some(progress))?;
+    sync_after_index_with_hold(ctx, graph_file_paths, vector_file_paths, progress, None)
+}
+
+fn sync_after_index_with_hold(
+    ctx: &Context,
+    graph_file_paths: &[String],
+    vector_file_paths: &[String],
+    progress: &mut dyn ProjectionProgressSink,
+    hold: Option<SnapshotHold>,
+) -> anyhow::Result<ProjectionSyncReports> {
+    let graph = sync_graph_files(ctx, graph_file_paths, Some(progress), hold)?;
     let vector = sync_vector_files(ctx, vector_file_paths, Some(progress))?;
     Ok(ProjectionSyncReports { graph, vector })
 }
@@ -274,18 +287,19 @@ impl ProjectionProgressSink for ChannelProgressSink {
 /// lock. Every failure mode folds into degraded reports rather than an error:
 /// the PostgreSQL index already succeeded, and best-effort projections must
 /// never fail the index command or hold the lock (#17711).
-pub fn sync_after_index_bounded(
+pub(crate) fn sync_after_index_bounded(
     ctx: &Context,
     graph_file_paths: &[String],
     vector_file_paths: &[String],
     stall_timeout: Duration,
     progress: &mut dyn ProjectionProgressSink,
-) -> ProjectionSyncReports {
+    hold: Option<SnapshotHold>,
+) -> anyhow::Result<ProjectionSyncReports> {
     let worker_ctx = ctx.clone();
     let worker_graph = graph_file_paths.to_vec();
     let worker_vectors = vector_file_paths.to_vec();
     run_projection_phase_bounded(stall_timeout, progress, move |sink| {
-        sync_after_index(&worker_ctx, &worker_graph, &worker_vectors, sink)
+        sync_after_index_with_hold(&worker_ctx, &worker_graph, &worker_vectors, sink, hold)
     })
 }
 
@@ -296,7 +310,7 @@ fn run_projection_phase_bounded<F>(
     stall_timeout: Duration,
     progress: &mut dyn ProjectionProgressSink,
     run: F,
-) -> ProjectionSyncReports
+) -> anyhow::Result<ProjectionSyncReports>
 where
     F: FnOnce(&mut ChannelProgressSink) -> anyhow::Result<ProjectionSyncReports> + Send + 'static,
 {
@@ -312,10 +326,10 @@ where
     if let Err(error) = spawned {
         // Spawning failed (resource exhaustion). Do not run inline: that would
         // reintroduce the unbounded lock hold this function exists to prevent.
-        return degraded_projection_reports(
+        return Ok(degraded_projection_reports(
             "projection_sync_spawn_failed",
             format!("failed to spawn projection sync worker: {error}"),
-        );
+        ));
     }
 
     let mut active_target: Option<ProjectionTarget> = None;
@@ -324,9 +338,15 @@ where
             Ok(ProjectionPhaseMessage::Progress(event)) => {
                 active_target = apply_relayed_progress(progress, event);
             }
-            Ok(ProjectionPhaseMessage::Done(Ok(reports))) => return reports,
+            Ok(ProjectionPhaseMessage::Done(Ok(reports))) => return Ok(reports),
             Ok(ProjectionPhaseMessage::Done(Err(error))) => {
-                return degraded_projection_reports("projection_sync_failed", format!("{error:#}"));
+                if error.is::<code_graph::SnapshotHoldFailure>() {
+                    return Err(error);
+                }
+                return Ok(degraded_projection_reports(
+                    "projection_sync_failed",
+                    format!("{error:#}"),
+                ));
             }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(target) = active_target.take() {
@@ -339,7 +359,10 @@ where
                     stall_timeout.as_secs(),
                 );
                 log::error!("{message}");
-                return degraded_projection_reports("projection_sync_timeout", message);
+                return Ok(degraded_projection_reports(
+                    "projection_sync_timeout",
+                    message,
+                ));
             }
             Err(RecvTimeoutError::Disconnected) => {
                 // Worker dropped its sender without a Done message (it panicked).
@@ -347,10 +370,10 @@ where
                     progress.finish(target);
                 }
                 log::error!("projection sync worker exited without a result");
-                return degraded_projection_reports(
+                return Ok(degraded_projection_reports(
                     "projection_sync_worker_lost",
                     "projection sync worker exited without a result".to_string(),
-                );
+                ));
             }
         }
     }
@@ -454,6 +477,7 @@ fn sync_graph_files(
     ctx: &Context,
     file_paths: &[String],
     progress: Option<&mut dyn ProjectionProgressSink>,
+    mut hold: Option<SnapshotHold>,
 ) -> anyhow::Result<ProjectionSyncReport> {
     if file_paths.is_empty() {
         return Ok(ProjectionSyncReport::ok(0, 0));
@@ -474,6 +498,9 @@ fn sync_graph_files(
         let mut error_kind = None;
 
         for file_path in file_paths {
+            if let Some(hold) = &mut hold {
+                hold.ensure(None)?;
+            }
             match sync_graph_file(ctx, &mut conn, graph, file_path) {
                 Ok(ProjectionFileSyncOutcome::Synced { symbols }) => {
                     synced_files += 1;
@@ -481,11 +508,13 @@ fn sync_graph_files(
                 }
                 Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile) => {
                     skipped_files += 1;
-                    for failure in reconcile_deleted_file(ctx, file_path) {
+                    // The path lost its selector: reconcile it on this graph session.
+                    if let Err(error) = retire::retire_after_event(ctx, graph, &mut conn, file_path)
+                    {
                         error_kind.get_or_insert_with(|| "projection_reconcile_failed".to_string());
                         errors.push(format!(
-                            "{file_path}: failed to reconcile {:?} projection: {}",
-                            failure.target, failure.message
+                            "{file_path}: failed to reconcile {:?} projection: {error:#}",
+                            ProjectionTarget::Graph
                         ));
                     }
                 }
@@ -531,17 +560,25 @@ fn sync_graph_files(
         }
         Err(error) => return Err(error),
     };
-    if report.synced_files > 0
-        && report.error.is_none()
-        && let Err(error) = code_graph::cleanup_orphans(ctx)
-    {
-        return Ok(ProjectionSyncReport::degraded_from_error_with_counts(
-            &error,
-            report.synced_files,
-            report.synced_symbols,
-            report.skipped_files,
-            report.failed_files,
-        ));
+    if report.synced_files > 0 && report.error.is_none() {
+        let cleanup = match &mut hold {
+            Some(hold) => code_graph::cleanup_orphans_gated(ctx, hold, None)
+                .and_then(code_graph::BatchOutcome::require_done)
+                .map(|_| ()),
+            None => code_graph::cleanup_orphans(ctx),
+        };
+        if let Err(error) = cleanup {
+            if error.is::<code_graph::SnapshotHoldFailure>() {
+                return Err(error);
+            }
+            return Ok(ProjectionSyncReport::degraded_from_error_with_counts(
+                &error,
+                report.synced_files,
+                report.synced_symbols,
+                report.skipped_files,
+                report.failed_files,
+            ));
+        }
     }
     Ok(report)
 }
@@ -672,6 +709,9 @@ fn sync_graph_file(
     )? {
         return Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile);
     }
+    // An overlay edit replaces the path's version; the new selector keeps the synced one.
+    retire::retire_after_event(ctx, graph, conn, file_path)
+        .with_context(|| format!("retire the graph versions {file_path} no longer selects"))?;
     Ok(ProjectionFileSyncOutcome::Synced {
         symbols: facts.definitions.len(),
     })
@@ -694,8 +734,8 @@ impl VectorProjectionState<'_> {
                 return Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile);
             };
             let sync = pinned::sync_vector_attempt(
+                self.ctx,
                 &mut self.conn,
-                &self.ctx.project_id,
                 &mut self.lifecycle,
                 file_path,
                 &pin,

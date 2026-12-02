@@ -302,7 +302,7 @@
         "source-audit",
         "hook-contracts"
       ],
-      "audience": "agent",
+      "audience": "operator",
       "primary_capability": "admin"
     },
     {

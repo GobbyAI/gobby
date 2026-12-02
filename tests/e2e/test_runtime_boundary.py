@@ -39,38 +39,10 @@ from tests.e2e.conftest import (
     session_bound_headers,
     wait_for_daemon_health,
 )
+from tests.fixtures.falkor_store import isolated_falkor_or_skip
 from tests.fixtures.gdaemon_binary import checkout_debug_dir
 
 pytestmark = pytest.mark.e2e
-
-
-def _compose_falkor_password() -> str | None:
-    env_password = os.environ.get("GOBBY_FALKORDB_PASSWORD")
-    if env_password:
-        return env_password
-    try:
-        inspect = subprocess.run(
-            [
-                "docker",
-                "inspect",
-                "-f",
-                "{{range .Config.Env}}{{println .}}{{end}}",
-                "services-falkordb-1",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if inspect.returncode != 0:
-        return None
-    for line in inspect.stdout.splitlines():
-        if line.startswith("GOBBY_FALKORDB_PASSWORD="):
-            value = line.split("=", 1)[1]
-            return value or None
-    return None
 
 
 def _seed_identity_rows(postgres_db: Any, machine_id: str, user_id: str) -> None:
@@ -513,8 +485,7 @@ def _install_direct_datastores(
     qdrant_url: str | None = None,
     qdrant_api_key: str = "e2e",
 ) -> GrantBundle:
-    password = _compose_falkor_password()
-    assert password is not None, "FalkorDB password is required for direct-capability restore"
+    falkor = isolated_falkor_or_skip()
     qdrant_endpoint = qdrant_url or os.environ.get("GOBBY_TEST_QDRANT_URL", "http://127.0.0.1:6333")
     with authenticated_daemon_client(boundary.daemon) as client:
         current = client.get("/api/config/values")
@@ -526,9 +497,9 @@ def _install_direct_datastores(
                 "values": {
                     "databases": {
                         "falkordb": {
-                            "host": "127.0.0.1",
-                            "port": int(os.environ.get("GOBBY_TEST_FALKOR_PORT", "16379")),
-                            "password": password,
+                            "host": falkor.host,
+                            "port": falkor.port,
+                            "password": falkor.password,
                         },
                         "qdrant": {
                             "url": qdrant_endpoint,
@@ -1043,8 +1014,8 @@ def test_restore_replay_rejected(
     postgres_schema: str,
     tmp_path: Path,
 ) -> None:
-    if _compose_falkor_password() is None:
-        pytest.skip("FalkorDB credential unavailable inside the seat sandbox")
+    # Skips before any datastore change when the isolated store's password is unset.
+    isolated_falkor_or_skip()
     upstream = os.environ.get("GOBBY_TEST_QDRANT_URL", "http://127.0.0.1:6333")
     qdrant_proxy = _start_qdrant_key_proxy(upstream, "e2e")
     try:

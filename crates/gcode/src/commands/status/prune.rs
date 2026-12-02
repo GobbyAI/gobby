@@ -178,7 +178,7 @@ fn prune_global_with(
 
 fn print_content_gc_totals(totals: &super::content_gc::ContentGcTotals) {
     eprintln!(
-        "Content GC: {} version(s), {} symbol(s) deleted, {} deferred (time budget), {} busy project(s), {} failed version(s), {} skipped (store unconfigured), {} orphan sweep failure(s)",
+        "Content GC: {} version(s), {} symbol(s) deleted, {} deferred (time budget), {} busy project(s), {} failed version(s), {} skipped (store unconfigured), {} orphan sweep failure(s), {} orphan sweep(s) deferred (time budget)",
         totals.deleted_versions,
         totals.deleted_symbols,
         totals.deferred_versions,
@@ -186,6 +186,7 @@ fn print_content_gc_totals(totals: &super::content_gc::ContentGcTotals) {
         totals.failed_versions,
         totals.skipped_versions,
         totals.orphan_sweep_failures,
+        totals.deferred_orphan_sweeps,
     );
 }
 
