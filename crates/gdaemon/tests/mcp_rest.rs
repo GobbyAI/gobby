@@ -32,6 +32,7 @@ use gobby_core::admission::AgentClaims;
 use gobby_core::api_key_format;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::json::Json;
+use gobby_core::json::{COMPACT, dumps};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -39,6 +40,8 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::schema::SchemaRunner;
 use gobby_core::telemetry::{SampleValue, Telemetry};
 use gobby_core::tool_error_text::extract_error_snippet;
+use gobby_core::tool_results::config::OffloadConfig;
+use gobby_core::tool_results::envelope::{Serialized, too_large_envelope};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
@@ -47,7 +50,9 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire};
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
-use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CallReq, CompatClient};
+use gobby_daemon::mcp::compat_client::{
+    COMPAT_CALL_PATH, CallReq, CompatClient, DecidedPair, PreparedTicket,
+};
 use gobby_daemon::mcp::dispatch::PreDispatch;
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
@@ -1593,53 +1598,174 @@ fn the_call_counters_move_as_pythons_route_moves_them() {
 // ---------------------------------------------------------------------------------------
 // The outbound bound.
 
+/// The guidance of a request over the outbound bound.
+const REQUEST_TOO_LARGE: &str = "The request is over the 16 MiB bound on a tool call sent to \
+     the backend. Nothing was sent and the tool did not run. Send a smaller request.";
+
+/// The keys of gcore's envelope for a result over the storage cap, in its order.
+fn too_large_keys() -> Vec<String> {
+    let serialized = Serialized {
+        text: "x".into(),
+        content_kind: "json",
+        payload: Json::Null,
+    };
+    let envelope = too_large_envelope(&OffloadConfig::default(), "s", "t", &serialized, 1);
+    let envelope: Value =
+        serde_json::from_str(&dumps(&envelope, COMPACT).expect("it encodes")).expect("it parses");
+    envelope
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// The answer to a call to `server:tool` whose request is `request`, over the bound: gcore's
+/// keys, with the request's length in characters.
+fn request_too_large(server: &str, tool: &str, request: &CallReq) -> Reply {
+    let text = serde_json::to_string(request).expect("the request encodes");
+    let body = json!({
+        "offloaded": false,
+        "stored": false,
+        "reason": "too_large",
+        "server_name": server,
+        "tool_name": tool,
+        "content_kind": "json",
+        "total_chars": text.chars().count(),
+        "stored_chars": 0,
+        "retrieval_available": false,
+        "guidance": REQUEST_TOO_LARGE,
+    });
+    let keys: Vec<String> = body
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(keys, too_large_keys(), "the envelope keys are gcore's");
+    ok(body)
+}
+
+/// The undecided request a REST call route sends for `body`.
+fn undecided(server: &str, tool: &str, arguments: &Value, body: &Value) -> CallReq {
+    CallReq {
+        surface: "rest".into(),
+        server_name: server.into(),
+        tool_name: tool.into(),
+        arguments: arguments.clone(),
+        body: Some(body.clone()),
+        session_id: None,
+        project_id: None,
+        decided: None,
+        prepared: None,
+        timeout: None,
+        cli_internal: false,
+    }
+}
+
+/// The bytes of `request` encoded.
+fn encoded_len(request: &CallReq) -> usize {
+    serde_json::to_vec(request)
+        .expect("the request encodes")
+        .len()
+}
+
+/// A call-route body to the Proxy tool whose undecided request is exactly `target` bytes:
+/// its arguments carry `blob`, and a key only the body carries pads it byte by byte.
+fn sized_body(blob: &str, target: usize) -> (Value, Value) {
+    let arguments = json!({"blob": blob});
+    let mut body = json!({
+        "server_name": REMOTE, "tool_name": "remote_tool", "arguments": arguments, "pad": "",
+    });
+    let short = encoded_len(&undecided(REMOTE, "remote_tool", &arguments, &body));
+    body["pad"] = json!("p".repeat(target - short));
+    (arguments, body)
+}
+
 /// A call whose request to the endpoint would exceed 16 MiB, though its own body is within
-/// the inbound bound, answers the too-large envelope worded for a request, with no context
-/// request, no op frame and nothing sent.
+/// the inbound bound, answers gcore's too-large keys worded for a request, counting the
+/// request in characters, with no context request, no op frame and nothing sent.
 #[test]
 fn an_oversized_rest_call_answers_too_large_with_nothing_sent() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         let fixture = Fixture::new(&hub).await;
-        let arguments = json!({"blob": "z".repeat(9 * MIB)});
+        let arguments = json!({"blob": "é".repeat(5 * MIB)});
         let body =
             json!({"server_name": REMOTE, "tool_name": "remote_tool", "arguments": arguments});
         let request = Req::post("/api/mcp/tools/call", &body).wrapped();
+        let start = counters();
         let reply = fixture.send(&request).await;
-        let outbound = CallReq {
-            surface: "rest".into(),
-            server_name: REMOTE.into(),
-            tool_name: "remote_tool".into(),
-            arguments,
-            body: Some(body),
-            session_id: None,
-            project_id: None,
-            decided: None,
-            prepared: None,
-            timeout: None,
-            cli_internal: false,
-        };
-        let size = serde_json::to_vec(&outbound)
-            .expect("the request encodes")
-            .len();
-        assert_eq!(
-            reply,
-            ok(json!({
-                "offloaded": false,
-                "stored": false,
-                "reason": "too_large",
-                "server_name": REMOTE,
-                "tool_name": "remote_tool",
-                "content_kind": "json",
-                "total_chars": size,
-                "stored_chars": 0,
-                "retrieval_available": false,
-                "guidance": "The request is over the 16 MiB bound on a tool call sent to the \
-                             backend. Nothing was sent and the tool did not run. Send a \
-                             smaller request.",
-                "success": false,
-            }))
-        );
+        let moved: Vec<u64> = counters().iter().zip(start).map(|(e, s)| e - s).collect();
+        let outbound = undecided(REMOTE, "remote_tool", &arguments, &body);
+        assert!(encoded_len(&outbound) > 16 * MIB);
+        assert_eq!(reply, request_too_large(REMOTE, "remote_tool", &outbound));
+        assert_eq!(moved, [1, 0, 1]);
         assert_eq!(fixture.log.events(), Vec::<String>::new());
+    });
+}
+
+/// The outbound bound is exact: a request of exactly 16 MiB is sent, and one byte more
+/// answers too-large with nothing sent.
+#[test]
+fn the_outbound_bound_admits_exactly_16_mib() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let blob = "z".repeat(4 * MIB);
+        let (_, at) = sized_body(&blob, 16 * MIB);
+        let (over_arguments, over) = sized_body(&blob, 16 * MIB + 1);
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true})));
+        let sent = fixture.send(&Req::post("/api/mcp/tools/call", &at)).await;
+        let refused = fixture.send(&Req::post("/api/mcp/tools/call", &over)).await;
+        // A marked call 1 KiB under the bound still fits once its decision is added.
+        let (marked_arguments, marked) = sized_body(&blob, 16 * MIB - 1024);
+        fixture.decide(ticketed(REMOTE, "remote_tool", marked_arguments));
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true})));
+        let decided = fixture
+            .send(&Req::post("/api/mcp/tools/call", &marked).wrapped())
+            .await;
+        let outbound = undecided(REMOTE, "remote_tool", &over_arguments, &over);
+        assert_eq!(
+            (sent, refused, decided),
+            (
+                ok(json!({"success": true})),
+                request_too_large(REMOTE, "remote_tool", &outbound),
+                ok(json!({"success": true})),
+            )
+        );
+        assert_eq!(
+            fixture.log.events(),
+            ["endpoint", "context", "op before", "endpoint", "op after"]
+        );
+    });
+}
+
+/// A call within the bound whose decision rewrites its arguments past it answers the same
+/// too-large envelope after the before op, with nothing sent and no after op.
+#[test]
+fn a_decision_that_grows_the_request_past_the_bound_answers_too_large_after_the_op() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let small = json!({"blob": "z".repeat(4 * MIB)});
+        let grown = json!({"blob": "z".repeat(12 * MIB + MIB / 2)});
+        fixture.decide(ticketed(REMOTE, "remote_tool", grown.clone()));
+        let reply = fixture
+            .send(&Req::per_tool(REMOTE, "remote_tool", small.clone()).wrapped())
+            .await;
+        let outbound = CallReq {
+            decided: Some(DecidedPair {
+                session_id: Some(CALLER_SESSION.into()),
+                project_id: Some(CALLER_PROJECT.into()),
+            }),
+            prepared: Some(PreparedTicket {
+                ticket: TICKET.into(),
+            }),
+            ..undecided(REMOTE, "remote_tool", &grown, &small)
+        };
+        assert!(encoded_len(&outbound) > 16 * MIB);
+        assert_eq!(reply, request_too_large(REMOTE, "remote_tool", &outbound));
+        assert_eq!(fixture.log.events(), ["context", "op before"]);
     });
 }
