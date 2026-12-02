@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_create_invalid_cron_expr",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/cron/jobs",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "catalog-cron-http_create_invalid_cron_expr.job",
+      "project_id": "239abb51-3fa2-5419-a959-f10733a366cb",
+      "timezone": "UTC",
+      "cron_expr": "61 * * * *",
+      "action_type": "shell",
+      "action_config": {
+        "command": "printf",
+        "args": [
+          "ok"
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

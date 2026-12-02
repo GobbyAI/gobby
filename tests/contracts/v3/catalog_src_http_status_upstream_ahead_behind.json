@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_upstream_ahead_behind",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "966586c2-620b-5bc0-8483-8a532147988b"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_upstream",
+      "origin": {
+        "dir": "origins/catalog_src_http_status_upstream_ahead_behind",
+        "push": {
+          "trunk": "incoming",
+          "published": "incoming"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "current_branch": "trunk",
+      "branch_count": 2,
+      "worktree_count": 0,
+      "clone_count": 0,
+      "repo_path": "@mask@",
+      "ahead": 1,
+      "behind": 1
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

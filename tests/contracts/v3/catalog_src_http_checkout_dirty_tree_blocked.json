@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_checkout_dirty_tree_blocked",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP POST /api/source-control/branches/checkout",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/branches/checkout",
+    "query": {
+      "project_id": "c310dab8-078d-5a7b-8c77-de3ddb07eecf"
+    },
+    "headers": {},
+    "body": {
+      "branch_name": "synthetic-readme"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base",
+      "dirty": {
+        "README.md": "Synthetic dirty.\n"
+      }
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "error: Your local changes to the following files would be overwritten by checkout:\n\tREADME.md\nPlease commit your changes or stash them before you switch branches.\nAborting"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

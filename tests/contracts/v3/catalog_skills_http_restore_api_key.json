@@ -1,0 +1,119 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_restore_api_key",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:2ca2649e4bf885fa96318c28d3daeb44d205bead"
+  ],
+  "ledger_key": "HTTP POST /api/skills/{skill_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/33f0ec65-14a0-51fc-9bcc-0ac9263c6fd8/restore",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "ffa33cfa-e603-5e65-8843-930946bf2d31"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_restore_api_key.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "restored": true,
+      "skill": {
+        "id": "33f0ec65-14a0-51fc-9bcc-0ac9263c6fd8",
+        "name": "syn-a-ff905e9662",
+        "description": "Synthetic skill a for a corpus case.",
+        "content": "# Synthetic a\n\nStep one.\n",
+        "version": "1.0.0",
+        "license": null,
+        "compatibility": null,
+        "allowed_tools": null,
+        "metadata": null,
+        "source_path": null,
+        "source_type": "local",
+        "source_ref": null,
+        "hub_name": null,
+        "hub_slug": null,
+        "hub_version": null,
+        "enabled": true,
+        "always_apply": false,
+        "injection_format": "summary",
+        "project_id": null,
+        "source": "installed",
+        "deleted_at": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@ts:1@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "skill_event",
+          "event": "skill_updated",
+          "skill_id": "33f0ec65-14a0-51fc-9bcc-0ac9263c6fd8",
+          "timestamp": "@ts:1@"
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/skill/updated_at": "ts_rank"
+  },
+  "mask": []
+}

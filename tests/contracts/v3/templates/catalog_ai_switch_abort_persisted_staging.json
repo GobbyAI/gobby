@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_abort_persisted_staging",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_qdrant",
+  "ledger_key": "HTTP POST /api/embeddings/switch/abort",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/abort",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_idle_staging.sql"
+    }
+  ],
+  "mask": []
+}

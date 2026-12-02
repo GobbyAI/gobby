@@ -75,7 +75,6 @@ impl StartEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LifespanEntry {
     PendingInteractionExpire,
-    VisionTempSweep,
     InteractiveAttentionMonitor,
     SessionLivenessMonitor,
 }
@@ -85,7 +84,6 @@ impl LifespanEntry {
     pub fn name(self) -> &'static str {
         match self {
             Self::PendingInteractionExpire => "pending_interaction_expire",
-            Self::VisionTempSweep => "vision_temp_sweep",
             Self::InteractiveAttentionMonitor => "interactive_attention_monitor",
             Self::SessionLivenessMonitor => "session_liveness_monitor",
         }
@@ -115,7 +113,6 @@ pub const SERVICE_START_ORDER: &[StartEntry] = &[
 /// The lifespan starts the compiled list lets run, in lifespan order.
 pub const LIFESPAN_START_ORDER: &[LifespanEntry] = &[
     LifespanEntry::PendingInteractionExpire,
-    LifespanEntry::VisionTempSweep,
     LifespanEntry::InteractiveAttentionMonitor,
     LifespanEntry::SessionLivenessMonitor,
 ];

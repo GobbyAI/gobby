@@ -131,11 +131,19 @@ def test_each_rejection_class_is_typed() -> None:
     fresh = _service()
     live = _issue(fresh)
     fresh.present(live, now=live.issued_at + 10)
+    # The refused capability is a real field this snapshot leaves unavailable, and a
+    # capability it does grant presents, so the refusal below is not a name miss.
+    assert live.capabilities.audio_transcribe.mode == "unavailable"
+    fresh.present(
+        live,
+        now=live.issued_at + 10,
+        required=RequiredCapability(name="text_generate", mode="daemon"),
+    )
     with pytest.raises(WrongCapabilityGrant) as missing:
         fresh.present(
             live,
             now=live.issued_at + 10,
-            required=RequiredCapability(name="vision_extract", mode="daemon"),
+            required=RequiredCapability(name="audio_transcribe", mode="daemon"),
         )
     assert missing.value.code == "wrong_capability"
     codes.add(missing.value.code)

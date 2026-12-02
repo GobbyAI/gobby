@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_materialize_skill_scripts_node_floor_not_met",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "node_stubs",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:materialize_skill_scripts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "materialize_skill_scripts",
+    "arguments": {
+      "name": "syn-a-58e6393796"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_materialize_skill_scripts_node_floor_not_met.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "scripts_dir": "@mask@",
+      "files_written": 1,
+      "environment": "@mask@",
+      "parser_deps": {
+        "installed": false,
+        "warning": "Node 22.0.0 does not satisfy >=99.0.0"
+      },
+      "browser": {
+        "ready": false,
+        "warning": "Browser setup requires installed parser dependencies"
+      },
+      "node": {
+        "version": "22.0.0",
+        "satisfies_floor": false
+      }
+    }
+  },
+  "mask": [
+    "/response/result/scripts_dir",
+    "/response/result/environment"
+  ]
+}

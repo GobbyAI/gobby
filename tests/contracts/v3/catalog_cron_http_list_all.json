@@ -1,0 +1,188 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_list_all",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_list_all.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "jobs": [
+        {
+          "id": "@uuid:1@",
+          "project_id": "00000000-0000-0000-0000-000000000e2e",
+          "name": "gobby:feedback-review",
+          "display_name": "Feedback review",
+          "description": "Scheduled session-feedback review and task filing",
+          "schedule_type": "cron",
+          "cron_expr": "0 3 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "@mask@",
+          "action_type": "handler",
+          "action_config": {
+            "handler": "feedback.review",
+            "restart_protected": false,
+            "timeout_seconds": 7500.0
+          },
+          "enabled": true,
+          "is_system": true,
+          "next_run_at": "@mask@",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "@mask@",
+          "updated_at": "@mask@"
+        },
+        {
+          "id": "@uuid:2@",
+          "project_id": "00000000-0000-0000-0000-000000060887",
+          "name": "gobby:agent-workspaces",
+          "display_name": "Agent workspaces",
+          "description": "Commit agent workspace changes to the daemon-owned repository",
+          "schedule_type": "cron",
+          "cron_expr": "30 3 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "@mask@",
+          "action_type": "handler",
+          "action_config": {
+            "handler": "agent.workspaces"
+          },
+          "enabled": true,
+          "is_system": true,
+          "next_run_at": "@mask@",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "@mask@",
+          "updated_at": "@mask@"
+        },
+        {
+          "id": "@uuid:3@",
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "name": "gobby:project-purge",
+          "display_name": "Project purge",
+          "description": "Purge project state retained beyond the soft-delete window",
+          "schedule_type": "interval",
+          "cron_expr": null,
+          "interval_seconds": 86400,
+          "run_at": null,
+          "timezone": "@mask@",
+          "action_type": "handler",
+          "action_config": {
+            "handler": "projects:purge-expired",
+            "purpose": "Purge project state retained beyond the soft-delete window"
+          },
+          "enabled": true,
+          "is_system": true,
+          "next_run_at": "@mask@",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "@mask@",
+          "updated_at": "@mask@"
+        },
+        {
+          "id": "1f8d4d2b-0fc7-57ac-b956-9d333c606487",
+          "project_id": "d2efcc3d-4684-51ef-ba34-bff403732f65",
+          "name": "catalog-cron-http_list_all.a",
+          "display_name": "catalog-cron-http_list_all.a",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "c13e6a82-8c72-54cc-873e-1c8eadcb74d6",
+          "project_id": "d2efcc3d-4684-51ef-ba34-bff403732f65",
+          "name": "catalog-cron-http_list_all.b",
+          "display_name": "catalog-cron-http_list_all.b",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ],
+      "count": 5
+    }
+  },
+  "normalizers": {
+    "/response/body/jobs/0/id": "uuid_ordinal",
+    "/response/body/jobs/1/id": "uuid_ordinal",
+    "/response/body/jobs/2/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/jobs/0/next_run_at",
+    "/response/body/jobs/0/timezone",
+    "/response/body/jobs/0/created_at",
+    "/response/body/jobs/0/updated_at",
+    "/response/body/jobs/1/next_run_at",
+    "/response/body/jobs/1/timezone",
+    "/response/body/jobs/1/created_at",
+    "/response/body/jobs/1/updated_at",
+    "/response/body/jobs/2/next_run_at",
+    "/response/body/jobs/2/timezone",
+    "/response/body/jobs/2/created_at",
+    "/response/body/jobs/2/updated_at"
+  ]
+}

@@ -1,0 +1,122 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_get_expansion_run_compiled_auto_apply_on",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:get_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "get_expansion_run",
+    "arguments": {
+      "run_id": "37c8b360-1dee-52ad-9d52-0263c7946902"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_get_expansion_run_compiled_auto_apply_on.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run": {
+        "run_id": "37c8b360-1dee-52ad-9d52-0263c7946902",
+        "id": "37c8b360-1dee-52ad-9d52-0263c7946902",
+        "parent_task_id": "d809109c-02ad-5c77-8a3a-1dd7fc683e0b",
+        "project_id": "ebdd79f9-665d-55c6-894c-f3b4f4aad4be",
+        "triggering_session_id": null,
+        "status": "compiled",
+        "input_source": "plan",
+        "plan_file": ".gobby/plans/task-1-synthetic.md",
+        "provider": null,
+        "model": null,
+        "options": {
+          "auto_apply": true
+        },
+        "compiled_spec": {
+          "dependencies": [],
+          "execution_groups": [],
+          "phases": [
+            {
+              "id": "phase-1",
+              "summary": "Build the foundation.",
+              "task_ids": [
+                "task-1"
+              ],
+              "test_intent": {
+                "behaviors": [
+                  "Writes the new files"
+                ],
+                "suggested_test_files": [
+                  "tests/test_foundation.py"
+                ]
+              },
+              "title": "Phase 1: Foundation"
+            }
+          ],
+          "tasks": [
+            {
+              "affected_files": [
+                "src/foundation.py"
+              ],
+              "category": "code",
+              "description": "Create the initial implementation.",
+              "id": "task-1",
+              "phase_id": "phase-1",
+              "priority": 2,
+              "task_type": "task",
+              "title": "Implement the foundation",
+              "validation": "Implementation is present."
+            }
+          ]
+        },
+        "qa_result": null,
+        "task_id_map": null,
+        "created_task_ids": null,
+        "error": null,
+        "logs": null,
+        "checkpoints": null,
+        "started_at": "@mask@",
+        "completed_at": "@mask@",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "compiled_summary": {
+          "phase_count": 1,
+          "task_count": 1,
+          "dependency_count": 0
+        }
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

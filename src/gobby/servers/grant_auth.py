@@ -114,13 +114,6 @@ _GRANT_ROUTES: tuple[GrantRoute, ...] = (
         True,
         RequiredCapability(name="tool_chat", mode="daemon"),
     ),
-    GrantRoute("GET", "/api/llm/vision/status", False, RequiredCapability(name="vision_extract")),
-    GrantRoute(
-        "POST",
-        "/api/llm/vision/extract",
-        True,
-        RequiredCapability(name="vision_extract", mode="daemon"),
-    ),
     GrantRoute("GET", "/api/voice/status", False, RequiredCapability(name="audio_transcribe")),
     GrantRoute(
         "POST",

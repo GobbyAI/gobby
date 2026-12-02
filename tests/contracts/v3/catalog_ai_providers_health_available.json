@@ -1,0 +1,118 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_health_available",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "cli_all",
+  "tags": [
+    "head:17b03ec1ff2763f8c81bde324ebaff77168317d2"
+  ],
+  "ledger_key": "HTTP GET /api/providers",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "providers": [
+        {
+          "name": "claude",
+          "available": true,
+          "path": "@mask@",
+          "startup_error": null,
+          "display_name": "Claude Code",
+          "installed": true,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        },
+        {
+          "name": "codex",
+          "available": true,
+          "path": "@mask@",
+          "startup_error": null,
+          "display_name": "Codex",
+          "installed": true,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        },
+        {
+          "name": "droid",
+          "available": true,
+          "path": "@mask@",
+          "startup_error": null,
+          "display_name": "Droid",
+          "installed": true,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        },
+        {
+          "name": "grok",
+          "available": true,
+          "path": "@mask@",
+          "startup_error": null,
+          "display_name": "Grok",
+          "installed": true,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        },
+        {
+          "name": "agy",
+          "available": true,
+          "path": "@mask@",
+          "startup_error": null,
+          "display_name": "Antigravity",
+          "installed": true,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        }
+      ]
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "claude",
+          "codex",
+          "droid",
+          "grok",
+          "agy"
+        ],
+        "order": "argv"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": [
+    "/response/body/providers/0/path",
+    "/response/body/providers/1/path",
+    "/response/body/providers/2/path",
+    "/response/body/providers/3/path",
+    "/response/body/providers/4/path"
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_delete_existing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/cron/jobs/d18b9f98-826c-5011-9834-d6793f1bc538",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_delete_existing.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

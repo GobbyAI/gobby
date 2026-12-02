@@ -3,24 +3,12 @@ use crate::config::AiCapability;
 
 #[test]
 fn sends_local_token_and_multipart() {
-    let (port, request) = spawn_server(r#"{"description":"diagram","ocr_text":null}"#);
+    let (port, request) =
+        spawn_server(r#"{"text":"hello","segments":[{"start":0.0,"end":1.0,"text":"hello"}]}"#);
     let home = temp_home();
     let _env = EnvGuard::set_home(home.path());
     write_daemon_files(home.path(), port, "local-secret");
     let cfg = test_context(None);
-
-    describe_image_via_daemon(&cfg, b"png bytes".to_vec(), "figure.png", "image/png").unwrap();
-    let request = request.join().unwrap().unwrap();
-
-    assert!(request.starts_with("POST /api/llm/vision/extract HTTP/1.1"));
-    assert!(has_header(&request, "authorization", "Bearer local-secret"));
-    assert!(request.contains("multipart/form-data"));
-    assert!(request.contains("name=\"file\"; filename=\"figure.png\""));
-    assert!(request.contains("Content-Type: image/png"));
-
-    let (port, request) =
-        spawn_server(r#"{"text":"hello","segments":[{"start":0.0,"end":1.0,"text":"hello"}]}"#);
-    write_daemon_files(home.path(), port, "local-secret");
 
     transcribe_via_daemon(
         &cfg,

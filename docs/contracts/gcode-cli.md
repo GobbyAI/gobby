@@ -5,7 +5,23 @@ The machine-readable contract lives at `tests/contracts/gcode.contract.json`.
 
 ## Version
 
-`contract_version`: 13
+`contract_version`: 14
+
+Version 14 adds `graph projects`, which lists every project id that has a
+namespace in the code graph. Its JSON is `{"project_ids": [...]}`, sorted. It
+runs through a checkout by default. Maintenance can use `--project-id <ID>`
+with a grant for that ID to list namespaces without resolving a checkout. It
+runs one label-anchored read per code-index node label and changes no graph
+data. It connects through the required-core graph connection path, the only
+graph connection path that restores the snapshot `save` schedule: before its
+read, that connection restores a schedule that a bulk operation suspended and no
+live holder still holds (`CONFIG SET save`) and deletes the key that recorded
+it, so the command can write store configuration.
+
+Maintenance can pass `--orphan-only` with `--project-id` to `graph clear` and
+`vector clear`. While holding the project write lock, each clear checks that
+no machine selects the indexed project and no registry row owns it. A revived
+project returns the typed error `code_project_no_longer_orphaned`.
 
 Version 13 replaces `vector cleanup-orphans` with `vector reconcile`. Without
 `--apply` it is a dry run: it scrolls Qdrant, reads PostgreSQL read-only, takes

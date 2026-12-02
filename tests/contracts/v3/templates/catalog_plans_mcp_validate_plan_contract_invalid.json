@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_contract_invalid",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-plans:validate_plan",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "validate_plan",
+    "arguments": {
+      "plan_file": ".gobby/plans/task-1-synthetic.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\nFraming only.\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_contract_invalid.sql"
+    }
+  ],
+  "db_delta": [],
+  "side_effects": [],
+  "mask": [
+    "/response/result/errors/0"
+  ]
+}

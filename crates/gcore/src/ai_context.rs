@@ -13,11 +13,10 @@ use crate::config::{
     resolve_ai_tuning, resolve_capability_binding,
 };
 
-const ALL_CAPABILITIES: [AiCapability; 5] = [
+const ALL_CAPABILITIES: [AiCapability; 4] = [
     AiCapability::Embed,
     AiCapability::AudioTranscribe,
     AiCapability::AudioTranslate,
-    AiCapability::VisionExtract,
     AiCapability::TextGenerate,
 ];
 
@@ -137,7 +136,6 @@ pub struct AiBindings {
     pub embed: CapabilityBinding,
     pub audio_transcribe: CapabilityBinding,
     pub audio_translate: CapabilityBinding,
-    pub vision_extract: CapabilityBinding,
     pub text_generate: CapabilityBinding,
 }
 
@@ -147,7 +145,6 @@ impl AiBindings {
             embed: resolve_capability_binding(source, AiCapability::Embed),
             audio_transcribe: resolve_capability_binding(source, AiCapability::AudioTranscribe),
             audio_translate: resolve_capability_binding(source, AiCapability::AudioTranslate),
-            vision_extract: resolve_capability_binding(source, AiCapability::VisionExtract),
             text_generate: resolve_capability_binding(source, AiCapability::TextGenerate),
         }
     }
@@ -157,7 +154,6 @@ impl AiBindings {
             AiCapability::Embed => &self.embed,
             AiCapability::AudioTranscribe => &self.audio_transcribe,
             AiCapability::AudioTranslate => &self.audio_translate,
-            AiCapability::VisionExtract => &self.vision_extract,
             // ToolChat has no binding of its own: it routes off the
             // resolved text_generate binding, so tool-capability filtering
             // layers on the same provider/model/profile config.
@@ -170,7 +166,6 @@ impl AiBindings {
             AiCapability::Embed => &mut self.embed,
             AiCapability::AudioTranscribe => &mut self.audio_transcribe,
             AiCapability::AudioTranslate => &mut self.audio_translate,
-            AiCapability::VisionExtract => &mut self.vision_extract,
             AiCapability::TextGenerate | AiCapability::ToolChat => &mut self.text_generate,
         }
     }
@@ -613,7 +608,7 @@ mod tests {
     fn forced_routing_and_no_ai_override() {
         let source = TestSource::with_values([
             (ai_keys::AUDIO_TRANSCRIBE_ROUTING, "daemon"),
-            (ai_keys::VISION_EXTRACT_ROUTING, "direct"),
+            (ai_keys::AUDIO_TRANSLATE_ROUTING, "direct"),
         ]);
         let mut source = AiConfigSource::with_primary(source);
         let context = AiContext::resolve(None, &mut source);
@@ -622,14 +617,14 @@ mod tests {
             AiRouting::Daemon
         );
         assert_eq!(
-            route(&context, AiCapability::VisionExtract),
+            route(&context, AiCapability::AudioTranslate),
             AiRouting::Daemon
         );
         assert_eq!(route(&context, AiCapability::Embed), AiRouting::Daemon);
 
         let source = TestSource::with_values([
             (ai_keys::AUDIO_TRANSCRIBE_ROUTING, "daemon"),
-            (ai_keys::VISION_EXTRACT_ROUTING, "off"),
+            (ai_keys::AUDIO_TRANSLATE_ROUTING, "off"),
         ]);
         let mut source = AiConfigSource::with_primary(source);
         let forced = AiContext::resolve_with_options(
@@ -644,7 +639,6 @@ mod tests {
             AiCapability::Embed,
             AiCapability::AudioTranscribe,
             AiCapability::AudioTranslate,
-            AiCapability::VisionExtract,
             AiCapability::TextGenerate,
         ] {
             assert_eq!(route(&forced, capability), AiRouting::Daemon);
@@ -664,7 +658,6 @@ mod tests {
             AiCapability::Embed,
             AiCapability::AudioTranscribe,
             AiCapability::AudioTranslate,
-            AiCapability::VisionExtract,
             AiCapability::TextGenerate,
         ] {
             assert_eq!(route(&disabled, capability), AiRouting::Off);
@@ -675,7 +668,7 @@ mod tests {
     fn resolve_does_not_discover_local_backend_endpoints() {
         let source = TestSource::with_values([
             (ai_keys::EMBEDDINGS_ROUTING, "auto"),
-            (ai_keys::VISION_EXTRACT_ROUTING, "direct"),
+            (ai_keys::AUDIO_TRANSLATE_ROUTING, "direct"),
             (ai_keys::TEXT_GENERATE_ROUTING, "direct"),
         ]);
         let mut source = AiConfigSource::with_primary(source);
@@ -684,7 +677,7 @@ mod tests {
 
         assert_eq!(route(&context, AiCapability::Embed), AiRouting::Daemon);
         assert_eq!(
-            route(&context, AiCapability::VisionExtract),
+            route(&context, AiCapability::AudioTranslate),
             AiRouting::Daemon
         );
         assert_eq!(
@@ -692,7 +685,7 @@ mod tests {
             AiRouting::Daemon
         );
         assert_eq!(context.binding(AiCapability::Embed).api_base, None);
-        assert_eq!(context.binding(AiCapability::VisionExtract).api_base, None);
+        assert_eq!(context.binding(AiCapability::AudioTranslate).api_base, None);
         assert_eq!(context.binding(AiCapability::TextGenerate).api_base, None);
     }
 }

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_read_invalid_cookie_unknown",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:cookie_unknown",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/2f1b24f3-6f76-5303-8796-218e4e5ac818/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "5e64ffcf-8d09-5ab7-9dec-868eebdde625"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_read_invalid_cookie_unknown.sql"
+    }
+  ],
+  "mask": []
+}

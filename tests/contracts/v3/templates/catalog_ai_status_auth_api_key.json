@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_status_auth_api_key",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /api/llm/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

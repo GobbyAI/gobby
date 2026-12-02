@@ -6,7 +6,6 @@ fn daemon_agentic_context(project_id: Option<&str>) -> AiContext {
             embed: blank_binding(),
             audio_transcribe: blank_binding(),
             audio_translate: blank_binding(),
-            vision_extract: blank_binding(),
             text_generate: blank_binding(),
         },
         tuning: AiTuning {

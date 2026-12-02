@@ -1,0 +1,3492 @@
+{
+  "schema_version": 1,
+  "family": "catalog_cron",
+  "cases": [
+    {
+      "id": "lifecycle_run_now_admitted",
+      "kind": "vector",
+      "target": "lifecycle_run_now",
+      "kwargs": {
+        "mode": "admitted"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "returned": {
+              "id": "generated:1",
+              "cron_job_id": "job:manual",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": null,
+              "completed_at": null,
+              "status": "pending",
+              "output": null,
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": "scheduler:own",
+              "child": null,
+              "created_at": "<set at runtime>"
+            },
+            "rejected": null,
+            "runs": [
+              {
+                "id": "generated:1",
+                "cron_job_id": "job:manual",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "completed",
+                "output": "catalog cron output",
+                "error": null,
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": "scheduler:own",
+                "child": null,
+                "created_at": "<set at runtime>"
+              }
+            ],
+            "job": {
+              "enabled": true,
+              "last_status": "completed",
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false
+            }
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "printf",
+                "catalog cron output"
+              ],
+              "cwd": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_run_now_already_running",
+      "kind": "vector",
+      "target": "lifecycle_run_now",
+      "kwargs": {
+        "mode": "already_running"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "returned": null,
+            "rejected": null,
+            "runs": [
+              {
+                "id": "run:active",
+                "cron_job_id": "job:manual",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": null,
+                "completed_at": null,
+                "status": "pending",
+                "output": null,
+                "error": null,
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": null,
+                "child": null,
+                "created_at": "<set at runtime>"
+              }
+            ],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_run_now_max_concurrent",
+      "kind": "vector",
+      "target": "lifecycle_run_now",
+      "kwargs": {
+        "mode": "max_concurrent",
+        "max_concurrent": 1
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "returned": null,
+            "rejected": {
+              "code": "cron_max_concurrent_jobs",
+              "message": "Cron scheduler is at max concurrency (1/1)"
+            },
+            "runs": [],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_run_now_retired_job",
+      "kind": "vector",
+      "target": "lifecycle_run_now",
+      "kwargs": {
+        "mode": "retired"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "returned": null,
+            "rejected": {
+              "code": "cron_job_retired",
+              "message": "Cron job 'gobby:codewiki-nightly:catalog-cron-retired' targets retired automation"
+            },
+            "runs": [],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_run_now_job_missing",
+      "kind": "vector",
+      "target": "lifecycle_run_now",
+      "kwargs": {
+        "mode": "missing"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "returned": null,
+            "rejected": null,
+            "runs": [],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_scheduled_due_job_claimed",
+      "kind": "vector",
+      "target": "lifecycle_scheduled",
+      "kwargs": {},
+      "expect": {
+        "result": {
+          "outcome": {
+            "runs": [
+              {
+                "id": "generated:1",
+                "cron_job_id": "job:due",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "completed",
+                "output": "catalog cron output",
+                "error": null,
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": "scheduler:own",
+                "child": null,
+                "created_at": "<set at runtime>"
+              }
+            ],
+            "job": {
+              "enabled": true,
+              "last_status": "completed",
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false,
+              "next_run_at_after_due": true
+            }
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "printf",
+                "catalog cron output"
+              ],
+              "cwd": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_scheduled_stale_claim_refused",
+      "kind": "vector",
+      "target": "lifecycle_scheduled",
+      "kwargs": {
+        "stale_expectation": true
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "claimed_run": null,
+            "runs": [],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false,
+              "next_run_at_after_due": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_scheduled_max_concurrent_cap",
+      "kind": "vector",
+      "target": "lifecycle_scheduled",
+      "kwargs": {
+        "busy_slot": true,
+        "max_concurrent": 1
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "runs": [],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false,
+              "next_run_at_after_due": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_scheduled_backoff_one_failure",
+      "kind": "vector",
+      "target": "lifecycle_scheduled",
+      "kwargs": {
+        "failures": 1,
+        "last_run_seconds_ago": 10
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "runs": [],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 1,
+              "next_run_at_is_null": false,
+              "next_run_at_after_due": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_scheduled_backoff_five_failures",
+      "kind": "vector",
+      "target": "lifecycle_scheduled",
+      "kwargs": {
+        "failures": 5,
+        "last_run_seconds_ago": 1000
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "runs": [],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 5,
+              "next_run_at_is_null": false,
+              "next_run_at_after_due": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_scheduled_backoff_six_failures",
+      "kind": "vector",
+      "target": "lifecycle_scheduled",
+      "kwargs": {
+        "failures": 6,
+        "last_run_seconds_ago": 3000
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "runs": [],
+            "job": {
+              "enabled": true,
+              "last_status": null,
+              "consecutive_failures": 6,
+              "next_run_at_is_null": false,
+              "next_run_at_after_due": false
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_scheduled_backoff_elapsed",
+      "kind": "vector",
+      "target": "lifecycle_scheduled",
+      "kwargs": {
+        "failures": 1,
+        "last_run_seconds_ago": 100
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "runs": [
+              {
+                "id": "generated:1",
+                "cron_job_id": "job:due",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "completed",
+                "output": "catalog cron output",
+                "error": null,
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": "scheduler:own",
+                "child": null,
+                "created_at": "<set at runtime>"
+              }
+            ],
+            "job": {
+              "enabled": true,
+              "last_status": "completed",
+              "consecutive_failures": 0,
+              "next_run_at_is_null": false,
+              "next_run_at_after_due": true
+            }
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "printf",
+                "catalog cron output"
+              ],
+              "cwd": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_scheduled_once_disabled",
+      "kind": "vector",
+      "target": "lifecycle_scheduled",
+      "kwargs": {
+        "schedule": "once"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "runs": [
+              {
+                "id": "generated:1",
+                "cron_job_id": "job:due",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "completed",
+                "output": "catalog cron output",
+                "error": null,
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": "scheduler:own",
+                "child": null,
+                "created_at": "<set at runtime>"
+              }
+            ],
+            "job": {
+              "enabled": false,
+              "last_status": "completed",
+              "consecutive_failures": 0,
+              "next_run_at_is_null": true
+            }
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "printf",
+                "catalog cron output"
+              ],
+              "cwd": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_shell_success_output_whole",
+      "kind": "vector",
+      "target": "lifecycle_shell",
+      "kwargs": {
+        "config": {
+          "command": "printf",
+          "args": [
+            "line one\nline two\n"
+          ]
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:shell",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "completed",
+              "output": "line one\nline two\n",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "printf",
+                "line one\nline two\n"
+              ],
+              "cwd": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_shell_nonzero_exit_tail",
+      "kind": "vector",
+      "target": "lifecycle_shell",
+      "kwargs": {
+        "config": {
+          "command": "sh",
+          "args": [
+            "-c",
+            "head -c 2100 /dev/zero | tr '\\000' x; exit 3"
+          ]
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:shell",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+              "error": "Command exited with code 3: [truncated]\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx full output stored on cron run (2100 chars)",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "sh",
+                "-c",
+                "head -c 2100 /dev/zero | tr '\\000' x; exit 3"
+              ],
+              "cwd": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_shell_default_timeout",
+      "kind": "vector",
+      "target": "lifecycle_shell",
+      "kwargs": {
+        "config": {
+          "command": "catalog-cron-held-command"
+        },
+        "child": "honours_term"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:shell",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Shell command timed out after 60s",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            },
+            "child_returncode_after": -15
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "catalog-cron-held-command"
+              ],
+              "cwd": null
+            },
+            {
+              "op": "terminate"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_shell_term_ignoring_child",
+      "kind": "vector",
+      "target": "lifecycle_shell",
+      "kwargs": {
+        "config": {
+          "command": "catalog-cron-held-command",
+          "timeout_seconds": 5
+        },
+        "child": "ignores_term"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:shell",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Shell command timed out after 5s",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            },
+            "child_returncode_after": null
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "catalog-cron-held-command"
+              ],
+              "cwd": null
+            },
+            {
+              "op": "terminate"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_shell_command_absent",
+      "kind": "vector",
+      "target": "lifecycle_shell",
+      "kwargs": {
+        "config": {
+          "args": [
+            "catalog"
+          ]
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:shell",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "shell action requires 'command' in action_config",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_shell_command_not_found",
+      "kind": "vector",
+      "target": "lifecycle_shell",
+      "kwargs": {
+        "config": {
+          "command": "catalog-cron-absent-command"
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:shell",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "[Errno 2] No such file or directory: 'catalog-cron-absent-command'",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "subprocess",
+              "argv": [
+                "catalog-cron-absent-command"
+              ],
+              "cwd": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_action_type_unknown",
+      "kind": "vector",
+      "target": "lifecycle_shell",
+      "kwargs": {
+        "config": {
+          "command": "printf",
+          "args": [
+            "unused"
+          ]
+        },
+        "action_type": "catalog-unknown"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:shell",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Unknown action_type: catalog-unknown",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_prompt_missing",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {}
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "agent_spawn action requires a 'prompt' in action_config",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_readiness_blocked",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        },
+        "services": "blocked"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "skipped",
+              "output": "Agent spawn skipped: daemon_startup_not_ready",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": "daemon_startup_not_ready"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_runner_missing",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        },
+        "runner": false
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "agent_runner not configured for cron executor",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_no_git_checkout",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        },
+        "services": "no_git"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "No Git manager available for project 'project:main'",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_no_session_store",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        },
+        "services": "no_sessions"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Session manager not configured for cron executor",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_session_register_fails",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        },
+        "register": "fails"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Failed to create parent session for cron agent spawn",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_named_definition",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report",
+          "agent_definition": "catalog-cron-definition",
+          "timeout_seconds": 900
+        },
+        "definition": {
+          "name": "catalog-cron-definition",
+          "provider": "codex",
+          "prompts": {
+            "agent": "Write the catalog report."
+          },
+          "workflows": {
+            "rule_selectors": {
+              "include": [
+                "tag:catalog-cron"
+              ]
+            },
+            "rules": [
+              "catalog-cron-rule"
+            ],
+            "variables": {
+              "catalog_flag": true
+            }
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "dispatched",
+              "output": "Agent dispatched: run_id=agent-run:spawned",
+              "error": null,
+              "agent_run_id": "agent-run:spawned",
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": {
+                "type": "agent_run",
+                "id": "agent-run:spawned",
+                "status": "running",
+                "terminal": false,
+                "missing": false
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "resolve_agent",
+              "name": "catalog-cron-definition",
+              "project_id": "project:main",
+              "cli_source": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "spawn_agent",
+              "prompt": "catalog cron report",
+              "runner": "<SimpleNamespace>",
+              "agent_body": {
+                "definition": "catalog-cron-definition"
+              },
+              "agent_lookup_name": "catalog-cron-definition",
+              "initial_variables": {
+                "_agent_type": "catalog-cron-definition",
+                "_agent_rules": [
+                  "catalog-cron-rule"
+                ],
+                "catalog_flag": true
+              },
+              "provider": "codex",
+              "workflow": null,
+              "timeout": 900,
+              "parent_session_id": "generated:1",
+              "project_path": "/srv/catalog-cron/checkout",
+              "target_project_id": "project:main",
+              "git_manager": "<SimpleNamespace>",
+              "session_manager": "<SessionsDouble>",
+              "db": "<PostgresHubDatabase>",
+              "completion_registry": null,
+              "daemon_config": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_provider_precedence",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report",
+          "agent_definition": "catalog-cron-definition",
+          "provider": "gemini"
+        },
+        "definition": {
+          "name": "catalog-cron-definition",
+          "provider": "codex",
+          "prompts": {
+            "agent": "Write the catalog report."
+          },
+          "workflows": {
+            "rule_selectors": {
+              "include": []
+            }
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "dispatched",
+              "output": "Agent dispatched: run_id=agent-run:spawned",
+              "error": null,
+              "agent_run_id": "agent-run:spawned",
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": {
+                "type": "agent_run",
+                "id": "agent-run:spawned",
+                "status": "running",
+                "terminal": false,
+                "missing": false
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "resolve_agent",
+              "name": "catalog-cron-definition",
+              "project_id": "project:main",
+              "cli_source": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "spawn_agent",
+              "prompt": "catalog cron report",
+              "runner": "<SimpleNamespace>",
+              "agent_body": {
+                "definition": "catalog-cron-definition"
+              },
+              "agent_lookup_name": "catalog-cron-definition",
+              "initial_variables": {
+                "_agent_type": "catalog-cron-definition"
+              },
+              "provider": "gemini",
+              "workflow": null,
+              "timeout": 300,
+              "parent_session_id": "generated:1",
+              "project_path": "/srv/catalog-cron/checkout",
+              "target_project_id": "project:main",
+              "git_manager": "<SimpleNamespace>",
+              "session_manager": "<SessionsDouble>",
+              "db": "<PostgresHubDatabase>",
+              "completion_registry": null,
+              "daemon_config": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_provider_inherit",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report",
+          "agent_definition": "catalog-cron-definition"
+        },
+        "definition": {
+          "name": "catalog-cron-definition",
+          "provider": "inherit",
+          "prompts": {
+            "agent": "Write the catalog report."
+          },
+          "workflows": {
+            "rule_selectors": {
+              "include": []
+            }
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "dispatched",
+              "output": "Agent dispatched: run_id=agent-run:spawned",
+              "error": null,
+              "agent_run_id": "agent-run:spawned",
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": {
+                "type": "agent_run",
+                "id": "agent-run:spawned",
+                "status": "running",
+                "terminal": false,
+                "missing": false
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "resolve_agent",
+              "name": "catalog-cron-definition",
+              "project_id": "project:main",
+              "cli_source": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "spawn_agent",
+              "prompt": "catalog cron report",
+              "runner": "<SimpleNamespace>",
+              "agent_body": {
+                "definition": "catalog-cron-definition"
+              },
+              "agent_lookup_name": "catalog-cron-definition",
+              "initial_variables": {
+                "_agent_type": "catalog-cron-definition"
+              },
+              "provider": "claude",
+              "workflow": null,
+              "timeout": 300,
+              "parent_session_id": "generated:1",
+              "project_path": "/srv/catalog-cron/checkout",
+              "target_project_id": "project:main",
+              "git_manager": "<SimpleNamespace>",
+              "session_manager": "<SessionsDouble>",
+              "db": "<PostgresHubDatabase>",
+              "completion_registry": null,
+              "daemon_config": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_dispatched",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "dispatched",
+              "output": "Agent dispatched: run_id=agent-run:spawned",
+              "error": null,
+              "agent_run_id": "agent-run:spawned",
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": {
+                "type": "agent_run",
+                "id": "agent-run:spawned",
+                "status": "running",
+                "terminal": false,
+                "missing": false
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "spawn_agent",
+              "prompt": "catalog cron report",
+              "runner": "<SimpleNamespace>",
+              "agent_body": null,
+              "agent_lookup_name": null,
+              "initial_variables": {},
+              "provider": "claude",
+              "workflow": null,
+              "timeout": 300,
+              "parent_session_id": "generated:1",
+              "project_path": "/srv/catalog-cron/checkout",
+              "target_project_id": "project:main",
+              "git_manager": "<SimpleNamespace>",
+              "session_manager": "<SessionsDouble>",
+              "db": "<PostgresHubDatabase>",
+              "completion_registry": null,
+              "daemon_config": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_spawn_without_run_id",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        },
+        "spawn": "no_run_id"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Agent spawn succeeded without a structured run_id",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "spawn_agent",
+              "prompt": "catalog cron report",
+              "runner": "<SimpleNamespace>",
+              "agent_body": null,
+              "agent_lookup_name": null,
+              "initial_variables": {},
+              "provider": "claude",
+              "workflow": null,
+              "timeout": 300,
+              "parent_session_id": "generated:1",
+              "project_path": "/srv/catalog-cron/checkout",
+              "target_project_id": "project:main",
+              "git_manager": "<SimpleNamespace>",
+              "session_manager": "<SessionsDouble>",
+              "db": "<PostgresHubDatabase>",
+              "completion_registry": null,
+              "daemon_config": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_spawn_fails",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        },
+        "spawn": "fails"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Agent spawn failed: catalog spawn refused",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "spawn_agent",
+              "prompt": "catalog cron report",
+              "runner": "<SimpleNamespace>",
+              "agent_body": null,
+              "agent_lookup_name": null,
+              "initial_variables": {},
+              "provider": "claude",
+              "workflow": null,
+              "timeout": 300,
+              "parent_session_id": "generated:1",
+              "project_path": "/srv/catalog-cron/checkout",
+              "target_project_id": "project:main",
+              "git_manager": "<SimpleNamespace>",
+              "session_manager": "<SessionsDouble>",
+              "db": "<PostgresHubDatabase>",
+              "completion_registry": null,
+              "daemon_config": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_overlap_default_skips",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report"
+        },
+        "active_child": true
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "skipped",
+              "output": "Skipped: active child agent_run agent-run:child is running",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_overlap_allow",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report",
+          "overlap_policy": "allow"
+        },
+        "active_child": true
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "dispatched",
+              "output": "Agent dispatched: run_id=agent-run:spawned",
+              "error": null,
+              "agent_run_id": "agent-run:spawned",
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": {
+                "type": "agent_run",
+                "id": "agent-run:spawned",
+                "status": "running",
+                "terminal": false,
+                "missing": false
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "spawn_agent",
+              "prompt": "catalog cron report",
+              "runner": "<SimpleNamespace>",
+              "agent_body": null,
+              "agent_lookup_name": null,
+              "initial_variables": {},
+              "provider": "claude",
+              "workflow": null,
+              "timeout": 300,
+              "parent_session_id": "generated:1",
+              "project_path": "/srv/catalog-cron/checkout",
+              "target_project_id": "project:main",
+              "git_manager": "<SimpleNamespace>",
+              "session_manager": "<SessionsDouble>",
+              "db": "<PostgresHubDatabase>",
+              "completion_registry": null,
+              "daemon_config": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_agent_overlap_invalid_policy",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report",
+          "overlap_policy": "catalog-sometimes"
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Invalid overlap_policy for cron job job:agent: 'catalog-sometimes'; expected 'skip_if_active' or 'allow'",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_executor_missing",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "executor_from": "none"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "pipeline_executor not configured for cron executor",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_disabled",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "pipeline": "disabled"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "skipped",
+              "output": "Skipped: pipeline 'catalog-cron-pipeline' is disabled",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_missing",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "pipeline": "missing"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Pipeline 'catalog-cron-pipeline' not found",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_executor_per_project",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "executor_from": "services"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "completed",
+              "output": "Pipeline completed: execution_id=pipeline-execution:created",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            },
+            "executor_requested_for": [
+              "project:main"
+            ]
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_system_session_restored",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "drop_system_session": true
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "completed",
+              "output": "Pipeline completed: execution_id=pipeline-execution:created",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            },
+            "system_session_present_after": true
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_background_success",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline",
+          "inputs": {
+            "scope": "catalog"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "completed",
+              "output": "Pipeline completed: execution_id=pipeline-execution:created",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{\"scope\": \"catalog\"}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {
+                "scope": "catalog"
+              },
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_background_failure",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "execute": "raises"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": "Pipeline dispatched: execution_id=pipeline-execution:created",
+              "error": "catalog pipeline step failed",
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            },
+            {
+              "op": "update_step_execution",
+              "step_execution_id": "pipeline-step:running",
+              "status": "failed",
+              "error": "catalog pipeline step failed"
+            },
+            {
+              "op": "update_execution_status",
+              "execution_id": "pipeline-execution:created",
+              "status": "failed",
+              "outputs_json": "{\"error\": \"catalog pipeline step failed\"}"
+            },
+            {
+              "op": "close_child_session",
+              "execution_id": "pipeline-execution:created"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_background_cancelled",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "execute": "cancelled"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": "Pipeline dispatched: execution_id=pipeline-execution:created",
+              "error": "Pipeline cancelled: execution_id=pipeline-execution:created",
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_approval_required",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "execute": "approval"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "dispatched",
+              "output": "Pipeline dispatched: execution_id=pipeline-execution:created",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_timeout_closes_child",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "execute": "timeout"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": "Pipeline dispatched: execution_id=pipeline-execution:created",
+              "error": "pipeline cron action timed out after 1440s",
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            },
+            {
+              "op": "update_step_execution",
+              "step_execution_id": "pipeline-step:running",
+              "status": "failed",
+              "error": "pipeline cron action timed out after 1440s"
+            },
+            {
+              "op": "update_execution_status",
+              "execution_id": "pipeline-execution:created",
+              "status": "failed",
+              "outputs_json": "{\"error\": \"pipeline cron action timed out after 1440s\"}"
+            },
+            {
+              "op": "close_child_session",
+              "execution_id": "pipeline-execution:created"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_overlap_default_skips",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "active_child": true
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "skipped",
+              "output": "Skipped: active child pipeline_execution pipeline-execution:child is waiting_approval",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_pipeline_overlap_allow",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline",
+          "overlap_policy": "allow"
+        },
+        "active_child": true
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "completed",
+              "output": "Pipeline completed: execution_id=pipeline-execution:created",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_success",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {},
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "completed",
+              "output": "handled: catalog-cron-handler",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "handler",
+              "job_id": "job:handler",
+              "job_name": "catalog-cron-handler"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_output_oversized",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "mode": "oversized"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "completed",
+              "output": "output:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "handler",
+              "job_id": "job:handler",
+              "job_name": "catalog-cron-handler"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_unregistered",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "handler": "catalog-cron-unregistered-handler"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "No handler registered: 'catalog-cron-unregistered-handler'. Available: ['catalog-cron-handler']",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_timeout_outlives_budget",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "mode": "slow",
+        "timeout": 3600,
+        "budget_seconds": 0.01
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "completed",
+              "output": "catalog handler finished past the default budget",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "handler",
+              "job_id": "job:handler",
+              "job_name": "catalog-cron-handler"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_timeout_bool",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "timeout": true
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "action_config.timeout_seconds must be a positive finite number",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_timeout_nan",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "timeout": "nan"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "action_config.timeout_seconds must be a positive finite number",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_timeout_inf",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "timeout": "inf"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "action_config.timeout_seconds must be a positive finite number",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_timeout_zero",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "timeout": 0
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "action_config.timeout_seconds must be a positive finite number",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_handler_timeout_negative",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "timeout": -1
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "action_config.timeout_seconds must be a positive finite number",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_timeout_envelope_agent_spawn",
+      "kind": "vector",
+      "target": "lifecycle_agent",
+      "kwargs": {
+        "config": {
+          "prompt": "catalog cron report",
+          "timeout_seconds": 45
+        },
+        "spawn": "timeout"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:agent",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "agent_spawn cron action timed out after 45s",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "readiness",
+              "reason": null
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:agent-run:dispatch-agent-spawn",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "spawn_agent",
+              "prompt": "catalog cron report",
+              "runner": "<SimpleNamespace>",
+              "agent_body": null,
+              "agent_lookup_name": null,
+              "initial_variables": {},
+              "provider": "claude",
+              "workflow": null,
+              "timeout": 45,
+              "parent_session_id": "generated:1",
+              "project_path": "/srv/catalog-cron/checkout",
+              "target_project_id": "project:main",
+              "git_manager": "<SimpleNamespace>",
+              "session_manager": "<SessionsDouble>",
+              "db": "<PostgresHubDatabase>",
+              "completion_registry": null,
+              "daemon_config": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_timeout_envelope_pipeline",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline",
+          "timeout_seconds": 45
+        },
+        "execute": "timeout"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": "Pipeline dispatched: execution_id=pipeline-execution:created",
+              "error": "pipeline cron action timed out after 45s",
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            },
+            {
+              "op": "update_step_execution",
+              "step_execution_id": "pipeline-step:running",
+              "status": "failed",
+              "error": "pipeline cron action timed out after 45s"
+            },
+            {
+              "op": "update_execution_status",
+              "execution_id": "pipeline-execution:created",
+              "status": "failed",
+              "outputs_json": "{\"error\": \"pipeline cron action timed out after 45s\"}"
+            },
+            {
+              "op": "close_child_session",
+              "execution_id": "pipeline-execution:created"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_timeout_envelope_handler",
+      "kind": "vector",
+      "target": "lifecycle_handler",
+      "kwargs": {
+        "mode": "timeout"
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:handler",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "handler cron action timed out after 1440s",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "handler",
+              "job_id": "job:handler",
+              "job_name": "catalog-cron-handler"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_shutdown_cancels_background",
+      "kind": "vector",
+      "target": "lifecycle_pipeline",
+      "kwargs": {
+        "config": {
+          "pipeline_name": "catalog-cron-pipeline"
+        },
+        "execute": "hang",
+        "shutdown": true
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "background_cancelled": [
+              true
+            ],
+            "background_left": 0,
+            "run": {
+              "id": "run:dispatch",
+              "cron_job_id": "job:pipeline",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "dispatched",
+              "output": "Pipeline dispatched: execution_id=pipeline-execution:created",
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": "pipeline-execution:created",
+              "scheduler_owner": null,
+              "child": {
+                "type": "pipeline_execution",
+                "id": "pipeline-execution:created",
+                "status": null,
+                "terminal": false,
+                "missing": true
+              },
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": [
+            {
+              "op": "load_pipeline",
+              "pipeline_name": "catalog-cron-pipeline",
+              "project_id": "project:main"
+            },
+            {
+              "op": "register_session",
+              "external_id": "cron-job:pipeline-run:dispatch-catalog-cron-pipeline",
+              "machine_id": null,
+              "source": "cron",
+              "project_id": "project:main",
+              "parent_session_id": "session:system",
+              "agent_depth": 0
+            },
+            {
+              "op": "create_execution",
+              "pipeline_name": "catalog-cron-pipeline",
+              "inputs_json": "{}",
+              "session_id": "generated:1",
+              "definition_json": "{\"name\": \"catalog-cron-pipeline\"}"
+            },
+            {
+              "op": "execute_pipeline",
+              "pipeline": "catalog-cron-pipeline",
+              "inputs": {},
+              "project_id": "project:main",
+              "execution_id": "pipeline-execution:created",
+              "session_id": "generated:1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "lifecycle_startup_interrupted_run_failed",
+      "kind": "vector",
+      "target": "lifecycle_startup_reconcile",
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_children:utc_now"
+        ]
+      },
+      "kwargs": {
+        "jobs": [
+          {
+            "label": "running",
+            "status": "running",
+            "next_run_in_seconds": 86400
+          },
+          {
+            "label": "pending",
+            "status": "pending",
+            "next_run_in_seconds": 86400
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "result": {
+              "dispatched": 0,
+              "interrupted": 2,
+              "requeued": 2
+            },
+            "runs": [
+              {
+                "id": "run:running",
+                "cron_job_id": "job:running",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "interrupted",
+                "output": null,
+                "error": "Cron run was interrupted by a daemon restart",
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": null,
+                "child": null,
+                "created_at": "<set at runtime>"
+              },
+              {
+                "id": "run:pending",
+                "cron_job_id": "job:pending",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": null,
+                "completed_at": "<set at runtime>",
+                "status": "interrupted",
+                "output": null,
+                "error": "Cron run was interrupted by a daemon restart",
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": null,
+                "child": null,
+                "created_at": "<set at runtime>"
+              }
+            ],
+            "next_run_at": {
+              "job:running": "2027-01-01T12:01:00+00:00",
+              "job:pending": "2027-01-01T12:01:00+00:00"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_startup_interrupted_job_requeued",
+      "kind": "vector",
+      "target": "lifecycle_startup_reconcile",
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_children:utc_now"
+        ]
+      },
+      "kwargs": {
+        "jobs": [
+          {
+            "label": "later",
+            "status": "running",
+            "next_run_in_seconds": 86400
+          },
+          {
+            "label": "sooner",
+            "status": "running",
+            "next_run_in_seconds": 30
+          },
+          {
+            "label": "disabled",
+            "status": "running",
+            "next_run_in_seconds": 86400,
+            "enabled": false
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "result": {
+              "dispatched": 0,
+              "interrupted": 3,
+              "requeued": 1
+            },
+            "runs": [
+              {
+                "id": "run:later",
+                "cron_job_id": "job:later",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "interrupted",
+                "output": null,
+                "error": "Cron run was interrupted by a daemon restart",
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": null,
+                "child": null,
+                "created_at": "<set at runtime>"
+              },
+              {
+                "id": "run:sooner",
+                "cron_job_id": "job:sooner",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "interrupted",
+                "output": null,
+                "error": "Cron run was interrupted by a daemon restart",
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": null,
+                "child": null,
+                "created_at": "<set at runtime>"
+              },
+              {
+                "id": "run:disabled",
+                "cron_job_id": "job:disabled",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "interrupted",
+                "output": null,
+                "error": "Cron run was interrupted by a daemon restart",
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": null,
+                "child": null,
+                "created_at": "<set at runtime>"
+              }
+            ],
+            "next_run_at": {
+              "job:later": "2027-01-01T12:01:00+00:00",
+              "job:sooner": "2027-01-01T12:00:30+00:00",
+              "job:disabled": "2027-01-02T12:00:00+00:00"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_sweep_orphaned_active_run",
+      "kind": "vector",
+      "target": "lifecycle_sweep_orphans",
+      "kwargs": {},
+      "expect": {
+        "result": {
+          "outcome": {
+            "swept": 1,
+            "runs": [
+              {
+                "id": "run:orphan",
+                "cron_job_id": "job:orphan",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": "<set at runtime>",
+                "status": "failed",
+                "output": null,
+                "error": "Orphaned cron run had no live scheduler task at dispatch time",
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": "scheduler:own",
+                "child": null,
+                "created_at": "<set at runtime>"
+              },
+              {
+                "id": "run:tracked",
+                "cron_job_id": "job:tracked",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": null,
+                "status": "running",
+                "output": null,
+                "error": null,
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": "scheduler:own",
+                "child": null,
+                "created_at": "<set at runtime>"
+              },
+              {
+                "id": "run:foreign",
+                "cron_job_id": "job:foreign",
+                "machine_id": "machine:local",
+                "triggered_at": "<set at runtime>",
+                "started_at": "<set at runtime>",
+                "completed_at": null,
+                "status": "running",
+                "output": null,
+                "error": null,
+                "agent_run_id": null,
+                "pipeline_execution_id": null,
+                "scheduler_owner": null,
+                "child": null,
+                "created_at": "<set at runtime>"
+              }
+            ]
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_sweep_stale_running_run",
+      "kind": "vector",
+      "target": "lifecycle_sweep_stale",
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_runs:utc_now"
+        ]
+      },
+      "kwargs": {
+        "started_seconds_ago": 1570
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "stale_run_timeout_seconds": 1560,
+            "swept": 1,
+            "run": {
+              "id": "run:stale",
+              "cron_job_id": "job:stale",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": "<set at runtime>",
+              "status": "failed",
+              "output": null,
+              "error": "Cron run exceeded running timeout (1560s)",
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_sweep_stale_within_grace_kept",
+      "kind": "vector",
+      "target": "lifecycle_sweep_stale",
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_runs:utc_now"
+        ]
+      },
+      "kwargs": {
+        "started_seconds_ago": 1500
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "stale_run_timeout_seconds": 1560,
+            "swept": 0,
+            "run": {
+              "id": "run:stale",
+              "cron_job_id": "job:stale",
+              "machine_id": "machine:local",
+              "triggered_at": "<set at runtime>",
+              "started_at": "<set at runtime>",
+              "completed_at": null,
+              "status": "running",
+              "output": null,
+              "error": null,
+              "agent_run_id": null,
+              "pipeline_execution_id": null,
+              "scheduler_owner": null,
+              "child": null,
+              "created_at": "<set at runtime>"
+            }
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_protected_lease_over_time",
+      "kind": "vector",
+      "target": "lifecycle_protected_leases",
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.scheduler.scheduler:utc_now"
+        ]
+      },
+      "kwargs": {
+        "runs": [
+          {
+            "label": "early",
+            "config": {
+              "restart_protected": true,
+              "timeout_seconds": 1800
+            },
+            "started_seconds_ago": 600
+          },
+          {
+            "label": "late",
+            "config": {
+              "restart_protected": true,
+              "timeout_seconds": 1800
+            },
+            "started_seconds_ago": 1700
+          },
+          {
+            "label": "expired",
+            "config": {
+              "restart_protected": true,
+              "timeout_seconds": 1800
+            },
+            "started_seconds_ago": 1900
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "restart_protected": {
+              "job:early": true,
+              "job:late": true,
+              "job:expired": true
+            },
+            "protected_runs": [
+              {
+                "run_id": "run:late",
+                "job_id": "job:late",
+                "job_name": "catalog-cron-late",
+                "started_at": "<set at runtime>",
+                "elapsed_seconds": 1700.0,
+                "remaining_seconds": 100.0
+              },
+              {
+                "run_id": "run:early",
+                "job_id": "job:early",
+                "job_name": "catalog-cron-early",
+                "started_at": "<set at runtime>",
+                "elapsed_seconds": 600.0,
+                "remaining_seconds": 1200.0
+              }
+            ]
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_protected_flag_in_action_config",
+      "kind": "vector",
+      "target": "lifecycle_protected_leases",
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.scheduler.scheduler:utc_now"
+        ]
+      },
+      "kwargs": {
+        "runs": [
+          {
+            "label": "flag-true",
+            "config": {
+              "restart_protected": true
+            },
+            "started_seconds_ago": 60
+          },
+          {
+            "label": "flag-false",
+            "config": {
+              "restart_protected": false
+            },
+            "started_seconds_ago": 120
+          },
+          {
+            "label": "flag-absent",
+            "config": {},
+            "started_seconds_ago": 180
+          },
+          {
+            "label": "flag-text",
+            "config": {
+              "restart_protected": "yes"
+            },
+            "started_seconds_ago": 240
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "restart_protected": {
+              "job:flag-true": true,
+              "job:flag-false": false,
+              "job:flag-absent": false,
+              "job:flag-text": true
+            },
+            "protected_runs": [
+              {
+                "run_id": "run:flag-text",
+                "job_id": "job:flag-text",
+                "job_name": "catalog-cron-flag-text",
+                "started_at": "<set at runtime>",
+                "elapsed_seconds": 240.0,
+                "remaining_seconds": 1200.0
+              },
+              {
+                "run_id": "run:flag-true",
+                "job_id": "job:flag-true",
+                "job_name": "catalog-cron-flag-true",
+                "started_at": "<set at runtime>",
+                "elapsed_seconds": 60.0,
+                "remaining_seconds": 1380.0
+              }
+            ]
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_cleanup_old_runs_thirty_days",
+      "kind": "vector",
+      "target": "lifecycle_cleanup_runs",
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.storage.cron_runs:utc_now"
+        ]
+      },
+      "kwargs": {
+        "days": 30,
+        "runs": [
+          {
+            "label": "old-completed",
+            "status": "completed",
+            "age_days": 31
+          },
+          {
+            "label": "old-failed",
+            "status": "failed",
+            "age_days": 45
+          },
+          {
+            "label": "recent-completed",
+            "status": "completed",
+            "age_days": 29
+          },
+          {
+            "label": "old-running",
+            "status": "running",
+            "age_days": 31
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "outcome": {
+            "deleted": 2,
+            "kept": [
+              "run:old-running",
+              "run:recent-completed"
+            ]
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_race_heartbeat_and_run_now",
+      "kind": "vector",
+      "target": "lifecycle_race_heartbeat_and_run_now",
+      "kwargs": {},
+      "expect": {
+        "result": {
+          "outcome": {
+            "runs": 1,
+            "executions": 1,
+            "manual_answer_is_the_run": true
+          },
+          "effects": []
+        }
+      }
+    },
+    {
+      "id": "lifecycle_race_heartbeat_capacity",
+      "kind": "vector",
+      "target": "lifecycle_race_heartbeat_capacity",
+      "kwargs": {},
+      "expect": {
+        "result": {
+          "outcome": {
+            "manual_admitted": true,
+            "scheduled_runs": 0,
+            "manual_runs": 1,
+            "executions": 1,
+            "running_while_held": 1
+          },
+          "effects": []
+        }
+      }
+    }
+  ]
+}

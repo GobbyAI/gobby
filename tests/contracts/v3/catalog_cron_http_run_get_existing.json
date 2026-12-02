@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_run_get_existing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/runs/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/runs/738e2327-f5a6-5956-8c1b-7532ad6d9c92",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_run_get_existing.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "run": {
+        "id": "738e2327-f5a6-5956-8c1b-7532ad6d9c92",
+        "cron_job_id": "0c3ac82c-b2db-571a-9663-50baf8094952",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "triggered_at": "2026-01-01T00:00:00+00:00",
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "completed_at": "2026-01-01T00:00:05+00:00",
+        "status": "completed",
+        "output": "ok",
+        "error": null,
+        "agent_run_id": null,
+        "pipeline_execution_id": null,
+        "scheduler_owner": "catalog-cron-other-daemon",
+        "child": null,
+        "created_at": "2026-01-01T00:00:00+00:00"
+      }
+    }
+  },
+  "mask": []
+}

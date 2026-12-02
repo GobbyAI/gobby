@@ -9,7 +9,7 @@ use schema::*;
 pub fn contract() -> CliContract {
     CliContract {
         tool: "gcode",
-        contract_version: 13,
+        contract_version: 14,
         summary: "Fast code index CLI for Gobby.",
         global_flags: vec![
             FlagContract::value("--project", "ROOT"),
@@ -460,6 +460,7 @@ pub fn contract() -> CliContract {
                 positionals: vec![],
                 flags: vec![
                     FlagContract::value("--project-id", "PROJECT_ID"),
+                    FlagContract::switch("--orphan-only"),
                     format_flag(),
                 ],
                 json_output_keys: graph_lifecycle_keys(),
@@ -489,6 +490,19 @@ pub fn contract() -> CliContract {
                 )
             },
             CommandContract {
+                daemon_consumed: true,
+                positionals: vec![],
+                flags: vec![
+                    FlagContract::value("--project-id", "PROJECT_ID"),
+                    format_flag(),
+                ],
+                json_output_keys: graph_projects_keys(),
+                ..CommandContract::new(
+                    "graph projects",
+                    "List every project namespace the code-index graph holds.",
+                )
+            },
+            CommandContract {
                 positionals: vec![],
                 flags: vec![FlagContract::value("--top-n", "N"), format_flag()],
                 json_output_keys: graph_report_keys(),
@@ -513,6 +527,7 @@ pub fn contract() -> CliContract {
                 flags: vec![
                     FlagContract::value("--project-id", "PROJECT_ID"),
                     FlagContract::switch("--drop-collection"),
+                    FlagContract::switch("--orphan-only"),
                     format_flag(),
                 ],
                 json_output_keys: vector_lifecycle_keys(),

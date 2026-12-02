@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_read_nested_ok",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/08e1d53d-03c3-5746-ae63-84634f8196a0/files/references/area/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "2c6a8950-cce0-5f5e-8e41-6c152c67c9bc"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_read_nested_ok.sql"
+    }
+  ],
+  "mask": []
+}

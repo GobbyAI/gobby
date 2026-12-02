@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_update_session",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/agents/definitions/{definition_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/agents/definitions/eb069daf-5e0d-5477-855c-78de2d4c5aac",
+    "query": {},
+    "headers": {},
+    "body": {
+      "description": "Synthetic."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "catalog_tpl_http_agents_update_session.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_search_bad_mode",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/search",
+    "query": {
+      "q": "syna5a0c1aac7a",
+      "mode": "bogus",
+      "project_id": "bacbf35f-d5f6-5dc2-8bd0-766fbfcd083d"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "bacbf35f-d5f6-5dc2-8bd0-766fbfcd083d"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "query": "syna5a0c1aac7a",
+      "results": [],
+      "count": 0
+    }
+  },
+  "mask": []
+}

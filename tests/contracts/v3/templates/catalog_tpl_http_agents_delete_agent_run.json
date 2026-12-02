@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_delete_agent_run",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP DELETE /api/agents/definitions/{definition_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/agents/definitions/bec063c0-f449-504c-ac4e-37d1eebd0759",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "catalog_tpl_http_agents_delete_agent_run.sql"
+    }
+  ],
+  "mask": []
+}

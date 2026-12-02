@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 
 from gobby.communications.models import ChannelNotFoundError, CommsAttachment, CommsMessage
 from gobby.communications.operator_routing import drain_operator_messages, is_operator_dm
-from gobby.communications.sticker_vision import apply_sticker_vision
 from gobby.communications.telegram_decisions import (
     accept_decision_callback,
     settle_decision_callback,
@@ -249,11 +248,6 @@ class InboundCommunications:
                     downloaded_attachments,
                     manager.get_voice_transcriber(),
                     timeout_seconds=manager.voice_transcription_timeout_seconds,
-                )
-                await apply_sticker_vision(
-                    message,
-                    downloaded_attachments,
-                    manager.get_vision_extract_service(),
                 )
                 if downloaded_attachments:
                     persisted, saved_attachments = await asyncio.to_thread(

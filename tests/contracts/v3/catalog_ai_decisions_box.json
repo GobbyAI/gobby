@@ -1,0 +1,147 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_box",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_binary_images",
+  "tags": [
+    "head:e9a9f0d6c6dcac7771d64a103162b09b158ed6e6"
+  ],
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic shapes"
+      },
+      "questions": {
+        "logo": {
+          "type": "box",
+          "instructions": "Find the synthetic logo.",
+          "image_path": "@checkout@/shape.png"
+        },
+        "button": {
+          "type": "box",
+          "instructions": "Find the synthetic button.",
+          "image_path": "@checkout@/shape.jpg"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "file": {
+        "path": "shape.png",
+        "content_base64": "iVBORw0KGgoAAAANSUhEUgAAARgAAAEYCAAAAACi5bZQAAABXUlEQVR42u3QAREAAAQEMBT/6gpI4LYI6xSXUSBGjBgxYsSIESNGjBjEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIEYMYMWLEiBEjRowYMWLEKBAjRowYMWLEiBEjRgxixIgRI0aMGDFivlvwaAKvgv4TogAAAABJRU5ErkJggg==",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    },
+    {
+      "file": {
+        "path": "shape.jpg",
+        "content_base64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAEYARgBAREA/8QAFQABAQAAAAAAAAAAAAAAAAAAAAH/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/AIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//2Q==",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "answers": {
+        "logo": {
+          "type": "box",
+          "success": true,
+          "answer": {
+            "box": {
+              "top": 0.1,
+              "bottom": 0.4,
+              "left": 0.2,
+              "right": 0.6
+            },
+            "confidence": 0.95
+          },
+          "response_model": "synthetic-decision-response",
+          "backend_identity": null
+        },
+        "button": {
+          "type": "box",
+          "success": true,
+          "answer": {
+            "box": {
+              "top": 0.5,
+              "bottom": 0.9,
+              "left": 0.05,
+              "right": 0.3
+            },
+            "confidence": 0.8
+          },
+          "response_model": "synthetic-decision-response",
+          "backend_identity": null
+        }
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "decision"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "decision",
+          "method": "POST",
+          "path": "/alpha/decisions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-decision-model",
+            "state": {
+              "fixture": "synthetic shapes"
+            },
+            "questions": {
+              "logo": {
+                "type": "box",
+                "instructions": [
+                  "Find the synthetic logo.",
+                  {
+                    "type": "image_url",
+                    "image_url": {
+                      "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAARgAAAEYCAAAAACi5bZQAAABXUlEQVR42u3QAREAAAQEMBT/6gpI4LYI6xSXUSBGjBgxYsSIESNGjBjEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIEYMYMWLEiBEjRowYMWLEKBAjRowYMWLEiBEjRgxixIgRI0aMGDFivlvwaAKvgv4TogAAAABJRU5ErkJggg=="
+                    }
+                  }
+                ]
+              },
+              "button": {
+                "type": "box",
+                "instructions": [
+                  "Find the synthetic button.",
+                  {
+                    "type": "image_url",
+                    "image_url": {
+                      "url": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAEYARgBAREA/8QAFQABAQAAAAAAAAAAAAAAAAAAAAH/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/AIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//2Q=="
+                    }
+                  }
+                ]
+              }
+            },
+            "provider": {
+              "zdr": true,
+              "data_collection": "deny"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

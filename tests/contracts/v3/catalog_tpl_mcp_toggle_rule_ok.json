@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_toggle_rule_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:toggle_rule",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "toggle_rule",
+    "arguments": {
+      "name": "synthetic-tpl-mr-toggle",
+      "enabled": false
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_toggle_rule_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "rule": {
+        "id": "654457f7-850c-552b-baac-81ad8b8fd9b4",
+        "name": "synthetic-tpl-mr-toggle",
+        "description": "Synthetic seeded row.",
+        "event": "task_close",
+        "group": null,
+        "when": "False",
+        "match": null,
+        "effects": [
+          {
+            "reason": "synthetic-tpl",
+            "type": "block"
+          }
+        ],
+        "audience": null,
+        "agent_scope": null,
+        "enabled": false,
+        "priority": 100,
+        "source": "installed",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null,
+        "warnings": []
+      }
+    }
+  },
+  "mask": []
+}

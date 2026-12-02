@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_move_to_installed_preflight",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/skills/{skill_id}/move-to-installed",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/skills/a48263e9-95ec-5be6-84bd-841f406ac63c/move-to-installed",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "609e9df3-db86-59e3-bb60-dd0472be93ce",
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_move_to_installed_preflight.sql"
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

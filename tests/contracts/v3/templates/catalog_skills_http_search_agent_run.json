@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_search_agent_run",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP GET /api/skills/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/search",
+    "query": {
+      "q": "synw93f8f7f75c",
+      "project_id": "ba9f9876-c297-5b23-9019-92c9422fbdf8"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "ba9f9876-c297-5b23-9019-92c9422fbdf8"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_search_agent_run.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_runs_limit_over_max",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/jobs/{job_id}/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs/13b9aa72-b39c-511b-b041-060df66a6966/runs",
+    "query": {
+      "limit": "101"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_runs_limit_over_max.sql"
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "less_than_equal",
+          "loc": [
+            "query",
+            "limit"
+          ],
+          "msg": "Input should be less than or equal to 100",
+          "input": "101",
+          "ctx": {
+            "le": 100
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

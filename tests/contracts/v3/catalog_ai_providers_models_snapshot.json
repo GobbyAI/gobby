@@ -1,0 +1,192 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_models_snapshot",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "models_snapshot",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers/models",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/models",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_providers_models_snapshot.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "providers": [
+        {
+          "provider": "claude",
+          "available": false,
+          "startup_error": "claude CLI not found in PATH",
+          "display_name": "Claude Code",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "codex",
+          "available": false,
+          "startup_error": "codex CLI not found in PATH",
+          "display_name": "Codex",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          },
+          "execution_provider": "codex"
+        },
+        {
+          "provider": "droid",
+          "available": false,
+          "startup_error": "droid CLI not found in PATH",
+          "display_name": "Droid",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [
+            {
+              "canonical_model": "synthetic-snapshot-model",
+              "display_name": "Synthetic snapshot model",
+              "aliases": [
+                "synthetic-alias"
+              ],
+              "available": true,
+              "hidden": false,
+              "is_default": true,
+              "context_length": {
+                "value": 32768,
+                "source": "unknown"
+              },
+              "max_output_tokens": {
+                "value": 4096,
+                "source": "unknown"
+              },
+              "latency_class": "fast",
+              "reasoning": {
+                "status": "known",
+                "supported_efforts": [
+                  "low",
+                  "high"
+                ],
+                "default_effort": "low"
+              },
+              "input_modalities": [
+                "text"
+              ],
+              "supports_tools": true,
+              "provenance": {
+                "display_name": {
+                  "source_key": "synthetic-source",
+                  "source_url": null,
+                  "observed_at": "2026-01-01T00:00:00+00:00"
+                }
+              }
+            }
+          ],
+          "refresh": {
+            "generation": 3,
+            "sources": [
+              {
+                "source_key": "synthetic-source",
+                "source_url": null,
+                "required": true,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-01-01T00:00:00+00:00",
+                "last_success_at": "2026-01-01T00:00:00+00:00",
+                "last_error": null
+              }
+            ]
+          }
+        },
+        {
+          "provider": "grok",
+          "available": false,
+          "startup_error": null,
+          "display_name": "Grok",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "agy",
+          "available": false,
+          "startup_error": "Installed Antigravity version none does not meet required version 1.1.18.",
+          "display_name": "Antigravity",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": "Installed Antigravity version none does not meet required version 1.1.18.",
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

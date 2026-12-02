@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_schedule_type_invalid",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_schedule_type_invalid.job",
+      "action_type": "shell",
+      "action_config": {
+        "command": "printf",
+        "args": [
+          "ok"
+        ]
+      },
+      "project_id": "692625f7-228b-5cd2-9110-5a5bc166c06a",
+      "schedule_type": "weekly",
+      "cron_expr": "0 3 * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

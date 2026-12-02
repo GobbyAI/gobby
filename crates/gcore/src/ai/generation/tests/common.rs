@@ -93,7 +93,6 @@ pub(super) fn fixture_grant_state() -> GrantAiState {
     let raw = fs::read(path).expect("golden grant");
     let mut grant: crate::grant::GrantBundle =
         serde_json::from_slice(raw.trim_ascii()).expect("parse golden grant");
-    grant.capabilities.vision_extract = crate::grant::AiCapability::Daemon {};
     grant.capabilities.audio_transcribe = crate::grant::AiCapability::Daemon {};
     GrantAiState {
         capabilities: grant.capabilities.clone(),

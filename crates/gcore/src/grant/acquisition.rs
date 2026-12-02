@@ -339,11 +339,17 @@ fn acquire_interactive_unlocked(ctx: &AcquireCtx) -> Result<AcquiredGrant, Grant
         );
         let inspected = match inspect_cache_pair(&path) {
             Ok(inspected) => inspected,
-            // A cache entry that fails its checksum or no longer
-            // deserializes is not a credential source: drop it and fall
-            // through to the fresh-handshake path, the same as no cache.
-            // Contract-level errors (payload skew, API mismatch) stay loud.
-            Err(GrantError::Malformed(_)) => {
+            // A cache entry that fails its checksum, no longer
+            // deserializes, or carries a grant shape or API contract this
+            // binary does not read (written before a daemon or binary
+            // upgrade) is not a credential source: drop it and fall through
+            // to one fresh handshake, the same as no cache. A skew in that
+            // handshake's reply stays loud; it is never retried.
+            Err(
+                GrantError::Malformed(_)
+                | GrantError::PayloadSkew { .. }
+                | GrantError::ApiContractMismatch { .. },
+            ) => {
                 discard_cache_pair(&path);
                 None
             }
@@ -448,7 +454,7 @@ pub fn rehandshake(request: &AcquireRequest<'_>) -> Result<AcquiredGrant, GrantE
     let observed = load_grant_file(&destination).ok();
     let lock_path = grant_lock_path(&destination);
     let _lock = lock_with_deadline(&lock_path, ctx.stale_lock_after, ctx.deadline)?;
-    if let Some(shared) = fresh_shared_grant(&ctx, &destination)? {
+    if let Some(shared) = fresh_shared_grant(&ctx, &destination, &token)? {
         let replaced = match observed.as_ref() {
             None => true,
             Some(previous) => {
@@ -463,13 +469,21 @@ pub fn rehandshake(request: &AcquireRequest<'_>) -> Result<AcquiredGrant, GrantE
     handshake_interactive(&ctx, Some(&token), false)
 }
 
-fn fresh_shared_grant(
+pub(super) fn fresh_shared_grant(
     ctx: &AcquireCtx,
     destination: &Path,
+    token: &str,
 ) -> Result<Option<AcquiredGrant>, GrantError> {
     let grant = match load_grant_file(destination) {
         Ok(grant) => grant,
         Err(error) if cache::is_missing_grant_file(&error) => return Ok(None),
+        // A cache this binary cannot read is no shared grant: the caller's
+        // handshake replaces it, as an acquire would.
+        Err(
+            GrantError::Malformed(_)
+            | GrantError::PayloadSkew { .. }
+            | GrantError::ApiContractMismatch { .. },
+        ) => return Ok(None),
         Err(error) => {
             return Err(annotate_source(
                 error,
@@ -484,7 +498,7 @@ fn fresh_shared_grant(
         &grant,
         &ctx.project_id,
         &ctx.machine_id,
-        Some(grant.deployment.token.as_str()),
+        Some(token),
         ctx.code_overlay_project_id.as_deref(),
         false,
     )
@@ -632,7 +646,22 @@ pub(super) fn refresh_or_fail(
         }
     };
     match load_grant_file(&destination) {
-        Ok(current) if !current.is_expired(ctx.now) && !current.past_half_ttl(ctx.now) => {
+        // A replaced interactive cache is served only when it passes the
+        // checks a handshake grant passes; otherwise the handshake below runs.
+        Ok(current)
+            if !current.is_expired(ctx.now)
+                && !current.past_half_ttl(ctx.now)
+                && (managed
+                    || validate_grant(
+                        &current,
+                        &ctx.project_id,
+                        &ctx.machine_id,
+                        existing.map(|grant| grant.deployment.token.as_str()),
+                        ctx.code_overlay_project_id.as_deref(),
+                        false,
+                    )
+                    .is_ok()) =>
+        {
             if managed {
                 let (_, claims) = managed_envelope(ctx, existing)?;
                 match validate_managed_refresh(ctx, &current, &claims, existing) {
@@ -735,7 +764,7 @@ fn handshake_interactive_once(
     persist_interactive(ctx, grant, &token)
 }
 
-fn persist_interactive(
+pub(super) fn persist_interactive(
     ctx: &AcquireCtx,
     grant: GrantBundle,
     bearer: &str,
@@ -746,8 +775,19 @@ fn persist_interactive(
         &ctx.project_id,
         ctx.code_overlay_project_id.as_deref(),
     );
+    // A newer cache written by a concurrent acquire wins only when it passes
+    // the same checks as this handshake grant.
     if let Ok(existing) = load_grant_file(&path)
         && !newer_generation(Some(&existing), &grant)
+        && validate_grant(
+            &existing,
+            &ctx.project_id,
+            &ctx.machine_id,
+            Some(grant.deployment.token.as_str()),
+            ctx.code_overlay_project_id.as_deref(),
+            false,
+        )
+        .is_ok()
     {
         let settings = matching_settings(&path, &existing);
         return Ok(AcquiredGrant {
@@ -817,16 +857,24 @@ fn fetch_settings_coherent(
     } else {
         let token = interactive_bearer(&ctx.home)?;
         let session_id = interactive_session_id(ctx);
-        (
-            challenge_and_handshake(
-                &ctx.daemon_url,
-                &token,
-                ctx.interactive_identity(session_id.as_deref()),
-                None,
-                ctx.deadline,
-            )?,
-            interactive_bearer(&ctx.home).ok(),
-        )
+        let retried = challenge_and_handshake(
+            &ctx.daemon_url,
+            &token,
+            ctx.interactive_identity(session_id.as_deref()),
+            None,
+            ctx.deadline,
+        )?;
+        // The retry is cached and bound like the first grant, so it passes
+        // the same checks, pinned to the first grant's deployment.
+        validate_grant(
+            &retried,
+            &ctx.project_id,
+            &ctx.machine_id,
+            Some(grant.deployment.token.as_str()),
+            ctx.code_overlay_project_id.as_deref(),
+            false,
+        )?;
+        (retried, interactive_bearer(&ctx.home).ok())
     };
     let timeout = ctx.remaining()?;
     let retried_settings = fetch_runtime_config(

@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_verify_in_worktree_binary_missing",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:verify_in_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "verify_in_worktree",
+    "arguments": {
+      "worktree_id": "d1000246-4000-4f00-8a01-000000000001",
+      "command": "pytest tests/test_synthetic.py"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_verify_in_worktree_binary_missing.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "failed to start command: [Errno 2] No such file or directory: 'pytest'",
+    "failure_category": "environment"
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

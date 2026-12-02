@@ -1,0 +1,112 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_zip_failure_cleanup",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:2ca2649e4bf885fa96318c28d3daeb44d205bead"
+  ],
+  "ledger_key": "MCP gobby-skills:install_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "install_skill",
+    "arguments": {
+      "source": "@checkout@/archives/zip_failure_cleanup.zip"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "file": {
+        "path": "archives/zip_failure_cleanup.zip",
+        "content_base64": "UEsDBBQAAAAAAAAAIVyGl28ybgAAAG4AAAAIAAAAU0tJTEwubWQtLS0KbmFtZTogc3luLWFyY2hpdmUtemlwLWZhaWx1cmUtY2xlYW51cApkZXNjcmlwdGlvbjogU3ludGhldGljIHNvdXJjZSBmaXh0dXJlLgotLS0KClJlYWQgdGhlIGFyY2hpdmUgZ3VpZGUuClBLAwQUAAAAAAAAACFcPw579RUAAAAVAAAAGQAAAHJlZmVyZW5jZXMvbm90ZS5zeW50aGV0aWNTeW50aGV0aWMgY29tcGFuaW9uLgpQSwMEFAAAAAAAAAAhXGG31AcYAAAAGAAAACQAAAByZWZlcmVuY2VzL2NvcGllZC1iZWZvcmUtcmVmdXNhbC50eHRTeW50aGV0aWMgc3RhZ2VkIG1lbWJlci5QSwMEFAAAAAAAAAAhXLwwS7wZAAAAGQAAABgAAAAuLi9zeW50aGV0aWMtY2xlYW51cC50eHRTeW50aGV0aWMgcmVmdXNlZCBtZW1iZXIuUEsBAhQDFAAAAAAAAAAhXIaXbzJuAAAAbgAAAAgAAAAAAAAAAAAAAKSBAAAAAFNLSUxMLm1kUEsBAhQDFAAAAAAAAAAhXD8Oe/UVAAAAFQAAABkAAAAAAAAAAAAAAKSBlAAAAHJlZmVyZW5jZXMvbm90ZS5zeW50aGV0aWNQSwECFAMUAAAAAAAAACFcYbfUBxgAAAAYAAAAJAAAAAAAAAAAAAAApIHgAAAAcmVmZXJlbmNlcy9jb3BpZWQtYmVmb3JlLXJlZnVzYWwudHh0UEsBAhQDFAAAAAAAAAAhXLwwS7wZAAAAGQAAABgAAAAAAAAAAAAAAKSBOgEAAC4uL3N5bnRoZXRpYy1jbGVhbnVwLnR4dFBLBQYAAAAABAAEABUBAACJAQAAAAA=",
+        "mtime": "2026-01-01T00:00:00+00:00"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Failed to load from ZIP: Zip entry would extract outside target: ../synthetic-cleanup.txt: @checkout@/archives/zip_failure_cleanup.zip"
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "skill_files",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "skill_id",
+        "path",
+        "file_type",
+        "content_hash",
+        "size_bytes"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

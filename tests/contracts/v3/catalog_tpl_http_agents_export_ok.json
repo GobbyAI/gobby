@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_export_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP GET /api/agents/definitions/{name}/export",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/definitions/synthetic-tpl-agent/export",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/x-yaml"
+    },
+    "body": "type: agent\nname: synthetic-tpl-agent\nsurfaces:\n- spawn\nprompts:\n  agent: Synthetic agent prompt.\nexecution_mode: one_shot\nprovider: inherit\nfallbacks: []\nnetwork: none\nprewarm_pre_commit_store: true\ncheckout_mode: inherit\nbase_branch: inherit\ntimeout: 0.0\npersistent_workspace: false\nread_all_agent_workspaces: false\nworkflows:\n  rules: []\n  rule_selectors:\n    include:\n    - name:synthetic-tpl-*\n    exclude: []\n  variables: {}\nenabled: true\nspawnable_agents: []\nresumable_team_agents: []\nreviews: []\nblocked_tools: []\nblocked_mcp_tools: []\nsend_message_targets:\n- parent\noperator_messaging: false\ncommunications_admin: false\ncapabilities: []\ndirect_integration_commit_paths: []\ntask_categories: []\nimplementation_domains: []\nmessage_sender_capabilities: []\nspawner_capabilities: []\nmonitor_report_recipients: []\ntask_attestation_writes: []\ntask_attestation_scope:\n  own_claim_only: false\n  assigned_only: false\ntask_attestation_kinds: {}\ntask_close_scope:\n  own_claim_only: false\n  assigned_only: false\ntask_land_scope:\n  own_claim_only: false\n  assigned_only: false\ntask_claim_scope:\n  own_claim_only: false\n  assigned_only: false\nrespect_task_protections: false\nsupplemental_review: false\n"
+  },
+  "mask": []
+}

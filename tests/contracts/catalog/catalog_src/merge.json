@@ -1,0 +1,420 @@
+{
+  "schema_version": 1,
+  "family": "catalog_src",
+  "cases": [
+    {
+      "id": "catalog_src_inproc_merge_start_parallel_start",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_start",
+        "fault": "parallel_start"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Another merge operation is already running for resolution a1100000-4000-4000-8000-000000000002. Retry after merge_status.",
+          "retry_later": true,
+          "resolution_id": "a1100000-4000-4000-8000-000000000002"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_start_storage_error",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_start",
+        "fault": "storage_error"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Synthetic storage failure"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_resolve_llm_service_unavailable",
+      "classification": "python_observed",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_resolve",
+        "fault": "llm_service_unavailable",
+        "llm_service": null
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "AI resolution failed",
+          "needs_human_review": true,
+          "failure_reason": "llm_service_unavailable; llm_service_unavailable"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_resolve_llm_empty_at_resolver",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_resolve",
+        "fault": "llm_empty_at_resolver"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "AI resolution failed",
+          "needs_human_review": true,
+          "failure_reason": "llm_empty_response:synthetic.txt; llm_empty_response:synthetic.txt"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_resolve_parallel_resolve",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_resolve",
+        "fault": "parallel_resolve"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Another merge_resolve call is already running for resolution a1100000-4000-4000-8000-000000000002. Retry sequentially after merge_status; do not parallelize conflicts from the same active resolution.",
+          "retry_later": true,
+          "resolution_id": "a1100000-4000-4000-8000-000000000002"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_resolve_resolver_error",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_resolve",
+        "fault": "resolver_error"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Synthetic resolver failure"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_apply_managers_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_apply",
+        "fault": "managers_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git_manager or worktree_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_apply_head_lookup_after_commit_failed",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_apply",
+        "fault": "head_lookup_after_commit_failed"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Merge committed but HEAD could not be resolved"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_apply_malformed_conflict_never_reports_git_auto",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_apply",
+        "fault": "malformed_conflict_never_reports_git_auto"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "tier": "human_review",
+          "failure_reason": "unparseable_git_conflicts"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_abort_managers_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_abort",
+        "fault": "managers_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git_manager or worktree_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_abort_git_abort_failed",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_abort",
+        "fault": "git_abort_failed"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git merge --abort failed: Synthetic abort failure",
+          "resolution_id": "a1100000-4000-4000-8000-000000000002"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_analyze_merge_landscape_worktree_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "analyze_merge_landscape",
+        "fault": "worktree_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "worktree_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_analyze_merge_landscape_git_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "analyze_merge_landscape",
+        "fault": "git_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_predict_conflicts_worktree_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "predict_conflicts",
+        "fault": "worktree_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "worktree_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_predict_conflicts_git_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "predict_conflicts",
+        "fault": "git_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_cherry_pick_into_worktree_worktree_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "cherry_pick_into_worktree",
+        "fault": "worktree_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "worktree_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_cherry_pick_into_worktree_git_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "cherry_pick_into_worktree",
+        "fault": "git_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_subset_worktree_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_subset",
+        "fault": "worktree_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "worktree_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_subset_git_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_subset",
+        "fault": "git_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_merge_subset_git_add_failed",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "merge_subset",
+        "fault": "git_add_failed"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git add failed: Synthetic add failure"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_inspect_merge_state_worktree_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "inspect_merge_state",
+        "fault": "worktree_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "worktree_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_inspect_merge_state_git_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "inspect_merge_state",
+        "fault": "git_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "git_manager not configured"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_verify_in_worktree_worktree_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "verify_in_worktree",
+        "fault": "worktree_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "worktree_manager not configured",
+          "failure_category": "environment"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_verify_in_worktree_git_manager_missing",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "verify_in_worktree",
+        "fault": "git_manager_missing"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "exit_code": 0,
+          "stdout": "",
+          "stderr": "",
+          "error": "git_manager not configured for final clean-tree check",
+          "failure_category": "environment"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_verify_in_worktree_status_failed_after_verification",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "verify_in_worktree",
+        "fault": "status_failed_after_verification"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "exit_code": 0,
+          "stdout": "",
+          "stderr": "",
+          "error": "git status failed after verification: Synthetic status failure",
+          "failure_category": "environment"
+        }
+      }
+    },
+    {
+      "id": "catalog_src_inproc_verify_in_worktree_command_timeout",
+      "kind": "vector",
+      "target": "merge_fault",
+      "kwargs": {
+        "tool": "verify_in_worktree",
+        "fault": "command_timeout"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "command timed out after 0s",
+          "exit_code": null,
+          "timed_out": true,
+          "failure_category": "timeout"
+        }
+      }
+    }
+  ]
+}

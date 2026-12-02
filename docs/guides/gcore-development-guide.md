@@ -128,6 +128,15 @@ Clients acquire a signed grant before constructing feature services. There is
 one runtime: daemon-granted. Unresolved secret markers that reach a client are
 grant-issuance bugs and fail typed.
 
+The interactive grant cache heals itself across upgrades: a cached grant that
+no longer parses (`Malformed`, `PayloadSkew`, or `ApiContractMismatch`, as when
+it was written before a daemon or binary upgrade) is discarded and replaced by
+one fresh handshake. That handshake's reply goes through the same strict
+parser, so a real daemon/binary skew still fails loudly and is not retried.
+The managed grant file deliberately stays loud on a skew (it is not
+discarded), because its deployment anchor is the trust root for
+`validate_managed_refresh`.
+
 ### `falkor`
 
 ```rust

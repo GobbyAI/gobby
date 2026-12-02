@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_get_session",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP GET /api/agents/definitions/{name}",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/definitions/synthetic-tpl-agent",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "mask": []
+}

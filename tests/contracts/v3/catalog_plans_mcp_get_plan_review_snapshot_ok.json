@@ -1,0 +1,146 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_get_plan_review_snapshot_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:alpha",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:get_plan_review_snapshot",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "get_plan_review_snapshot",
+    "arguments": {
+      "evidence_id": "58692c90-9145-530f-b565-5c65caf50162"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_get_plan_review_snapshot_ok.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/prepare_plan_review_round",
+        "credential": "session:alpha",
+        "body": {
+          "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+          "round_number": 2,
+          "project": "13eba7b8-7ba3-5243-9512-a2cdd2da1d4c",
+          "session_id": "@session_id:alpha@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_get_plan_review_snapshot_ok_rename.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "evidence_id": "58692c90-9145-530f-b565-5c65caf50162",
+      "plan_hash": "8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1",
+      "sections": [
+        {
+          "section_id": "__preamble__",
+          "section_hash": "c64ad12fcf4ab8252c2daabc24cec2df50a2c61f5bd4b1396df202a283655faa"
+        },
+        {
+          "section_id": "P1",
+          "section_hash": "8f48c9849fbb359e4bcfe0d94796f9ca40aa607e610ba8ecdd608f9992657a3a"
+        },
+        {
+          "section_id": "1.1",
+          "section_hash": "bc6748f8b3288ed24544799d833e8908c1966717ca929cb2c3e98d94457d3d8a"
+        }
+      ],
+      "changed_section_ids": [],
+      "review_complexity": {
+        "mode": "sequential",
+        "counts": {
+          "deliverables": 1,
+          "acceptance_items": 1,
+          "target_files": 1,
+          "changed_sections": 0
+        },
+        "thresholds": {
+          "deliverables": 8,
+          "acceptance_items": 24,
+          "target_files": 12,
+          "changed_sections": 4
+        },
+        "lanes": [
+          "requirements_traceability",
+          "repository_blast_radius",
+          "runtime_invariants"
+        ],
+        "max_workers": 0
+      },
+      "snapshot": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

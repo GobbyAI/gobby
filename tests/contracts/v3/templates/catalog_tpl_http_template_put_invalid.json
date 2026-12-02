@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_template_put_invalid",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/config/template",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "{}\n"
+    }
+  },
+  "mask": []
+}

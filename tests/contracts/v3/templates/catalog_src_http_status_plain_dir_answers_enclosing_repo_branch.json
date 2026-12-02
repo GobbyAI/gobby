@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_plain_dir_answers_enclosing_repo_branch",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "17e7397f-4b33-53ac-93fb-0e864c9ee692"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

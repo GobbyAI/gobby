@@ -1,0 +1,220 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_crash_staging_journal",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:7b8a846ec4e8bd9b177cf2e4805c99da16859f68"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/resume",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/resume",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_empty_projects.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/embeddings/switch/start",
+        "credential": "operator",
+        "body": {
+          "catalog_key": "qwen3-0.6b-q8",
+          "provider": "vllm"
+        }
+      }
+    },
+    {
+      "restart_daemon": {
+        "fake": "switch",
+        "count": 1,
+        "timeout_seconds": 30
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "run_id": "1024-@pattern@",
+      "status": "resumed",
+      "message": "Embedding switch resumed"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "key": "ai.embeddings.catalog_key",
+            "value": "@denied@"
+          },
+          {
+            "key": "ai.embeddings.completed_switch",
+            "value": "@denied@"
+          },
+          {
+            "key": "ai.embeddings.query_prefix",
+            "value": "@denied@"
+          }
+        ],
+        "removed": [
+          {
+            "key": "ai.embeddings.switch_run",
+            "value": "@denied@"
+          }
+        ],
+        "changed": [
+          {
+            "key": {
+              "key": "ai.embeddings.dim"
+            },
+            "column": "value",
+            "change": "changed"
+          },
+          {
+            "key": {
+              "key": "ai.embeddings.model"
+            },
+            "column": "value",
+            "change": "changed"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "qdrant_state",
+      "match": {
+        "wait_for_absent": {
+          "collection": "gobby_github_issues@retired",
+          "deadline_seconds": 30
+        }
+      },
+      "normalizers": {
+        "/aliases/0/collection_name": "alias",
+        "/aliases/1/collection_name": "alias",
+        "/collections/0/name": "alias",
+        "/collections/1/name": "alias"
+      },
+      "recorded": [
+        {
+          "aliases": [
+            {
+              "alias_name": "memories",
+              "collection_name": "@alias:1@"
+            },
+            {
+              "alias_name": "tool_embeddings",
+              "collection_name": "@alias:2@"
+            }
+          ],
+          "collections": [
+            {
+              "name": "@alias:1@",
+              "points_count": 0
+            },
+            {
+              "name": "@alias:2@",
+              "points_count": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "switch"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "switch",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "x"
+            ],
+            "model": "synthetic-switch-model",
+            "encoding_format": "base64"
+          }
+        },
+        {
+          "fake": "switch",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: How do I connect to PostgreSQL?"
+            ],
+            "model": "synthetic-switch-model",
+            "encoding_format": "base64"
+          }
+        },
+        {
+          "fake": "switch",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "Database connection configuration and setup guide"
+            ],
+            "model": "synthetic-switch-model",
+            "encoding_format": "base64"
+          }
+        },
+        {
+          "fake": "switch",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "The weather is sunny today"
+            ],
+            "model": "synthetic-switch-model",
+            "encoding_format": "base64"
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/run_id": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}$",
+      "sample": "00000000"
+    }
+  },
+  "mask": []
+}

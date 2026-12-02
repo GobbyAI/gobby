@@ -20,6 +20,7 @@ from gobby.code_index.sync_breaker import SyncCircuitBreaker
 from gobby.config.code_index import CodeIndexConfig
 
 if TYPE_CHECKING:
+    from gobby.code_index.graph_namespaces import GraphNamespaceLister
     from gobby.code_index.maintenance_launch import MaintenanceLaunchFactory
     from gobby.code_index.trigger import CodeIndexTrigger
 
@@ -76,6 +77,7 @@ class CodeIndexContext:
         run_db: Callable[..., Awaitable[Any]] | None = None,
         daemon_config_breaker: SyncCircuitBreaker | None = None,
         launch_factory: MaintenanceLaunchFactory | None = None,
+        graph_namespace_lister: GraphNamespaceLister | None = None,
     ) -> None:
         self._storage = storage
         self._config = config or CodeIndexConfig()
@@ -89,6 +91,9 @@ class CodeIndexContext:
         )
         self._gcode_gateway: GcodeGateway | None = gcode_gateway
         self.launch_factory: MaintenanceLaunchFactory | None = launch_factory
+        # Reads the graph's namespaces in the daemon when maintenance has no target to launch
+        # gcode under; None when the graph store is off.
+        self.graph_namespace_lister: GraphNamespaceLister | None = graph_namespace_lister
         if self._gcode_gateway is None and (
             self._config.graph_enabled or self._config.embedding_enabled
         ):

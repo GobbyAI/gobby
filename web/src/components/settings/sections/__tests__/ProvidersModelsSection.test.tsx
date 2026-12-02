@@ -195,21 +195,18 @@ function makeConfigValues(): Record<string, unknown> {
             wire_api: "chat-completions",
             api_base: "http://localhost:1234",
             model: "gemma",
-            vision_extract: true,
           },
           openrouter: {
             protocol: "openai-compatible",
             wire_api: "responses",
             api_base: "https://openrouter.ai/api/v1",
             model: "gpt-4",
-            vision_extract: true,
           },
           vllm: {
             protocol: "vllm",
             wire_api: "chat-completions",
             api_base: "http://127.0.0.1:8000/v1",
             model: "auto",
-            vision_extract: true,
           },
         },
         profile_defaults: { feature_mid: ["claude/sonnet"] },
@@ -500,38 +497,6 @@ describe("ProvidersModelsSection", () => {
         wire_api: "responses",
       }),
     );
-  });
-
-  it("neither renders nor submits vision_extract for any protocol", async () => {
-    const ctx = makeContext();
-    renderSection(ctx);
-    await waitForProviderCatalog();
-
-    expect(screen.queryAllByLabelText(/vision extract/i)).toHaveLength(0);
-    expect(screen.queryAllByText(/vision extract/i)).toHaveLength(0);
-
-    fireEvent.change(screen.getByLabelText("Model (lmstudio)"), {
-      target: { value: "gemma-2" },
-    });
-    const save = screen.getByRole("button", { name: "Save" });
-    await waitFor(() => expect(save).toBeEnabled());
-    fireEvent.click(save);
-    await waitFor(() => expect(ctx.saveConfig).toHaveBeenCalledTimes(1));
-
-    const payload = vi.mocked(ctx.saveConfig).mock.calls[0][0] as Record<
-      string,
-      Record<string, Record<string, unknown>>
-    >;
-    const endpoints = payload["ai.generation.endpoints"];
-    expect(Object.keys(endpoints).sort()).toEqual([
-      "lmstudio",
-      "openrouter",
-      "vllm",
-    ]);
-    for (const endpoint of Object.values(endpoints)) {
-      expect(endpoint).not.toHaveProperty("vision_extract");
-    }
-    expect(endpoints.lmstudio.model).toBe("gemma-2");
   });
 
   it("renders Text/Image chips on generation endpoint rows from catalog modalities", async () => {

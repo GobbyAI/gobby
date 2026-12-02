@@ -633,16 +633,7 @@
       "cut": "CP-PREDELETE-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:258",
-      "owner_kind": "lifespan",
-      "note": "the vision temp sweep",
-      "lifespan_entry": "vision_temp_sweep",
-      "loop_list_id": "vision-temp-sweep",
-      "successor": "AI-1B",
-      "cut": "CP-WAVE1-CUT"
-    },
-    {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:289",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:285",
       "owner_kind": "lifespan",
       "note": "the existing Codex session sync",
       "loop_list_id": "codex-session-sync",
@@ -650,7 +641,7 @@
       "cut": "CP-PREDELETE-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:326",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:322",
       "owner_kind": "lifespan",
       "note": "the interactive attention monitor",
       "lifespan_entry": "interactive_attention_monitor",
@@ -659,7 +650,7 @@
       "cut": "CP-WAVE2-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:354",
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:350",
       "owner_kind": "lifespan",
       "note": "the session liveness monitor",
       "lifespan_entry": "session_liveness_monitor",

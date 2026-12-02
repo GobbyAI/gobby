@@ -1,0 +1,2 @@
+-- Finalize the bound round as an approval, the state a lesson-mint checkpoint needs.
+UPDATE plan_review_evidence SET finalized_at = '2026-01-03T00:00:00Z', lease_expires_at = NULL, round_result = '{"verdict": "approved", "findings": []}'::jsonb, approval_result = '{"verdict": "approved", "findings": []}'::jsonb, lesson_mint_status = 'pending' WHERE evidence_id = '97895562-97df-568b-8972-5251187e183a';

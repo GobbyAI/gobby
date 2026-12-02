@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_missing_file",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:validate_plan",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "validate_plan",
+    "arguments": {
+      "plan_file": ".gobby/plans/task-9-synthetic-missing.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_missing_file.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "valid": false,
+      "errors": [
+        "@mask@"
+      ],
+      "warnings": [],
+      "symbol_validation": {
+        "status": "skipped",
+        "checked_targets": [],
+        "checked_symbols": [],
+        "issues": []
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": [
+    "/response/result/errors/0"
+  ]
+}

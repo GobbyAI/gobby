@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_endpoint_rows",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "endpoints",
+  "ledger_key": "HTTP GET /api/providers",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

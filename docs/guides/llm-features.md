@@ -60,11 +60,6 @@ an endpoint default. That shorthand is not accepted in feature candidate lists:
 above.
 
 Bare `endpoint` is invalid; selectors and providers must name an endpoint.
-Vision extraction (`vision_extract`) is a capability-registry route, not an
-endpoint config field. Named providers such as `endpoint:lm-studio` or
-`endpoint:vllm` expose it only after an activation probe or advertised catalog
-records `image` in `input_modalities`. A `vision_extract:` key on the endpoint
-document 422s on save (`extra=forbid`).
 
 ## vLLM endpoints
 
@@ -278,12 +273,6 @@ Community labels pass a separate gate owned by #22604.
 `code_index.symbol_summary` does not call `LLMService.call_feature`. `SymbolSummarizer`
 passes `code_index.symbol_summary.profile` and `code_index.symbol_summary.candidates` directly to
 `TextGenerationService.generate(...)`.
-
-`vision_extract` is capability-registry routed. The `/api/llm/vision/extract` route builds
-`VisionExtractService`, selects an `AICapability.VISION_EXTRACT` binding, and invokes the
-provider adapter. It is not routed through low/mid/high feature profiles. For generation
-endpoints the binding exists only when probed or advertised `input_modalities` includes
-`image` — there is no endpoint `vision_extract` config field.
 
 ## See Also
 

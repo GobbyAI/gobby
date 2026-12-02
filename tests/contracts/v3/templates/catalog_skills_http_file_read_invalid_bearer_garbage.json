@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_read_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/5a155b9a-5bcc-5816-930d-18f8071496fc/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "00aaebf0-a625-58e7-8812-3c330263d482"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_read_invalid_bearer_garbage.sql"
+    }
+  ],
+  "mask": []
+}

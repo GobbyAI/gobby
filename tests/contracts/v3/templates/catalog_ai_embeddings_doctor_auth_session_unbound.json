@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_doctor_auth_session_unbound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "session_unbound:caller",
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "mask": []
+}

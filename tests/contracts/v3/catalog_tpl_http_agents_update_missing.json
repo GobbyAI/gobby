@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_update_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/agents/definitions/{definition_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/agents/definitions/56b32a0c-a0e3-5ce4-9f07-38bd0dd4e4f6",
+    "query": {},
+    "headers": {},
+    "body": {
+      "description": "Synthetic."
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Agent definition 56b32a0c-a0e3-5ce4-9f07-38bd0dd4e4f6 not found"
+    }
+  },
+  "mask": []
+}

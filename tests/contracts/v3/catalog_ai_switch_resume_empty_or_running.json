@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_resume_empty_or_running",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_baseline",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/resume",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/resume",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "run_id": null,
+      "status": "not_found",
+      "message": "No embedding switch to resume"
+    }
+  },
+  "mask": []
+}

@@ -62,7 +62,6 @@ fn fixture_grant() -> crate::grant::GrantBundle {
     let raw = fs::read(path).expect("golden grant");
     let mut grant: crate::grant::GrantBundle =
         serde_json::from_slice(raw.trim_ascii()).expect("parse golden grant");
-    grant.capabilities.vision_extract = crate::grant::AiCapability::Daemon {};
     grant.capabilities.audio_transcribe = crate::grant::AiCapability::Daemon {};
     // A live snapshot: a past-half-lifetime one is re-acquired instead of presented.
     let now = crate::grant::unix_now();
@@ -79,7 +78,6 @@ fn test_context(project_id: Option<&str>) -> AiContext {
             embed: binding.clone(),
             audio_transcribe: binding.clone(),
             audio_translate: binding.clone(),
-            vision_extract: binding.clone(),
             text_generate: binding,
         },
         tuning: AiTuning {

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_runs_limit_max",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs/{job_id}/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs/fb7347e8-5aab-5506-a201-9c2b17f80ec4/runs",
+    "query": {
+      "limit": "100"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_runs_limit_max.sql"
+    }
+  ],
+  "mask": []
+}

@@ -8,6 +8,12 @@ from tests.contracts.v3_pins.agents_http import AGENTS_HTTP as AGENTS_HTTP
 from tests.contracts.v3_pins.agents_mcp import AGENTS_MCP as AGENTS_MCP
 from tests.contracts.v3_pins.auth import AUTH as AUTH
 from tests.contracts.v3_pins.callers import CALLERS as CALLERS
+from tests.contracts.v3_pins.catalog_ai import CATALOG_AI as CATALOG_AI
+from tests.contracts.v3_pins.catalog_cron import CATALOG_CRON as CATALOG_CRON
+from tests.contracts.v3_pins.catalog_plans import CATALOG_PLANS as CATALOG_PLANS
+from tests.contracts.v3_pins.catalog_skills import CATALOG_SKILLS as CATALOG_SKILLS
+from tests.contracts.v3_pins.catalog_src import CATALOG_SRC as CATALOG_SRC
+from tests.contracts.v3_pins.catalog_tpl import CATALOG_TPL as CATALOG_TPL
 from tests.contracts.v3_pins.chat_history import CHAT_HISTORY as CHAT_HISTORY
 from tests.contracts.v3_pins.chat_ws import CHAT_WS as CHAT_WS
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
@@ -17,10 +23,10 @@ from tests.contracts.v3_pins.files_hub import FILES_HUB as FILES_HUB
 from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
 from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
 from tests.contracts.v3_pins.landed import LANDED as LANDED
+from tests.contracts.v3_pins.mcp_cors import MCP_CORS as MCP_CORS
 from tests.contracts.v3_pins.memory import MEMORY as MEMORY
 from tests.contracts.v3_pins.memory_engines import MEMORY_ENGINES as MEMORY_ENGINES
 from tests.contracts.v3_pins.mux import MUX as MUX
-from tests.contracts.v3_pins.mcp_cors import MCP_CORS as MCP_CORS
 from tests.contracts.v3_pins.obs import OBS as OBS
 from tests.contracts.v3_pins.obs_mcp import OBS_MCP as OBS_MCP
 from tests.contracts.v3_pins.projects import PROJECTS as PROJECTS
@@ -40,6 +46,9 @@ ALL: tuple[str, ...] = (
     *CLOSURE,
     *GATEWAY,
     *CALLERS,
+    *CATALOG_SKILLS,
+    *CATALOG_PLANS,
+    *CATALOG_AI,
     *SESSIONS_HTTP,
     *SESSIONS_MCP,
     *AGENTS_HTTP,
@@ -53,6 +62,9 @@ ALL: tuple[str, ...] = (
     *FILES_HUB,
     *TERMINAL_GAP,
     *WORKSPACE_GAP,
+    *CATALOG_TPL,
+    *CATALOG_CRON,
+    *CATALOG_SRC,
     *MEMORY,
     *MEMORY_ENGINES,
     *CHAT_WS,

@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_files_after_path",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill_files",
+    "arguments": {
+      "name": "syn-a-1b4bb9ec7b",
+      "after_path": "@checkout@/references"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_files_after_path.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "skill_id": "9eabdb7b-19eb-5998-b45b-f1c4aa4f73b8",
+      "name": "syn-a-1b4bb9ec7b",
+      "files": [
+        {
+          "file_type": "reference",
+          "path": "references/guide.md",
+          "size_bytes": 18
+        },
+        {
+          "file_type": "reference",
+          "path": "references/zeta.md",
+          "size_bytes": 7
+        }
+      ],
+      "total_files": 2,
+      "remaining_file_count": 0,
+      "next_after_path": null,
+      "omitted_oversized_path_count": 0
+    }
+  },
+  "mask": []
+}

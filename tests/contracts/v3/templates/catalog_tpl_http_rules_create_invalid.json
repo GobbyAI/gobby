@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_create_invalid",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/rules",
+  "request": {
+    "method": "POST",
+    "path": "/api/rules",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-rule-invalid",
+      "definition": {
+        "effects": []
+      }
+    }
+  },
+  "mask": []
+}

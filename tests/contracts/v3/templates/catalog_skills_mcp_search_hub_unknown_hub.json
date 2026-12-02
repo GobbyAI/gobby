@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_search_hub_unknown_hub",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:search_hub",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "search_hub",
+    "arguments": {
+      "query": "synthetic",
+      "hub_name": "synthetic-absent-hub"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 from gobby.config.app import DaemonConfig
 from gobby.config.code_index import CodeIndexConfig
 from gobby.config.communications import CommunicationsConfig
+from gobby.config.registry import is_removed_config_store_key
 from gobby.config.tasks import TaskExpansionConfig
 from gobby.storage.config_repository import ConfigRepository, UnknownStoredConfigKeyError
 from gobby.storage.config_store import flatten_config
@@ -117,6 +118,15 @@ def test_runtime_candidate_rejects_removed_config_fields() -> None:
 
     with pytest.raises(UnknownStoredConfigKeyError):
         repository.runtime_candidate(dict(REMOVED_CONFIG_STORE_ROWS), {})
+
+
+def test_endpoint_image_extraction_flag_row_is_not_swept() -> None:
+    """The retired endpoint flag has no sweep entry, so a stored row fails closed."""
+    key = "ai.generation.endpoints.lm-studio.vision_extract"
+
+    assert is_removed_config_store_key(key) is False
+    with pytest.raises(UnknownStoredConfigKeyError, match="vision_extract"):
+        ConfigRepository(MagicMock()).runtime_candidate({key: True}, {})
 
 
 def test_read_only_snapshot_skips_removed_rows_and_names_them() -> None:

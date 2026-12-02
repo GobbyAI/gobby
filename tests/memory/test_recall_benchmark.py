@@ -29,8 +29,9 @@ Run:
     GOBBY_TEST_FALKOR_PASSWORD=... GOBBY_TEST_PROTECT=1 \
         uv run pytest tests/memory/test_recall_benchmark.py -m integration -v -s
 
-Connection is read from GOBBY_TEST_FALKOR_HOST (default 127.0.0.1),
-GOBBY_TEST_FALKOR_PORT (default 26379), GOBBY_TEST_FALKOR_PASSWORD. The test runs
+Connection comes from tests/fixtures/falkor_store.py: GOBBY_TEST_FALKOR_HOST (default
+127.0.0.1), GOBBY_TEST_FALKOR_PORT (default 26379, live store ports refused),
+GOBBY_TEST_FALKOR_PASSWORD. The test runs
 in a uniquely-named graph and clears it per arm, so it never touches gobby_kg.
 """
 
@@ -48,6 +49,7 @@ from gobby.memory.services.knowledge_graph import writer as writer_mod
 from gobby.memory.services.knowledge_graph.service import KnowledgeGraphService
 from gobby.prompts.loader import PromptLoader
 from gobby.storage.projects import PERSONAL_PROJECT_ID
+from tests.fixtures.falkor_store import isolated_falkor_or_skip
 from tests.memory._recall_corpus import (
     DIM,
     NUM_CLUSTERS,
@@ -177,16 +179,14 @@ async def _run_arm(
 
 
 async def test_recall_benchmark_arms(monkeypatch: pytest.MonkeyPatch) -> None:
-    host = os.environ.get("GOBBY_TEST_FALKOR_HOST", "127.0.0.1")
-    port = int(os.environ.get("GOBBY_TEST_FALKOR_PORT", "26379"))
-    password = os.environ.get("GOBBY_TEST_FALKOR_PASSWORD")
-    if not password:
-        pytest.skip("GOBBY_TEST_FALKOR_PASSWORD is unset")
+    falkor = isolated_falkor_or_skip()
 
     from gobby.memory.falkor_client import FalkorClient
 
     graph_name = f"test_recall_benchmark_{os.getpid()}"
-    client = FalkorClient(host=host, port=port, password=password, graph_name=graph_name)
+    client = FalkorClient(
+        host=falkor.host, port=falkor.port, password=falkor.password, graph_name=graph_name
+    )
     try:
         if not await client.ping():
             pytest.fail("FalkorDB not reachable for integration benchmark")

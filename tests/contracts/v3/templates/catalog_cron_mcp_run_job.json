@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_run_job",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:run_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "run_cron_job",
+    "arguments": {
+      "job_id": "ed280b09-dedc-5d5f-a092-5bc63469bfe3"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_run_job.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "cron_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "cron_job_id",
+        "machine_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/result/run/id": "uuid_ordinal",
+    "/response/result/run/triggered_at": "timestamp",
+    "/response/result/run/created_at": "timestamp",
+    "/response/result/run/scheduler_owner": "uuid_ordinal"
+  },
+  "mask": []
+}

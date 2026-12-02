@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from gobby.sessions.liveness_monitor import _DEFAULT_POLL_INTERVAL
-from tests.contracts import pilot_large_body, pilot_policy
+from tests.contracts import b64json_placeholder, pilot_large_body, pilot_policy
 from tests.contracts.comms.fake_edge import FakeEdge as FakeEdge
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.recorder_v3_redact import (
@@ -420,6 +420,8 @@ def collect_redact_normalize(
     capture_grant_files(daemon.registry, daemon.run_home, leaves=_grant_file_leaves())
     # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
     raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
+    # It also encoded the case's base64url-JSON placeholders; each declared answer is made clear.
+    raw = b64json_placeholder.contract_answer(case, raw)
     # The raw answer is not yet name redacted: declared fields are captured from their values, a
     # listed confined place is written as its placeholder, and name redaction then leaves every
     # place the registry wrote.
@@ -601,13 +603,14 @@ def record_family(
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
     worktree places under it, is not counted.
     """
-    from tests.contracts import pilot_policy, recorder_v3, recorder_v3_isolation
+    from tests.contracts import corpus_v3, pilot_policy, recorder_v3, recorder_v3_isolation
     from tests.contracts.recorder_daemon_v3 import started_on_fresh_ports
 
     recorder_v3_isolation.require_provider_edge(edge, "a family recording")
     hooks = hooks or RecordHooks()
     policy = pilot_policy.load_policy()
-    manifest = json.loads((corpus_dir / "manifest.json").read_text())
+    # The replay's own loader, so a recording never takes a manifest the replay refuses.
+    manifest = corpus_v3.load_manifest(corpus_dir)
     every = _templates(corpus_dir, manifest)
     plan = select_plan(every, manifest, family=family, cases=cases, reverse=reverse)
     templates = {str(t["name"]): t for t in every if t.get("family") == family}

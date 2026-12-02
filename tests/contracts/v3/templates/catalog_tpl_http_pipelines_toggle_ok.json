@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_toggle_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/pipelines/definitions/{definition_id}/toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/pipelines/definitions/aec3ebc1-bc07-58b1-a471-a4288946b919/toggle",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/definition/updated_at"
+  ],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_toggle_ok.sql"
+    }
+  ]
+}

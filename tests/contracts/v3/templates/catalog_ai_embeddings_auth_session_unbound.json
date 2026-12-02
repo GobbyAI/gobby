@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_auth_session_unbound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "session_unbound:caller",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "catalog ai matrix session_unbound"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "mask": []
+}

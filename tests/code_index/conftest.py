@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+from gobby.code_index import maintenance_log
 from gobby.code_index.models import Symbol
 from gobby.code_index.storage import CodeIndexStorage
 
@@ -21,6 +24,19 @@ PROJECT_ID = str(uuid.uuid5(uuid.NAMESPACE_URL, "gobby://tests/code-index/projec
 PROJECT_ID_2 = str(uuid.uuid5(uuid.NAMESPACE_URL, "gobby://tests/code-index/project-2"))
 MISSING_ID = str(uuid.uuid5(uuid.NAMESPACE_URL, "gobby://tests/code-index/missing"))
 FILE_CONTENT_HASH = "file-abc123"
+
+
+@pytest.fixture
+def isolate_maintenance_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Keep dedicated orphan diagnostics in this test's temporary home, and yield that home."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    yield tmp_path
+    for path in list(maintenance_log._LOGGERS):
+        if Path(path).is_relative_to(tmp_path):
+            configured_logger = maintenance_log._LOGGERS.pop(path)
+            for handler in tuple(configured_logger.handlers):
+                configured_logger.removeHandler(handler)
+                handler.close()
 
 
 @pytest.fixture

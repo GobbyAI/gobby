@@ -11,7 +11,7 @@ pub fn require_graph_reads(ctx: &Context) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn with_required_core_graph<T>(
+pub(crate) fn with_required_core_graph<T>(
     ctx: &Context,
     f: impl FnOnce(&mut GraphClient) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -21,7 +21,10 @@ pub(super) fn with_required_core_graph<T>(
         Some(&connection_config),
         &config.graph_name,
         None,
-        |client| f(client).map(Some),
+        |client| {
+            heal_snapshot_schedule(client);
+            f(client).map(Some)
+        },
     ) {
         Ok((Some(value), ServiceState::Available)) => Ok(value),
         Ok((_, ServiceState::NotConfigured)) => Err(GraphReadError::NotConfigured.into()),
@@ -32,10 +35,22 @@ pub(super) fn with_required_core_graph<T>(
             message: "graph query returned no value".to_string(),
         }
         .into()),
+        Err(error) if error.is::<super::SnapshotHoldFailure>() => Err(error),
         Err(error) => Err(GraphReadError::QueryFailed {
             message: format!("{error:#}"),
         }
         .into()),
+    }
+}
+
+/// Restore a snapshot schedule left suspended by a holder that is gone. With no saved schedule,
+/// this uses three round trips (`WATCH`, `GET`, `UNWATCH`). A saved schedule also requires `SCAN`
+/// to check for holders. With none present, healing checks `CONFIG GET save` and uses watched
+/// transactions to restore the schedule if needed and clear the saved key. Errors are logged at
+/// debug and swallowed.
+fn heal_snapshot_schedule(client: &mut GraphClient) {
+    if let Err(error) = gobby_core::falkor::suspension::heal(client) {
+        log::debug!("snapshot suspension heal skipped: {error:#}");
     }
 }
 

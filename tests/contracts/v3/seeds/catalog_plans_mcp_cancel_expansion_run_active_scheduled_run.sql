@@ -1,0 +1,5 @@
+INSERT INTO tasks (id, project_id, title, description, priority, task_type, review_status, category, review_fail_count, seq_num, path_cache, created_at, updated_at) VALUES ('156eeb38-435b-49f9-a1b6-2db4724d8095', '98da4c98-7068-5279-9380-1387ff53b46b', 'Synthetic expansion root', 'Draft a short synthetic note.', 2, 'epic', 'pending', 'code', 0, 1, '1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO expansion_runs (id, parent_task_id, project_id, status, input_source, options_json, provider, model, error, created_at, updated_at) VALUES ('8437176b-6f15-4096-bc22-6201485975b5', '156eeb38-435b-49f9-a1b6-2db4724d8095', '98da4c98-7068-5279-9380-1387ff53b46b', 'failed', 'task', '{"auto_apply": true}', 'endpoint:synthetic-expansion', 'synthetic-model', 'Synthetic precompile failure', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO prompts (id, name, description, content, scope) VALUES
+  (gen_random_uuid(), 'expansion/system', 'Synthetic', 'Synthetic expansion instructions.', 'global'),
+  (gen_random_uuid(), 'expansion/user', 'Synthetic', 'Draft the synthetic note.', 'global');

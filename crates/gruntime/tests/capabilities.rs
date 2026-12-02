@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use gobby_core::grant::{GrantCapabilities, PostgresCapability};
 use gobby_runtime::capabilities::capabilities_from_snapshot;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 const VECTORS: &str = include_str!("fixtures/capability_vectors.json");
 
@@ -28,5 +28,31 @@ fn capabilities_match_python_vectors() -> Result<()> {
         let actual = capabilities_from_snapshot(&values, &secrets, postgres.clone());
         assert_eq!(actual, expected, "capability vector {name}");
     }
+    Ok(())
+}
+
+#[test]
+fn image_capable_endpoint_grants_no_image_extraction_capability() -> Result<()> {
+    let document: Value = serde_json::from_str(VECTORS)?;
+    let postgres: PostgresCapability = serde_json::from_value(document["postgres"].clone())?;
+    let values: Map<String, Value> = serde_json::from_value(json!({
+        "ai.generation.endpoints.multimodal.input_modalities": ["text", "image"],
+        "voice.enabled": true,
+        "voice.stt_enabled": true,
+    }))?;
+    let capabilities = capabilities_from_snapshot(&values, &BTreeMap::new(), postgres);
+    let wire = serde_json::to_value(&capabilities)?;
+    let keys: Vec<&str> = wire
+        .as_object()
+        .map(|object| object.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    ensure!(
+        wire.get("audio_transcribe") == Some(&json!({"mode": "daemon"})),
+        "the image endpoint snapshot still grants audio: {wire}"
+    );
+    ensure!(
+        !keys.contains(&"vision_extract"),
+        "an image-capable endpoint must grant no vision_extract capability: {keys:?}"
+    );
     Ok(())
 }

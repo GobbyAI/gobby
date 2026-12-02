@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_capability_unavailable",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_cloud_nokey",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "catalog ai unavailable"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "capability_unavailable",
+      "capability": "embed",
+      "available": false,
+      "reason": "Embedding capability requires an API base for local/OpenAI-compatible models or an API key for OpenAI cloud models.",
+      "bindings": [
+        {
+          "capability": "embed",
+          "provider": "local",
+          "adapter_style": "openai_compatible",
+          "available": false,
+          "reason": "Embedding capability requires an API base for local/OpenAI-compatible models or an API key for OpenAI cloud models.",
+          "models": [
+            "text-embedding-3-small"
+          ],
+          "strict_models": false,
+          "metadata": {
+            "api_base_configured": false,
+            "dim": 1024
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

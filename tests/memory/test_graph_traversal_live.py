@@ -4,9 +4,10 @@ Projecting an UNWIND key alone does not force an indexed lookup before expanding
 relationships. These tests inspect the server plans for production reader queries
 and verify traversal results and latency against a real server.
 
-They need GOBBY_TEST_FALKOR_PASSWORD (and optionally GOBBY_TEST_FALKOR_HOST and
-GOBBY_TEST_FALKOR_PORT) and skip otherwise, like the recall benchmarks. Each run
-uses its own graph and deletes that graph afterwards.
+They take the isolated store from tests/fixtures/falkor_store.py: GOBBY_TEST_FALKOR_PASSWORD
+(and optionally GOBBY_TEST_FALKOR_HOST and GOBBY_TEST_FALKOR_PORT, live store ports refused),
+skipping without the password, like the recall benchmarks. Each run uses its own graph and
+deletes that graph afterwards.
 
 Run against the isolated test service:
     GOBBY_TEST_FALKOR_PASSWORD=... GOBBY_TEST_PROTECT=1 \\
@@ -25,6 +26,8 @@ from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
+from tests.fixtures.falkor_store import isolated_falkor_or_skip
+
 if TYPE_CHECKING:
     from gobby.memory.falkor_client import FalkorClient
 
@@ -35,6 +38,8 @@ pytestmark = [pytest.mark.integration]
 async def test_live_fixture_installs_schema_and_always_closes(
     monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool
 ) -> None:
+    monkeypatch.delenv("GOBBY_TEST_FALKOR_HOST", raising=False)
+    monkeypatch.delenv("GOBBY_TEST_FALKOR_PORT", raising=False)
     monkeypatch.setenv("GOBBY_TEST_FALKOR_PASSWORD", "fixture-test-only")
     client = AsyncMock()
     if cleanup_fails:
@@ -97,18 +102,14 @@ _SEED_CYPHER = (
 
 @pytest.fixture
 async def live_client() -> AsyncIterator[FalkorClient]:
-    password = os.environ.get("GOBBY_TEST_FALKOR_PASSWORD")
-    if not password:
-        pytest.skip("GOBBY_TEST_FALKOR_PASSWORD is unset")
+    falkor = isolated_falkor_or_skip()
 
     from gobby.memory.falkor_client import FalkorClient
 
-    host = os.environ.get("GOBBY_TEST_FALKOR_HOST", "127.0.0.1")
-    port = int(os.environ.get("GOBBY_TEST_FALKOR_PORT", "26379"))
     client = FalkorClient(
-        host=host,
-        port=port,
-        password=password,
+        host=falkor.host,
+        port=falkor.port,
+        password=falkor.password,
         graph_name=f"test_graph_traversal_live_{os.getpid()}",
     )
     try:

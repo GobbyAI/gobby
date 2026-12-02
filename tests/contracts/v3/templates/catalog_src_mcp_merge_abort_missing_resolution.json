@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_abort_missing_resolution",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_abort",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_abort",
+    "arguments": {
+      "resolution_id": ""
+    }
+  },
+  "mask": []
+}

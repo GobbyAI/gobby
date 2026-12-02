@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_prompts_get_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompts",
+  "tags": [
+    "head:770b07e536b8ee196048350ad4e0d29223e4ad34"
+  ],
+  "ledger_key": "HTTP GET /api/config/prompts/{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/prompts/synthetic/area/get",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "credential": "operator",
+        "method": "PUT",
+        "path": "/api/config/prompts/synthetic/area/get",
+        "query": {},
+        "headers": {},
+        "body": {
+          "content": "---\ndescription: Synthetic prompt\n---\nSynthetic prompt body for {{ subject }}."
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "path": "synthetic/area/get",
+      "description": "Synthetic prompt",
+      "content": "Synthetic prompt body for {{ subject }}.",
+      "source": "overridden",
+      "has_override": true,
+      "bundled_content": null,
+      "variables": {}
+    }
+  },
+  "mask": []
+}

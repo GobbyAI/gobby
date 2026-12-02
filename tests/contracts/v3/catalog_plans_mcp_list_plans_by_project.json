@@ -1,0 +1,103 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_list_plans_by_project",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:list_plans",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "list_plans",
+    "arguments": {
+      "project": "90c0a2b7-f8ef-584b-a6fa-0e406cc0584b"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_list_plans_by_project.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "plans": [
+        {
+          "id": "9ad558bf-21a7-54ea-ade5-6565f49440bd",
+          "project_id": "90c0a2b7-f8ef-584b-a6fa-0e406cc0584b",
+          "plan_id": "task-1-synthetic",
+          "plan_path": ".gobby/plans/task-1-synthetic.md",
+          "plan_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "plan_kind": "implementation",
+          "state": "active",
+          "root_task_ref": "1",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "archived_at": null
+        },
+        {
+          "id": "f8cf6c93-50de-5602-af77-b2abd4c5e73b",
+          "project_id": "90c0a2b7-f8ef-584b-a6fa-0e406cc0584b",
+          "plan_id": "task-2-synthetic-archived",
+          "plan_path": ".gobby/plans/task-2-synthetic-archived.md",
+          "plan_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+          "plan_kind": "implementation",
+          "state": "active",
+          "root_task_ref": "2",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "archived_at": null
+        }
+      ],
+      "count": 2
+    }
+  },
+  "db_delta": [
+    {
+      "table": "plans",
+      "key": [
+        "project_id",
+        "plan_id"
+      ],
+      "columns": [
+        "project_id",
+        "plan_id",
+        "plan_path",
+        "plan_hash",
+        "plan_kind",
+        "state",
+        "root_task_ref"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

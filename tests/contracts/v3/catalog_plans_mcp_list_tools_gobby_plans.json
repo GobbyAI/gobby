@@ -1,0 +1,132 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_list_tools_gobby_plans",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "gobby-plans"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"create_plan\",\n      \"brief\": \"Register a new plan and emit its initial coverage manifest. Requires: plan_id, plan_path\"\n    },\n    {\n      \"name\": \"get_plan\",\n      \"brief\": \"Get a plan row by plan_id or root task ref. Requires: plan_id_or_ref\"\n    },\n    {\n      \"name\": \"list_plans\",\n      \"brief\": \"List plans with optional state, kind, and project filters.\"\n    },\n    {\n      \"name\": \"archive_plan\",\n      \"brief\": \"Archive a plan, move its file to completed, and remove its coverage manifest. Requires: plan_id\"\n    },\n    {\n      \"name\": \"update_plan_hash\",\n      \"brief\": \"Recompute a plan hash and regenerate coverage if it changed. Requires: plan_id\"\n    },\n    {\n      \"name\": \"regenerate_coverage_manifest\",\n      \"brief\": \"Regenerate the managed coverage manifest for a plan. Requires: plan_id\"\n    },\n    {\n      \"name\": \"delete_plan\",\n      \"brief\": \"Hard-delete a plan row and remove its managed coverage manifest. Requires: plan_id\"\n    },\n    {\n      \"name\": \"validate_plan\",\n      \"brief\": \"Validate a plan file against the Plan-Coverage Contract. Requires: plan_file\"\n    },\n    {\n      \"name\": \"prepare_plan_review_round\",\n      \"brief\": \"Capture immutable, server-hashed evidence for one plan review round. Requires: plan_path, round_n...\"\n    },\n    {\n      \"name\": \"get_plan_review_snapshot\",\n      \"brief\": \"Return the immutable UTF-8 snapshot reviewed by the adversary. Requires: evidence_id\"\n    },\n    {\n      \"name\": \"bind_static_review_seats\",\n      \"brief\": \"Evidence owner binds an unspawned interactive round to exact Writer and coordinator session UUIDs.\"\n    },\n    {\n      \"name\": \"expire_plan_review_evidence\",\n      \"brief\": \"Expire evidence after spawn/bind failure or a provably dead attempt. Requires: evidence_id\"\n    },\n    {\n      \"name\": \"verify_plan_unchanged\",\n      \"brief\": \"Compare reviewed plan sections with the immutable evidence manifest. Requires: evidence_id, plan_...\"\n    },\n    {\n      \"name\": \"derive_plan_review_manifest\",\n      \"brief\": \"Read-only canonical shadow-manifest derivation for a review snapshot. Requires: evidence_id, rout...\"\n    },\n    {\n      \"name\": \"derive_plan_handoff_manifest\",\n      \"brief\": \"Canonical M1 derivation by any authorized session, including default, for an operator-approved plan \"\n    },\n    {\n      \"name\": \"apply_plan_handoff_manifest\",\n      \"brief\": \"Drift-checked atomic M1 apply by any authorized session, including default, for an operator-approved\"\n    },\n    {\n      \"name\": \"validate_plan_review_coverage\",\n      \"brief\": \"Read-only validation of all review lanes, dispositions, and source hashes. Requires: evidence_id,...\"\n    },\n    {\n      \"name\": \"apply_plan_review_manifest\",\n      \"brief\": \"Any authorized session, including default, applies an approved, server-validated M1 manifest before \"\n    },\n    {\n      \"name\": \"render_plan_changelog_round\",\n      \"brief\": \"Render the canonical V1 changelog round checkpoint fence. Requires: evidence_id\"\n    },\n    {\n      \"name\": \"append_plan_changelog_round\",\n      \"brief\": \"Atomically append a V1 changelog round entry (prose + canonical fence) to the plan. Requires: evi...\"\n    },\n    {\n      \"name\": \"finalize_plan_review_evidence\",\n      \"brief\": \"Atomically finalize evidence with its canonical durable round result. Requires: evidence_id, roun...\"\n    },\n    {\n      \"name\": \"apply_plan_review_repairs\",\n      \"brief\": \"Apply the typed repairs carried by accepted findings of a finalized needs_review round to the plan f\"\n    },\n    {\n      \"name\": \"checkpoint_plan_review_lesson_mint\",\n      \"brief\": \"Checkpoint the terminal lesson-mint result for an interactive approval. Requires: evidence_id, st...\"\n    }\n  ],\n  \"tool_count\": 23\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tools": [
+          {
+            "name": "create_plan",
+            "brief": "Register a new plan and emit its initial coverage manifest. Requires: plan_id, plan_path"
+          },
+          {
+            "name": "get_plan",
+            "brief": "Get a plan row by plan_id or root task ref. Requires: plan_id_or_ref"
+          },
+          {
+            "name": "list_plans",
+            "brief": "List plans with optional state, kind, and project filters."
+          },
+          {
+            "name": "archive_plan",
+            "brief": "Archive a plan, move its file to completed, and remove its coverage manifest. Requires: plan_id"
+          },
+          {
+            "name": "update_plan_hash",
+            "brief": "Recompute a plan hash and regenerate coverage if it changed. Requires: plan_id"
+          },
+          {
+            "name": "regenerate_coverage_manifest",
+            "brief": "Regenerate the managed coverage manifest for a plan. Requires: plan_id"
+          },
+          {
+            "name": "delete_plan",
+            "brief": "Hard-delete a plan row and remove its managed coverage manifest. Requires: plan_id"
+          },
+          {
+            "name": "validate_plan",
+            "brief": "Validate a plan file against the Plan-Coverage Contract. Requires: plan_file"
+          },
+          {
+            "name": "prepare_plan_review_round",
+            "brief": "Capture immutable, server-hashed evidence for one plan review round. Requires: plan_path, round_n..."
+          },
+          {
+            "name": "get_plan_review_snapshot",
+            "brief": "Return the immutable UTF-8 snapshot reviewed by the adversary. Requires: evidence_id"
+          },
+          {
+            "name": "bind_static_review_seats",
+            "brief": "Evidence owner binds an unspawned interactive round to exact Writer and coordinator session UUIDs."
+          },
+          {
+            "name": "expire_plan_review_evidence",
+            "brief": "Expire evidence after spawn/bind failure or a provably dead attempt. Requires: evidence_id"
+          },
+          {
+            "name": "verify_plan_unchanged",
+            "brief": "Compare reviewed plan sections with the immutable evidence manifest. Requires: evidence_id, plan_..."
+          },
+          {
+            "name": "derive_plan_review_manifest",
+            "brief": "Read-only canonical shadow-manifest derivation for a review snapshot. Requires: evidence_id, rout..."
+          },
+          {
+            "name": "derive_plan_handoff_manifest",
+            "brief": "Canonical M1 derivation by any authorized session, including default, for an operator-approved plan "
+          },
+          {
+            "name": "apply_plan_handoff_manifest",
+            "brief": "Drift-checked atomic M1 apply by any authorized session, including default, for an operator-approved"
+          },
+          {
+            "name": "validate_plan_review_coverage",
+            "brief": "Read-only validation of all review lanes, dispositions, and source hashes. Requires: evidence_id,..."
+          },
+          {
+            "name": "apply_plan_review_manifest",
+            "brief": "Any authorized session, including default, applies an approved, server-validated M1 manifest before "
+          },
+          {
+            "name": "render_plan_changelog_round",
+            "brief": "Render the canonical V1 changelog round checkpoint fence. Requires: evidence_id"
+          },
+          {
+            "name": "append_plan_changelog_round",
+            "brief": "Atomically append a V1 changelog round entry (prose + canonical fence) to the plan. Requires: evi..."
+          },
+          {
+            "name": "finalize_plan_review_evidence",
+            "brief": "Atomically finalize evidence with its canonical durable round result. Requires: evidence_id, roun..."
+          },
+          {
+            "name": "apply_plan_review_repairs",
+            "brief": "Apply the typed repairs carried by accepted findings of a finalized needs_review round to the plan f"
+          },
+          {
+            "name": "checkpoint_plan_review_lesson_mint",
+            "brief": "Checkpoint the terminal lesson-mint result for an interactive approval. Requires: evidence_id, st..."
+          }
+        ],
+        "tool_count": 23
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,13 +1,15 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Context as _;
+use gobby_core::falkor::suspension::SnapshotWaitDeferred;
 use postgres::Client;
 
 use crate::config::{Context, ServiceConfigSelection};
 use crate::db;
-use crate::graph::code_graph;
+use crate::graph::code_graph::{self, BatchOutcome, LazySnapshotHold};
 use crate::index::indexer::effective_excludes;
 use crate::index::walker::HistoryPathEligibility;
 use crate::index_lock::{IndexLockPolicy, lease_project_lock};
@@ -48,6 +50,8 @@ pub(super) struct ContentGcTotals {
     pub(super) deferred_versions: usize,
     /// Projects whose post-deletion graph orphan sweep failed.
     pub(super) orphan_sweep_failures: usize,
+    /// Projects whose post-deletion graph orphan sweep the time budget cut short or skipped.
+    pub(super) deferred_orphan_sweeps: usize,
 }
 
 pub(super) fn discover_content_gc(
@@ -217,20 +221,50 @@ pub(super) fn prune_content_versions(
     candidates: &[ContentGcCandidate],
     deadline: Option<Instant>,
 ) -> anyhow::Result<ContentGcTotals> {
+    prune_content_versions_holding(services, candidates, deadline, |project_id| {
+        Context::resolve_for_project_id_with_services(
+            project_id,
+            services.quiet,
+            ServiceConfigSelection::projection_cleanup(),
+        )
+    })
+}
+
+/// The production deletes and orphan sweeps, with the project service resolver injected. One
+/// snapshot hold is taken before the first graph delete and held to the end of the orphan sweeps,
+/// so a run that deletes nothing from the graph suspends nothing; every graph delete and sweep
+/// batch runs under `deadline`.
+fn prune_content_versions_holding(
+    services: &Context,
+    candidates: &[ContentGcCandidate],
+    deadline: Option<Instant>,
+    resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
+) -> anyhow::Result<ContentGcTotals> {
+    let hold = RefCell::new(LazySnapshotHold::default());
     prune_content_versions_with(
         services,
         candidates,
         || deadline.is_some_and(|deadline| Instant::now() >= deadline),
-        |project_id| {
-            Context::resolve_for_project_id_with_services(
-                project_id,
-                services.quiet,
-                ServiceConfigSelection::projection_cleanup(),
+        resolve_project_services,
+        |ctx, candidate| {
+            if deletes_graph_version(ctx, candidate) {
+                hold.borrow_mut().ensure(ctx, deadline)?;
+            }
+            delete_candidate_projections(ctx, candidate)
+        },
+        |ctx| {
+            code_graph::cleanup_orphans_gated(
+                ctx,
+                hold.borrow_mut().ensure(ctx, deadline)?,
+                deadline,
             )
         },
-        delete_candidate_projections,
-        code_graph::cleanup_orphans,
     )
+}
+
+/// Whether deleting `candidate`'s projections deletes from the graph store.
+fn deletes_graph_version(ctx: &Context, candidate: &ContentGcCandidate) -> bool {
+    candidate.has_graph_facts && ctx.falkordb.is_some()
 }
 
 fn prune_content_versions_with(
@@ -239,7 +273,7 @@ fn prune_content_versions_with(
     mut deadline_reached: impl FnMut() -> bool,
     resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
     mut delete_projections: impl FnMut(&Context, &ContentGcCandidate) -> anyhow::Result<()>,
-    mut sweep_graph_orphans: impl FnMut(&Context) -> anyhow::Result<()>,
+    mut sweep_graph_orphans: impl FnMut(&Context) -> anyhow::Result<BatchOutcome>,
 ) -> anyhow::Result<ContentGcTotals> {
     let mut conn = db::connect_readwrite(&services.database_url)?;
     // One lock session for the whole run: the project lock is leased per
@@ -309,6 +343,18 @@ fn prune_content_versions_with(
         }
 
         if let Err(error) = delete_projections(ctx, candidate) {
+            if SnapshotWaitDeferred::is_in(&error) {
+                // The snapshot hold met a BGSAVE still running at the deadline, so the budget is
+                // spent: this version and the rest wait for a later run with their rows intact.
+                log::info!(
+                    "content GC deferred at {}:{}@{}: {error:#}",
+                    candidate.project_id,
+                    candidate.file_path,
+                    candidate.content_hash,
+                );
+                totals.deferred_versions = candidates.len() - index;
+                break;
+            }
             // Keep the authoritative pending-cleanup flags until every store
             // succeeds. Deletes are idempotent, so a later retry can safely
             // repeat a deletion that already completed in another store.
@@ -334,11 +380,36 @@ fn prune_content_versions_with(
         let Some(Some(ctx)) = project_contexts.get(project_id) else {
             continue;
         };
-        if let Err(error) = sweep_graph_orphans(ctx) {
-            log::warn!(
-                "graph orphan sweep failed for project {project_id} after content GC: {error:#}"
+        // A deferred sweep leaves orphans, not wrong facts: the project's next sweep (after an
+        // index run that syncs a file, or a later content GC delete) is project-wide and
+        // collects them.
+        if deadline_reached() {
+            log::info!(
+                "graph orphan sweep for project {project_id} deferred: the content GC time budget expired before it started"
             );
-            totals.orphan_sweep_failures += 1;
+            totals.deferred_orphan_sweeps += 1;
+            continue;
+        }
+        match sweep_graph_orphans(ctx) {
+            Ok(BatchOutcome::Done(_)) => {}
+            Ok(BatchOutcome::Deferred(deleted)) => {
+                log::info!(
+                    "graph orphan sweep for project {project_id} deferred at the content GC time budget after deleting {deleted} orphan(s)"
+                );
+                totals.deferred_orphan_sweeps += 1;
+            }
+            Err(error) if SnapshotWaitDeferred::is_in(&error) => {
+                log::info!(
+                    "graph orphan sweep for project {project_id} deferred at the content GC time budget: {error:#}"
+                );
+                totals.deferred_orphan_sweeps += 1;
+            }
+            Err(error) => {
+                log::warn!(
+                    "graph orphan sweep failed for project {project_id} after content GC: {error:#}"
+                );
+                totals.orphan_sweep_failures += 1;
+            }
         }
     }
     Ok(totals)
@@ -348,7 +419,7 @@ pub(super) fn delete_candidate_projections(
     ctx: &Context,
     candidate: &ContentGcCandidate,
 ) -> anyhow::Result<()> {
-    if candidate.has_graph_facts && ctx.falkordb.is_some() {
+    if deletes_graph_version(ctx, candidate) {
         code_graph::delete_content_version(ctx, &candidate.file_path, &candidate.content_hash)
             .with_context(|| {
                 format!(

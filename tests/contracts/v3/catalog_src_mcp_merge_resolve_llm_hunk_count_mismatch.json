@@ -1,0 +1,143 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_resolve_llm_hunk_count_mismatch",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_ai_mismatch",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_resolve",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_resolve",
+    "arguments": {
+      "conflict_id": "d1000222-4000-4f00-8a01-000000000003"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_resolve_llm_hunk_count_mismatch.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-merge/tools/cherry_pick_into_worktree",
+        "credential": "operator",
+        "body": {
+          "worktree_id": "d1000222-4000-4f00-8a01-000000000001",
+          "commits": [
+            "85c0deca4ad57c91598b678c5bfbd7e34ee8762a"
+          ]
+        },
+        "expect": "tool_failure"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "AI resolution failed",
+    "needs_human_review": true,
+    "failure_reason": "hunk_count_mismatch:README.md:file_blocks=1:ai_hunks=2; ai_full_file_response_rejected:prose_markdown_or_conflict_markers:README.md"
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    },
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic-resolver"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "synthetic-resolver",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "synthetic-resolver",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "Resolve the following merge conflicts in README.md.\n\nReturn raw source only: no markdown fences, no explanations, no headings, and no conflict markers.\nReturn exactly one output chunk per conflict hunk, in the same order, separated by a line containing exactly ---HUNK SEPARATOR---.\nIf a hunk resolves to no code, output exactly __GOBBY_EMPTY_HUNK__ for that hunk.\nAn empty ours/theirs side below is intentional and means that side contributes no lines.\n\nCONFLICT 1:\n<<<<<<< HEAD\nSynthetic worktree.\n=======\nSynthetic incoming.\n>>>>>>> INCOMING\n\nReturn the resolved code chunks separated only by ---HUNK SEPARATOR---."
+              }
+            ],
+            "model": "synthetic-model",
+            "max_tokens": 8000
+          }
+        },
+        {
+          "fake": "synthetic-resolver",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "synthetic-resolver",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "Resolve all merge conflicts in the following file README.md.\nReturn the full resolved file content as raw source only: no markdown fences, no explanations, no headings, and no conflict markers.\nAn empty ours/theirs side in a conflict block is intentional and means that side contributes no lines.\n\n<<<<<<< HEAD\nSynthetic worktree.\n=======\nSynthetic incoming.\n>>>>>>> 85c0deca4ad5 (synthetic-incoming)\n"
+              }
+            ],
+            "model": "synthetic-model",
+            "max_tokens": 8000
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

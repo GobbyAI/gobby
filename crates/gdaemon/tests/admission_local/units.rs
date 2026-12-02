@@ -223,7 +223,8 @@ fn every_session_selector_header_counts_even_with_an_empty_value() {
 }
 
 #[test]
-fn the_grant_routes_are_pythons_thirteen_in_order() {
+fn the_grant_routes_are_pythons_eleven_in_order() {
+    assert_eq!(GRANT_ROUTES.len(), 11, "grant route count");
     let observed: Vec<(&str, &str)> = GRANT_ROUTES
         .iter()
         .map(|route| (route.method, route.route))
@@ -237,8 +238,6 @@ fn the_grant_routes_are_pythons_thirteen_in_order() {
             ("GET", "/api/llm/status"),
             ("POST", "/api/llm/generate"),
             ("POST", "/api/llm/chat/completions"),
-            ("GET", "/api/llm/vision/status"),
-            ("POST", "/api/llm/vision/extract"),
             ("GET", "/api/voice/status"),
             ("POST", "/api/voice/transcribe"),
             ("POST", "/api/code-index/graph/clear"),
@@ -256,8 +255,18 @@ fn grant_routes_match_segment_for_segment_on_the_stripped_path() {
         ("a lowercase method", lowercase_post, "/api/embeddings"),
         ("a trailing slash", Method::POST, "/api/embeddings/"),
         ("doubled leading slashes", Method::POST, "//api/embeddings"),
-        ("a nested route", Method::GET, "/api/llm/vision/status"),
+        ("a nested route", Method::GET, "/api/embeddings/status"),
         ("the last route", Method::POST, "/api/code-index/invalidate"),
+        (
+            "an image status path",
+            Method::GET,
+            "/api/llm/vision/status",
+        ),
+        (
+            "an image extract path",
+            Method::POST,
+            "/api/llm/vision/extract",
+        ),
         ("another method", Method::GET, "/api/embeddings"),
         ("a longer path", Method::POST, "/api/embeddings/extra"),
         ("an empty segment", Method::POST, "/api//embeddings"),
@@ -280,8 +289,10 @@ fn grant_routes_match_segment_for_segment_on_the_stripped_path() {
             ("a lowercase method", Some("/api/embeddings")),
             ("a trailing slash", Some("/api/embeddings")),
             ("doubled leading slashes", Some("/api/embeddings")),
-            ("a nested route", Some("/api/llm/vision/status")),
+            ("a nested route", Some("/api/embeddings/status")),
             ("the last route", Some("/api/code-index/invalidate")),
+            ("an image status path", None),
+            ("an image extract path", None),
             ("another method", None),
             ("a longer path", None),
             ("an empty segment", None),

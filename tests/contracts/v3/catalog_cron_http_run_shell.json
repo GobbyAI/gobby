@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_run_shell",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP POST /api/cron/jobs/{job_id}/run",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs/93c4942d-b127-5fb7-a01b-9b1fd1b6214b/run",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_run_shell.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "run": {
+        "id": "@uuid:1@",
+        "cron_job_id": "93c4942d-b127-5fb7-a01b-9b1fd1b6214b",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "triggered_at": "@ts@",
+        "started_at": null,
+        "completed_at": null,
+        "status": "pending",
+        "output": null,
+        "error": null,
+        "agent_run_id": null,
+        "pipeline_execution_id": null,
+        "scheduler_owner": "@uuid:2@",
+        "child": null,
+        "created_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "cron_job_id",
+        "machine_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "cron_job_id": "93c4942d-b127-5fb7-a01b-9b1fd1b6214b",
+            "machine_id": "21000000-0000-4000-8000-000000000002"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/run/id": "uuid_ordinal",
+    "/response/body/run/triggered_at": "timestamp",
+    "/response/body/run/created_at": "timestamp",
+    "/response/body/run/scheduler_owner": "uuid_ordinal"
+  },
+  "mask": []
+}

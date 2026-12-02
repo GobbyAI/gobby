@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_files_list_ok",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/38082ab4-de8a-5c25-a57b-8aacc612a4c0/files",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "4d5d6ed7-609a-5ff2-a4b4-47e52300ed31"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_files_list_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "files": [
+        {
+          "path": "guide.md",
+          "file_type": "reference",
+          "size_bytes": 18,
+          "content_hash": "59b182de1d2f5d386513db1cf94ea313295b7ff54b7e334601c7425251d19505"
+        },
+        {
+          "path": "scripts/run.sh",
+          "file_type": "script",
+          "size_bytes": 10,
+          "content_hash": "b151dd3720f96d90767dc2a706c2418ca379bcb8a839a32711984502f55f1457"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

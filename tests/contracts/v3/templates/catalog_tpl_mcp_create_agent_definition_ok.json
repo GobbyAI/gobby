@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_create_agent_definition_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:create_agent_definition",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "create_agent_definition",
+    "arguments": {
+      "name": "synthetic-tpl-ma-created",
+      "definition": {
+        "name": "synthetic-tpl-ma-created",
+        "prompts": {
+          "agent": "Synthetic agent prompt."
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [
+              "name:synthetic-tpl-*"
+            ],
+            "exclude": []
+          }
+        }
+      }
+    }
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/result/agent/id": "uuid_ordinal"
+  }
+}

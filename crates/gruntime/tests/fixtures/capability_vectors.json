@@ -38,9 +38,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "loopback_direct",
@@ -114,9 +111,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "remote_falkor_without_password_brokers",
@@ -171,9 +165,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "falkor_secret_binding_direct",
@@ -249,9 +240,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "falkor_unresolved_password_brokers",
@@ -305,9 +293,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "falkor_unresolved_host_unavailable",
@@ -362,9 +347,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "qdrant_remote_with_key_direct",
@@ -429,9 +411,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "qdrant_remote_without_key_brokers",
@@ -484,9 +463,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "qdrant_missing_url_unavailable",
@@ -541,9 +517,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "qdrant_ipv6_loopback_direct",
@@ -592,9 +565,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "embed_unset_unavailable",
@@ -649,21 +619,12 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "daemon"
         }
       },
-      "name": "vision_and_voice_stt_enabled",
+      "name": "voice_stt_enabled",
       "secrets": {},
       "values": {
         "ai.embeddings.model": "nomic-embed-text",
-        "ai.generation.endpoints.vision.api_base": "http://gen.example.test/v1",
-        "ai.generation.endpoints.vision.input_modalities": [
-          "text",
-          "image"
-        ],
-        "ai.generation.endpoints.vision.model": "vision-model",
         "databases.falkordb.host": "localhost",
         "databases.falkordb.password": null,
         "databases.falkordb.port": 6379,
@@ -712,9 +673,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "audio_from_openai_compatible_binding",
@@ -777,9 +735,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "stt_flag_without_voice_enabled_is_unavailable",
@@ -868,9 +823,6 @@
         },
         "tool_chat": {
           "mode": "daemon"
-        },
-        "vision_extract": {
-          "mode": "unavailable"
         }
       },
       "name": "remote_falkor_and_qdrant_broker_operations",

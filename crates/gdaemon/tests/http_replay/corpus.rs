@@ -15,8 +15,13 @@ use std::path::Path;
 use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
+use super::body_placeholders::holds_body_placeholders;
 use super::corpus_pilot::check_multipart;
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
+use super::corpus_pilot::{
+    check_catalog_seed, check_git_delta, check_provider_loopback, check_qdrant_state,
+    check_stub_calls,
+};
 use super::corpus_pilot::{
     check_pilot_keys, check_seed_capture, check_seed_capture_edge, check_seed_expect,
     is_known_credential, is_seed_step, target_of,
@@ -46,12 +51,16 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 5] = [
+const CHANNELS: [&str; 9] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
+    "provider_loopback",
+    "git_delta",
     "llm_edge",
+    "qdrant_state",
+    "stub_calls",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 /// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
@@ -102,6 +111,9 @@ pub struct Case {
     pub mask: Value,
     pub waiver: Option<String>,
     pub native_response: Option<Value>,
+    /// The comparison-document pointers whose base64url-JSON answers contract back to their clear
+    /// form (the case's `b64json_answers` key, see `b64_json.rs`).
+    pub b64json_answers: Vec<String>,
 }
 
 /// A case file that the loader refuses.
@@ -241,6 +253,7 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
     {
         check_response(&name, kind, response)?;
     }
+    check_held_transport(&name, kind, invocation.as_ref(), response.as_ref())?;
     if schema_version == 3 {
         check_pilot_keys(value)?;
         check_v3_optional(value, &name)?;
@@ -270,6 +283,8 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         mask,
         waiver,
         native_response: value.get("native_response").cloned(),
+        b64json_answers: super::b64_json::declared_answers(value)
+            .map_err(|detail| shape(&name, detail))?,
         name,
     })
 }
@@ -314,6 +329,8 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
             check_seed_expect(step).map_err(|detail| shape(case, detail))?;
             check_seed_capture(step, &mut bound).map_err(|detail| shape(case, detail))?;
             check_seed_capture_edge(step, &mut bound).map_err(|detail| shape(case, detail))?;
+            check_catalog_seed(step, value.get("daemon").and_then(Value::as_str))
+                .map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {
@@ -323,6 +340,10 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
             .is_some_and(|kind| PATTERN_KINDS.contains(&kind));
         check_normalizers(normalizers, case, false, true, pattern_kind)?;
         check_pointer_keys(normalizers, case)?;
+    }
+    use super::post_answer_wait::{WAIT_KEY, wait_problem};
+    if let Some(problem) = value.get(WAIT_KEY).and_then(wait_problem) {
+        return Err(shape(case, problem));
     }
     for entry in entries(value, case, "db_delta")? {
         check_db_delta(case, &entry)?;
@@ -413,6 +434,16 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
     if let Some(normalizers) = object.and_then(|map| map.get("normalizers")) {
         check_normalizers(normalizers, case, false, false, false)?;
         check_pointer_keys(normalizers, case)?;
+    }
+    check_provider_loopback(case, effect)?;
+    check_git_delta(case, effect)?;
+    if effect["channel"] == "qdrant_state" {
+        check_qdrant_state(&effect["match"])
+            .map_err(|detail| shape(case, format!("a qdrant_state capture {detail}")))?;
+    }
+    if effect["channel"] == "stub_calls" {
+        check_stub_calls(&effect["match"])
+            .map_err(|detail| shape(case, format!("a stub_calls capture {detail}")))?;
     }
     Ok(())
 }
@@ -918,6 +949,32 @@ fn check_response(case: &str, kind: Kind, response: &Value) -> Result<(), Corpus
             format!("response has the wrong shape for kind {}", kind_label(kind)),
         ))
     }
+}
+
+/// A ws or cli case without a body placeholder: those legs send the invocation and compare the
+/// response as held, outside the body-placeholder pair, so a placeholder there would reach the
+/// wire unexpanded.
+fn check_held_transport(
+    case: &str,
+    kind: Kind,
+    invocation: Option<&Value>,
+    response: Option<&Value>,
+) -> Result<(), CorpusError> {
+    if !matches!(kind, Kind::Ws | Kind::Cli) {
+        return Ok(());
+    }
+    let invocation = invocation.unwrap_or(&Value::Null);
+    let response = response.unwrap_or(&Value::Null);
+    if holds_body_placeholders(invocation, response) {
+        return Err(shape(
+            case,
+            format!(
+                "a body placeholder is not admitted on kind {}: its leg sends the case as held",
+                kind_label(kind)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A kind mcp case on the REST transport: its answer is the tool's JSON body, which is any value.
@@ -1575,6 +1632,40 @@ mod loader_rule_tests {
         );
         let error = refused(&value);
         assert!(error.to_string().contains("frame type"), "{error}");
+    }
+
+    #[test]
+    fn a_ws_case_refuses_a_body_placeholder() {
+        // The ws leg sends its frames as held, outside the body-placeholder pair.
+        let value = kind_case(
+            "ws",
+            "WS message terminal_list",
+            json!({"frames": ["{\"type\": \"terminal_list\", \"text\": \"@large_body:64@\"}"]}),
+            json!(["{\"type\": \"terminal_list\"}"]),
+        );
+        let error = refused(&value);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
+    }
+
+    #[test]
+    fn a_cli_case_refuses_a_body_placeholder() {
+        // The cli leg runs its argv and stdin as held, outside the body-placeholder pair.
+        let large = kind_case(
+            "cli",
+            "CLI gobby schema",
+            json!({"argv": ["schema", "--help"], "stdin": "@large_body:64@"}),
+            json!({"exit": 0, "stdout": "", "stderr": ""}),
+        );
+        let error = refused(&large);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
+        let encoded = kind_case(
+            "cli",
+            "CLI gobby schema",
+            json!({"argv": ["schema", "--help"], "stdin": null}),
+            json!({"exit": 0, "stdout": "", "stderr": "", "probe": {"@b64json": {"k": 1}}}),
+        );
+        let error = refused(&encoded);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
     }
 
     #[test]

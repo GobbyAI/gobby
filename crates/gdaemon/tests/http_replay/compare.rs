@@ -346,6 +346,7 @@ mod tests {
             mask,
             waiver: None,
             native_response: None,
+            b64json_answers: Vec::new(),
         }
     }
 

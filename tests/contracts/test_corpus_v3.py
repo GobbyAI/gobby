@@ -223,7 +223,7 @@ LEDGER_DIGESTS: dict[str, str] = {
         "1a53dacac2848b1e0f8989f876d8f7b27c1afc641c6fb7fc2348f15d24551c6a"
     ),
     "docs/contracts/parity-ledger.md": (
-        "29e32d67fff574da8f6d669db5755edfb3feb1c8b797d9edd72c6d162a157187"
+        "90083f494b19ddab91bb3b9f09d669abd418ea5643cef4b99af8d907855ffa88"
     ),
 }
 
@@ -458,6 +458,23 @@ def test_http_request_path_must_match_its_ledger_route_segment_by_segment(
     assert isinstance(refusal, str) and "ledger_key" in refusal, (
         f"a request to {relabelled} loads under {template} with the same method"
     )
+
+
+@pytest.mark.unit
+def test_http_ledger_path_converter_spans_nonempty_segments(tmp_path: Path) -> None:
+    template = "/api/synthetic/branches/{branch_name:path}/commits"
+    path = "/api/synthetic/branches/feature/slash/commits"
+
+    plain = _routed_http(template.replace(":path", ""), path)
+    empty = _routed_http(template, "/api/synthetic/branches//commits")
+    missing = _routed_http(template, "/api/synthetic/branches/commits")
+    for directory, invalid in (("plain", plain), ("empty", empty), ("missing", missing)):
+        corpus = _write_corpus(tmp_path / directory, version=3, cases=[invalid])
+        with pytest.raises(CorpusError, match="does not match request path"):
+            corpus_v3.load_cases(corpus)
+
+    routed = _routed_http(template, path)
+    assert _load_or_refusal(tmp_path / "routed", [routed]) == [routed]
 
 
 @pytest.mark.unit

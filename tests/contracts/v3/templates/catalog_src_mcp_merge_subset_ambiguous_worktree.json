@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_subset_ambiguous_worktree",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_subset",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_subset",
+    "arguments": {
+      "worktree_id": "d1000267",
+      "source_branch": "synthetic-side",
+      "paths": [
+        "synthetic/change.txt"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_merge_subset_ambiguous_worktree.sql"
+    }
+  ],
+  "mask": []
+}

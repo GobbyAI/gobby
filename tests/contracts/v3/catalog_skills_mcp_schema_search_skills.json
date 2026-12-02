@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_schema_search_skills",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "search_skills",
+      "project_id": "fe75fb3e-36f0-561d-a0eb-0d9c44b5e749"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"search_skills\",\n    \"description\": \"Search for skills by query. Returns ranked results with relevance scores. Supports filtering by category and tags. Internal methodology skills (frontmatter `internal: true`) are hidden by default; pass include_internal=true to include them.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"query\": {\n          \"type\": \"string\"\n        },\n        \"category\": {\n          \"type\": \"string\"\n        },\n        \"tags_any\": {\n          \"type\": \"array\"\n        },\n        \"tags_all\": {\n          \"type\": \"array\"\n        },\n        \"top_k\": {\n          \"type\": \"integer\",\n          \"default\": 10\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        },\n        \"include_internal\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        }\n      },\n      \"required\": [\n        \"query\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "search_skills",
+          "description": "Search for skills by query. Returns ranked results with relevance scores. Supports filtering by category and tags. Internal methodology skills (frontmatter `internal: true`) are hidden by default; pass include_internal=true to include them.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "category": {
+                "type": "string"
+              },
+              "tags_any": {
+                "type": "array"
+              },
+              "tags_all": {
+                "type": "array"
+              },
+              "top_k": {
+                "type": "integer",
+                "default": 10
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "include_internal": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

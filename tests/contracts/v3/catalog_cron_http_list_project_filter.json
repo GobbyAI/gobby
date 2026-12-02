@@ -1,0 +1,96 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_list_project_filter",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {
+      "project_id": "db6d50ab-e75d-57d4-ad76-297081b94825"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_list_project_filter.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "jobs": [
+        {
+          "id": "27014575-131b-59cc-87d4-8ebdfb5baef8",
+          "project_id": "db6d50ab-e75d-57d4-ad76-297081b94825",
+          "name": "catalog-cron-http_list_project_filter.a",
+          "display_name": "catalog-cron-http_list_project_filter.a",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "4c771412-75f8-5a3a-b32b-7a5e3e685a9f",
+          "project_id": "db6d50ab-e75d-57d4-ad76-297081b94825",
+          "name": "catalog-cron-http_list_project_filter.b",
+          "display_name": "catalog-cron-http_list_project_filter.b",
+          "description": null,
+          "schedule_type": "interval",
+          "cron_expr": null,
+          "interval_seconds": 600,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ],
+      "count": 2
+    }
+  },
+  "mask": []
+}

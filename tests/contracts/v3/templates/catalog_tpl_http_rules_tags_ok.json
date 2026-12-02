@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_tags_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/rules/tags",
+  "request": {
+    "method": "GET",
+    "path": "/api/rules/tags",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

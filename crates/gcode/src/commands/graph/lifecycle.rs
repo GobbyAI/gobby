@@ -1,10 +1,12 @@
 use crate::config::Context;
 use crate::db;
-use crate::graph::code_graph::{self, GraphLifecycleAction, GraphLifecycleOutput};
+use crate::graph::code_graph::{
+    self, BatchGate, GraphLifecycleAction, GraphLifecycleOutput, SnapshotHold,
+};
 use crate::index_lock::{self, IndexLockPolicy, ProjectFileLockSet};
 use crate::output::{self, Format};
 use crate::projection::{
-    self, ProjectionReconcileFailure,
+    self, ProjectionReconcileFailure, retire,
     sync::{ProjectionSyncReport, pinned},
 };
 use serde_json::{Value, json};
@@ -305,13 +307,14 @@ fn sync_file_graph(
         &facts.inheritance,
     ) {
         code_graph::sync_no_fact_file(ctx, &facts.file_path, &facts.content_hash)?;
-        return complete_graph_sync(
+        let outcome = complete_graph_sync(
             &mut conn,
             &ctx.project_id,
             file_path,
             &attempt,
             GraphFileSyncOutcome::SkippedNoGraphFacts,
-        );
+        )?;
+        return retire_replaced_versions(ctx, file_path, outcome);
     }
     // Per-file sync intentionally does NOT run project-wide orphan cleanup:
     // `cleanup_orphans` performs O(project graph size) anti-join sweeps that are
@@ -329,7 +332,7 @@ fn sync_file_graph(
         &facts.inheritance,
         false,
     )?;
-    complete_graph_sync(
+    let outcome = complete_graph_sync(
         &mut conn,
         &ctx.project_id,
         file_path,
@@ -338,14 +341,46 @@ fn sync_file_graph(
             relationships_written,
             symbols_synced: facts.definitions.len(),
         },
-    )
+    )?;
+    retire_replaced_versions(ctx, file_path, outcome)
+}
+
+/// An overlay edit replaces the path's version. Once the new version is recorded as synced, the
+/// versions no selector or pin references any more leave the overlay's namespace; the caller
+/// holds the path's lock. A superseded sync retires nothing, and neither does a registry project.
+fn retire_replaced_versions(
+    ctx: &Context,
+    file_path: &str,
+    outcome: GraphFileSyncOutcome,
+) -> anyhow::Result<GraphFileSyncOutcome> {
+    if matches!(
+        outcome,
+        GraphFileSyncOutcome::Synced { .. } | GraphFileSyncOutcome::SkippedNoGraphFacts
+    ) && let Err(failure) =
+        retire::retire_overlay_paths(ctx, &[file_path.to_string()], db::connect_readwrite)
+    {
+        anyhow::bail!(
+            "retire the graph versions {file_path} no longer selects: {}",
+            failure.message
+        );
+    }
+    Ok(outcome)
 }
 
 fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     code_graph::require_graph_reads(ctx)?;
+    // Held for the whole clear, so no store snapshot forks under its delete batches.
+    let mut hold = SnapshotHold::acquire(ctx, None)?;
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
     let files_marked_pending = db::reset_graph_sync_for_project(&mut conn, &ctx.project_id)?;
-    code_graph::clear_project(ctx)?;
+    // Only a session whose own binding claims this overlay may rewrite its pins: row-level
+    // security checks each pin's source against the session's projects. Any other session (the
+    // orphan sweep's grant for a dead overlay among them) leaves the pins alone, and the daemon
+    // deletes a purged overlay's pins with its hub row.
+    if db::session_overlay_claim(&mut conn)? == Some(db::id_param(&ctx.project_id)?) {
+        db::reset_pin_graph_projection(&mut conn, &ctx.machine_id, &ctx.project_id)?;
+    }
+    code_graph::clear_project(ctx, &mut hold)?;
     let report = ProjectionSyncReport::ok(0, 0);
     Ok(lifecycle_output(
         GraphLifecycleAction::Clear,
@@ -368,6 +403,8 @@ fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
 
 fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     code_graph::require_graph_reads(ctx)?;
+    // Held across the file re-sync and the orphan sweep; its heartbeat keeps it alive between.
+    let mut hold = SnapshotHold::acquire(ctx, None)?;
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
     let file_paths = db::list_indexed_file_paths(&mut conn, &ctx.project_id, &ctx.machine_id)?;
 
@@ -379,6 +416,7 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
     let mut error_kind = None;
     code_graph::with_code_graph(ctx, |graph| {
         for file_path in &file_paths {
+            hold.ensure(None)?;
             let attempt = match db::mark_graph_sync_attempted(&mut conn, &ctx.project_id, file_path)
             {
                 Ok(Some(attempt)) => attempt,
@@ -452,7 +490,8 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
     })?;
     if errors.is_empty()
         && files_synced > 0
-        && let Err(err) = code_graph::cleanup_orphans(ctx)
+        && let Err(err) = code_graph::cleanup_orphans_gated(ctx, &mut hold, None)
+            .and_then(code_graph::BatchOutcome::require_done)
     {
         error_kind.get_or_insert_with(|| "sync_failed".to_string());
         errors.push(format!("cleanup_orphans: {err}"));
@@ -499,7 +538,18 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
 }
 
 pub fn clear(ctx: &Context, format: Format) -> anyhow::Result<()> {
+    clear_with_mode(ctx, format, false)
+}
+
+pub(crate) fn clear_with_mode(
+    ctx: &Context,
+    format: Format,
+    orphan_only: bool,
+) -> anyhow::Result<()> {
     index_lock::with_exclusive_project_lock(ctx, || {
+        if orphan_only {
+            crate::commands::orphan::require_orphan(ctx)?;
+        }
         run_lifecycle_action_with_backend(
             ctx,
             GraphLifecycleAction::Clear,
@@ -552,12 +602,13 @@ pub fn cleanup_orphans(ctx: &Context, format: Format) -> anyhow::Result<()> {
 pub(crate) fn cleanup_deleted_project_graph(
     ctx: &Context,
 ) -> anyhow::Result<code_graph::GraphOrphanCleanup> {
+    let mut hold = SnapshotHold::acquire(ctx, None)?;
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     // The graph projection is shared; keep every path any machine references.
     let indexed_file_paths = db::list_all_machine_indexed_file_paths(&mut conn, &ctx.project_id)?
         .into_iter()
         .collect::<HashSet<_>>();
-    code_graph::cleanup_deleted_files(ctx, &indexed_file_paths)
+    code_graph::cleanup_deleted_files(ctx, &indexed_file_paths, &mut hold)
 }
 
 pub fn sync_file(
@@ -658,6 +709,14 @@ pub fn sync_file(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "bulk_tests.rs"]
+mod bulk_tests;
+
+#[cfg(test)]
+#[path = "serial_db_tests.rs"]
+mod serial_db;
 
 fn print_file_locks_busy(locks: &ProjectFileLockSet, format: Format) -> anyhow::Result<()> {
     let payload = file_lock_payload(

@@ -188,6 +188,7 @@ fn probe_cases() -> Vec<Case> {
         mask: json!([]),
         waiver: None,
         native_response: None,
+        b64json_answers: Vec::new(),
     };
     vec![
         probe("probe_native", "/probe/native"),

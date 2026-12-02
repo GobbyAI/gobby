@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_unknown_project",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0001"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

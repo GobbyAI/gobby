@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_export_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/export",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/cd4a60d5-ba45-573e-a882-2cbc280ea10e/export",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "571ccb4e-fd0c-5298-acc4-7002e9a8067a"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_export_invalid_bearer_garbage.sql"
+    }
+  ],
+  "mask": []
+}

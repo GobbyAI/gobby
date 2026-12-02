@@ -1,0 +1,2 @@
+-- One job.
+INSERT INTO cron_jobs (id, project_id, name, display_name, description, schedule_type, cron_expr, interval_seconds, run_at, timezone, action_type, action_config, enabled, is_system, next_run_at, created_at, updated_at) VALUES ('30144fd8-0ebd-5d28-bf36-fe131ac8b561', '7d98827e-9fb0-5a40-a9bf-5743a8667075', 'catalog-cron-http_runs_limit_zero.job', NULL, NULL, 'cron', '0 2 * * *', NULL, NULL, 'UTC', 'shell', '{"args": ["ok"], "command": "printf"}'::jsonb, true, false, '2027-01-01T02:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

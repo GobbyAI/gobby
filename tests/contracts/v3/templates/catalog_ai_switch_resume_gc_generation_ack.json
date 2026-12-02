@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_resume_gc_generation_ack",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_gc_generation_ack",
+  "ledger_key": "HTTP POST /api/embeddings/switch/resume",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/resume",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_resume_gc.sql"
+    },
+    {
+      "sql": "catalog_ai_switch_compatible_ack.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "qdrant_state",
+      "match": {
+        "wait_for_absent": {
+          "collection": "tool_embeddings@384-old",
+          "deadline_seconds": 30
+        }
+      }
+    }
+  ],
+  "mask": []
+}

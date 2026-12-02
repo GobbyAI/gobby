@@ -1,0 +1,84 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_file_cursor_continuation",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c92d1fd38e3464e54b0fe87a5f9723f1cbbdc84a"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill_file",
+    "arguments": {
+      "cursor": {
+        "@b64json": {
+          "version": 1,
+          "kind": "file",
+          "view": "full",
+          "skill_id": "1ef0342b-c4a2-5c1e-8409-1cfc4ccd0031",
+          "path": "references/area/guide.md",
+          "level": null,
+          "content_hash": "2d3216c51e6b622ec8d7b3cb07d9a1a3d6dc12a134d1096deee38971f4b0dc9c",
+          "offset": 13023
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_file_cursor_continuation.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "view": "full",
+      "file": {
+        "skill_id": "1ef0342b-c4a2-5c1e-8409-1cfc4ccd0031",
+        "skill_name": "syn-cursor-49",
+        "path": "references/area/guide.md",
+        "file_type": "reference",
+        "size_bytes": 32023,
+        "content_hash": "2d3216c51e6b622ec8d7b3cb07d9a1a3d6dc12a134d1096deee38971f4b0dc9c",
+        "content": "A synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\nA synthetic detail.\n"
+      },
+      "page": {
+        "start_byte": 13023,
+        "end_byte": 26543,
+        "total_bytes": 32023,
+        "complete": false,
+        "next_cursor": {
+          "@b64json": {
+            "content_hash": "2d3216c51e6b622ec8d7b3cb07d9a1a3d6dc12a134d1096deee38971f4b0dc9c",
+            "kind": "file",
+            "level": null,
+            "offset": 26543,
+            "path": "references/area/guide.md",
+            "skill_id": "1ef0342b-c4a2-5c1e-8409-1cfc4ccd0031",
+            "version": 1,
+            "view": "full"
+          }
+        },
+        "content_hash": "2d3216c51e6b622ec8d7b3cb07d9a1a3d6dc12a134d1096deee38971f4b0dc9c"
+      }
+    }
+  },
+  "b64json_answers": [
+    "/response/result/page/next_cursor"
+  ],
+  "mask": []
+}

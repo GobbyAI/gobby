@@ -48,7 +48,6 @@ pub fn capabilities_from_snapshot(
         embed: ai(embed_enabled),
         text_generate: AiCapability::Daemon {},
         tool_chat: AiCapability::Daemon {},
-        vision_extract: ai(vision_extract_enabled(values)),
         audio_transcribe: ai(audio_transcribe_enabled(values)),
         broker_operations,
     }
@@ -157,16 +156,6 @@ fn ai(enabled: bool) -> AiCapability {
     } else {
         AiCapability::Unavailable {}
     }
-}
-
-fn vision_extract_enabled(values: &Map<String, Value>) -> bool {
-    values.iter().any(|(key, value)| {
-        key.starts_with("ai.generation.endpoints.")
-            && key.ends_with(".input_modalities")
-            && value.as_array().is_some_and(|modalities| {
-                modalities.iter().any(|mode| mode.as_str() == Some("image"))
-            })
-    })
 }
 
 fn audio_transcribe_enabled(values: &Map<String, Value>) -> bool {

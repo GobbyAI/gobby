@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_templates_none",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "none",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/pipelines/definitions/templates",
+  "request": {
+    "method": "GET",
+    "path": "/api/pipelines/definitions/templates",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

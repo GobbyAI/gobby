@@ -503,7 +503,7 @@ mod serial_db {
         };
         seed_project(&mut conn, &project_id);
         let machine_id = gobby_core::machine::read_local_machine_id().expect("read machine id");
-        for rel in ["src/done.rs", "src/todo.rs"] {
+        for rel in ["src/done.rs", "src/unsynced.rs"] {
             let file = indexed_file(&project_id, rel, &format!("{rel}-hash"), 1, 16);
             api::upsert_file(&mut conn, &file).expect("insert indexed file");
             api::file_state::upsert_file_state(
@@ -534,25 +534,25 @@ mod serial_db {
 
         assert_eq!(
             attempts.keys().cloned().collect::<Vec<_>>(),
-            vec!["src/todo.rs".to_string()]
+            vec!["src/unsynced.rs".to_string()]
         );
         assert_eq!(
             vector_sync_state(&mut conn, &project_id, "src/done.rs"),
             (true, true)
         );
-        let todo = &attempts["src/todo.rs"];
+        let unsynced = &attempts["src/unsynced.rs"];
         assert!(
             db::mark_vectors_synced(
                 &mut conn,
                 &project_id,
-                "src/todo.rs",
-                &todo.content_hash,
-                todo.attempted_at,
+                "src/unsynced.rs",
+                &unsynced.content_hash,
+                unsynced.attempted_at,
             )
-            .expect("mark todo synced")
+            .expect("mark the unsynced file synced")
         );
         assert_eq!(
-            vector_sync_state(&mut conn, &project_id, "src/todo.rs"),
+            vector_sync_state(&mut conn, &project_id, "src/unsynced.rs"),
             (true, true)
         );
     }
@@ -647,6 +647,19 @@ fn mark_graph_unsynced_clears_completion_and_attempt_for_selected_files() {
     let machine_id = gobby_core::machine::read_local_machine_id().expect("machine id");
     let file = indexed_file(&project_id, "src/lib.rs", "hash-1", 1, 16);
     api::upsert_file(&mut conn, &file).expect("insert indexed file");
+    // The symbol the DEFINES writer keeps, which makes the version one repair expects in the graph.
+    api::upsert_symbols(
+        &mut conn,
+        &[test_symbol(
+            &project_id,
+            "src/lib.rs",
+            "hash-1",
+            "tracked",
+            0,
+            "hash-1",
+        )],
+    )
+    .expect("insert symbol");
     api::file_state::upsert_file_state(
         &mut conn,
         &machine_id,

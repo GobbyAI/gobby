@@ -49,12 +49,6 @@ ENDPOINT_TEXT_ONLY: dict[str, object] = {
     "ai.generation.endpoints.text.input_modalities": ["text"],
 }
 
-ENDPOINT_VISION: dict[str, object] = {
-    "ai.generation.endpoints.vision.api_base": "http://gen.example.test/v1",
-    "ai.generation.endpoints.vision.model": "vision-model",
-    "ai.generation.endpoints.vision.input_modalities": ["text", "image"],
-}
-
 AUDIO_BINDING: dict[str, object] = {
     "provider": "audio-fixture",
     "url": "http://audio.example.test/v1",
@@ -111,10 +105,9 @@ CASES: tuple[tuple[str, dict[str, object], dict[str, str | None]], ...] = (
     ("qdrant_ipv6_loopback_direct", *_case({"databases.qdrant.url": "http://[::1]:6333"})),
     ("embed_unset_unavailable", *_case({"ai.embeddings.model": ""})),
     (
-        "vision_and_voice_stt_enabled",
+        "voice_stt_enabled",
         *_case(
             {
-                **ENDPOINT_VISION,
                 "voice.enabled": True,
                 "voice.stt_enabled": True,
             }

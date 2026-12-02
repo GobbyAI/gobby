@@ -1,0 +1,183 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_start_expansion_run_invalid_contract_plan_start_accepted",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "daemon": "own",
+  "tags": [
+    "head:9d3312964ed7e7bf3412dcd2518fafafdeb9478f"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "start_expansion_run",
+    "arguments": {
+      "task_id": "#1",
+      "project": "5e9be233-3e68-5efe-bc45-921fed22f339"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "git": "synthetic-plan"
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: code]\n`kind: deliverable`\n\nTarget: `src/synthetic/module.py`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Behaviour is tested. test: `tests/synthetic/test_module.py`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_start_expansion_run_invalid_contract_plan_start_accepted.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run_id": "@uuid:1@",
+      "status": "running",
+      "reused": false,
+      "run": {
+        "run_id": "@uuid:1@",
+        "id": "@uuid:1@",
+        "parent_task_id": "9fb630bb-522f-5464-b18c-c8db2fa1c1c7",
+        "project_id": "5e9be233-3e68-5efe-bc45-921fed22f339",
+        "triggering_session_id": "@uuid:2@",
+        "status": "pending",
+        "input_source": "plan",
+        "plan_file": ".gobby/plans/task-1-synthetic.md",
+        "provider": null,
+        "model": null,
+        "options": {
+          "auto_apply": true
+        },
+        "compiled_spec": null,
+        "qa_result": null,
+        "task_id_map": null,
+        "created_task_ids": null,
+        "error": null,
+        "logs": null,
+        "checkpoints": null,
+        "started_at": "@mask@",
+        "completed_at": "@mask@",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "compiled_summary": {
+          "phase_count": 0,
+          "task_count": 0,
+          "dependency_count": 0
+        }
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "expansion_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "parent_task_id",
+        "input_source",
+        "plan_file",
+        "options_json",
+        "triggering_session_id",
+        "status",
+        "error"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "parent_task_id": "uuid_ordinal",
+        "triggering_session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "parent_task_id": "@uuid:2@",
+            "input_source": "plan",
+            "plan_file": ".gobby/plans/task-1-synthetic.md",
+            "options_json": {
+              "auto_apply": true
+            },
+            "triggering_session_id": "@uuid:3@",
+            "status": "failed",
+            "error": "Contract plan failed validation: acceptance item '1.1.1' test artifact 'tests/synthetic/test_module.py' must use path::test_symbol"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          ".gobby/plans/task-1-synthetic.md"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {
+            "files": {
+              "before": {
+                ".gobby/plans/task-1-synthetic.md": "9fba3991c674c755448604c20fa3ef0933d9a9a9dce8728a44d32ffeed63f5a8"
+              },
+              "after": {
+                ".gobby/plans/task-1-synthetic.md": "2fe923186e93f053afcdac6fa88d98be27d582a120e4cac8d09134d85e4f839d"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "post_answer_wait": {
+    "row": {
+      "table": "expansion_runs",
+      "where": {
+        "project_id": "5e9be233-3e68-5efe-bc45-921fed22f339"
+      },
+      "column": "status",
+      "in": [
+        "completed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "deadline_seconds": 30
+  },
+  "normalizers": {
+    "/response/result/run_id": "uuid_ordinal",
+    "/response/result/run/id": "uuid_ordinal",
+    "/response/result/run/run_id": "uuid_ordinal",
+    "/response/result/run/triggering_session_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

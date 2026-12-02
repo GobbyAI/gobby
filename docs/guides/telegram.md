@@ -533,7 +533,7 @@ endpoint, and other files use the document endpoint.
 | Inbound media | Downloads photos, documents, video, voice notes, captions, and stickers before responder dispatch. |
 | Outbound media | Sends photos, documents, and generated Ogg Opus voice notes; `send_attachment` exposes local-file delivery. |
 | Voice | Shared speech-to-text transcribes inbound voice when available. With `responder.tts_enabled`, the existing shared TTS provider supplies PCM and `ffmpeg` packages it as a Telegram voice reply; failure falls back to text. |
-| Stickers and vision | Static and animated sticker media is normalized for vision when the vision service supports it; sticker emoji and metadata remain as fallback context. |
+| Stickers | Stickers are stored as attachments (static stickers as `image/webp`; animated and video stickers as their own media plus Telegram's image thumbnail when one is sent) and forwarded to the responder with the fallback text `Telegram sticker <emoji>`, or `Telegram sticker` when Telegram sends no emoji. Sticker emoji, set name, and type stay in the message metadata. |
 | Reactions | Normalizes Telegram reaction updates and can add one standard emoji reaction or clear the bot's reaction. |
 | Topics | Preserves `message_thread_id` for forum topics and private topics, with per-topic sessions and replies. |
 | Inline keyboards | Sends callback buttons, resolves opaque single-use values, acknowledges callback queries, and routes selections to the originating session. |
@@ -559,7 +559,6 @@ endpoint, and other files use the document endpoint.
 | Compaction grace | Compaction-only pauses wait up to 600 seconds before a failure notification; pending evaluations recover after daemon restart. |
 | Voice STT | Requires the shared speech-to-text service; without it, the stored voice attachment and available message text remain. |
 | Voice TTS | Requires a configured TTS provider and `ffmpeg`; synthesis, encoding, or send failure falls back to the text response. |
-| Sticker vision | Requires an available vision extraction service and supported sticker media; emoji and metadata provide fallback context. |
 | Typing visibility | Fast replies can complete before Telegram visibly renders the typing action. |
 | Telegram rate limits | Telegram can throttle bursts. Its FAQ advises roughly one message per second per chat, 20 per minute in a group, and about 30 per second for broadcasts unless paid broadcasts are enabled. |
 | Mini App dashboard | A Telegram Mini App dashboard remains deferred under #18498. |
@@ -584,7 +583,6 @@ platform limits and rate guidance remain governed by the
 | Wrong project | Call `set_channel_project` with an exact project name or UUID. The change applies on the next message. |
 | Voice is stored but not transcribed | Check shared speech-to-text service availability and logs. The attachment remains available when transcription cannot run. |
 | TTS responds with text | Confirm `responder.tts_enabled`, TTS provider health, `ffmpeg` availability, attachment storage, and Telegram send status. Text is the intended failure fallback. |
-| Sticker lacks a visual description | Check vision-service availability and sticker media support. Emoji and sticker metadata remain the fallback. |
 | Proxy fails | Validate the `http`, `socks5`, or `socks5h` URL, DNS mode, credentials, and reachability. Put authenticated URLs in `secrets.proxy_url`. |
 | Updated config lost a field | Restore it from the previous configuration and repeat read-modify-write. `PUT` replaces all non-secret config. |
 

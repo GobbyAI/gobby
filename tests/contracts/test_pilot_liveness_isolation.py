@@ -251,7 +251,12 @@ def _record_probe(
     (corpus / "templates").mkdir(parents=True)
     template = {**LIVENESS_HOOK, "schema_version": 3, "kind": "http", "mask": []}
     (corpus / "templates" / "pilot_probe_hook.json").write_text(json.dumps(template))
-    manifest = {"schema_version": 3, "cases": ["pilot_probe_hook.json"], "shared_families": []}
+    manifest = {
+        "schema_version": 3,
+        "cases": ["pilot_probe_hook.json"],
+        "families": {FAMILY: {"parity": "proxy", "origin": "python"}},
+        "shared_families": [],
+    }
     (corpus / "manifest.json").write_text(json.dumps(manifest))
 
     @contextmanager

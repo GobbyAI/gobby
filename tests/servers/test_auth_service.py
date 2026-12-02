@@ -904,6 +904,15 @@ def test_dead_run_server_removed() -> None:
     assert not hasattr(http_module, "run_server")
 
 
+def test_agent_capability_matrix_carries_no_image_extraction_route() -> None:
+    routes = [
+        entry.route
+        for entry in auth_service_module._AGENT_CAPABILITY_MATRIX
+        if "/vision/" in entry.route
+    ]
+    assert routes == []
+
+
 _GRANT_NOW = 1_700_000_000
 _GRANT_HEADER = "X-Gobby-Runtime-Grant"
 _MACHINE_HEADER = "X-Gobby-Machine-Id"
@@ -912,7 +921,6 @@ _MODALITY_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/embeddings"),
     ("POST", "/api/llm/generate"),
     ("POST", "/api/llm/chat/completions"),
-    ("POST", "/api/llm/vision/extract"),
     ("POST", "/api/voice/transcribe"),
     ("GET", "/api/embeddings/doctor"),
 )
@@ -986,7 +994,6 @@ def _signed_presentation_grant(
         ttl_seconds=3_600,
     )
     payload = issued.model_dump()
-    payload["capabilities"]["vision_extract"] = {"mode": "daemon"}
     payload["capabilities"]["audio_transcribe"] = {"mode": "daemon"}
     payload["payload_checksum"] = ""
     payload["signature"] = ""
@@ -1148,6 +1155,66 @@ def test_agent_bearer_cannot_present_foreign_grant(
     )
     assert stolen.allowed is False
     assert stolen.code == "forged_identity"
+
+
+def test_signed_grant_carrying_image_extraction_capability_is_refused(
+    temp_db: HubDatabase,
+    tmp_path: Path,
+    live_agent_run: AgentRun,
+) -> None:
+    from tests.runtime_grants.support import (
+        GOLDEN_SECRET,
+        grant_header_for_wire,
+        signed_wire_with_capability,
+    )
+
+    service, _headers = _grant_auth_service(temp_db, tmp_path)
+    session_id = "11111111-2222-3333-4444-555555555555"
+    agent_token = issue_agent_api_token(
+        cast(bytes, service.managed_signing_key()),
+        agent_run_id=live_agent_run.id,
+        session_id=session_id,
+        project_id="project-123",
+        machine_id=LOCAL_MACHINE_ID,
+    )
+    wire = _signed_presentation_grant(
+        kind="agent_run",
+        machine_id=LOCAL_MACHINE_ID,
+        project_id="project-123",
+        session_id=session_id,
+        execution_id=live_agent_run.id,
+    ).model_dump(mode="json")
+
+    def authenticate(raw: bytes) -> Any:
+        return service.authenticate(
+            _request(
+                {
+                    "Authorization": f"Bearer {agent_token}",
+                    _GRANT_HEADER: grant_header_for_wire(raw),
+                    "X-Gobby-Caller-Project-Id": "project-123",
+                    "X-Gobby-Project-Id": "project-123",
+                    "X-Gobby-Session-Id": session_id,
+                    "X-Gobby-Agent-Run-Id": live_agent_run.id,
+                    _MACHINE_HEADER: LOCAL_MACHINE_ID,
+                },
+                method="POST",
+                path="/api/embeddings",
+            )
+        )
+
+    # The raw signer yields a presentable grant when every capability key is known.
+    known = authenticate(
+        signed_wire_with_capability(wire, "audio_transcribe", {"mode": "daemon"}, GOLDEN_SECRET)
+    )
+    assert known.allowed is True, known.code
+
+    refused = authenticate(
+        signed_wire_with_capability(wire, "vision_extract", {"mode": "daemon"}, GOLDEN_SECRET)
+    )
+    assert refused.allowed is False
+    assert refused.code == "invalid_signature"
+    assert refused.status_code == 401
+    assert refused.principal is None
 
 
 def test_revoked_grant_cannot_be_reused_across_requests(

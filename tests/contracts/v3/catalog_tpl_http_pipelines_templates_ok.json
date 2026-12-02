@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_templates_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP GET /api/pipelines/definitions/templates",
+  "request": {
+    "method": "GET",
+    "path": "/api/pipelines/definitions/templates",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "templates": [
+        {
+          "id": "blank-pipeline",
+          "name": "Blank Pipeline",
+          "description": "Empty sequential pipeline with one step",
+          "kind": "pipeline",
+          "definition_json": "{\"name\": \"\", \"type\": \"pipeline\", \"description\": \"\", \"version\": \"1.0\", \"steps\": [{\"id\": \"step-1\", \"exec\": \"echo 'hello world'\"}]}"
+        },
+        {
+          "id": "ci-pipeline",
+          "name": "CI Pipeline Template",
+          "description": "Build/test/deploy pipeline with approval gate",
+          "kind": "pipeline",
+          "definition_json": "{\"name\": \"\", \"type\": \"pipeline\", \"description\": \"CI pipeline with build, test, and deploy stages\", \"version\": \"1.0\", \"steps\": [{\"id\": \"build\", \"exec\": \"echo 'Building...'\"}, {\"id\": \"test\", \"exec\": \"echo 'Running tests...'\", \"condition\": \"steps.build.success\"}, {\"id\": \"approval\", \"exec\": \"echo 'Approved - deploying'\", \"approval\": {\"required\": true, \"message\": \"Deploy to production?\"}}, {\"id\": \"deploy\", \"exec\": \"echo 'Deploying...'\"}]}"
+        }
+      ],
+      "count": 2
+    }
+  },
+  "mask": []
+}

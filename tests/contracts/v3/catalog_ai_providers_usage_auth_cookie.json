@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_usage_auth_cookie",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers/{provider}/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/claude/usage",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "holder",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "provider": "claude",
+      "supported": false,
+      "state": "unknown",
+      "observed_at": null,
+      "windows": [],
+      "reason": "no claude quota observation",
+      "source_version": null,
+      "details": {}
+    }
+  },
+  "mask": []
+}

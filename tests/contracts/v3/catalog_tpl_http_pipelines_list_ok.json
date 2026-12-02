@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_list_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP GET /api/pipelines/definitions",
+  "request": {
+    "method": "GET",
+    "path": "/api/pipelines/definitions",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "definitions": [
+        {
+          "id": "@uuid:1@",
+          "name": "synthetic-tpl-pipeline",
+          "kind": "pipeline",
+          "description": null,
+          "version": "1.0",
+          "enabled": true,
+          "source": "installed",
+          "tags": [
+            "synthetic"
+          ],
+          "project_id": null,
+          "definition_json": "{\"name\": \"synthetic-tpl-pipeline\", \"steps\": [{\"exec\": \"true\", \"id\": \"step-1\"}], \"type\": \"pipeline\"}",
+          "canvas_json": null,
+          "created_at": "@mask@",
+          "updated_at": "@mask@",
+          "deleted_at": null,
+          "has_template_update": false
+        }
+      ],
+      "count": 1
+    }
+  },
+  "normalizers": {
+    "/response/body/definitions/0/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/definitions/0/created_at",
+    "/response/body/definitions/0/updated_at"
+  ]
+}

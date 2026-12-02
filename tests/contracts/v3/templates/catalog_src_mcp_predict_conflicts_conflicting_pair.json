@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_predict_conflicts_conflicting_pair",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:predict_conflicts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "predict_conflicts",
+    "arguments": {
+      "worktree_ids": [
+        "d100025a-4000-4f00-8a01-000000000001",
+        "d100025a-4000-4f00-8a01-000000000004"
+      ],
+      "target_branch": "370f771a3f7ab6bab858639c83ba753c408b9a05"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_predict_conflicts_conflicting_pair.sql"
+    }
+  ],
+  "mask": [],
+  "daemon": "own",
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "."
+        ]
+      }
+    }
+  ]
+}

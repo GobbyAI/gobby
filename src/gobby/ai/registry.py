@@ -36,7 +36,6 @@ class AICapability(StrEnum):
     EMBED = "embed"
     AUDIO_TRANSCRIBE = "audio_transcribe"
     AUDIO_TRANSLATE = "audio_translate"
-    VISION_EXTRACT = "vision_extract"
     TEXT_GENERATE = "text_generate"
     TOOL_CHAT = "tool_chat"
     AGENT_SPAWN = "agent_spawn"
