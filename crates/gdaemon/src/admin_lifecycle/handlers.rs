@@ -13,7 +13,9 @@ use super::bodies;
 use super::ports::{AdminLifecyclePorts, GuardRefusal, HandoffGuard};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::shutdown_intent::MarkerIntent;
-use crate::lifecycle::stop::control::{BeginError, MarkerSpec, StopIntent, StopRequest};
+use crate::lifecycle::stop::control::{
+    AdmittedUnder, BeginError, MarkerSpec, StopIntent, StopRequest,
+};
 
 #[derive(Debug, Default)]
 pub struct RestartGate(Arc<AtomicBool>);
@@ -45,6 +47,7 @@ pub(super) async fn restart(
     ports: &AdminLifecyclePorts,
     parts: &Parts,
     caller: &Caller,
+    admitted: AdmittedUnder,
 ) -> Result<Value, Response<Body>> {
     let entered = Instant::now();
     let [force, terminals] = query_flags(parts, RESTART_FLAGS)
@@ -81,7 +84,7 @@ pub(super) async fn restart(
     let guard = handoff_guard(state, ports, force).await?;
     let mut reservation = ports
         .stop
-        .begin(Instant::now())
+        .begin_admitted(Instant::now(), admitted)
         .map_err(|error| stop_refusal(state, error))?;
     if let Some(guard) = guard {
         reservation = reservation.with_guard(guard);
@@ -120,6 +123,7 @@ pub(super) async fn shutdown(
     ports: &AdminLifecyclePorts,
     parts: &Parts,
     caller: &Caller,
+    admitted: AdmittedUnder,
 ) -> Result<Value, Response<Body>> {
     let entered = Instant::now();
     let [terminals, force, restart_supervisor] =
@@ -148,6 +152,7 @@ pub(super) async fn shutdown(
     };
     commit_stop(
         ports,
+        admitted,
         terminals,
         MarkerSpec {
             source: "http_shutdown",
@@ -167,6 +172,7 @@ pub(super) async fn shutdown(
 pub(super) async fn lease_handoff(
     state: &FrontDoorState,
     ports: &AdminLifecyclePorts,
+    admitted: AdmittedUnder,
 ) -> Result<Value, Response<Body>> {
     let counts = ports
         .blockers
@@ -194,6 +200,7 @@ pub(super) async fn lease_handoff(
     }
     commit_stop(
         ports,
+        admitted,
         false,
         MarkerSpec {
             source: "lease_handoff",
@@ -254,11 +261,12 @@ async fn handoff_guard(
 
 fn commit_stop(
     ports: &AdminLifecyclePorts,
+    admitted: AdmittedUnder,
     drain_terminals: bool,
     marker: MarkerSpec,
     guard: Option<HandoffGuard>,
 ) -> Result<(), BeginError> {
-    let mut reservation = ports.stop.begin(Instant::now())?;
+    let mut reservation = ports.stop.begin_admitted(Instant::now(), admitted)?;
     if let Some(guard) = guard {
         reservation = reservation.with_guard(guard);
     }
@@ -275,7 +283,7 @@ fn commit_stop(
 fn stop_refusal(state: &FrontDoorState, error: BeginError) -> Response<Body> {
     match error {
         BeginError::StopBusy => bodies::shutdown_in_progress(),
-        BeginError::StopUnavailable => bodies::unavailable(state),
+        BeginError::StopUnavailable | BeginError::Superseded => bodies::unavailable(state),
     }
 }
 

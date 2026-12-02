@@ -442,6 +442,7 @@ async fn assert_admission_resets_on_exit(
     let mut supervisor = BackendSupervisor::with_runner(lease, claim, config, RunnerMode::Rust)
         .with_recovery(Arc::new(driver));
     let mut states = supervisor.subscribe();
+    let control = supervisor.stop.clone();
     let (stop, shutdown) = watch::channel(false);
     let interrupt = async {
         states
@@ -454,18 +455,33 @@ async fn assert_admission_resets_on_exit(
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
         assert_eq!(admission.snapshot().state, AdmissionState::Open);
         assert!(admission.snapshot().opened_worker_live);
+        // A lifecycle claim entering now, while admission reads Open.
+        let admitted = control.admitted_under();
         if let Some(loss) = loss {
             loss.publish();
         } else {
             stop.send_replace(true);
         }
-        Ok::<_, anyhow::Error>(generation)
+        Ok::<_, anyhow::Error>((generation, admitted))
     };
-    let (exit, generation) = timeout(Duration::from_secs(30), async {
+    let (exit, entered) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), interrupt)
     })
     .await?;
     assert_eq!(exit?, expected_exit);
+    let (generation, admitted) = entered?;
+    if expected_exit == SupervisorExit::LeaseLost {
+        // Review finding 3: a preflight delayed across the lease loss commits nothing.
+        assert!(
+            matches!(
+                control.begin_admitted(Instant::now(), admitted),
+                Err(crate::lifecycle::stop::control::BeginError::Superseded)
+            ),
+            "a claim admitted under the lost lease lifetime reserved the stop"
+        );
+        assert!(!control.in_progress());
+    }
+    let generation = Ok::<_, anyhow::Error>(generation);
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation?);
     assert_eq!(snapshot.state, AdmissionState::Unbound);

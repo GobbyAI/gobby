@@ -364,7 +364,20 @@ impl BackendSupervisor {
     /// lease's own session, then a second heartbeat runs before the lease's work starts. A
     /// lease lost in either is standby; a gate failure starts nothing and is the lifetime's
     /// error; a stop during the gate is a stop.
-    pub async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
+    ///
+    /// The lifetime's start and end each retire the stop control's admission, so a lifecycle
+    /// claim admitted under another lifetime commits nothing in this one.
+    pub async fn run(&mut self, shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
+        self.stop.retire_admission();
+        let exit = self.run_lifetime(shutdown).await;
+        self.stop.retire_admission();
+        exit
+    }
+
+    async fn run_lifetime(
+        &mut self,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<SupervisorExit> {
         if matches!(*self.state.borrow(), BackendStatus::Refused { .. }) {
             return Ok(SupervisorExit::Refused);
         }

@@ -335,8 +335,10 @@ impl BackendSupervisor {
 
     /// A stop's W0: takes the attached generation's exchange driver for the stop to drain,
     /// and leaves both client watches published, so a call during the stop meets the fence.
-    /// A Retire for the taken generation is stale from here on.
+    /// A Retire for the taken generation is stale from here on, and so is a lifecycle claim
+    /// admitted under it.
     pub(super) fn take_for_stop(&self) -> Option<ExchangeDriver> {
+        self.stop.retire_admission();
         lock(&self.lease_work.attached).take()
     }
 

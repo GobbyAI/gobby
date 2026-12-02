@@ -84,6 +84,9 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
             let Some(ports) = state.context.extension::<ports::AdminLifecyclePorts>() else {
                 return Err(bodies::unavailable(state));
             };
+            // Taken before the readiness check: the commit compares it under the reservation lock,
+            // so a preflight that suspends across a respawn or a lease lifetime commits nothing.
+            let admitted = ports.stop.admitted_under();
             if ports.stop.in_progress() {
                 return Err(bodies::shutdown_in_progress());
             }
@@ -98,9 +101,9 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
             let (parts, body) = request.into_parts();
             let caller = admission::admit(state, &ports, &parts, peer, body).await?;
             let result = match parts.uri.path() {
-                RESTART_PATH => handlers::restart(state, &ports, &parts, &caller).await,
-                SHUTDOWN_PATH => handlers::shutdown(state, &ports, &parts, &caller).await,
-                LEASE_HANDOFF_PATH => handlers::lease_handoff(state, &ports).await,
+                RESTART_PATH => handlers::restart(state, &ports, &parts, &caller, admitted).await,
+                SHUTDOWN_PATH => handlers::shutdown(state, &ports, &parts, &caller, admitted).await,
+                LEASE_HANDOFF_PATH => handlers::lease_handoff(state, &ports, admitted).await,
                 _ => return Err(bodies::not_implemented()),
             };
             Err(match result {

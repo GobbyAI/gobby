@@ -63,13 +63,24 @@ pub enum BeginError {
     StopBusy,
     /// The supervisor that would run the stop is gone.
     StopUnavailable,
+    /// The admission the claim entered under ended before its commit: its generation was
+    /// replaced or ended, or its lease lifetime ended.
+    Superseded,
 }
+
+/// The admission a lifecycle claim entered under: the attached generation and the lease
+/// lifetime current at its entry. A commit is refused once either has changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmittedUnder(u64);
 
 /// The reservation's state and the attached generation's flag, behind one lock.
 #[derive(Default)]
 struct Reserved {
     started: bool,
     flag: Option<StopFlag>,
+    /// Advances each time a generation is attached or ended and at each lease lifetime's start
+    /// and end, so an identity taken before any of them no longer matches.
+    admission: u64,
 }
 
 struct Inner {
@@ -156,14 +167,48 @@ impl StopControl {
             flag.set();
         }
         reserved.flag = Some(flag);
+        reserved.admission += 1;
+    }
+
+    /// The admission a lifecycle claim enters under, taken before its readiness check.
+    pub fn admitted_under(&self) -> AdmittedUnder {
+        AdmittedUnder(lock(&self.0.reserved).admission)
+    }
+
+    /// Ends the current admission: a generation ended, or a lease lifetime began or ended. A
+    /// claim that entered before this call can no longer commit.
+    pub fn retire_admission(&self) {
+        lock(&self.0.reserved).admission += 1;
     }
 
     /// Reserves the stop at `t0` and sets the attached generation's flag. The loser gets
     /// `StopBusy` and changes nothing. Publishes nothing on `exit_intent`.
     pub fn begin(&self, t0: Instant) -> Result<StopReservation, BeginError> {
+        self.reserve(t0, None)
+    }
+
+    /// [`Self::begin`] for a claim that entered under `admitted`. Once that admission has
+    /// ended it answers `Superseded` and changes nothing. The comparison and the reservation
+    /// share one critical section.
+    pub fn begin_admitted(
+        &self,
+        t0: Instant,
+        admitted: AdmittedUnder,
+    ) -> Result<StopReservation, BeginError> {
+        self.reserve(t0, Some(admitted))
+    }
+
+    fn reserve(
+        &self,
+        t0: Instant,
+        admitted: Option<AdmittedUnder>,
+    ) -> Result<StopReservation, BeginError> {
         let mut reserved = lock(&self.0.reserved);
         if reserved.started {
             return Err(BeginError::StopBusy);
+        }
+        if admitted.is_some_and(|AdmittedUnder(admission)| admission != reserved.admission) {
+            return Err(BeginError::Superseded);
         }
         reserved.started = true;
         if let Some(flag) = &reserved.flag {
