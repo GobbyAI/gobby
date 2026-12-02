@@ -875,8 +875,9 @@ async fn v3_cases_proxy_self_replay() {
     // over another transport, whatever family recorded them, until it drives the stdio
     // transport itself. Adding or removing one moves this list and its count, and the change
     // that moves it names who replays the case it adds.
-    const STDIO_NOT_YET_REPLAYED: [&str; 10] = [
+    const STDIO_NOT_YET_REPLAYED: [&str; 11] = [
         "mcp_stdio_gobby_list_tools",
+        "mcp_stdio_gobby_list_tools_bound",
         "projects_stdio_init_project",
         "projects_stdio_init_project_named",
         "mux_stdio_list_mcp_servers",
@@ -915,7 +916,7 @@ async fn v3_cases_proxy_self_replay() {
         stdio, STDIO_NOT_YET_REPLAYED,
         "the stdio cases not yet replayed are the pinned set"
     );
-    assert_eq!(stdio.len(), 10, "ten stdio cases are not yet replayed");
+    assert_eq!(stdio.len(), 11, "eleven stdio cases are not yet replayed");
     assert_eq!(
         replayed + stdio.len(),
         listed,

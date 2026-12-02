@@ -943,3 +943,27 @@ async fn a_large_body_mcp_differential_leg_sends_the_generated_text_and_observes
         text.len()
     );
 }
+
+#[tokio::test]
+async fn bound_stdio_discovery_replays_and_reports_a_response_mismatch() {
+    let (_, mut case) = v3_case("mcp_stdio_gobby_list_tools_bound.json");
+    let window = open_window();
+    let home = tempfile::tempdir().expect("replay home");
+    let transports = Transports::recorded();
+    let observed = observe(&case, home.path(), &window, &transports)
+        .await
+        .expect("bound stdio discovery must be supported by the replay driver");
+
+    assert_eq!(
+        classify(&case, &no_waivers(), &observed, &window).expect("classify bound discovery"),
+        Replay::Match,
+    );
+    case.response.as_mut().expect("the fixture records a response")["result"]["structuredContent"] =
+        json!(false);
+    assert_eq!(
+        classify(&case, &no_waivers(), &observed, &window).expect("classify replay difference"),
+        Replay::Diff {
+            pointer: "/response/result/structuredContent".into(),
+        },
+    );
+}
