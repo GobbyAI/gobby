@@ -21,6 +21,7 @@ use super::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, Pr
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
 use crate::lifecycle::worker_handshake::WorkerChannel;
+use crate::periodic::driver::Backoff;
 
 /// How long a policy pass may take before the call answers that policy evaluation is
 /// unavailable.
@@ -62,9 +63,16 @@ impl<C> WorkerHandle<C> {
             .map(ExchangeClient::generation)
     }
 
-    /// The exchange published now, if any.
-    fn client(&self) -> Option<ExchangeClient<C>> {
-        self.current.borrow().clone()
+    /// The exchange published now, if any, and a receiver that sees every later publish.
+    fn client(
+        &self,
+    ) -> (
+        Option<ExchangeClient<C>>,
+        watch::Receiver<Option<ExchangeClient<C>>>,
+    ) {
+        let mut published = self.current.clone();
+        let client = published.borrow_and_update().clone();
+        (client, published)
     }
 }
 
@@ -274,21 +282,45 @@ impl From<PreflightError> for PolicyError {
 }
 
 /// Invokes the op with `request` on the exchange published now, to be written only before
-/// `not_after`. Answers the reply and the generation of the exchange that carried it. A
-/// full queue answers at once; nothing waits for queue space.
+/// `not_after`. Answers the reply and the generation of the exchange that carried it.
+///
+/// A full queue is retried at the busy backoff until `not_after`, as the periodic driver
+/// retries one. The wait is fenced: once another generation is published, or the exchange
+/// closes its admission, the request is queued nowhere and the call is unavailable.
 async fn invoke<C: WorkerChannel + Send + 'static>(
     worker: &WorkerHandle<C>,
     request: Json,
     not_after: Instant,
 ) -> Result<(Json, u64), PreflightError> {
-    let client = worker.client().ok_or(PreflightError::Unavailable)?;
-    let reply = client
-        .try_request(Request::Invoke {
+    let (client, mut published) = worker.client();
+    let client = client.ok_or(PreflightError::Unavailable)?;
+    let params = json!({"request": request});
+    let mut backoff = Backoff::new();
+    let reply = loop {
+        let queued = client.try_request(Request::Invoke {
             op: POLICY_OP.to_owned(),
-            params: json!({"request": request}),
+            params: params.clone(),
             not_after: Some(not_after),
-        })
-        .map_err(|_| PreflightError::Unavailable)?;
+        });
+        match queued {
+            Ok(reply) => break reply,
+            Err(ExchangeError::Busy) => {}
+            Err(_) => return Err(PreflightError::Unavailable),
+        }
+        let retry_at = (Instant::now() + backoff.next_wait()).min(not_after);
+        tokio::select! {
+            () = tokio::time::sleep_until(retry_at) => {}
+            changed = published.changed() => {
+                if changed.is_err() {
+                    return Err(PreflightError::Unavailable);
+                }
+            }
+        }
+        let current = published.borrow().as_ref().map(ExchangeClient::generation);
+        if Instant::now() >= not_after || current != Some(client.generation()) {
+            return Err(PreflightError::Unavailable);
+        }
+    };
     match reply.await {
         Ok(delivered) => Ok((delivered.reply, client.generation())),
         Err(ExchangeError::Unsendable(reason)) => {
