@@ -544,12 +544,14 @@ async fn call(
     let pass_runs = preflight::pass_runs(served, wrapper.is_some(), caller);
     let backend = ready.tools.table().backend(&rest.server, &rest.tool);
     let native = backend == Backend::Native;
-    // A Native call is bounded by its own handler; a Proxy call by Python's tool timeout.
-    let timeout = if native {
+    // A Native call is bounded by its own handler; a Proxy call by Python's tool timeout,
+    // which a Native call the policy may rewrite to a Proxy target carries as well.
+    let proxy_timeout = if native && !pass_runs {
         None
     } else {
         Some(tool_timeout(ready.pool).await)
     };
+    let timeout = proxy_timeout.filter(|_| !native);
     // The undecided request is checked before any context request or op frame; a decided
     // one is checked again by the Proxy backend before it is sent.
     let encoded = outbound(&rest, &body, cli_internal, timeout);
@@ -620,7 +622,7 @@ async fn call(
             offload: rest.offload,
             cli_internal,
             intent: rest.intent.as_deref(),
-            timeout,
+            timeout: proxy_timeout,
             body: &body,
             call: CanonicalCall {
                 server: rest.server,
