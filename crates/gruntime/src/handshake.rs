@@ -117,8 +117,9 @@ async fn issue(
         expires_at: UNIX_EPOCH
             + Duration::from_secs(u64::try_from(valid_until).unwrap_or_default()),
     };
+    let hub = hub_conninfo(&database_url)?;
     let issued = issue_principal(&state.pool, &store, &principal, random_password()).await?;
-    let dsn = interactive_dsn(&database_url, &issued.role_name, &issued.password)?;
+    let dsn = principal_dsn(hub, &issued.role_name, &issued.password);
     let capabilities = capabilities_from_snapshot(
         &active.document.active_values,
         &secrets,
@@ -382,17 +383,27 @@ fn random_password() -> String {
 /// (`conninfo_with_utc_session_timezone(url)`) parsed again by `conninfo_to_dict`, the role and
 /// password set with `dict.update`, and `make_conninfo("", **parsed)`. A URL libpq would refuse
 /// is refused; the logged error names only the refusal.
+#[cfg(test)]
 fn interactive_dsn(
     database_url: &str,
     role: &str,
     password: &str,
 ) -> Result<String, Box<Response<Body>>> {
+    Ok(principal_dsn(hub_conninfo(database_url)?, role, password))
+}
+
+/// The hub conninfo the interactive DSN is built from. The handshake parses it before
+/// issuing a principal, so a URL libpq would refuse leaves no principal behind.
+fn hub_conninfo(database_url: &str) -> Result<Conninfo, Box<Response<Body>>> {
     let mut conninfo = Conninfo::from_url(database_url).map_err(internal)?;
     with_utc_session_timezone(&mut conninfo);
-    let mut conninfo = conninfo.reparsed();
+    Ok(conninfo.reparsed())
+}
+
+fn principal_dsn(mut conninfo: Conninfo, role: &str, password: &str) -> String {
     conninfo.set("user", role.to_owned());
     conninfo.set("password", password.to_owned());
-    Ok(conninfo.render())
+    conninfo.render()
 }
 
 /// Python's `conninfo_with_utc_session_timezone`: the session options gain

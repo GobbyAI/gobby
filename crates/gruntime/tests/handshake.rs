@@ -440,7 +440,8 @@ async fn unrenderable_hub_url_refuses_before_issuing_a_principal() -> Result<()>
         db.seed_machine(machine).await?;
         db.seed_project(project).await?;
         db.seed_deployment(&token).await?;
-        db.publish(&token, &vector_case("loopback_direct")?["values"]).await?;
+        db.publish(&token, &vector_case("loopback_direct")?["values"])
+            .await?;
         let family = family(&db.url, home.path())?;
 
         let response = call(
