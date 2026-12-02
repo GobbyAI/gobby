@@ -59,15 +59,6 @@ pub(super) fn with_optional_core_graph<T>(
     default: impl FnOnce() -> T,
     f: impl FnOnce(&mut GraphClient) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    with_project_graph(ctx, default, false, f)
-}
-
-pub(super) fn with_project_graph<T>(
-    ctx: &Context,
-    default: impl FnOnce() -> T,
-    report_unreachable: bool,
-    f: impl FnOnce(&mut GraphClient) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
     let Some(config) = ctx.falkordb.as_ref() else {
         return Ok(default());
     };
@@ -79,9 +70,6 @@ pub(super) fn with_project_graph<T>(
         |client| f(client).map(Some),
     ) {
         Ok((Some(value), ServiceState::Available)) => Ok(value),
-        Ok((_, ServiceState::Unreachable { message })) if report_unreachable => {
-            Err(GraphReadError::Unreachable { message }.into())
-        }
         Ok((_, ServiceState::NotConfigured | ServiceState::Unreachable { .. })) => Ok(default()),
         Ok((None, ServiceState::Available)) => Err(GraphReadError::QueryFailed {
             message: "graph query returned no value".to_string(),

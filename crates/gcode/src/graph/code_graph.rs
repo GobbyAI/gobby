@@ -23,7 +23,6 @@ pub use read::{
 };
 #[cfg(test)]
 pub(crate) use read::{MAX_GRAPH_LIMIT, collect_paged_graph_results};
-pub(crate) use read::{blast_radius_payload, file_payload, neighbors_payload, overview_payload};
 pub(crate) use write::{
     BatchGate, BatchOutcome, LazySnapshotHold, NODE_LABELS, SnapshotHold, SnapshotHoldFailure,
     cleanup_deleted_files, cleanup_orphans_gated, clear_project, delete_content_version,

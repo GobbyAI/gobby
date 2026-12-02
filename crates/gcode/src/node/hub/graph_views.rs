@@ -5,7 +5,8 @@ use gobby_core::config::FalkorConfig;
 use crate::commands::scope::{ScopedPathInput, resolve_path_input};
 use crate::config::{Context, FALKORDB_GRAPH_NAME};
 use crate::graph::code_graph::{
-    GraphBlastRadiusTarget, blast_radius_payload, file_payload, neighbors_payload, overview_payload,
+    GraphBlastRadiusTarget, blast_radius_graph, file_graph, project_overview_graph,
+    symbol_neighbors,
 };
 use crate::node::{NodeScope, RouteError};
 
@@ -49,11 +50,9 @@ pub fn read(
         graph_name: FALKORDB_GRAPH_NAME.to_owned(),
     });
     let payload = match view {
-        GraphView::Overview { limit } => overview_payload(&ctx, limit, true),
-        GraphView::File(path) => file_payload(&ctx, &resolve_file(&ctx, path)?, true),
-        GraphView::Neighbors { symbol_id, limit } => {
-            neighbors_payload(&ctx, symbol_id, limit, true)
-        }
+        GraphView::Overview { limit } => project_overview_graph(&ctx, limit),
+        GraphView::File(path) => file_graph(&ctx, &resolve_file(&ctx, path)?),
+        GraphView::Neighbors { symbol_id, limit } => symbol_neighbors(&ctx, symbol_id, limit),
         GraphView::BlastRadius {
             target,
             depth,
@@ -65,7 +64,7 @@ pub fn read(
                 }
                 BlastTarget::Symbol(id) => GraphBlastRadiusTarget::SymbolId(id.to_owned()),
             };
-            blast_radius_payload(&ctx, target, depth, limit, true)
+            blast_radius_graph(&ctx, target, depth, limit)
         }
     };
     payload.map_err(|error| route_error("read_failed", error))

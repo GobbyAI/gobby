@@ -6,7 +6,7 @@ use crate::config::Context;
 use crate::graph::typed_query;
 use crate::visibility::graph_versions::{admitted_namespaces, with_admitted_versions};
 
-use super::super::connection::with_project_graph;
+use super::super::connection::with_optional_core_graph;
 use super::super::payload::{
     GraphBlastRadiusTarget, GraphLink, GraphNode, GraphPayload, add_link_from_row,
     add_node_from_row, add_prefixed_node_from_row, row_string_owned, row_to_projection_metadata,
@@ -31,15 +31,7 @@ fn overview_file_order(row: &Row) -> (Reverse<usize>, Reverse<usize>, Option<Str
 }
 
 pub fn project_overview_graph(ctx: &Context, limit: usize) -> anyhow::Result<GraphPayload> {
-    overview_payload(ctx, limit, false)
-}
-
-pub(crate) fn overview_payload(
-    ctx: &Context,
-    limit: usize,
-    report_unreachable: bool,
-) -> anyhow::Result<GraphPayload> {
-    with_project_graph(ctx, GraphPayload::default, report_unreachable, |client| {
+    with_optional_core_graph(ctx, GraphPayload::default, |client| {
         let namespaces = admitted_namespaces(ctx)?;
         let limit = clamp_limit(limit);
         let link_limit = clamp_limit(limit.saturating_mul(4));
@@ -143,15 +135,7 @@ pub(crate) fn overview_payload(
 }
 
 pub fn file_graph(ctx: &Context, file_path: &str) -> anyhow::Result<GraphPayload> {
-    file_payload(ctx, file_path, false)
-}
-
-pub(crate) fn file_payload(
-    ctx: &Context,
-    file_path: &str,
-    report_unreachable: bool,
-) -> anyhow::Result<GraphPayload> {
-    with_project_graph(ctx, GraphPayload::default, report_unreachable, |client| {
+    with_optional_core_graph(ctx, GraphPayload::default, |client| {
         let mut payload = GraphPayload::default();
         let mut file_node = GraphNode::new(file_path, file_path, "file");
         file_node.file_path = Some(file_path.to_string());
@@ -192,16 +176,7 @@ pub fn symbol_neighbors(
     symbol_id: &str,
     limit: usize,
 ) -> anyhow::Result<GraphPayload> {
-    neighbors_payload(ctx, symbol_id, limit, false)
-}
-
-pub(crate) fn neighbors_payload(
-    ctx: &Context,
-    symbol_id: &str,
-    limit: usize,
-    report_unreachable: bool,
-) -> anyhow::Result<GraphPayload> {
-    with_project_graph(ctx, GraphPayload::default, report_unreachable, |client| {
+    with_optional_core_graph(ctx, GraphPayload::default, |client| {
         // A symbol id names one namespace's node, so only its owner returns rows.
         let mut center = None;
         let mut rows: Vec<Row> = Vec::new();
@@ -255,17 +230,7 @@ pub fn blast_radius_graph(
     depth: usize,
     limit: usize,
 ) -> anyhow::Result<GraphPayload> {
-    blast_radius_payload(ctx, target, depth, limit, false)
-}
-
-pub(crate) fn blast_radius_payload(
-    ctx: &Context,
-    target: GraphBlastRadiusTarget,
-    depth: usize,
-    limit: usize,
-    report_unreachable: bool,
-) -> anyhow::Result<GraphPayload> {
-    with_project_graph(ctx, GraphPayload::default, report_unreachable, |client| {
+    with_optional_core_graph(ctx, GraphPayload::default, |client| {
         let namespaces = admitted_namespaces(ctx)?;
         let (center_id, mut center_node, rows) = match target {
             GraphBlastRadiusTarget::SymbolId(symbol_id) => {

@@ -8,9 +8,6 @@ mod support;
 pub use graph_payloads::{
     blast_radius_graph, file_graph, project_overview_graph, symbol_neighbors,
 };
-pub(crate) use graph_payloads::{
-    blast_radius_payload, file_payload, neighbors_payload, overview_payload,
-};
 #[cfg(test)]
 pub(super) use payload_queries::{blast_radius_file_import_query, file_calls_query};
 pub use reconcile::{

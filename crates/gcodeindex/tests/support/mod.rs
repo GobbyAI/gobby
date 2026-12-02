@@ -131,18 +131,32 @@ impl Fixture {
                 ],
             )
             .expect("seed projected project selector");
-        for path in ["src/pkg/main.py", "src/pkg/helper.py"] {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../../../tests/contracts/v3/manifest.json"))
+                .expect("REC manifest");
+        let files = manifest["startup"]["code_index"]["code_index_project"]["files"]
+            .as_object()
+            .expect("REC code index checkout files");
+        for (path, contents) in files {
+            std::fs::write(checkout.join(path), contents.as_str().expect("REC source"))
+                .expect("write REC source");
             client.execute(
                 "INSERT INTO code_indexed_files (id, project_id, file_path, language, content_hash)
-                 VALUES (gen_random_uuid(), $1::text::uuid, $2, 'python', 'fixture-hash')",
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2, 'python', $2)",
                 &[&project, &path],
             ).expect("seed projected file");
             client.execute(
                 "INSERT INTO code_indexed_file_states (machine_id, project_id, file_path, content_hash)
-                 VALUES ($1::text::uuid, $2::text::uuid, $3, 'fixture-hash')",
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $3)",
                 &[&HUB, &project, &path],
             ).expect("seed projected file selector");
         }
+        self.publish_falkor(falkor);
+        project
+    }
+
+    pub fn publish_falkor(&self, falkor: &IsolatedFalkor) {
+        let mut client = connect_readwrite_without_grant(self.run.url()).expect("fixture database");
         let service = json!({
             "databases.falkordb.host": falkor.host,
             "databases.falkordb.port": falkor.port,
@@ -154,7 +168,6 @@ impl Fixture {
              WHERE deployment_token = $1",
             &[&gobby_core::grant::deployment_token(self.home.path()), &service.to_string()],
         ).expect("publish isolated Falkor config");
-        project
     }
 
     fn context(&self, home: &Path) -> FamilyContext {
