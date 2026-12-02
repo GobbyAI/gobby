@@ -1,5 +1,8 @@
 //! Bundled content for the Gobby daemon.
 
+/// The Git-selected source assets captured when this crate was built.
+pub static BUNDLED: AssetTree = AssetTree::new(include!(concat!(env!("OUT_DIR"), "/assets.rs")));
+
 /// Immutable assets indexed by portable keys relative to the bundle root.
 pub struct AssetTree {
     entries: &'static [(&'static str, &'static [u8])],
@@ -10,12 +13,20 @@ impl AssetTree {
         Self { entries }
     }
 
-    pub fn get(&self, _key: &str) -> Option<&'static [u8]> {
-        let _ = self.entries;
-        None
+    /// Read an exact bundle-relative key.
+    pub fn get(&self, key: &str) -> Option<&'static [u8]> {
+        self.entries
+            .iter()
+            .find_map(|&(name, bytes)| (name == key).then_some(bytes))
     }
 
-    pub fn under(&self, _directory: &str) -> impl Iterator<Item = (&'static str, &'static [u8])> {
-        std::iter::empty()
+    /// Iterate over files below a directory. An empty directory selects the entire tree.
+    pub fn under(&self, directory: &str) -> impl Iterator<Item = (&'static str, &'static [u8])> {
+        self.entries.iter().copied().filter(move |(name, _)| {
+            directory.is_empty()
+                || name
+                    .strip_prefix(directory)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
     }
 }
