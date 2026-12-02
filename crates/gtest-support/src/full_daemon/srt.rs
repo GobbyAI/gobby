@@ -4,12 +4,11 @@
 //! installs it once into a home beside the built binaries, as gterm is built there once, and links
 //! each run home's install root to it. The proof then only verifies the linked install.
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{FullDaemonError, daemon_environment};
+use super::{FullDaemonError, daemon_environment, prefix_path};
 
 /// Links the run home to the shared install. A host with no `node` on the test's PATH stages
 /// nothing: the installer needs node, and the proof refuses there with or without an install.
@@ -52,14 +51,7 @@ fn ensure_srt(
     fs::create_dir_all(&shared)
         .map_err(|error| FullDaemonError::Io(format!("create the shared SRT home: {error}")))?;
     let mut environment = daemon_environment(repo_root, python, &shared);
-    for (name, value) in &mut environment {
-        if name == "PATH" {
-            let mut path = OsString::from(node);
-            path.push(":");
-            path.push(&*value);
-            *value = path;
-        }
-    }
+    prefix_path(&mut environment, node);
     let output = Command::new(python)
         .args([
             "-c",
