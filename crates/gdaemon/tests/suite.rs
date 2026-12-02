@@ -104,6 +104,9 @@ mod mcp_gateway;
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 
+#[path = "mcp_gw2_harness.rs"]
+mod mcp_gw2_harness;
+
 #[path = "mcp_hosts.rs"]
 mod mcp_hosts;
 
