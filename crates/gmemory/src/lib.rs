@@ -1,7 +1,9 @@
 //! Native memory route family.
 
+pub mod graph;
 mod http;
 mod model;
+pub mod search;
 mod store;
 
 use std::sync::{Arc, OnceLock};

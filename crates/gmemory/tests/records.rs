@@ -1,5 +1,12 @@
 //! HTTP record contract probes against a private, migrated PostgreSQL database.
 
+#[path = "graph_reads.rs"]
+mod graph_reads;
+#[path = "search.rs"]
+mod search;
+#[path = "search_graph_transport.rs"]
+mod search_graph_transport;
+
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
@@ -58,7 +65,11 @@ fn pool(url: &str) -> Arc<Pool> {
 }
 
 fn context(pool: Arc<Pool>) -> FamilyContext {
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    context_with_config(pool, ConfigEpoch::unpublished())
+}
+
+fn context_with_config(pool: Arc<Pool>, epoch: ConfigEpoch) -> FamilyContext {
+    let (config_publisher, config) = config_channel(epoch);
     FamilyContext::new(ContextParts {
         publisher: Arc::new(RefusingPublisher),
         backend: None,
