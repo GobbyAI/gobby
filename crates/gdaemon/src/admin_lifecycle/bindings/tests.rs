@@ -518,6 +518,9 @@ async fn proof_binding_begins_then_polls() {
 async fn proof_binding_maps_unknown_command_and_deadline() {
     const BEGUN: &str = r#"{"proof_id": "proof-1"}"#;
     const LATE: &str = "start proof did not finish within 60s";
+    const MISSED: &str =
+        "start proof call was written and missed its 1s wait; the worker is retired";
+    const CLOSED: &str = "start proof is unavailable: the worker channel is closed or stopping";
     let begun = || Answer::Reply(serde_json::from_str(BEGUN).unwrap());
     let refuses = |text: &str| Ok(Some(text.to_owned()));
     let unknown = Answer::Error("unknown_command", "unknown command");
@@ -534,8 +537,8 @@ async fn proof_binding_maps_unknown_command_and_deadline() {
             250,
         ),
         (vec![failed], refuses("unknown proof_id"), 0),
-        (vec![Answer::Wedged], refuses(LATE), 1_000),
-        (vec![begun(), Answer::Wedged], refuses(LATE), 1_250),
+        (vec![Answer::Wedged], refuses(MISSED), 1_000),
+        (vec![begun(), Answer::Wedged], refuses(MISSED), 1_250),
         (
             std::iter::once(begun())
                 .chain((0..300).map(|_| Answer::Reply(json!({"done": false}))))
@@ -555,7 +558,91 @@ async fn proof_binding_maps_unknown_command_and_deadline() {
     let stopped = rig([]);
     stopped.stop.set();
     let answer = WorkerStartProof::new(ops(&stopped)).refusal().await;
-    assert_eq!(answer, refuses(LATE), "a channel error");
+    assert_eq!(answer, refuses(CLOSED), "a channel error");
+}
+
+/// Spawns a call that holds the exchange until the worker's gate opens, and waits until it is
+/// written.
+async fn hold_exchange(rig: &Rig) -> tokio::task::JoinHandle<Result<Value, OpError>> {
+    let holder = rig.ops.clone();
+    let far = Instant::now() + Duration::from_secs(100);
+    let held = tokio::spawn(async move { holder.invoke("probe.held", json!({}), far).await });
+    for _ in 0..1000 {
+        if !rig.worker.ops().is_empty() {
+            return held;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the holding call is written");
+}
+
+#[tokio::test(start_paused = true)]
+async fn proof_binding_retries_a_call_still_queued_at_its_wait() {
+    let mut rig = rig([
+        Answer::Held(json!("held")),
+        Answer::Reply(json!({"proof_id": "proof-1"})),
+        Answer::Reply(json!({"done": true, "refusal": null})),
+    ]);
+    let held = hold_exchange(&rig).await;
+    let worker = rig.worker.clone();
+    let release = async move {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        worker.release();
+    };
+    let proof = WorkerStartProof::new(ops(&rig));
+    let started = Instant::now();
+    let (answer, ()) = tokio::join!(proof.refusal(), release);
+    assert_eq!(answer, Ok(None), "a begin never written is begun again");
+    assert_eq!(started.elapsed(), Duration::from_millis(1_750));
+    assert_eq!(held.await.unwrap(), Ok(json!("held")));
+    assert_eq!(
+        rig.worker.ops(),
+        ["probe.held", "restart_start_proof", "restart_start_proof"],
+        "the abandoned begin wrote no frame"
+    );
+    assert!(rig.retires.try_recv().is_err(), "nothing was retired");
+}
+
+#[tokio::test(start_paused = true)]
+async fn proof_binding_retries_a_full_queue() {
+    use crate::lifecycle::worker_exchange::QUEUE_DEPTH;
+    let queued = (0..QUEUE_DEPTH).map(|_| Answer::Reply(json!("queued")));
+    let rig = rig(std::iter::once(Answer::Held(json!("held")))
+        .chain(queued)
+        .chain([
+            Answer::Reply(json!({"proof_id": "proof-1"})),
+            Answer::Reply(json!({"done": true, "refusal": null})),
+        ]));
+    let held = hold_exchange(&rig).await;
+    let far = Instant::now() + Duration::from_secs(100);
+    let fillers: Vec<_> = (0..QUEUE_DEPTH)
+        .map(|_| {
+            let filler = rig.ops.clone();
+            tokio::spawn(async move { filler.invoke("probe.queued", json!({}), far).await })
+        })
+        .collect();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let worker = rig.worker.clone();
+    let release = async move {
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        worker.release();
+    };
+    let proof = WorkerStartProof::new(ops(&rig));
+    let (answer, ()) = tokio::join!(proof.refusal(), release);
+    assert_eq!(
+        answer,
+        Ok(None),
+        "a begin refused by a full queue is begun again"
+    );
+    assert_eq!(held.await.unwrap(), Ok(json!("held")));
+    for filler in fillers {
+        assert_eq!(filler.await.unwrap(), Ok(json!("queued")));
+    }
+    let ops = rig.worker.ops();
+    assert_eq!(ops.len(), QUEUE_DEPTH + 3);
+    assert_eq!(ops[QUEUE_DEPTH + 1..], ["restart_start_proof"; 2]);
 }
 
 #[tokio::test(start_paused = true)]
