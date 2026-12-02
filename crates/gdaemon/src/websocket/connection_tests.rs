@@ -643,3 +643,361 @@ async fn shutdown_reason_follows_active_shutdown_during_peer_close() {
         ))
     );
 }
+
+mod leg_free {
+    use super::*;
+    use crate::lifecycle::backend::BackendStatus;
+    use crate::websocket::broker::Batch;
+    use crate::websocket::registry::WsRegistry;
+    use crate::websocket::transport::{NativeWs, Op, SHUTDOWN, Settings, Site};
+    use futures_util::{SinkExt, StreamExt};
+    use gobby_core::family::websocket::WsFamilyPorts;
+    use gobby_terminals::write_api::TokenSlot;
+    use tokio::io::{DuplexStream, duplex};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::{Role, frame::coding::CloseCode};
+
+    const TOKEN: &str = "fixture-worker-token";
+    const GENERATION: &str = "fixture-generation";
+    const MAX_MESSAGE: usize = 1024;
+    const PING_INTERVAL: Duration = Duration::from_secs(30);
+    const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+    type Client = WebSocketStream<DuplexStream>;
+
+    fn settings() -> Settings {
+        serde_json::from_value(json!({
+            "max_message_size": MAX_MESSAGE,
+            "ping_interval": PING_INTERVAL.as_secs(),
+            "ping_timeout": PING_TIMEOUT.as_secs(),
+        }))
+        .expect("valid WebSocket settings")
+    }
+
+    fn transport(backend: std::net::SocketAddr, slot: Option<TokenSlot>) -> NativeWs {
+        NativeWs::new(
+            BroadcastBroker::default(),
+            "fixture-secret".into(),
+            slot,
+            backend,
+        )
+    }
+
+    fn unbound() -> NativeWs {
+        transport(([127, 0, 0, 1], 1).into(), None)
+    }
+
+    async fn pair() -> (Client, DuplexStream) {
+        let (client, server) = duplex(4096);
+        (
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            server,
+        )
+    }
+
+    fn drive(native: &NativeWs, io: DuplexStream, ports: WsFamilyPorts) -> JoinHandle<()> {
+        let native = native.clone();
+        tokio::spawn(async move {
+            native
+                .serve_leg_free(
+                    io,
+                    settings(),
+                    Arc::new(WsRegistry::new([("test-owner", ports)])),
+                    Caller::ApiKey {
+                        user_id: "fixture-user".into(),
+                        machine_id: "fixture-machine".into(),
+                        key_id: "fixture-key".into(),
+                    },
+                    EntryMode::Browser,
+                )
+                .await;
+        })
+    }
+
+    async fn read(client: &mut Client) -> Message {
+        step(client.next(), "socket frame arrives")
+            .await
+            .expect("socket remains open")
+            .expect("valid socket frame")
+    }
+
+    async fn read_json(client: &mut Client) -> Value {
+        let frame = read(client).await;
+        serde_json::from_str(frame.to_text().expect("text WebSocket frame"))
+            .expect("JSON WebSocket frame")
+    }
+
+    async fn welcome(client: &mut Client) {
+        let frame = read_json(client).await;
+        assert_eq!(frame["type"], "connection_established");
+        assert_eq!(frame["latency"], json!(0.0));
+        assert_eq!(frame["conversation_ids"], json!([]));
+    }
+
+    async fn send(client: &mut Client, frame: Message) {
+        step(client.send(frame), "client writes its frame")
+            .await
+            .expect("client frame sent");
+    }
+
+    async fn pong(client: &mut Client) {
+        send(client, Message::text(r#"{"type":"ping"}"#)).await;
+        assert_eq!(
+            read_json(client).await,
+            json!({"type": "pong", "latency": 0.0})
+        );
+    }
+
+    async fn close(client: &mut Client, code: CloseCode, reason: &str) {
+        let Message::Close(Some(frame)) = read(client).await else {
+            panic!("expected WebSocket close with code and reason");
+        };
+        assert_eq!(frame.code, code);
+        assert_eq!(frame.reason.as_str(), reason);
+    }
+
+    fn lifecycle(events: &mpsc::UnboundedSender<Event>) -> WsFamilyPorts {
+        WsFamilyPorts {
+            lifecycle: Some(hook(
+                "observer",
+                WsDisconnectPhase::Session,
+                events,
+                &Arc::default(),
+            )),
+            ..WsFamilyPorts::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn leg_free_runtime_never_dials_and_outlives_worker() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("worker listener");
+        let slot = TokenSlot::default();
+        let lease = slot.install(TOKEN.to_owned());
+        let native = transport(listener.local_addr().expect("worker address"), Some(slot));
+        native
+            .commit_bind(TOKEN, settings(), GENERATION.into())
+            .expect("worker bound");
+        let (status_tx, status_rx) = watch::channel(BackendStatus::Starting { pid: 1 });
+        let watcher = native.clone();
+        let watcher =
+            tokio::spawn(async move { watcher.retire_on_backend_change(status_rx).await });
+
+        let (mut client, io) = pair().await;
+        let socket = drive(&native, io, WsFamilyPorts::default());
+        welcome(&mut client).await;
+        pong(&mut client).await;
+        assert!(
+            poll!(pin!(listener.accept())).is_pending(),
+            "driver opened a worker leg"
+        );
+
+        let mut checked = native.hold_next(Site::BackendChecked);
+        drop(lease);
+        drop(listener);
+        status_tx
+            .send(BackendStatus::Starting { pid: 2 })
+            .expect("worker status changed");
+        step(checked.arrived(), "worker binding retired").await;
+        assert_eq!(native.frame_limit(GENERATION), None);
+        checked.release();
+        pong(&mut client).await;
+
+        send(&mut client, Message::Close(None)).await;
+        step(socket, "socket finished")
+            .await
+            .expect("socket driver");
+        drop(status_tx);
+        step(watcher, "worker watcher finished")
+            .await
+            .expect("worker watcher");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leg_free_shutdown_and_keepalive_use_existing_bounds() {
+        let native = unbound();
+        let (mut client, io) = pair().await;
+        let socket = drive(&native, io, WsFamilyPorts::default());
+        welcome(&mut client).await;
+        advance(PING_INTERVAL - Duration::from_secs(1)).await;
+        assert!(
+            poll!(pin!(client.next())).is_pending(),
+            "wire ping arrived early"
+        );
+        advance(Duration::from_secs(1)).await;
+        assert!(matches!(read(&mut client).await, Message::Ping(_)));
+        advance(PING_TIMEOUT - Duration::from_secs(1)).await;
+        assert!(
+            poll!(pin!(client.next())).is_pending(),
+            "keepalive closed early"
+        );
+        advance(Duration::from_secs(1)).await;
+        close(&mut client, CloseCode::Error, "keepalive ping timeout").await;
+        step(socket, "timed-out driver finished")
+            .await
+            .expect("socket driver");
+
+        let (mut client, io) = pair().await;
+        let socket = drive(&native, io, WsFamilyPorts::default());
+        welcome(&mut client).await;
+        send(
+            &mut client,
+            Message::Binary(vec![b'x'; MAX_MESSAGE + 1].into()),
+        )
+        .await;
+        close(&mut client, CloseCode::Size, "Message too big").await;
+        step(socket, "oversized frame closed socket")
+            .await
+            .expect("socket driver");
+
+        let (mut client, io) = pair().await;
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let socket = drive(&native, io, lifecycle(&events));
+        welcome(&mut client).await;
+        assert_eq!(
+            step(event_rx.recv(), "connect callback").await,
+            Some(Event::Connected("observer"))
+        );
+        step(native.shutdown(), "transport shuts down").await;
+        close(&mut client, CloseCode::Away, SHUTDOWN).await;
+        step(socket, "shutdown closed socket")
+            .await
+            .expect("socket driver");
+        assert_eq!(
+            event_rx.try_recv(),
+            Ok(Event::Disconnected(
+                "observer",
+                WsDisconnectReason::DaemonShutdown
+            ))
+        );
+        assert!(event_rx.try_recv().is_err());
+
+        let (mut client, io) = pair().await;
+        let late = drive(&native, io, lifecycle(&events));
+        step(late, "new driver refused after shutdown")
+            .await
+            .expect("socket driver");
+        assert!(matches!(
+            step(client.next(), "refused transport closes").await,
+            None | Some(Err(_))
+        ));
+        assert!(
+            event_rx.try_recv().is_err(),
+            "refused driver ran a lifecycle callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn leg_free_welcome_precedes_hooks_and_python_publish_is_filtered() {
+        let slot = TokenSlot::default();
+        let _lease = slot.install(TOKEN.into());
+        let native = transport(([127, 0, 0, 1], 1).into(), Some(slot));
+        native
+            .commit_bind(TOKEN, settings(), GENERATION.into())
+            .expect("worker bound");
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let (mut client, io) = pair().await;
+        let socket = drive(&native, io, lifecycle(&events));
+        welcome(&mut client).await;
+        assert_eq!(
+            step(event_rx.recv(), "connect callback").await,
+            Some(Event::Connected("observer"))
+        );
+
+        send(
+            &mut client,
+            Message::text(r#"{"type":"subscribe","events":["terminal_output"]}"#),
+        )
+        .await;
+        assert_eq!(
+            read_json(&mut client).await,
+            json!({"type": "subscribe_success", "events": ["terminal_output"]})
+        );
+        let ignored = json!({"type": "task_event", "task_id": "fixture"});
+        let eligible = json!({"type": "terminal_output", "terminal_id": "fixture"});
+        native
+            .commit_publish(
+                TOKEN,
+                GENERATION,
+                [&ignored, &eligible]
+                    .into_iter()
+                    .map(|filter| Op::Publish {
+                        filter: filter.clone(),
+                        batch: Batch::new(vec![filter.to_string()]).expect("bounded publish batch"),
+                    })
+                    .collect(),
+            )
+            .expect("active Python generation may publish");
+        assert_eq!(read_json(&mut client).await, eligible);
+
+        send(&mut client, Message::Close(None)).await;
+        step(socket, "socket finished")
+            .await
+            .expect("socket driver");
+        assert_eq!(
+            event_rx.try_recv(),
+            Ok(Event::Disconnected(
+                "observer",
+                WsDisconnectReason::SocketClose
+            ))
+        );
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn leg_free_welcome_send_failure_disconnects_once() {
+        let native = unbound();
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let (client, io) = pair().await;
+        drop(client);
+        let socket = drive(&native, io, lifecycle(&events));
+        step(socket, "failed welcome retired socket")
+            .await
+            .expect("socket driver");
+        assert_eq!(
+            event_rx.try_recv(),
+            Ok(Event::Disconnected(
+                "observer",
+                WsDisconnectReason::SocketClose
+            ))
+        );
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn leg_free_dispatch_accepts_binary_json() {
+        let native = unbound();
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let ports = WsFamilyPorts {
+            claims: Some(Arc::new(ClaimPort {
+                claim: &[WsClaim {
+                    message_type: "owned_message",
+                    schedule: |_| WsSchedule::OnLoop,
+                }],
+                events,
+                gate: None,
+            })),
+            ..WsFamilyPorts::default()
+        };
+        let (mut client, io) = pair().await;
+        let socket = drive(&native, io, ports);
+        welcome(&mut client).await;
+        send(
+            &mut client,
+            Message::Binary(br#"{"type":"owned_message"}"#.as_slice().into()),
+        )
+        .await;
+        assert_eq!(
+            step(event_rx.recv(), "binary claim reaches native handler").await,
+            Some("owned_message")
+        );
+        send(&mut client, Message::Close(None)).await;
+        step(socket, "socket finished")
+            .await
+            .expect("socket driver");
+    }
+}
