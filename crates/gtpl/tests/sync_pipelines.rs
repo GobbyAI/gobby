@@ -3,10 +3,13 @@ mod database {
     use std::path::Path;
     use std::time::Duration;
 
+    use gobby_assets::BUNDLED;
     use gobby_core::postgres::connect_readwrite_without_grant;
     use gobby_core::postgres_pool::{Pool, PoolSettings};
     use gobby_core::schema::{SchemaRunner, schema_identity};
-    use gobby_templates::sync::pipelines::{PipelineFile, sync_bundled_pipelines};
+    use gobby_templates::sync::pipelines::{
+        PipelineFile, is_bundled_pipeline_path, sync_bundled_pipelines, sync_embedded_pipelines,
+    };
     use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
     use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
     use postgres::Client;
@@ -136,7 +139,7 @@ mod database {
             let files: Vec<_> = files
                 .iter()
                 .map(|(path, contents)| PipelineFile {
-                    relative_path: Path::new(path),
+                    relative_path: Path::new(path).strip_prefix("shared").unwrap(),
                     contents: contents.as_deref().map_err(String::as_str),
                 })
                 .collect();
@@ -217,7 +220,7 @@ mod database {
             if step.get("run").is_some() {
                 let mut expected = expected["result"].clone();
                 for error in expected["errors"].as_array_mut().unwrap() {
-                    *error = text(error).replace("<tree>/", "").into();
+                    *error = text(error).replace("<tree>/shared/", "").into();
                 }
                 assert_eq!(fixture.sync(&tree), expected, "{id} report at step {index}");
             } else if let Some(files) = step.get("files") {
@@ -225,8 +228,9 @@ mod database {
             } else if let Some(paths) = step.get("unreadable") {
                 for path in paths.as_array().unwrap() {
                     let path = text(path);
+                    let relative = path.strip_prefix("shared/").unwrap();
                     *tree.get_mut(path).unwrap() =
-                        Err(format!("[Errno 13] Permission denied: '{path}'"));
+                        Err(format!("[Errno 13] Permission denied: '{relative}'"));
                 }
             } else if let Some(call) = step.get("call") {
                 fixture.seed(call);
@@ -270,6 +274,63 @@ mod database {
 
     fn supplemental() -> Value {
         serde_json::from_str(include_str!("fixtures/pipeline_sync_oracle.json")).unwrap()
+    }
+
+    #[test]
+    fn embedded_pipeline_publication_is_idempotent() {
+        let Some(db) = isolated_database() else {
+            return;
+        };
+        let mut fixture = Fixture::new(&db);
+        let candidates = BUNDLED
+            .under("workflows")
+            .filter(|(key, _)| is_bundled_pipeline_path(Path::new(key)))
+            .count();
+        assert!(candidates > 0);
+        let first = fixture
+            .runtime
+            .block_on(sync_embedded_pipelines(&fixture.pool));
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(first.synced + first.updated + first.skipped, candidates);
+        let stamps = fixture.stamps();
+        let revision = fixture.revision();
+
+        let second = fixture
+            .runtime
+            .block_on(sync_embedded_pipelines(&fixture.pool));
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(second.synced + second.updated + second.orphaned, 0);
+        assert_eq!(second.skipped, candidates);
+        assert_eq!(fixture.stamps(), stamps);
+        assert_eq!(fixture.revision(), revision);
+    }
+
+    #[test]
+    fn bundled_pipeline_cleanup_keeps_project_installed_rows() {
+        let Some(db) = isolated_database() else {
+            return;
+        };
+        let mut fixture = Fixture::new(&db);
+        fixture.seed(&json!({"method": "create", "kwargs": {
+            "name": "synth-project-orphan",
+            "project_id": "<project>",
+            "definition_json": {
+                "name": "synth-project-orphan", "type": "pipeline",
+                "steps": [{"id": "one", "exec": "true"}]
+            },
+            "source": "installed", "tags": ["gobby"]
+        }}));
+        let project_row = fixture.rows().pop().unwrap();
+        let files = BTreeMap::from([(
+            "shared/workflows/pipelines/peer.yaml".to_owned(),
+            Ok("name: synth-peer\ntype: pipeline\nsteps: [{id: one, exec: 'true'}]\n".to_owned()),
+        )]);
+        let revision = fixture.revision();
+        let report = fixture.sync(&files);
+        assert_eq!(report["synced"], 1);
+        assert_eq!(report["orphaned"], 0);
+        assert_eq!(fixture.revision() - revision, 1);
+        assert_eq!(fixture.rows()[1], project_row);
     }
 
     #[test]

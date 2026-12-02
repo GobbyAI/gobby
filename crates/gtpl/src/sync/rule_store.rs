@@ -3,9 +3,11 @@
 use std::collections::HashSet;
 
 use serde_json::Value;
-use tokio_postgres::{Client, Error, Transaction};
+use tokio_postgres::{Client, Error};
 
-pub(super) const BUNDLED_TAG: &str = "gobby";
+use super::BUNDLED_TAG;
+use super::revisions::touch_revision;
+
 const PROJECT_IMPORT_TAG: &str = "project-workflow-import";
 
 pub(super) struct RuleWrite<'a> {
@@ -145,7 +147,7 @@ pub(super) async fn publish(
                 txn.commit().await?;
                 return Ok(Publication::Skipped);
             }
-            touch_rules(&txn).await?;
+            touch_revision(&txn, "rules").await?;
             txn.commit().await?;
             return Ok(Publication::Updated);
         }
@@ -158,7 +160,7 @@ pub(super) async fn publish(
             &[&existing.id],
         )
         .await?;
-        touch_rules(&txn).await?;
+        touch_revision(&txn, "rules").await?;
         txn.commit().await?;
         txn = client.transaction().await?;
     }
@@ -180,7 +182,7 @@ pub(super) async fn publish(
         ],
     )
     .await?;
-    touch_rules(&txn).await?;
+    touch_revision(&txn, "rules").await?;
     txn.commit().await?;
     Ok(Publication::Created)
 }
@@ -219,35 +221,10 @@ pub(super) async fn retire_missing(
             )
             .await?;
         if count > 0 {
-            touch_rules(&txn).await?;
+            touch_revision(&txn, "rules").await?;
         }
         txn.commit().await?;
         *orphaned += usize::from(count > 0);
     }
     Ok(())
-}
-
-pub(super) async fn touch_rules(txn: &Transaction<'_>) -> Result<(), Error> {
-    let row = txn
-        .query_one(
-            "INSERT INTO definition_revisions (domain, revision) VALUES ('rules', 1)
-             ON CONFLICT (domain) DO UPDATE
-                 SET revision = definition_revisions.revision + 1, updated_at = NOW()
-             RETURNING revision",
-            &[],
-        )
-        .await?;
-    let revision: i64 = row.get(0);
-    txn.execute(
-        "SELECT pg_notify('gobby_definition_revisions', $1)",
-        &[&format!("rules:{revision}")],
-    )
-    .await?;
-    Ok(())
-}
-
-pub(super) fn database_error(error: &Error) -> String {
-    error
-        .as_db_error()
-        .map_or_else(|| error.to_string(), |error| error.message().to_owned())
 }

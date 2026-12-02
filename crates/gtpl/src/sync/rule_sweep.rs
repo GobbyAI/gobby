@@ -8,7 +8,7 @@ use tokio_postgres::{Client, Error, Transaction};
 
 use crate::rule_disposition;
 
-use super::rule_store::{database_error, touch_rules};
+use super::revisions::{database_error, touch_revision};
 use super::rules::DispositionReport;
 
 const CANDIDATES: &str = "
@@ -198,7 +198,7 @@ async fn apply_rewrites(txn: &Transaction<'_>, plans: &[Rewrite]) -> Result<(), 
         )
         .await?;
     }
-    touch_rules(txn).await?;
+    touch_revision(txn, "rules").await?;
     Ok(())
 }
 

@@ -14,7 +14,9 @@ use crate::rule_normalization::{
 };
 use crate::yaml;
 
-use super::rule_store::{self, BUNDLED_TAG, PreparedRule, Publication, RuleWrite, database_error};
+use super::BUNDLED_TAG;
+use super::revisions::database_error;
+use super::rule_store::{self, PreparedRule, Publication, RuleWrite};
 use super::rule_sweep;
 
 const RULES_ROOT: &str = "workflows/rules";
