@@ -1,8 +1,12 @@
 //! Shared serving binding and projection state for a managed embedding generation.
 
+mod managed;
+
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+
+pub use managed::{managed_projection_targets, serving_binding};
 
 use crate::{
     config::EmbeddingConfig,
@@ -30,8 +34,42 @@ pub struct EmbeddingGenerationSnapshot {
 }
 
 impl EmbeddingGenerationSnapshot {
-    pub async fn read(_pool: &Pool) -> Result<Self, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
+    /// Read the selected non-secret rows and their global revision in one SQL snapshot.
+    pub async fn read(pool: &Pool) -> Result<Self, EmbeddingGenerationError> {
+        pool.transaction(None, async |transaction| {
+            let rows = transaction
+                .query(
+                    "SELECT s.revision, c.key, c.value::text, c.revision
+                     FROM config_state AS s
+                     LEFT JOIN config_store AS c
+                         ON c.key = ANY($1::text[]) AND NOT c.is_secret
+                     WHERE s.id IS TRUE",
+                    &[&managed::SNAPSHOT_KEYS],
+                )
+                .await?;
+            let revision = rows
+                .first()
+                .ok_or(EmbeddingGenerationError::InvalidSnapshot)?
+                .get(0);
+            let mut snapshot = Self {
+                revision,
+                rows: Vec::with_capacity(rows.len()),
+            };
+            for row in rows {
+                if let Some(key) = row.get::<_, Option<String>>(1) {
+                    let value: String = row.get(2);
+                    snapshot.rows.push(EmbeddingConfigRow {
+                        key,
+                        value: serde_json::from_str(&value)
+                            .map_err(|_| EmbeddingGenerationError::InvalidSnapshot)?,
+                        revision: row.get(3),
+                    });
+                }
+            }
+            snapshot.validate()?;
+            Ok(snapshot)
+        })
+        .await
     }
 }
 
@@ -55,10 +93,17 @@ pub struct EmbeddingServingBinding {
 impl EmbeddingServingBinding {
     pub fn collection<'a>(
         &'a self,
-        _kind: ProjectionSourceKind,
-        _primary: &'a str,
+        kind: ProjectionSourceKind,
+        primary: &'a str,
     ) -> Result<&'a str, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
+        match &self.physical_names {
+            None => Ok(primary),
+            Some(names) => names
+                .get(&kind)
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or(EmbeddingGenerationError::MissingCollection),
+        }
     }
 }
 
@@ -74,20 +119,4 @@ pub enum EmbeddingGenerationError {
     Unavailable,
     #[error(transparent)]
     Storage(#[from] TransactionError),
-}
-
-pub fn managed_projection_targets(
-    _snapshot: &EmbeddingGenerationSnapshot,
-    _kind: ProjectionSourceKind,
-    primary: &str,
-) -> Result<Vec<String>, EmbeddingGenerationError> {
-    Ok(vec![primary.to_owned()])
-}
-
-pub fn serving_binding(
-    _snapshot: &EmbeddingGenerationSnapshot,
-    _captured: CapturedEmbeddingConfig,
-    _unmanaged_watermark: i64,
-) -> Result<EmbeddingServingBinding, EmbeddingGenerationError> {
-    Err(EmbeddingGenerationError::Unavailable)
 }
