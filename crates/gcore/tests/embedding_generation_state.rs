@@ -1,0 +1,445 @@
+#![cfg(feature = "postgres-pool")]
+
+use std::{sync::Arc, time::Duration};
+
+use gobby_core::{
+    config::EmbeddingConfig,
+    embedding_generation::{
+        EmbeddingGenerationError as Error, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
+        EmbeddingServingBinding, EmbeddingServingSlot, ProjectionChange,
+        ProjectionSourceKind::Memory, managed_projection_targets,
+    },
+    postgres::connect_readwrite_without_grant,
+    postgres_pool::{Pool, PoolSettings},
+    schema::SchemaRunner,
+};
+use gobby_test_support::{
+    database::start_run_database,
+    hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+const LEASE_DURATION: Duration = Duration::from_secs(60);
+const LEDGER_LOCK_CLASS: i32 = 0x474F4242;
+const LEDGER_LOCK_ID: i32 = 1;
+
+fn with_state(test: impl AsyncFnOnce(&Arc<Pool>, &EmbeddingGenerationState)) {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let run = start_run_database(&guard).expect("start an isolated run database");
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
+    SchemaRunner::new(&mut client, "public")
+        .and_then(|mut runner| runner.apply())
+        .expect("apply the schema");
+    client
+        .batch_execute("CREATE TABLE fixture_projection_sources (id text PRIMARY KEY)")
+        .expect("create test source table");
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pool = Arc::new(
+        Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 4,
+                application_name: "gobby-gdaemon-test-embedding-generation-state".into(),
+                acquire_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap(),
+    );
+    let state = EmbeddingGenerationState::new(Arc::clone(&pool));
+    runtime.block_on(test(&pool, &state));
+}
+
+fn binding(generation: &str, revision: i64, watermark: i64) -> EmbeddingServingBinding {
+    EmbeddingServingBinding {
+        config: EmbeddingConfig {
+            api_base: "http://127.0.0.1:5678/v1".into(),
+            model: format!("model-{generation}"),
+            api_key: None,
+            query_prefix: None,
+            timeout_seconds: 10,
+        },
+        dim: 3,
+        physical_names: Some([(Memory, format!("memories@{generation}"))].into()),
+        generation: generation.into(),
+        revision,
+        caught_up_watermark: watermark,
+    }
+}
+
+#[test]
+fn append_change_rolls_back_with_source_and_serializes_watermark() {
+    with_state(async |pool, state| {
+        let rolled_back: Result<(), Error> = pool
+            .transaction(None, async |transaction| {
+                transaction
+                    .execute(
+                        "INSERT INTO fixture_projection_sources VALUES ('rolled-back')",
+                        &[],
+                    )
+                    .await?;
+                EmbeddingGenerationState::append_change(transaction, Memory, "rolled-back", false)
+                    .await
+                    .expect("append in the same transaction as the source");
+                Err(Error::InvalidSnapshot)
+            })
+            .await;
+        assert!(matches!(rolled_back, Err(Error::InvalidSnapshot)));
+        assert_eq!(state.watermark().await.unwrap(), 0);
+
+        let sequence: i64 = pool
+            .transaction::<_, Error, _>(None, async |transaction| {
+                assert!(
+                    transaction
+                        .query_opt(
+                            "SELECT id FROM fixture_projection_sources WHERE id = 'rolled-back'",
+                            &[],
+                        )
+                        .await?
+                        .is_none()
+                );
+                EmbeddingGenerationState::append_change(transaction, Memory, "deleted", true).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.watermark().await.unwrap(), sequence);
+        assert_eq!(
+            state.changes_after(0, Some(sequence)).await.unwrap(),
+            [ProjectionChange {
+                sequence,
+                source_kind: Memory,
+                source_id: "deleted".into(),
+                is_tombstone: true,
+            }]
+        );
+        assert!(
+            state
+                .changes_after(sequence, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn shared_appends_overlap_while_watermark_waits() {
+    with_state(async |pool, state| {
+        let (appended, ready) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let parent_pool = Arc::clone(pool);
+        let first = tokio::spawn(async move {
+            parent_pool
+                .transaction::<_, Error, _>(None, async |transaction| {
+                    let sequence = EmbeddingGenerationState::append_change(
+                        transaction,
+                        Memory,
+                        "first",
+                        false,
+                    )
+                    .await?;
+                    appended.send(()).unwrap();
+                    released.await.unwrap();
+                    Ok(sequence)
+                })
+                .await
+        });
+        assert!(ready.await.is_ok(), "first append did not reach the lock");
+
+        let second: i64 = pool
+            .transaction::<_, Error, _>(None, async |transaction| {
+                let shares: bool = transaction
+                    .query_one(
+                        "SELECT pg_try_advisory_xact_lock_shared($1, $2)",
+                        &[&LEDGER_LOCK_CLASS, &LEDGER_LOCK_ID],
+                    )
+                    .await?
+                    .get(0);
+                assert!(shares, "the first append should hold a shared ledger lock");
+                EmbeddingGenerationState::append_change(transaction, Memory, "second", false).await
+            })
+            .await
+            .unwrap();
+
+        let lookup = async {
+            loop {
+                let queued: bool = pool
+                    .transaction::<_, Error, _>(None, async |transaction| {
+                        Ok(transaction
+                            .query_one(
+                                "SELECT EXISTS (
+                                   SELECT 1 FROM pg_locks
+                                   WHERE locktype = 'advisory' AND NOT granted
+                                     AND database = (SELECT oid FROM pg_database
+                                                      WHERE datname = current_database())
+                                     AND classid = $1::integer::oid
+                                     AND objid = $2::integer::oid AND objsubid = 2
+                                     AND mode = 'ExclusiveLock'
+                                 )",
+                                &[&LEDGER_LOCK_CLASS, &LEDGER_LOCK_ID],
+                            )
+                            .await?
+                            .get(0))
+                    })
+                    .await
+                    .unwrap();
+                if queued {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+
+        let watermark = state.watermark();
+        tokio::pin!(watermark);
+        tokio::select! {
+            value = &mut watermark => panic!("watermark overtook an append: {value:?}"),
+            () = lookup => (),
+        }
+        release.send(()).unwrap();
+        let first = first.await.unwrap().unwrap();
+        assert!(first < second);
+        assert_eq!(watermark.await.unwrap(), second);
+    });
+}
+
+#[test]
+fn watermark_rejects_an_ambient_transaction() {
+    with_state(async |pool, state| {
+        pool.transaction::<_, Error, _>(None, async |_| {
+            assert!(matches!(
+                state.watermark().await,
+                Err(Error::AmbientTransaction)
+            ));
+            // The observation must not change what an ordinary nested caller can do.
+            pool.transaction::<_, Error, _>(None, async |_| Ok(()))
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.watermark().await.unwrap(), 0);
+    });
+}
+
+#[test]
+fn durable_projection_targets_match_managed_targets() {
+    with_state(async |pool, state| {
+        pool.transaction::<_, Error, _>(None, async |transaction| {
+            transaction
+                .execute(
+                    r#"UPDATE config_state SET revision = 1 WHERE id IS TRUE"#,
+                    &[],
+                )
+                .await?;
+            transaction
+                .execute(
+                    r#"INSERT INTO config_store (key, value, revision) VALUES
+                       ('ai.embeddings.model', '"fixture-model"', 1),
+                       ('ai.embeddings.dim', '3', 1),
+                       ('ai.embeddings.catalog_key', '"fixture-catalog"', 1),
+                       ('ai.embeddings.switch_run',
+                        '{"physical_names":{"memories":"memories@staged"}}', 1),
+                       ('ai.embeddings.completed_switch',
+                        '{"run_id":"active", "committed_revision":1,
+                          "physical_names":{"memories":"memories@active"},
+                          "old_physical_names":{}, "caught_up_watermark":0,
+                          "catalog_key":"fixture-catalog", "target_dim":3,
+                          "target_model":"fixture-model",
+                          "target_query_prefix":null, "target_api_base":null}', 1)"#,
+                    &[],
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.projection_targets(Memory, "logical").await.unwrap(),
+            ["logical", "memories@staged", "memories@active"]
+        );
+        assert_eq!(
+            state
+                .projection_targets(Memory, "memories@staged")
+                .await
+                .unwrap(),
+            ["memories@staged", "memories@active"]
+        );
+        let snapshot = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
+        assert_eq!(
+            managed_projection_targets(&snapshot, Memory, "logical").unwrap(),
+            state.projection_targets(Memory, "logical").await.unwrap(),
+        );
+        let mut malformed = snapshot;
+        let completion = malformed
+            .rows
+            .iter_mut()
+            .find(|row| row.key == "ai.embeddings.completed_switch")
+            .unwrap();
+        completion.value["unexpected"] = serde_json::json!(true);
+        assert!(matches!(
+            managed_projection_targets(&malformed, Memory, "logical"),
+            Err(Error::InvalidCompletion)
+        ));
+    });
+}
+
+async fn expire_ack(pool: &Pool, id: Uuid) {
+    pool.transaction::<_, Error, _>(None, async |transaction| {
+        transaction
+            .execute(
+                "UPDATE embedding_generation_acks
+                 SET lease_expires_at = CURRENT_TIMESTAMP
+                 WHERE daemon_instance_id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn serving_lease_requires_catch_up_and_fences_on_loss() {
+    with_state(async |pool, state| {
+        let id = Uuid::new_v4();
+        let pending = state.prepare_serving_lease(id, &binding("old", 8, 7), LEASE_DURATION, 7);
+        assert!(pending.assert_serving().is_err());
+        pending
+            .activate()
+            .await
+            .expect("acknowledge a caught-up generation");
+        pending.assert_serving().unwrap();
+        pending.renew().await.unwrap();
+        let behind = state.prepare_serving_lease(id, &binding("new", 9, 6), LEASE_DURATION, 7);
+        assert!(matches!(behind.activate().await, Err(Error::NotCaughtUp)));
+
+        let successor = state.prepare_serving_lease(id, &binding("new", 9, 7), LEASE_DURATION, 7);
+        successor.activate().await.unwrap();
+        assert!(matches!(pending.renew().await, Err(Error::LeaseLost)));
+        assert!(pending.assert_serving().is_err());
+        assert!(matches!(pending.activate().await, Err(Error::LeaseLost)));
+
+        expire_ack(pool, id).await;
+        assert!(matches!(successor.renew().await, Err(Error::LeaseLost)));
+        assert!(successor.assert_serving().is_err());
+    });
+}
+
+#[test]
+fn retarget_publishes_only_a_valid_successor() {
+    with_state(async |pool, state| {
+        let id = Uuid::new_v4();
+        let slot = EmbeddingServingSlot::default();
+        let initial = binding("first", 8, 7);
+        let initial_lease = Arc::new(state.prepare_serving_lease(id, &initial, LEASE_DURATION, 7));
+        let capture = slot
+            .begin_retarget(&initial)
+            .expect("capture a valid initial binding");
+        assert!(capture.rebuild_required);
+        assert!(slot.current().is_none());
+        initial_lease.activate().await.unwrap();
+        slot.publish_retarget(capture, initial, Arc::clone(&initial_lease))
+            .unwrap();
+
+        expire_ack(pool, id).await;
+        assert!(initial_lease.renew().await.is_err());
+        let same = binding("first", 8, 7);
+        let capture = slot.begin_retarget(&same).unwrap();
+        assert!(
+            !capture.rebuild_required,
+            "same generation can re-acknowledge"
+        );
+        assert!(slot.current().is_none());
+        let same_lease = Arc::new(state.prepare_serving_lease(id, &same, LEASE_DURATION, 7));
+        same_lease.activate().await.unwrap();
+        slot.publish_retarget(capture, same, Arc::clone(&same_lease))
+            .unwrap();
+
+        let stale = binding("stale", 9, 7);
+        let stale_capture = slot.begin_retarget(&stale).unwrap();
+        assert!(same_lease.assert_serving().is_err());
+        let next = binding("next", 10, 7);
+        let next_capture = slot.begin_retarget(&next).unwrap();
+        assert!(next_capture.rebuild_required);
+        let next_lease = Arc::new(state.prepare_serving_lease(id, &next, LEASE_DURATION, 7));
+        assert!(matches!(
+            slot.publish_retarget(stale_capture, stale, Arc::clone(&next_lease)),
+            Err(Error::StaleRetarget)
+        ));
+        assert!(slot.current().is_none());
+        next_lease.activate().await.unwrap();
+        slot.publish_retarget(next_capture, next, Arc::clone(&next_lease))
+            .unwrap();
+        let current = slot.current().unwrap();
+        assert_eq!(current.binding.config.model, "model-next");
+        assert_eq!(
+            current.binding.collection(Memory, "logical").unwrap(),
+            "memories@next"
+        );
+        current.lease.assert_serving().unwrap();
+
+        let disposed = binding("disposed", 11, 7);
+        let capture = slot.begin_retarget(&disposed).unwrap();
+        let disposed_lease =
+            Arc::new(state.prepare_serving_lease(id, &disposed, LEASE_DURATION, 7));
+        disposed_lease.activate().await.unwrap();
+        slot.dispose();
+        assert!(matches!(
+            slot.publish_retarget(capture, disposed, Arc::clone(&disposed_lease)),
+            Err(Error::StaleRetarget)
+        ));
+        assert!(disposed_lease.assert_serving().is_err());
+        assert!(slot.current().is_none());
+        assert!(slot.begin_retarget(&binding("later", 12, 7)).is_err());
+    });
+}
+
+#[test]
+fn gc_waits_for_unexpired_incompatible_ack() {
+    with_state(async |pool, state| {
+        assert!(state.can_collect("new", 9).await.unwrap());
+        for (generation, revision, acknowledged) in [
+            ("new", 9, false),
+            ("old", 9, true),
+            ("new", 8, true),
+            ("new", 9, true),
+        ] {
+            let id = Uuid::new_v4();
+            pool.transaction::<_, Error, _>(None, async |transaction| {
+                transaction
+                    .execute(
+                        "INSERT INTO embedding_generation_acks (
+                             daemon_instance_id, generation, committed_revision, acknowledged,
+                             lease_expires_at
+                         ) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP + INTERVAL '1 minute')",
+                        &[&id, &generation, &revision, &acknowledged],
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                state.can_collect("new", 9).await.unwrap(),
+                generation == "new" && revision == 9 && acknowledged
+            );
+            expire_ack(pool, id).await;
+            assert!(state.can_collect("new", 9).await.unwrap());
+        }
+    });
+}
