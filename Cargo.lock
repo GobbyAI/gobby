@@ -2538,6 +2538,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-cron"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gobby-daemon"
 version = "0.4.179"
 dependencies = [
