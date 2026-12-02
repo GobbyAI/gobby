@@ -2787,6 +2787,8 @@ dependencies = [
 name = "gobby-workflows"
 version = "0.5.0"
 dependencies = [
+ "fancy-regex",
+ "regex",
  "serde_json",
 ]
 

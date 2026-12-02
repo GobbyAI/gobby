@@ -1,8 +1,14 @@
 //! The stored rule-definition contract.
 
+mod attestation;
 mod body;
+mod effects;
 
-pub use body::{BodyValidationError, RuleDefinitionBody};
+pub use attestation::{AttestationAuthorship, AttestationReferenceShape, AttestationShape};
+pub use body::{BodyValidationError, ErrorKind, RuleDefinitionBody, RuleTriggerEvent};
+pub use effects::{
+    Delivery, EffectType, ElicitationAction, PermissionDecision, RuleEffect, variable_write_targets,
+};
 
 #[cfg(test)]
 #[path = "definitions/tests.rs"]

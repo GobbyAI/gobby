@@ -1,0 +1,149 @@
+//! Closure-rule attestation contracts.
+//!
+//! Ports `AttestationReferenceShape`, `AttestationShape` and `AttestationAuthorship` from
+//! src/gobby/workflows/definitions.py:480-539.
+//!
+//! Recorded differences (coordinator ruling, RULE-1A/evidence/commit2-question-applies-when.md):
+//! - `applies_when` is checked for type and nonempty only. Python also refuses text that fails
+//!   `SafeExpressionEvaluator.validate_syntax`; that parser is RULE-1H's, which adds the check
+//!   here. No native write path may admit bodies before it does.
+//! - `value_pattern` compiles with `regex`, else with the exact-pinned `fancy-regex` fallback,
+//!   and is refused only when both refuse. A pattern Python's `re` accepts and both refuse is a
+//!   fail-closed difference.
+
+use serde_json::{Map, Value};
+
+use super::body::fields;
+use super::body::{BodyValidationError, ErrorKind, Result};
+
+/// The evidence reference a closure rule can accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestationReferenceShape {
+    pub scheme: String,
+    pub value_pattern: String,
+}
+
+impl AttestationReferenceShape {
+    fn parse(value: &Value, path: &str) -> Result<Self> {
+        let obj = fields::object(value, path)?;
+        fields::deny_unknown(obj, &["scheme", "value_pattern"], path)?;
+        let scheme = fields::req_nonempty_str(obj, "scheme", path)?;
+        let value_pattern = fields::req_nonempty_str(obj, "value_pattern", path)?;
+        if !pattern_compiles(&value_pattern) {
+            return Err(BodyValidationError::new(
+                fields::join(path, "value_pattern"),
+                ErrorKind::Invalid("value_pattern is not a valid regex"),
+            ));
+        }
+        Ok(Self {
+            scheme,
+            value_pattern,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("scheme".into(), Value::from(self.scheme.as_str()));
+        out.insert(
+            "value_pattern".into(),
+            Value::from(self.value_pattern.as_str()),
+        );
+        Value::Object(out)
+    }
+}
+
+fn pattern_compiles(pattern: &str) -> bool {
+    regex::Regex::new(pattern).is_ok() || fancy_regex::Regex::new(pattern).is_ok()
+}
+
+/// What a closure rule can accept for these kinds, enforced when evidence is recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestationShape {
+    pub kinds: Vec<String>,
+    pub result: Option<String>,
+    pub reference: Option<AttestationReferenceShape>,
+    /// Expression over `task` alone; the shape applies to every task when absent.
+    pub applies_when: Option<String>,
+}
+
+impl AttestationShape {
+    pub(super) fn parse(value: &Value, path: &str) -> Result<Self> {
+        let obj = fields::object(value, path)?;
+        fields::deny_unknown(obj, &["kinds", "result", "reference", "applies_when"], path)?;
+        let kinds = fields::req_nonempty_str_list(obj, "kinds", path)?;
+        let result = fields::opt_nonempty_str(obj, "result", path)?;
+        let reference = fields::present(obj, "reference")
+            .map(|value| AttestationReferenceShape::parse(value, &fields::join(path, "reference")))
+            .transpose()?;
+        let applies_when = fields::opt_nonempty_str(obj, "applies_when", path)?;
+        if result.is_none() && reference.is_none() {
+            return Err(BodyValidationError::new(
+                path,
+                ErrorKind::Invalid("attestation_shape must declare a result or reference"),
+            ));
+        }
+        Ok(Self {
+            kinds,
+            result,
+            reference,
+            applies_when,
+        })
+    }
+
+    pub(super) fn to_value(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("kinds".into(), Value::from(self.kinds.clone()));
+        out.insert("result".into(), fields::opt_string_value(&self.result));
+        out.insert(
+            "reference".into(),
+            self.reference
+                .as_ref()
+                .map_or(Value::Null, AttestationReferenceShape::to_value),
+        );
+        out.insert(
+            "applies_when".into(),
+            fields::opt_string_value(&self.applies_when),
+        );
+        Value::Object(out)
+    }
+}
+
+/// Which kinds make an author the task's implementer, and which kinds are its makers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestationAuthorship {
+    /// Recording this kind makes its author the task's implementer.
+    pub implementation_kind: String,
+    /// Kinds the implementer may record; every other kind is review.
+    pub maker_kinds: Vec<String>,
+}
+
+impl AttestationAuthorship {
+    pub(super) fn parse(value: &Value, path: &str) -> Result<Self> {
+        let obj = fields::object(value, path)?;
+        fields::deny_unknown(obj, &["implementation_kind", "maker_kinds"], path)?;
+        let implementation_kind = fields::req_nonempty_str(obj, "implementation_kind", path)?;
+        let maker_kinds = fields::req_nonempty_str_list(obj, "maker_kinds", path)?;
+        if !maker_kinds.contains(&implementation_kind) {
+            return Err(BodyValidationError::new(
+                path,
+                ErrorKind::Invalid(
+                    "attestation_authorship maker_kinds must include implementation_kind",
+                ),
+            ));
+        }
+        Ok(Self {
+            implementation_kind,
+            maker_kinds,
+        })
+    }
+
+    pub(super) fn to_value(&self) -> Value {
+        let mut out = Map::new();
+        out.insert(
+            "implementation_kind".into(),
+            Value::from(self.implementation_kind.as_str()),
+        );
+        out.insert("maker_kinds".into(), Value::from(self.maker_kinds.clone()));
+        Value::Object(out)
+    }
+}
