@@ -6233,6 +6233,7 @@ Contract of the SEAM-FAMILY chunk (#25950), as built on its branch. The frozen t
 ### GW-2
 
 <!-- gport:kept found:GW-2 -->
+- `crates/gdaemon/src/family_start.rs` installs the native MCP runtime during family context construction, after the initial configuration read and before the family start hooks.
 <!-- gport:end found:GW-2 -->
 
 ### CP-MCP-REVIEW
