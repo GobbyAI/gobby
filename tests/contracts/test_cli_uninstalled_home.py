@@ -185,6 +185,19 @@ def test_the_sandbox_refuses_to_uninstall_through_a_link(tmp_path: Path, linked:
     ], "the refused uninstall touched a file outside the case home"
 
 
+def test_the_sandbox_refuses_to_uninstall_from_a_home_that_is_a_link(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    moved = tmp_path / "outside" / "home"
+    moved.parent.mkdir()
+    sandbox.home.rename(moved)
+    sandbox.home.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(CliSandboxError, match="link"):
+        recorder_v3_cli.uninstall_case_home(sandbox, _invocation(True))
+    assert _present(moved, UNINSTALLED) == ["bootstrap.yaml", "bin/gdaemon"], (
+        "the refused uninstall removed a file through the home link"
+    )
+
+
 def test_an_uninstalled_home_case_fails_the_install_check_and_the_next_case_passes_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

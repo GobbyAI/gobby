@@ -228,6 +228,21 @@ def test_a_sandbox_refuses_a_bin_directory_that_leaves_the_run_root(
     assert list(outside.iterdir()) == [], "the sandbox wrote through a bin link out of its root"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("linked", ["home", "cwd"])
+def test_a_sandbox_refuses_a_home_or_cwd_that_is_a_link_out_of_the_run_root(
+    tmp_path: Path, linked: str
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    planted = tmp_path / "run" / linked
+    planted.parent.mkdir(parents=True)
+    planted.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(CliSandboxError, match="run root"):
+        _open(tmp_path / "run", gdaemon=_built_gdaemon(tmp_path / "build"))
+    assert list(outside.iterdir()) == [], f"the sandbox wrote through its {linked} link"
+
+
 @contextmanager
 def _started_edge(root: Path) -> Iterator[FakeEdge]:
     """A loopback provider edge under ``root``, started for the block: a daemon needs one."""

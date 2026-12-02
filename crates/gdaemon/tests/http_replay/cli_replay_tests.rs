@@ -270,3 +270,57 @@ async fn a_cli_daemon_url_on_the_default_port_is_refused_before_the_cli_runs() {
         "the CLI ran against the default daemon port"
     );
 }
+
+/// The error a live replay against `daemon_url` and `database_url` stops with, and whether the
+/// CLI ran before it stopped.
+async fn refused_run(daemon_url: &str, database_url: &str) -> (DriverError, bool) {
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let marker = dir.path().join("ran");
+    let mut transports = Transports::recorded();
+    transports.gobby = probe(
+        dir.path(),
+        "gobby-marker-probe",
+        &format!(": > '{}'\n", marker.display()),
+    );
+    transports.cli_daemon_url = Some(daemon_url.to_owned());
+    transports.cli_database_url = Some(database_url.to_owned());
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("the run is refused");
+    (error, marker.exists())
+}
+
+#[tokio::test]
+async fn a_cli_daemon_url_off_loopback_is_refused_before_the_cli_runs() {
+    for host in ["example.com", "10.0.0.5", "0.0.0.0"] {
+        let url = format!("http://{host}:{TARGET_PORT}");
+        let (error, ran) = refused_run(&url, PROBE_RUN_DATABASE_URL).await;
+        assert!(
+            matches!(&error, DriverError::Shape(detail) if detail.contains("loopback")),
+            "the daemon URL {url} is not refused as off loopback: {error:?}"
+        );
+        assert!(!ran, "the CLI ran against the daemon URL {url}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_database_that_is_not_a_harness_database_on_the_test_hub_is_refused_first() {
+    let refused = [
+        "postgresql://gobby_test:gobby_test@10.0.0.5:60892/gobby_harness_4242_0123456789ab",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60891/gobby_harness_4242_0123456789ab",
+        "postgresql://gobby:gobby@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test",
+        "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby",
+        "host=127.0.0.1 port=60892 user=gobby_test dbname=gobby_harness_4242_0123456789ab",
+    ];
+    for database_url in refused {
+        let (error, ran) = refused_run(&target_url(), database_url).await;
+        assert!(
+            matches!(&error, DriverError::Shape(detail) if detail.contains("run database")),
+            "the run database {database_url} is not refused: {error:?}"
+        );
+        assert!(!ran, "the CLI ran against the run database {database_url}");
+    }
+}
