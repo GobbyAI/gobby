@@ -531,6 +531,8 @@ mod detach {
         ended: bool,
         ended_at: std::time::Instant,
         runs: usize,
+        /// The T1 join end the stop's cut chose.
+        join_end: Option<Instant>,
     }
 
     /// How a held case reaches its stop.
@@ -633,14 +635,23 @@ mod detach {
                         );
                         watchdog.gate.open();
                     });
-                    let mut released = false;
-                    while !released && Instant::now() < ceiling {
-                        released = standby.try_acquire().await.unwrap_or(false);
-                        if !released {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                    // A lease attempt connects afresh, and one poll of that connect holds its
+                    // thread for tens of milliseconds. The supervisor runs on this task's
+                    // thread, so the attempts run on a runtime worker instead, where they cannot
+                    // delay the supervisor's T1 timer.
+                    let held = Arc::clone(&probe);
+                    let (released_while_held, _standby) = tokio::spawn(async move {
+                        let mut released = false;
+                        while !released && Instant::now() < ceiling {
+                            released = standby.try_acquire().await.unwrap_or(false);
+                            if !released {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                         }
-                    }
-                    let released_while_held = released && !probe.gate.is_open();
+                        (released && !held.gate.is_open(), standby)
+                    })
+                    .await
+                    .expect("the standby lease observer runs to its end");
                     let ended = wait_until(Duration::from_secs(5), || life.exited()).await;
                     let ended_at = std::time::Instant::now();
                     let runs = probe.runs();
@@ -657,6 +668,7 @@ mod detach {
                 ended,
                 ended_at,
                 runs,
+                join_end: supervisor.cut_join_end(),
             };
             check(&lines, &probe, &seen);
             Ok(())
@@ -739,15 +751,24 @@ mod detach {
         }
     }
 
-    /// The cut starts when the pending marker decides the exit, so T1's bound is the later of
-    /// that decision and the budget's cut + 250 ms.
+    /// The cut starts when the pending marker decides the exit, so T1's bound is 250 ms past the
+    /// later of the cut call and the budget's cut, capped for T2 to T4. The bound asserted is
+    /// the join end the cut recorded, checked against that rule.
     fn assert_stalled_restart_detached(lines: &Lines, probe: &Probe, seen: &Detached) {
         let pending: Vec<_> = PENDING_LINES
             .iter()
             .flat_map(|line| warned_at(lines, line))
             .collect();
         assert_eq!(pending.len(), 1, "one pending-marker line: {pending:?}");
-        let bound = pending[0].max(std_at(cut_at(seen.t0)) + MARGIN);
+        let join_end = seen.join_end.expect("the stop cut the periodic work");
+        let floor = pending[0].max(std_at(cut_at(seen.t0)));
+        assert!(
+            std_at(join_end) >= floor + MARGIN,
+            "the cut's T1 join ends 250 ms past the later of the decision and the cut: {:?} \
+             against that",
+            std_at(join_end).saturating_duration_since(floor)
+        );
+        let bound = std_at(join_end);
         assert!(probe.gate.entered(), "the step's drop blocked on its gate");
         let t1 = warned_at(lines, T1_LINE);
         assert!(

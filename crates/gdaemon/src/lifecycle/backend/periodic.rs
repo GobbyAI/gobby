@@ -76,6 +76,10 @@ pub(super) struct LeaseWork {
     /// A stop's periodic cut: the driver's drain task, and T1's end for its join
     /// ([`t1_join_end`]).
     cut: Mutex<Option<(JoinHandle<()>, Instant)>>,
+    /// The last cut's T1 join end, kept after the join takes `cut`, so a test asserts the
+    /// deadline the cut chose.
+    #[cfg(test)]
+    cut_join_end: Mutex<Option<Instant>>,
     /// The attached generation's exchange driver.
     attached: Mutex<Option<ExchangeDriver>>,
 }
@@ -91,6 +95,8 @@ impl LeaseWork {
             retires: tokio::sync::Mutex::new(retires),
             driver: Mutex::new(None),
             cut: Mutex::new(None),
+            #[cfg(test)]
+            cut_join_end: Mutex::new(None),
             attached: Mutex::new(None),
         }
     }
@@ -300,7 +306,17 @@ impl BackendSupervisor {
             .min(budget.reap_end(budget.sigterm_cap) - CUT_MARGIN);
         let handle = tokio::spawn(driver.drain_by(deadline));
         let join_end = t1_join_end(budget, deadline, Instant::now());
+        #[cfg(test)]
+        {
+            *lock(&self.lease_work.cut_join_end) = Some(join_end);
+        }
         *lock(&self.lease_work.cut) = Some((handle, join_end));
+    }
+
+    /// The last periodic cut's T1 join end, if a cut ran.
+    #[cfg(test)]
+    pub(super) fn cut_join_end(&self) -> Option<Instant> {
+        *lock(&self.lease_work.cut_join_end)
     }
 
     /// The lifetime's exit while a committed stop's generation is unfinished (a Restart that

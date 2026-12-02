@@ -27,6 +27,7 @@ from typing import Any
 
 import pytest
 
+from gobby.runner import run_standalone
 from gobby.shutdown_intent import ShutdownIntent
 from gobby.worker import channel as channel_module
 from gobby.worker.channel import (
@@ -329,7 +330,9 @@ def _shutdown_call_fields(
 def _install_sequence_recorders(record: _Recorder) -> None:
     """Record the daemon notices and the text-generation cancel Python's sequence makes.
 
-    A notice is recorded instead of persisted; the text-generation cancel still runs.
+    A notice is recorded instead of persisted; the text-generation cancel still runs. The
+    stop's Stop-hook grace callback still runs but waits no time: that wait is not part of
+    the order under test, and it would otherwise take five of the child's fifteen exit seconds.
     """
     from gobby import runner_lifecycle_shutdown
     from gobby.ai._text_generation_adapters import shutdown_cli_text_generation_calls
@@ -346,6 +349,7 @@ def _install_sequence_recorders(record: _Recorder) -> None:
 
     vars(daemon_notices)["send_daemon_notice"] = recording_notice
     vars(runner_lifecycle_shutdown)["shutdown_cli_text_generation_calls"] = recording_cancel
+    vars(runner_lifecycle_shutdown)["_CRITICAL_STOP_HOOK_GRACE_SECONDS"] = 0.0
 
 
 def _recording_reap(record: _Recorder, reap: Callable[..., Any]) -> Callable[..., Any]:
@@ -501,8 +505,14 @@ def child_main(argv: Sequence[str]) -> None:
     _install_facade(record, mode)
     _install_reply_recorder(record)
     record("serving")
-    asyncio.run(serve_worker(WorkerBoot(channel_fd=int(channel), credential=CREDENTIAL)))
-    record("served")
+
+    def serve() -> None:
+        asyncio.run(serve_worker(WorkerBoot(channel_fd=int(channel), credential=CREDENTIAL)))
+        record("served")
+
+    # The worker gdaemon launches ends through the runner's standalone exit, which skips
+    # module finalization; the child ends the same way so its exit times the same path.
+    run_standalone(serve)
 
 
 @dataclass

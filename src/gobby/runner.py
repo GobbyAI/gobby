@@ -722,8 +722,16 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
 
 def _standalone_main(config_path: Path | None = None, verbose: bool = False) -> None:
     """Own process termination only for the module's standalone entry point."""
+    run_standalone(lambda: main(config_path=config_path, verbose=verbose))
+
+
+def run_standalone(body: Callable[[], None]) -> None:
+    """Run ``body`` as the process's whole life, then end it without module finalization.
+
+    Every process ``python -m gobby.runner`` starts, the marked worker included, ends here.
+    """
     try:
-        main(config_path=config_path, verbose=verbose)
+        body()
     except BaseException as exc:
         # Hard exit bypasses the interpreter's usual uncaught-exception report.
         if isinstance(exc, SystemExit):
