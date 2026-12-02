@@ -9,14 +9,16 @@ publish = false
 description = "Bundled content and definition registries for the Gobby daemon"
 
 [dependencies]
+gobby-assets = { path = "../gassets" }
 gobby-core = { path = "../gcore", default-features = false, features = ["route-family"] }
 fancy-regex = "0.11"
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
+sha2 = "0.11"
+tokio-postgres = "0.7"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 
 [dev-dependencies]
-gobby-assets = { path = "../gassets" }
 gobby-test-support = { path = "../gtest-support" }
 postgres = "0.19"
 tempfile = "3"

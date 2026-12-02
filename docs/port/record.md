@@ -3078,6 +3078,8 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:TPL -->
+- D18 rule-sync YAML diagnostics. Python refuses `one.yaml` with `duplicate mapping key 'priority'`. Rust refuses it with `Failed to parse rule file 'one.yaml': rules.synth-one: duplicate entry with key "priority" at line 3 column 5`. The `sync_rules_duplicate_key_file_refused` replay compares the same file, duplicate reason, and error count and order.
+- D18 rule-sync expression diagnostics. Python reports `Failed to sync rule 'synth-bad' from mixed.yaml: Rule 'synth-bad': when: '(' was never closed (<unknown>, line 1)`. The native sample is pending RULE-1H's call into the sync validator. The named red `rule_sync_refuses_invalid_when_and_publishes_valid_siblings` preserves the expected rule, reason, error count and order, successful sibling, and revision. Native rule sync stays dormant in Compare and Native until the RULE-1H expression check and RULE-1B Jinja check are wired and proven.
 <!-- gport:end debt:TPL -->
 
 ### SKILLS: Skills family

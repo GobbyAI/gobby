@@ -8,7 +8,7 @@ mod engine;
 mod python;
 mod rules;
 mod schema;
-mod yaml;
+use crate::yaml;
 
 use std::path::Path;
 use std::{fmt, fs, io};

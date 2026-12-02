@@ -11,7 +11,7 @@
 use serde_json::{Map, Number, Value};
 use serde_yaml::Value as Yaml;
 
-pub(super) fn decode(text: &str) -> Result<Value, String> {
+pub(crate) fn decode(text: &str) -> Result<Value, String> {
     let document: Yaml = serde_yaml::from_str(text).map_err(|error| error.to_string())?;
     json(document)
 }

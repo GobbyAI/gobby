@@ -2,8 +2,10 @@
 
 pub mod agent_model;
 pub mod rule_digest;
+mod rule_disposition;
 pub mod rule_normalization;
 pub mod sync;
+mod yaml;
 
 /// Family key shared by routing and native work admission.
 pub const ROUTE_FAMILY: &str = "templates";

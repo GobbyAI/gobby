@@ -1,15 +1,32 @@
 //! Rule registry publication and delivery disposition migration.
 
+use std::collections::HashSet;
 use std::path::Path;
 
+use gobby_assets::BUNDLED;
 use gobby_core::postgres_pool::Pool;
+use serde_json::{Map, Value};
+use tokio_postgres::Client;
 
+use crate::rule_digest::resolve_sync_placeholders;
+use crate::rule_normalization::{
+    normalize_rule_yaml_entry, prepare_rule_definition_for_persist, strings, truthy,
+};
+use crate::yaml;
+
+use super::rule_store::{self, BUNDLED_TAG, PreparedRule, Publication, RuleWrite, database_error};
+use super::rule_sweep;
+
+const RULES_ROOT: &str = "workflows/rules";
+
+/// One successfully enumerated file, with a path relative to its rule root.
 pub struct RuleFile<'a> {
     pub relative_path: &'a Path,
     pub text: &'a str,
     pub project_id: Option<&'a str>,
 }
 
+/// Rules from a single source tag. Only an authoritative scan may retire rows.
 pub struct RuleScan<'a> {
     pub files: &'a [RuleFile<'a>],
     pub tag: &'a str,
@@ -35,10 +52,252 @@ pub struct DispositionReport {
     pub errors: Vec<String>,
 }
 
-pub async fn sync_bundled_rules(_pool: &Pool, _scan: RuleScan<'_>) -> RuleSyncReport {
-    RuleSyncReport::default()
+/// Publish rules from the one embedded asset tree.
+pub async fn sync_embedded_rules(pool: &Pool) -> RuleSyncReport {
+    let mut report = RuleSyncReport::default();
+    let mut files = Vec::new();
+    for (key, bytes) in BUNDLED.under(RULES_ROOT) {
+        let path = Path::new(key);
+        let Ok(relative_path) = path.strip_prefix(RULES_ROOT) else {
+            continue;
+        };
+        if !active_rule_file(relative_path) {
+            continue;
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(text) => files.push(RuleFile {
+                relative_path,
+                text,
+                project_id: None,
+            }),
+            Err(error) => report
+                .errors
+                .push(format!("Failed to read rule file '{key}': {error}")),
+        }
+    }
+    sync_scan(
+        pool,
+        RuleScan {
+            files: &files,
+            tag: BUNDLED_TAG,
+            project_id: None,
+            authoritative: true,
+        },
+        report,
+    )
+    .await
 }
 
-pub async fn migrate_rule_delivery_dispositions(_pool: &Pool) -> DispositionReport {
-    DispositionReport::default()
+/// Publish an enumerated set and merge the disposition sweep into its report.
+pub async fn sync_bundled_rules(pool: &Pool, scan: RuleScan<'_>) -> RuleSyncReport {
+    sync_scan(pool, scan, RuleSyncReport::default()).await
+}
+
+async fn sync_scan(pool: &Pool, scan: RuleScan<'_>, mut report: RuleSyncReport) -> RuleSyncReport {
+    let mut client = match pool.get().await {
+        Ok(client) => client,
+        Err(error) => {
+            report
+                .errors
+                .push(format!("Failed to open rule registry: {error}"));
+            return report;
+        }
+    };
+    let mut on_disk = HashSet::new();
+    for file in scan.files {
+        sync_file(&mut client, file, scan.tag, &mut report, &mut on_disk).await;
+    }
+    if scan.authoritative
+        && !scan.files.is_empty()
+        && report.errors.is_empty()
+        && let Err(error) = rule_store::retire_missing(
+            &mut client,
+            &on_disk,
+            scan.tag,
+            scan.project_id,
+            &mut report.orphaned,
+        )
+        .await
+    {
+        report.errors.push(format!(
+            "Failed to retire rules: {}",
+            database_error(&error)
+        ));
+    }
+    let disposition = rule_sweep::run(&mut client).await;
+    report.disposition_updated = disposition.updated;
+    report.errors.extend(disposition.errors);
+    report
+}
+
+fn active_rule_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "yaml")
+        && !path
+            .components()
+            .any(|component| component.as_os_str() == "deprecated")
+}
+
+async fn sync_file(
+    client: &mut Client,
+    file: &RuleFile<'_>,
+    tag: &str,
+    report: &mut RuleSyncReport,
+    on_disk: &mut HashSet<(String, Option<String>)>,
+) {
+    let data = match yaml::decode(file.text) {
+        Ok(data) => data,
+        Err(error) => {
+            report.errors.push(format!(
+                "Failed to parse rule file '{}': {error}",
+                file.relative_path.display()
+            ));
+            return;
+        }
+    };
+    if !data.is_object() {
+        return;
+    }
+    let Some(entries) = data.get("rules").and_then(Value::as_object) else {
+        report.skipped += 1;
+        return;
+    };
+    let filename = file
+        .relative_path
+        .file_name()
+        .unwrap_or(file.relative_path.as_os_str());
+    let filename = filename.to_string_lossy();
+    let mut defaults = Map::new();
+    let mut components = file.relative_path.components();
+    let first = components.next();
+    let directory = first
+        .filter(|_| components.next().is_some())
+        .map(|component| Value::from(component.as_os_str().to_string_lossy().as_ref()));
+    let group = data
+        .get("group")
+        .filter(|value| truthy(Some(value)))
+        .cloned()
+        .or(directory);
+    defaults.extend(group.map(|group| ("group".to_owned(), group)));
+    if let Some(audience) = data.get("audience").filter(|audience| !audience.is_null()) {
+        defaults.insert("audience".to_owned(), audience.clone());
+    }
+    for (name, entry) in entries {
+        let Some(entry) = entry.as_object() else {
+            report
+                .errors
+                .push(format!("Rule '{name}' in {filename} is not a dict"));
+            continue;
+        };
+        on_disk.insert((name.clone(), file.project_id.map(str::to_owned)));
+        let empty = Value::Array(Vec::new());
+        let tags = entry
+            .get("tags")
+            .or_else(|| data.get("tags"))
+            .unwrap_or(&empty);
+        if !strings(tags) {
+            report
+                .errors
+                .push(format!("Rule '{name}' tags must be a list of strings"));
+            continue;
+        }
+        let sources = entry
+            .get("sources")
+            .or_else(|| data.get("sources"))
+            .filter(|sources| !sources.is_null());
+        if sources.is_some_and(|sources| !strings(sources)) {
+            report
+                .errors
+                .push(format!("Rule '{name}' sources must be a list of strings"));
+            continue;
+        }
+        let mut tags = tags.as_array().cloned().unwrap_or_default();
+        if !tags.iter().any(|value| value.as_str() == Some(tag)) {
+            tags.push(Value::from(tag));
+        }
+        let requested_override = entry
+            .get("override")
+            .or_else(|| data.get("override"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let published = async {
+            let collision = rule_store::bundled_collision(client, name, tag)
+                .await
+                .map_err(|error| database_error(&error))?;
+            if collision && !requested_override {
+                return Ok(Publication::Skipped);
+            }
+            let rule = RuleWrite {
+                name,
+                definition: prepare_for_sync(name, entry, &defaults, tags)?,
+                project_id: file.project_id,
+                sources,
+                sync_tag: tag,
+                override_bundled: collision && requested_override,
+            };
+            rule_store::publish(client, rule)
+                .await
+                .map_err(|error| database_error(&error))
+        }
+        .await;
+        match published {
+            Ok(Publication::Created) => report.synced += 1,
+            Ok(Publication::Updated) => report.updated += 1,
+            Ok(Publication::Skipped) => report.skipped += 1,
+            Err(error) => report.errors.push(format!(
+                "Failed to sync rule '{name}' from {filename}: {error}"
+            )),
+        }
+    }
+}
+
+fn prepare_for_sync(
+    name: &str,
+    entry: &Map<String, Value>,
+    defaults: &Map<String, Value>,
+    tags: Vec<Value>,
+) -> Result<PreparedRule, String> {
+    let mut entry = entry.clone();
+    entry.insert("tags".to_owned(), Value::Array(tags));
+    let mut normalized = normalize_rule_yaml_entry(&entry, defaults)?;
+    let unresolved = Value::Object(normalized.body).to_string();
+    let resolved = resolve_sync_placeholders(&unresolved).map_err(|error| error.to_string())?;
+    let resolved = serde_json::from_str(&resolved).map_err(|error| error.to_string())?;
+    let body = Value::Object(prepare_rule_definition_for_persist(name, resolved)?);
+    let description = normalized
+        .metadata
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let tags = match normalized.metadata.shift_remove("tags") {
+        Some(Value::Array(tags)) => tags,
+        _ => return Err("Invalid rule definition: invalid tags".to_owned()),
+    };
+    Ok(PreparedRule {
+        body,
+        description,
+        enabled: normalized
+            .metadata
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        priority: normalized
+            .metadata
+            .get("priority")
+            .and_then(Value::as_i64)
+            .and_then(|priority| i32::try_from(priority).ok())
+            .unwrap_or(100),
+        tags,
+    })
+}
+
+/// Apply the registry-wide legacy disposition migration on its own.
+pub async fn migrate_rule_delivery_dispositions(pool: &Pool) -> DispositionReport {
+    match pool.get().await {
+        Ok(mut client) => rule_sweep::run(&mut client).await,
+        Err(error) => DispositionReport {
+            errors: vec![format!("delivery disposition: partial failure: {error}")],
+            ..DispositionReport::default()
+        },
+    }
 }

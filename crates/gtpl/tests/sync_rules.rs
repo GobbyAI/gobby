@@ -30,6 +30,20 @@ fn canonical_rule_json_matches_python_utf8_bytes() {
 }
 
 #[test]
+fn canonical_rule_json_preserves_integer_tokens_and_literal_object_keys() {
+    let source = r#"{"zero":-0,"wide":184467440737095516160,"object":{"$serde_json::private::Number":"1.5"}}"#;
+    let expected = r#"{"object":{"$serde_json::private::Number":"1.5"},"wide":184467440737095516160,"zero":0}"#;
+    assert_eq!(canonical_rule_json(source).unwrap(), expected);
+}
+
+#[test]
+fn canonical_rule_json_matches_python_at_float_midpoints() {
+    let source = "[1900065281809176.25,-686465358676932.25,276423260141405.625]";
+    let expected = "[1900065281809176.2,-686465358676932.2,276423260141405.62]";
+    assert_eq!(canonical_rule_json(source).unwrap(), expected);
+}
+
+#[test]
 fn rule_hash_and_unresolved_placeholder_replacement_match_python() {
     let oracle = python_oracle();
     for case in oracle["digests"].as_array().unwrap() {

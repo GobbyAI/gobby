@@ -12,6 +12,7 @@ use gobby_templates::sync::rules::{
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use postgres::Client;
+use postgres::fallible_iterator::FallibleIterator;
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 
@@ -21,6 +22,7 @@ const RULE_ROOT: &str = "shared/workflows/rules";
 const PROJECT_ID: &str = "16d1bebc-13e3-4b41-9b39-8758c38da5b2";
 const APPLICATION: &str = "gobby-gdaemon-rule-test";
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const INVALID_WHEN: &str = "sync_rules_invalid_when_siblings_written";
 
 fn isolated_database() -> Option<RunDatabase> {
     let url = match database_url_for_tests() {
@@ -66,6 +68,9 @@ impl<'a> Fixture<'a> {
                 &[&PROJECT_ID],
             )
             .unwrap();
+        client
+            .batch_execute("LISTEN gobby_definition_revisions")
+            .unwrap();
         let pool = Pool::build(
             url,
             PoolSettings {
@@ -92,6 +97,15 @@ impl<'a> Fixture<'a> {
             )
             .unwrap()
             .get(0)
+    }
+
+    fn rule_notifications(&mut self) -> Vec<String> {
+        self.client
+            .notifications()
+            .iter()
+            .map(|notice| Ok(notice.payload().to_owned()))
+            .collect()
+            .unwrap()
     }
 
     fn apply_seed(&mut self, call: &Value) {
@@ -327,7 +341,7 @@ fn compare_reports(id: &str, mut actual: Value, mut expected: Value) {
     // The YAML and expression parsers supply their own location/detail suffixes.
     let diagnostic = match id {
         "sync_rules_duplicate_key_file_refused" => Some(("one.yaml", "duplicate")),
-        "sync_rules_invalid_when_siblings_written" => Some(("synth-bad", "when")),
+        INVALID_WHEN => Some(("synth-bad", "when")),
         _ => None,
     };
     if let Some((origin, reason)) = diagnostic
@@ -393,6 +407,7 @@ fn replay(fixture: &mut Fixture<'_>, case: &Value) -> Vec<Value> {
     let kwargs = &case["kwargs"];
     let mut tree = BTreeMap::new();
     let mut original_ids = Vec::new();
+    let mut previous_revision = baseline;
     write_tree(&mut tree, &kwargs["tree"]);
     for (index, step) in kwargs["steps"].as_array().unwrap().iter().enumerate() {
         let expected = &case["expect"]["result"]["steps"][index];
@@ -411,11 +426,25 @@ fn replay(fixture: &mut Fixture<'_>, case: &Value) -> Vec<Value> {
             panic!("unhandled rule fixture step {step}");
         }
 
+        let revision = fixture.revision();
         assert_eq!(
-            fixture.revision() - baseline,
+            revision - baseline,
             revisions["revisions"][id][index].as_i64().unwrap(),
             "{id} after step {index}",
         );
+        let expected_notifications = if step.get("run").is_some() {
+            ((previous_revision + 1)..=revision)
+                .map(|revision| format!("rules:{revision}"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            fixture.rule_notifications(),
+            expected_notifications,
+            "{id} notifications after step {index}",
+        );
+        previous_revision = revision;
 
         if index == 0 {
             original_ids = fixture.rule_ids();
@@ -466,7 +495,9 @@ fn rule_sync_matches_python_digest_and_atomic_disposition_sweep() {
         rows[0]["definition_json"],
         expected_sync["created"][0]["definition_json"]
     );
-    assert_eq!(fixture.revision() - baseline, 1);
+    let revision = fixture.revision();
+    assert_eq!(revision - baseline, 1);
+    assert_eq!(fixture.rule_notifications(), [format!("rules:{revision}")]);
     let recorded = cases();
     for id in [
         "sync_rules_delivery_disposition_migrated",
@@ -486,11 +517,13 @@ fn rule_sync_matches_python_publication_and_ownership() {
     };
     let mut fixture = Fixture::new(&db);
     for case in cases().iter().filter(|case| {
-        case["kwargs"]["steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|step| step["run"] != "migrate_dispositions")
+        // RULE-1H owns the expression grammar check and this case's native red.
+        case["id"] != INVALID_WHEN
+            && case["kwargs"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|step| step["run"] != "migrate_dispositions")
     }) {
         assert_eq!(
             replay(&mut fixture, case),
@@ -501,7 +534,7 @@ fn rule_sync_matches_python_publication_and_ownership() {
     }
 }
 
-fn replay_sweep(id: &str) -> Option<(Vec<Value>, Vec<Value>)> {
+fn replay_case(id: &str) -> Option<(Vec<Value>, Vec<Value>)> {
     let db = isolated_database()?;
     let mut fixture = Fixture::new(&db);
     let recorded = cases();
@@ -511,28 +544,68 @@ fn replay_sweep(id: &str) -> Option<(Vec<Value>, Vec<Value>)> {
 
 #[test]
 fn sweep_matches_python_rewrite_and_identical_rerun() {
-    if let Some((actual, expected)) = replay_sweep("sync_rules_delivery_disposition_migrated") {
+    if let Some((actual, expected)) = replay_case("sync_rules_delivery_disposition_migrated") {
         assert_eq!(actual, expected);
     }
 }
 
 #[test]
+fn sweep_preserves_unrelated_legacy_payload_values() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let body = r#"{"event":"turn_start","when":"not variables.get('synth_wide')","effects":[
+        {"type":"inject_context","template":"synthetic"},
+        {"type":"set_variable","variable":"synth_wide","value":{
+            "wide":184467440737095516160, "$serde_json::private::Number":"1.5"
+        }}
+    ]}"#;
+    fixture
+        .client
+        .execute(
+            "INSERT INTO rule_definitions (id, name, definition_json)
+         VALUES (gen_random_uuid(), 'synth-wide', $1::text::jsonb)",
+            &[&body],
+        )
+        .unwrap();
+    let report = fixture.disposition(&Value::Null);
+    assert_eq!(
+        report,
+        json!({"success":true,"updated":1,"skipped":0,"errors":[]})
+    );
+    let row = fixture
+        .client
+        .query_one(
+            "SELECT definition_json #>> '{effects,1,value,wide}',
+                definition_json #>> '{effects,1,value,$serde_json::private::Number}',
+                definition_json #>> '{effects,1,delivery}'
+         FROM rule_definitions WHERE name = 'synth-wide'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "184467440737095516160");
+    assert_eq!(row.get::<_, &str>(1), "1.5");
+    assert_eq!(row.get::<_, &str>(2), "on_receipt");
+}
+
+#[test]
 fn sweep_matches_python_refusal_of_ambiguous_rows() {
-    if let Some((actual, expected)) = replay_sweep("sync_rules_ambiguous_row_rolls_back") {
+    if let Some((actual, expected)) = replay_case("sync_rules_ambiguous_row_rolls_back") {
         assert_eq!(actual, expected);
     }
 }
 
 #[test]
 fn sweep_matches_python_rollback_after_a_write_failure() {
-    if let Some((actual, expected)) = replay_sweep("sync_rules_partial_write_fails_rolls_back") {
+    if let Some((actual, expected)) = replay_case("sync_rules_partial_write_fails_rolls_back") {
         assert_eq!(actual, expected);
     }
 }
 
 #[test]
 fn sweep_matches_python_rollback_after_a_concurrent_edit() {
-    if let Some((actual, expected)) = replay_sweep("sync_rules_concurrent_edit_rolls_back") {
+    if let Some((actual, expected)) = replay_case("sync_rules_concurrent_edit_rolls_back") {
         assert_eq!(actual, expected);
     }
 }
