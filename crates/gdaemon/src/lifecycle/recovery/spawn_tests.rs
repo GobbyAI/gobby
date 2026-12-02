@@ -41,8 +41,11 @@ use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
 use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
-use crate::lifecycle::shutdown_intent::ExitReadHold;
 use crate::lifecycle::worker_handshake::RunnerMode;
+use crate::periodic::{
+    AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+    Registry, SegmentSpec, steps,
+};
 use crate::startup::progress::shared;
 
 const DRAIN: &str = "recovery.hook_inbox_drain";
@@ -1064,6 +1067,30 @@ async fn a_dead_worker_reports_recovery_pending_during_its_backoff() {
     );
 }
 
+const PARKS_ON_STOP: &str = "parks-on-stop";
+
+/// A native step that, once its driver asks it to stop, says so and waits for `proceed`.
+#[derive(Clone)]
+struct ParksOnStop {
+    stopping: Arc<Notify>,
+    proceed: Arc<Notify>,
+}
+
+impl NativeStep for ParksOnStop {
+    fn run(&self, mut stop: NativeStop) -> NativeFuture {
+        let (stopping, proceed) = (Arc::clone(&self.stopping), Arc::clone(&self.proceed));
+        Box::pin(async move {
+            stop.stopped().await;
+            stopping.notify_one();
+            proceed.notified().await;
+            NativeOutcome {
+                ok: true,
+                error: None,
+            }
+        })
+    }
+}
+
 #[tokio::test]
 async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
     let url = match database_url_for_tests() {
@@ -1098,8 +1125,9 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
     let lease = Arc::new(NamedLock::new(lease));
 
     let home = tempfile::tempdir()?;
-    let mut config = fixture_config(home.path(), &json!({"exit_after": READY, "exit_status": 1}));
-    config.heartbeat_interval = Duration::from_millis(100);
+    // The worker stays up: on a lost lease the supervisor itself revokes readiness, before the
+    // lease's periodic work ends.
+    let config = fixture_config(home.path(), &json!({}));
     let claim =
         claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
     let driver = driver(
@@ -1108,15 +1136,40 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
         Vec::new(),
         Vec::new(),
     );
+    let (stopping, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let probe = ParksOnStop {
+        stopping: Arc::clone(&stopping),
+        proceed: Arc::clone(&proceed),
+    };
     let mut supervisor =
         BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Rust)
-            .with_recovery(Arc::new(driver));
-    let (release, held) = watch::channel(true);
-    let parked = Arc::new(Notify::new());
-    supervisor.hold_exit_reads(ExitReadHold {
-        held,
-        parked: Arc::clone(&parked),
-    });
+            .with_recovery(Arc::new(driver))
+            .with_periodic(
+                move || {
+                    let mut groups = steps::groups();
+                    groups.push(GroupSpec {
+                        group: PARKS_ON_STOP.to_owned(),
+                        segments: vec![SegmentSpec::Native {
+                            step: PARKS_ON_STOP.to_owned(),
+                            skip_rest_on_error: false,
+                        }],
+                        slots: Vec::new(),
+                        node_slots: None,
+                        hub_only: false,
+                        iteration_timeout: None,
+                        cadence: Cadence {
+                            first_run: Duration::ZERO,
+                            next: Duration::from_secs(60),
+                        },
+                    });
+                    let registry = Arc::new(Registry::new(groups));
+                    registry
+                        .bind_native(PARKS_ON_STOP, Arc::new(probe.clone()))
+                        .expect("the probe binds before the driver starts");
+                    registry
+                },
+                AdmissionDeps { hub: false },
+            );
     let (_stop, stop_rx) = watch::channel(false);
     let observe = async {
         ensure!(
@@ -1126,15 +1179,15 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
             .await,
             "the worker's recovery order must mark the row ready"
         );
-        timeout(SPAWN_WAIT, parked.notified())
+        loss.publish();
+        timeout(SPAWN_WAIT, stopping.notified())
             .await
-            .context("the supervisor must park after the worker exits")?;
+            .context("the lease's periodic work never began to end")?;
         assert!(
             recovery_pending(),
-            "the child exit must mark the row pending before after_lifetime"
+            "the row must report pending while the lost lease's periodic work ends"
         );
-        loss.publish();
-        release.send(false)?;
+        proceed.notify_one();
         Ok(())
     };
     let (exit, ()) = tokio::try_join!(supervisor.run(stop_rx), observe)?;
