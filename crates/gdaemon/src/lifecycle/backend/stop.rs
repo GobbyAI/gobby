@@ -113,6 +113,12 @@ impl BackendSupervisor {
         self
     }
 
+    /// The notices a restart with no worker alive sends HOLD through.
+    #[cfg(test)]
+    pub(crate) fn notices(&self) -> Option<&Arc<dyn NoticePort>> {
+        self.notices.as_ref()
+    }
+
     /// The supervisor whose W2 SIGTERM fails with `errno`.
     #[cfg(test)]
     pub(crate) fn with_failing_sigterm(mut self, errno: i32) -> Self {

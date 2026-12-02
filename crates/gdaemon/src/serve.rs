@@ -349,17 +349,16 @@ where
         extensions.insert(runner);
         let bin =
             gobby_core::installed_set::native_bin_dir().unwrap_or_else(|| home.join("bin"));
-        if let Some(ports) = admin_ports::build(
+        let (wired, ports) = admin_ports::wire(
+            supervisor,
             form,
             runner,
-            supervisor.stop_control(),
-            supervisor.worker_ops(),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
             admin_ports::Dirs { home, bin },
             &pool,
-        ) {
-            // A restart with no worker sends HOLD through the same binding the claim reads.
-            supervisor = supervisor.with_notices(Arc::clone(&ports.notices));
+        );
+        supervisor = wired;
+        if let Some(ports) = ports {
             extensions.insert(ports);
         }
         // The hub answers node admission for the Projects family, which reads the authority
