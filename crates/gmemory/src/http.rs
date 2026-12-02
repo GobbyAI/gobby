@@ -1,0 +1,106 @@
+use std::sync::{Arc, OnceLock};
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{StatusCode, Uri},
+    routing::get,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::store::{ListFilter, MemoryStore, MemoryType, Visibility};
+
+pub(crate) const PREFIX: &str = "/api/memories";
+const STATS: &str = "/api/memories/stats";
+type StoreState = Arc<OnceLock<MemoryStore>>;
+type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+
+pub(crate) fn record_request(uri: &Uri) -> bool {
+    if uri.path() == PREFIX {
+        return Query::<ListQuery>::try_from_uri(uri).is_ok();
+    }
+    let member = uri
+        .path()
+        .strip_prefix(PREFIX)
+        .and_then(|suffix| suffix.strip_prefix('/'))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/') && !matches!(id, "graph" | "search"));
+    member && Query::<ProjectQuery>::try_from_uri(uri).is_ok()
+}
+
+pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Router<S> {
+    Router::new()
+        .route(PREFIX, get(list))
+        .route(STATS, get(stats))
+        .route("/api/memories/{memory_id}", get(one))
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct ProjectQuery {
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    project_id: Option<String>,
+    memory_type: Option<MemoryType>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    #[serde(default)]
+    visibility: Visibility,
+}
+
+async fn list(State(state): State<StoreState>, Query(query): Query<ListQuery>) -> Reply {
+    let store = state.get().ok_or_else(unavailable)?;
+    store
+        .list(ListFilter {
+            project_id: query.project_id.as_deref(),
+            memory_type: query.memory_type,
+            limit: query.limit.unwrap_or(50),
+            offset: query.offset.unwrap_or_default(),
+            visibility: query.visibility,
+        })
+        .await
+        .map(Json)
+        .map_err(|_| internal_error())
+}
+
+async fn one(
+    State(state): State<StoreState>,
+    Path(id): Path<String>,
+    Query(query): Query<ProjectQuery>,
+) -> Reply {
+    let store = state.get().ok_or_else(unavailable)?;
+    let record = store
+        .get(&id, query.project_id.as_deref())
+        .await
+        .map_err(|_| internal_error())?;
+    record
+        .map(Json)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Memory not found"))
+}
+
+async fn stats(State(state): State<StoreState>, Query(query): Query<ProjectQuery>) -> Reply {
+    let store = state.get().ok_or_else(unavailable)?;
+    store
+        .stats(query.project_id.as_deref())
+        .await
+        .map(Json)
+        .map_err(|_| internal_error())
+}
+
+fn error(status: StatusCode, detail: &str) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({"detail": detail})))
+}
+
+fn unavailable() -> (StatusCode, Json<Value>) {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Memory service unavailable",
+    )
+}
+
+fn internal_error() -> (StatusCode, Json<Value>) {
+    error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+}

@@ -6786,6 +6786,8 @@ The exception covers the deletions and the rewrites they required, with no other
 ### MEM-1
 
 <!-- gport:kept found:MEM-1 -->
+- MEM-1 (registration): `crates/gdaemon/src/front_door/registry.rs` gains the `gobby_memory::MEMORY` import and one `FAMILIES` line. The standard registration uses the registry and the existing family lifecycle (crates/AGENTS.md), with Proxy as the default and the PostgreSQL pool supplied by `FamilyContext`.
+- MEM-1 (parity precheck): `tests/contracts/http/manifest.json` declares the registered, dormant memory family as Proxy. Its isolated record fixtures exercise the native handlers directly. Public native admission remains a later pair.
 <!-- gport:end found:MEM-1 -->
 
 ### MEM-2

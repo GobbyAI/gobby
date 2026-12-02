@@ -60,6 +60,10 @@
       "parity": "native",
       "origin": "python"
     },
+    "memory": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "projects": {
       "parity": "proxy",
       "origin": "python"

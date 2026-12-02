@@ -18,8 +18,12 @@ workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["json", "query"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror = "2"
+tokio-postgres = "0.7.18"
 
 [dev-dependencies]
 gobby-test-support = { path = "../gtest-support" }

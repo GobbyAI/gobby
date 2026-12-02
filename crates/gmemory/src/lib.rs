@@ -1,12 +1,48 @@
 //! Native memory route family.
 
-use axum::http::request::Parts;
-use axum::{Json, Router, http::StatusCode, routing::get};
-use gobby_core::route_family::RouteFamily;
-use serde_json::{Value, json};
+mod http;
+mod model;
+mod store;
 
-#[derive(Default)]
-pub struct MemoryFamily;
+use std::sync::{Arc, OnceLock};
+
+use axum::{
+    Router,
+    http::{Method, request::Parts},
+};
+use gobby_core::{
+    admission::{Admission, Caller},
+    family::{FamilyContext, lifecycle::HookError},
+    route_family::{BoxFut, RouteFamily},
+};
+use store::MemoryStore;
+
+/// Memory's lifecycle supplies the store after the front door builds its router.
+pub struct MemoryFamily {
+    state: OnceLock<Arc<OnceLock<MemoryStore>>>,
+    records_bound: bool,
+}
+
+/// The memory family registered with the front door.
+pub static MEMORY: MemoryFamily = MemoryFamily {
+    state: OnceLock::new(),
+    records_bound: false,
+};
+
+impl MemoryFamily {
+    /// Bind the record handlers for an isolated contract fixture that supplies admission.
+    #[doc(hidden)]
+    pub fn record_fixture() -> Self {
+        Self {
+            state: OnceLock::new(),
+            records_bound: true,
+        }
+    }
+
+    fn state(&self) -> &Arc<OnceLock<MemoryStore>> {
+        self.state.get_or_init(|| Arc::new(OnceLock::new()))
+    }
+}
 
 impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     fn name(&self) -> &'static str {
@@ -14,24 +50,34 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &["/api/memories"]
+        &[http::PREFIX]
     }
 
-    fn claims(&self, _parts: &Parts) -> bool {
-        false
+    fn claims(&self, parts: &Parts) -> bool {
+        self.records_bound
+            && self.state().get().is_some()
+            && matches!(
+                parts.extensions.get::<Admission>(),
+                Some(Admission::Admitted(Caller::BreakGlass))
+            )
+            && parts.method == Method::GET
+            && http::record_request(&parts.uri)
     }
 
     fn router(&self) -> Router<S> {
-        Router::new()
-            .route("/api/memories", get(unavailable))
-            .route("/api/memories/stats", get(unavailable))
-            .route("/api/memories/{memory_id}", get(unavailable))
+        if self.records_bound {
+            http::router(Arc::clone(self.state()))
+        } else {
+            Router::new()
+        }
     }
-}
 
-async fn unavailable() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({"detail": "Memory service unavailable"})),
-    )
+    fn start<'a>(&'a self, context: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async {
+            if let Some(pool) = context.serve_pool() {
+                self.state().get_or_init(|| MemoryStore::new(pool));
+            }
+            Ok(())
+        })
+    }
 }

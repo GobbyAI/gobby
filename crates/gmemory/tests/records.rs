@@ -18,7 +18,7 @@ use gobby_core::{
     route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
 };
-use gobby_memory::MemoryFamily;
+use gobby_memory::{MEMORY as REGISTERED_MEMORY, MemoryFamily};
 use gobby_test_support::{
     database::{RunDatabase, start_migrated_run_database},
     hub_guard::{check_test_hub, database_url_for_tests},
@@ -150,7 +150,7 @@ async fn assert_corpus(family: &dyn RouteFamily<()>, source: &str) {
 #[tokio::test]
 async fn list_matches_python() {
     let db = database(true).await;
-    let family = MemoryFamily::default();
+    let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;
     family.start(&context(pool(db.url()))).await.unwrap();
     execute(
@@ -171,7 +171,7 @@ async fn list_matches_python() {
 #[tokio::test]
 async fn get_matches_python() {
     let db = database(true).await;
-    let family = MemoryFamily::default();
+    let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;
     family.start(&context(pool(db.url()))).await.unwrap();
     assert_corpus(family, CORPUS_GET).await;
@@ -210,24 +210,32 @@ async fn get_matches_python() {
 #[tokio::test]
 async fn stats_matches_python() {
     let db = database(false).await;
-    let family = MemoryFamily::default();
+    let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;
     family.start(&context(pool(db.url()))).await.unwrap();
-    assert_corpus(family, CORPUS_STATS).await;
+    let fixture: Value = serde_json::from_str(CORPUS_STATS).unwrap();
+    assert_eq!(
+        get(family, "/api/memories/stats").await,
+        (StatusCode::OK, fixture["response"]["body"].clone())
+    );
 }
 
 #[tokio::test]
 async fn family_shell_and_placement() {
     let db = database(false).await;
     let pool = pool(db.url());
-    let node = MemoryFamily::default();
+    let node = MemoryFamily::record_fixture();
     let node: &dyn RouteFamily<()> = &node;
     node.start(&FamilyContext::unconfigured()).await.unwrap();
     let (parts, _) = request("/api/memories").into_parts();
     assert_eq!(node.default_backend(), RouteBackend::Proxy);
     assert!(!node.claims(&parts));
 
-    let hub = MemoryFamily::default();
+    let registered: &dyn RouteFamily<()> = &REGISTERED_MEMORY;
+    assert_eq!(registered.default_backend(), RouteBackend::Proxy);
+    assert!(!registered.router().has_routes());
+
+    let hub = MemoryFamily::record_fixture();
     let hub: &dyn RouteFamily<()> = &hub;
     hub.start(&context(Arc::clone(&pool))).await.unwrap();
     assert_eq!(hub.default_backend(), RouteBackend::Proxy);
@@ -245,7 +253,7 @@ async fn family_shell_and_placement() {
 
 #[tokio::test]
 async fn unexpected_read_errors_are_safe_and_waived() {
-    let family = MemoryFamily::default();
+    let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;
     family
         .start(&context(pool("postgresql://127.0.0.1:1/unreachable")))
