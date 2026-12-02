@@ -1,0 +1,75 @@
+{
+  "agent_run_id": "a1000000-0000-4000-8000-000000000004",
+  "calls": [
+    {
+      "agent_run_id": null,
+      "name": "no_agent_run_claim",
+      "rows": []
+    },
+    {
+      "agent_run_id": "a1000000-0000-4000-8000-000000000006",
+      "name": "run_not_found",
+      "rows": []
+    },
+    {
+      "agent_run_id": "a1000000-0000-4000-8000-000000000004",
+      "name": "first_report",
+      "rows": [
+        {
+          "columns": [
+            "content",
+            "delivered_at",
+            "from_session",
+            "id",
+            "message_type",
+            "metadata_json",
+            "priority",
+            "sent_at",
+            "to_session"
+          ],
+          "content": "Managed capability for run a1000000-0000-4000-8000-000000000004 expired at 1767229200 and could not be renewed; this seat cannot refresh its Gobby access.",
+          "delivered_at_is_null": true,
+          "from_session": "a1000000-0000-4000-8000-000000000002",
+          "id": "9c37ea2d-8454-525f-a995-1c49c6203693",
+          "message_type": "agent_recovery",
+          "metadata_json": "{\"event\": \"capability_expired\", \"run_id\": \"a1000000-0000-4000-8000-000000000004\", \"dedupe_key\": \"1767229200\", \"child_session_id\": \"a1000000-0000-4000-8000-000000000002\"}",
+          "priority": "normal",
+          "to_session": "a1000000-0000-4000-8000-000000000003"
+        }
+      ]
+    },
+    {
+      "agent_run_id": "a1000000-0000-4000-8000-000000000004",
+      "name": "repeat_same_exp",
+      "rows": [
+        {
+          "columns": [
+            "content",
+            "delivered_at",
+            "from_session",
+            "id",
+            "message_type",
+            "metadata_json",
+            "priority",
+            "sent_at",
+            "to_session"
+          ],
+          "content": "Managed capability for run a1000000-0000-4000-8000-000000000004 expired at 1767229200 and could not be renewed; this seat cannot refresh its Gobby access.",
+          "delivered_at_is_null": true,
+          "from_session": "a1000000-0000-4000-8000-000000000002",
+          "id": "9c37ea2d-8454-525f-a995-1c49c6203693",
+          "message_type": "agent_recovery",
+          "metadata_json": "{\"event\": \"capability_expired\", \"run_id\": \"a1000000-0000-4000-8000-000000000004\", \"dedupe_key\": \"1767229200\", \"child_session_id\": \"a1000000-0000-4000-8000-000000000002\"}",
+          "priority": "normal",
+          "to_session": "a1000000-0000-4000-8000-000000000003"
+        }
+      ]
+    }
+  ],
+  "child_session_id": "a1000000-0000-4000-8000-000000000002",
+  "claims_exp": 1767229200,
+  "dedupe_payload": "{\"child_session_id\": \"a1000000-0000-4000-8000-000000000002\", \"dedupe_key\": \"1767229200\", \"event\": \"capability_expired\", \"run_id\": \"a1000000-0000-4000-8000-000000000004\"}",
+  "description": "_report_capability_expiry (servers/routes/runtime_handshake.py) through notify_parent_of_recovery (agents/resume_finalization.py) on an isolated migrated hub: every row after each call, in order. sent_at is the write clock and is not kept; no row is ever delivered. agent_runs.parent_session_id is NOT NULL, so a run with no parent is reachable only as a run id that names no run.",
+  "id_name": "gobby:agent-recovery:a1000000-0000-4000-8000-000000000003:{\"child_session_id\": \"a1000000-0000-4000-8000-000000000002\", \"dedupe_key\": \"1767229200\", \"event\": \"capability_expired\", \"run_id\": \"a1000000-0000-4000-8000-000000000004\"}",
+  "parent_session_id": "a1000000-0000-4000-8000-000000000003"
+}

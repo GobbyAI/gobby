@@ -16,6 +16,10 @@ mod host_process_fixture;
 #[path = "node_support/mod.rs"]
 mod node_support;
 
+#[path = "a1_native_replay.rs"]
+#[cfg(unix)]
+mod a1_native_replay;
+
 #[path = "admission_agent.rs"]
 #[cfg(unix)]
 mod admission_agent;
