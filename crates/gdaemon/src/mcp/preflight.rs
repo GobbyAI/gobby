@@ -373,12 +373,26 @@ pub fn pass_runs(served: Served, wrapper_marker: bool, caller: &Caller) -> bool 
 /// The preflight client as the gateway's policy seam.
 pub struct Preflight<C = WorkerLink> {
     worker: WorkerHandle<C>,
+    resolve: bool,
 }
 
 impl<C> Preflight<C> {
-    /// The client sending its passes on the exchange `worker` publishes.
+    /// The client sending its passes on the exchange `worker` publishes, for calls whose
+    /// decided target is dispatched in the gateway.
     pub fn new(worker: WorkerHandle<C>) -> Self {
-        Self { worker }
+        Self {
+            worker,
+            resolve: false,
+        }
+    }
+
+    /// The client for calls the compatibility endpoint dispatches: the op resolves every
+    /// decided target and issues the ticket the endpoint redeems.
+    pub fn resolving(worker: WorkerHandle<C>) -> Self {
+        Self {
+            worker,
+            resolve: false,
+        }
     }
 }
 
@@ -401,7 +415,7 @@ impl<C: WorkerChannel + Send + 'static> PreDispatch for Preflight<C> {
                 project_id: ctx.project_id.clone(),
                 authority: ctx.effect_authority.as_ref().map(|a| a.to_wire()),
                 cli_internal: false,
-                resolve: false,
+                resolve: self.resolve,
             };
             let (reply, generation) = before(&self.worker, &request, not_after).await?;
             let decided = outcome(&request, &reply)?;

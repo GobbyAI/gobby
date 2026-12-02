@@ -1,11 +1,15 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
+use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
 use gobby_test_support::full_daemon::{FullDaemon, FullDaemonError, SeedContext};
@@ -19,6 +23,17 @@ const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const RUNNER_TEST: &str = "mcp_gw2_harness::lists_tools_from_a_seeded_stdio_server";
 const FIXTURE_NAME: &str = "fixture-echo";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
+/// The project and machine the seed's operator key and runtime rows use.
+pub const SEED_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000e2e";
+pub const SEED_MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
+/// The variable the launcher sets to serve `/mcp` through the native gateway mount.
+const MOUNT_VARIABLE: &str = "GOBBY_FIXTURE_NATIVE_MOUNT";
+/// The worker bootstrap that records every policy op and before-tool pass.
+pub const POLICY_PROBE_BOOTSTRAP: &str = "tests/fixtures/gw2_policy_probe_bootstrap.py";
+/// How long the backend may take to become ready after the front door is.
+const BACKEND_READY: Duration = Duration::from_secs(240);
+/// The protocol version the harness's `/mcp` client speaks.
+const PROTOCOL: &str = "2025-06-18";
 
 type Configure = Box<dyn FnOnce(&SeedContext<'_>) -> Result<(), String>>;
 
@@ -28,10 +43,13 @@ pub struct HarnessOptions {
     pub configure: Option<Configure>,
     /// Alternate worker bootstrap for cases that instrument the Python worker.
     pub backend_script: Option<&'static str>,
+    /// Serves `/mcp` through the native gateway mount instead of the compiled default.
+    pub native_mount: bool,
 }
 
 pub struct GatewayHarness {
     daemon: FullDaemon,
+    database_url: String,
     _launcher: tempfile::TempDir,
 }
 
@@ -45,24 +63,32 @@ impl GatewayHarness {
         let executable = std::env::current_exe().expect("locate the integration test binary");
         let executable = executable.to_str().expect("test binary path is UTF-8");
         let quoted = executable.replace('\'', "'\\''");
+        let mount = if options.native_mount {
+            format!("{MOUNT_VARIABLE}=1 ")
+        } else {
+            String::new()
+        };
         let script = launcher.path().join("serve");
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\nGOBBY_FIXTURE_RUNNER=1 exec '{quoted}' --exact {RUNNER_TEST} --nocapture\n"
+                "#!/bin/sh\n{mount}GOBBY_FIXTURE_RUNNER=1 exec '{quoted}' --exact {RUNNER_TEST} --nocapture\n"
             ),
         )
         .expect("write the Rust runner launcher");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
             .expect("make the Rust runner launcher executable");
 
+        let database_url = Arc::new(Mutex::new(String::new()));
+        let seen_url = Arc::clone(&database_url);
         let mut builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
             .serve_binary(&script)
             .environment(|name| match name {
                 "GOBBY_HUB_REHEARSAL_PROFILE" => None,
                 _ => std::env::var(name).ok(),
             })
-            .seed(|context| {
+            .seed(move |context| {
+                *seen_url.lock().expect("the run database URL") = context.database_url.to_owned();
                 let key = python_seed(context)?;
                 seed_stdio_server(context)?;
                 if let Some(configure) = options.configure {
@@ -80,8 +106,10 @@ impl GatewayHarness {
             }
             Err(error) => panic!("start the isolated Rust runner: {error}"),
         };
+        let database_url = database_url.lock().expect("the run database URL").clone();
         Self {
             daemon,
+            database_url,
             _launcher: launcher,
         }
     }
@@ -115,6 +143,119 @@ impl GatewayHarness {
         )
     }
 
+    /// Opens one `/mcp` session for the operator key: `initialize`, then the initialized
+    /// notification. Answers the session id. The front door is ready before the backend, so
+    /// `initialize` is retried while it answers 503, for at most [`BACKEND_READY`].
+    pub fn mcp_session(&self) -> String {
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name": "gw2-harness", "version": "1"},
+            },
+        });
+        let deadline = Instant::now() + BACKEND_READY;
+        let (status, headers, body) = loop {
+            let answered = self.mcp_post(None, &initialize);
+            if answered.0 != 503 || Instant::now() >= deadline {
+                break answered;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        assert_eq!(status, 200, "initialize answered {body}");
+        let session = header(&headers, "mcp-session-id").expect("initialize names a session");
+        let (status, _, body) = self.mcp_post(
+            Some(&session),
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        );
+        assert!(
+            status < 300,
+            "the initialized notification answered {status}: {body}"
+        );
+        session
+    }
+
+    /// Calls meta-tool `name` with `arguments` in `/mcp` session `session`, and answers the
+    /// JSON-RPC result.
+    pub fn mcp_tool(&self, session: &str, name: &str, arguments: Value) -> Value {
+        let (status, _, body) = self.mcp_post(
+            Some(session),
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }),
+        );
+        assert_eq!(status, 200, "tools/call {name} answered {body}");
+        body.lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            .or_else(|| Some(body.trim()).filter(|text| text.starts_with('{')))
+            .and_then(|data| serde_json::from_str::<Value>(data).ok())
+            .map_or(Value::Null, |message| message["result"].clone())
+    }
+
+    /// One `/mcp` POST through the front door, as an MCP client sends it.
+    fn mcp_post(
+        &self,
+        session: Option<&str>,
+        body: &Value,
+    ) -> (u16, Vec<(String, String)>, String) {
+        let front_door = self.daemon.front_door();
+        let authority = front_door
+            .strip_prefix("http://")
+            .expect("the front door is plain HTTP")
+            .trim_end_matches('/')
+            .to_owned();
+        let payload = body.to_string();
+        let mut request = format!(
+            "POST /mcp HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {}\r\n\
+             accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n\
+             mcp-protocol-version: {PROTOCOL}\r\ncontent-length: {}\r\nconnection: close\r\n",
+            self.daemon.operator_key(),
+            payload.len()
+        );
+        if let Some(session) = session {
+            request.push_str(&format!("mcp-session-id: {session}\r\n"));
+        }
+        request.push_str("\r\n");
+        request.push_str(&payload);
+        let mut stream = TcpStream::connect(&authority).expect("connect to the front door");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("a read timeout");
+        stream
+            .write_all(request.as_bytes())
+            .expect("write the /mcp request");
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .expect("read the /mcp response");
+        parse_response(&raw)
+    }
+
+    /// Every record the policy probe bootstrap wrote, in order.
+    pub fn policy_log(&self) -> Vec<Value> {
+        // `FullDaemon::home` is the run root; the daemon's home is its `home` directory.
+        fs::read_to_string(self.daemon.home().join("home").join("gw2-policy.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// Runs `statement` on the run database and answers its rows.
+    pub fn query(
+        &self,
+        statement: &str,
+        params: &[&(dyn postgres::types::ToSql + Sync)],
+    ) -> Vec<postgres::Row> {
+        connect(&self.database_url)
+            .expect("connect to the run database")
+            .query(statement, params)
+            .expect("query the run database")
+    }
+
     pub fn teardown(self) {
         let report = self
             .daemon
@@ -124,15 +265,89 @@ impl GatewayHarness {
     }
 }
 
-fn seed_stdio_server(context: &SeedContext<'_>) -> Result<(), String> {
-    let mut settings: postgres::Config = context
-        .database_url
+/// Seeds one active agent session row `session_id` on `machine_id` in `project_id`.
+pub fn seed_session(
+    context: &SeedContext<'_>,
+    session_id: &str,
+    machine_id: &str,
+    project_id: &str,
+) -> Result<(), String> {
+    connect(context.database_url)?
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, 'codex', $4::text::uuid, 'active')",
+            &[
+                &session_id,
+                &format!("external-{session_id}"),
+                &machine_id,
+                &project_id,
+            ],
+        )
+        .map(drop)
+        .map_err(|error| format!("seed the session row: {error}"))
+}
+
+fn connect(url: &str) -> Result<postgres::Client, String> {
+    let mut settings: postgres::Config = url
         .parse()
         .map_err(|error| format!("parse the fixture database URL: {error}"))?;
     settings.connect_timeout(Duration::from_secs(5));
-    let mut db = settings
+    settings
         .connect(postgres::NoTls)
-        .map_err(|error| format!("connect to the fixture database: {error}"))?;
+        .map_err(|error| format!("connect to the fixture database: {error}"))
+}
+
+fn header(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
+/// The status, headers and body of one raw HTTP/1.1 response, with a chunked body joined.
+fn parse_response(raw: &[u8]) -> (u16, Vec<(String, String)>, String) {
+    let end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let mut body = raw.get(end + 4..).unwrap_or_default().to_vec();
+    if header(&headers, "transfer-encoding").is_some_and(|value| value.contains("chunked")) {
+        body = dechunk(&body);
+    }
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn dechunk(mut body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(line_end) = body.windows(2).position(|window| window == b"\r\n") {
+        let size = String::from_utf8_lossy(&body[..line_end]);
+        let Ok(size) = usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16)
+        else {
+            break;
+        };
+        let start = line_end + 2;
+        if size == 0 || body.len() < start + size {
+            break;
+        }
+        out.extend_from_slice(&body[start..start + size]);
+        body = body.get(start + size + 2..).unwrap_or_default();
+    }
+    out
+}
+
+fn seed_stdio_server(context: &SeedContext<'_>) -> Result<(), String> {
+    let mut db = connect(context.database_url)?;
     let script = context
         .repo_root
         .join("tests/fixtures/mcp_stdio_echo_server.py");
@@ -154,13 +369,22 @@ fn seed_stdio_server(context: &SeedContext<'_>) -> Result<(), String> {
     Ok(())
 }
 
-// The integration binary supplies the Rust runner to the isolated daemon process.
+// The integration binary supplies the Rust runner to the isolated daemon process; the
+// launcher's variable chooses the gateway mount it passes to the serve entry.
 fn run_rust_daemon() -> ! {
     assert_eq!(std::env::var("GOBBY_TEST_PROTECT").as_deref(), Ok("1"));
     gobby_daemon::logging::install_pre_config();
-    gobby_daemon::serve::run_form_with_runner(StartForm::Worker, RunnerMode::Rust, |_| {
-        FixtureProbes
-    })
+    let mount = if std::env::var(MOUNT_VARIABLE).as_deref() == Ok("1") {
+        GatewayMount::Native
+    } else {
+        GatewayMount::default()
+    };
+    gobby_daemon::serve::run_form_with_runner_and_mount(
+        StartForm::Worker,
+        RunnerMode::Rust,
+        mount,
+        |_| FixtureProbes,
+    )
     .expect("serve the isolated Rust runner");
     std::process::exit(0);
 }

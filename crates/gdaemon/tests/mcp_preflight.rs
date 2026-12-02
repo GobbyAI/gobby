@@ -1341,3 +1341,51 @@ async fn the_after_phase_sends_the_scope_and_skips_an_oversized_result() {
         )
     );
 }
+
+/// The resolving form, which the Proxy backend's calls pass, asks the op to resolve the
+/// decided target, so an unchanged allow must carry a ticket: one without a ticket or an
+/// unresolved payload is refused, and one with a ticket is allowed. The plain form asks
+/// for no resolution.
+#[tokio::test(start_paused = true)]
+async fn the_resolving_form_asks_the_op_to_resolve_and_needs_a_ticket() {
+    let worker = Worker::new(GENERATION);
+    worker.script([
+        reply(allow_as_called()),
+        reply(allow(
+            "native_tool",
+            json!({"a": 1}),
+            json!({"ticket": "ticket-r"}),
+        )),
+        reply(allow_as_called()),
+    ]);
+    let call = CanonicalCall {
+        server: SERVER.into(),
+        tool: "native_tool".into(),
+        arguments: object(json!({"a": 1})),
+    };
+    let context = || {
+        let context = CallContext::new(SESSION, Some(PROJECT.into())).with_authority(authority());
+        let _ = context
+            .policy_not_after
+            .set(Instant::now() + PREFLIGHT_TIMEOUT);
+        context
+    };
+    let resolving = Preflight::resolving(worker.handle());
+    let unticketed = resolving.before(&context(), &call).await;
+    let ticketed = resolving.before(&context(), &call).await;
+    let plain = Preflight::new(worker.handle())
+        .before(&context(), &call)
+        .await;
+    let asked: Vec<Json> = (0..3)
+        .map(|index| worker.script.request(index)["resolve"].clone())
+        .collect();
+    assert_eq!(
+        (unticketed, ticketed, plain, asked),
+        (
+            Err(PolicyError::Refused),
+            Ok(PolicyOutcome::Allow),
+            Ok(PolicyOutcome::Allow),
+            vec![json!(true), json!(true), json!(false)],
+        )
+    );
+}

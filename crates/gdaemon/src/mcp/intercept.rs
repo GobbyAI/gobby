@@ -56,6 +56,7 @@ use super::error_code;
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::leases::Leases;
 use super::metrics::Recorder;
+use super::proxy_backend::ProxyBackend;
 use super::py_text;
 use super::routing::{BackendTable, Dispatch};
 use super::runtime::NativeRuntime;
@@ -86,6 +87,7 @@ pub struct NativeTools {
     sessions: Arc<dyn CallerSessions>,
     post_dispatch: Arc<dyn PostDispatch>,
     leases: Option<Arc<Leases>>,
+    proxy: Option<Arc<ProxyBackend>>,
 }
 
 impl NativeTools {
@@ -102,7 +104,20 @@ impl NativeTools {
             sessions,
             post_dispatch: Arc::new(NoPostDispatch),
             leases: None,
+            proxy: None,
         }
+    }
+
+    /// These tools with every call whose decided target is not Native dispatched by
+    /// `backend`. Without one, such a call relays whole.
+    pub fn with_proxy(mut self, backend: Arc<ProxyBackend>) -> Self {
+        self.proxy = Some(backend);
+        self
+    }
+
+    /// The Proxy backend, when one is bound.
+    pub fn proxy(&self) -> Option<&Arc<ProxyBackend>> {
+        self.proxy.as_ref()
     }
 
     /// These tools with `hook` called once after every native dispatch.

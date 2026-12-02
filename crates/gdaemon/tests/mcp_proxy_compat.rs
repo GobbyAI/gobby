@@ -1,0 +1,1114 @@
+//! Proxied `/mcp` calls through the compatibility endpoint, on the native mount, against a
+//! scripted worker and a scripted endpoint.
+//!
+//! Every case drives a real front door on the native mount whose gateway is built from the
+//! production constructors: the preflight as the Native policy, the resolving preflight as
+//! the Proxy backend's policy, the endpoint client, and completion over the isolated test
+//! hub. A Native fixture server is compiled Native; a Proxy fixture server has no entry, so
+//! its tools are Proxy.
+//!
+//! - A Proxy call takes one resolving op first, then reaches the endpoint once with the
+//!   decided tuple, the caller's own references, the decided pair and the op's ticket; the
+//!   endpoint's pair is checked against the scope, and the after phase runs.
+//! - A call outside the interception conditions relays whole.
+//! - A session that dies, or a worker generation replaced, after the op sends nothing.
+//! - A rewrite crosses backends: each decided target is dispatched once by its own backend,
+//!   and a target neither backend serves answers the op's unresolved payload.
+//! - A lost reply, an oversized reply, a reply naming another call and a reply in another
+//!   pair each answer their own failure, with no after phase.
+//! - A Native call is completed on `/mcp` as on REST: the after phase, then offload, with
+//!   the handler given the scope's session and dispatch project.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::request::Parts;
+use gobby_core::admission::InternalCall;
+use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
+use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_core::schema::SchemaRunner;
+use gobby_daemon::front_door::auth::AuthState;
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::internal_call::InternalCaller;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire};
+use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+use gobby_daemon::mcp::authority::EffectAuthority;
+use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CompatClient};
+use gobby_daemon::mcp::dispatch::{CallContext, PreDispatch};
+use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
+use gobby_daemon::mcp::preflight::{Preflight, WorkerHandle};
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::runtime::NativeRuntime;
+use gobby_daemon::mcp::session::EffectBarrier;
+use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::{serve_completion, serve_proxy};
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+
+use crate::mcp_intercept::{
+    CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, Gap, Probe, SESSION, api_key_owner, auth,
+    send, stub_backend,
+};
+use crate::mcp_runtime::{ContextHandles, no_node_name};
+
+/// The Native fixture server and the Proxy fixture server, which has no entry.
+const NATIVE: &str = "fixture-proxy-native";
+const REMOTE: &str = "fixture-proxy-remote";
+const KEY: &str = "fixture-proxy-key";
+/// The project the op answers as the dispatch project.
+const DISPATCH_PROJECT: &str = "4b000000-0000-4000-8000-0000000000cc";
+/// A session and a project no scope names.
+const OTHER_SESSION: &str = "4b000000-0000-4000-8000-0000000000dd";
+const OTHER_PROJECT: &str = "4b000000-0000-4000-8000-0000000000ee";
+/// Characters in a large Native result: over the default offload threshold.
+const LARGE: usize = 20_000;
+/// Bytes in an oversized Proxy result: over the after phase's request bound.
+const OVERSIZED: usize = 17 * 1024 * 1024;
+const TICKET: &str = "fixture-ticket";
+
+/// What one Native handler was given: its session, its project and its arguments.
+type Handed = (Option<String>, Option<String>, Value);
+
+/// What every fixture part writes: one ordered log of op frames, endpoint sends and Native
+/// dispatches, and what each received.
+#[derive(Default)]
+struct Log {
+    events: Mutex<Vec<String>>,
+    ops: Mutex<Vec<Value>>,
+    sends: Mutex<Vec<Value>>,
+    handed: Mutex<Vec<Handed>>,
+    leases: AtomicUsize,
+}
+
+impl Log {
+    fn note(&self, event: String) {
+        self.events.lock().expect("the event log").push(event);
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().expect("the event log").clone()
+    }
+
+    fn ops(&self) -> Vec<Value> {
+        self.ops.lock().expect("the op log").clone()
+    }
+
+    fn sends(&self) -> Vec<Value> {
+        self.sends.lock().expect("the send log").clone()
+    }
+
+    fn handed(&self) -> Vec<Handed> {
+        self.handed.lock().expect("the handed log").clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The scripted worker: each before phase answers the next scripted reply; every after phase
+// answers that it ran.
+
+struct Scripted {
+    log: Arc<Log>,
+    before: Arc<Mutex<VecDeque<Value>>>,
+}
+
+impl WorkerChannel for Scripted {
+    async fn exchange(&mut self, bytes: &[u8], _limit: usize) -> Result<Vec<u8>, ChannelError> {
+        let frame: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+        let request = frame["body"]["params"]["request"].clone();
+        let phase = request["phase"].as_str().unwrap_or("").to_owned();
+        self.log.note(format!("op {phase}"));
+        self.log.ops.lock().expect("the op log").push(request);
+        let result = if phase == "before" {
+            self.before
+                .lock()
+                .expect("the script")
+                .pop_front()
+                .ok_or(ChannelError)?
+        } else {
+            json!({"after_ran": true, "after_error": null, "tracked": true, "refused": null})
+        };
+        Ok(json!({
+            "protocol_version": 1,
+            "generation": frame["generation"],
+            "operation_id": frame["operation_id"],
+            "result": result,
+        })
+        .to_string()
+        .into_bytes())
+    }
+}
+
+/// One worker generation's driver and client.
+fn generation(
+    log: &Arc<Log>,
+    before: &Arc<Mutex<VecDeque<Value>>>,
+    number: u64,
+) -> (ExchangeDriver, ExchangeClient<Scripted>) {
+    let (retire, _retired): (mpsc::UnboundedSender<Retire>, _) = mpsc::unbounded_channel();
+    ExchangeDriver::spawn(
+        Scripted {
+            log: Arc::clone(log),
+            before: Arc::clone(before),
+        },
+        WorkerSession::new(number).expect("a nonzero generation"),
+        retire,
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// The scripted endpoint: it reads each request whole and answers by its next step.
+
+/// What the endpoint does with one call.
+enum Ep {
+    /// Answers a dispatched reply echoing the request's decided call, in the decided
+    /// session and the dispatch project, with this result, then applies the tweak.
+    Echo(Value, fn(&mut Value)),
+    /// Answers exactly this reply.
+    Reply(Value),
+    /// Reads the request and closes without answering.
+    Lost,
+}
+
+fn untouched(_: &mut Value) {}
+
+fn echoed(request: &Value, result: Value) -> Value {
+    json!({
+        "compat": 1,
+        "dispatched": true,
+        "outcome_class": "executed",
+        "server_name": request["server_name"],
+        "tool_name": request["tool_name"],
+        "arguments": request["arguments"],
+        "effective_session_id": request["decided"]["session_id"],
+        "project_id": DISPATCH_PROJECT,
+        "result_type": "dict",
+        "result": result,
+    })
+}
+
+async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the scripted endpoint");
+    let addr = listener.local_addr().expect("the endpoint address");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (log, steps) = (Arc::clone(&log), Arc::clone(&steps));
+            tokio::spawn(async move {
+                let Some((target, body)) = read_request(&mut stream).await else {
+                    return;
+                };
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                log.note("endpoint".into());
+                log.sends
+                    .lock()
+                    .expect("the send log")
+                    .push(json!({"target": target, "body": request}));
+                let step = steps.lock().expect("the endpoint script").pop_front();
+                let reply = match step {
+                    Some(Ep::Echo(result, tweak)) => {
+                        let mut reply = echoed(&request, result);
+                        tweak(&mut reply);
+                        reply
+                    }
+                    Some(Ep::Reply(reply)) => reply,
+                    Some(Ep::Lost) | None => return,
+                };
+                let bytes = reply.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(bytes.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// Reads one request: its target and the body its `content-length` names.
+async fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut buffer = Vec::new();
+    loop {
+        let mut chunk = [0_u8; 8192];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        if buffer.len() >= end + 4 + length {
+            let target = head
+                .lines()
+                .next()
+                .and_then(|line| line.split(' ').nth(1))
+                .unwrap_or("")
+                .to_owned();
+            return Some((target, buffer[end + 4..end + 4 + length].to_vec()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The Native fixture tools.
+
+struct Family(Arc<Log>);
+
+impl Family {
+    fn note(log: &Log, tool: &str, context: &ToolContext, arguments: &Value) {
+        log.note(format!("native {tool}"));
+        log.handed.lock().expect("the handed log").push((
+            context.session_id.clone(),
+            context.project_id.clone(),
+            arguments.clone(),
+        ));
+    }
+}
+
+impl ToolFamily for Family {
+    fn server(&self) -> ToolServer {
+        let (echo, large, rust_only) = (
+            Arc::clone(&self.0),
+            Arc::clone(&self.0),
+            Arc::clone(&self.0),
+        );
+        ToolServer::new(
+            NATIVE,
+            "Native fixture server",
+            vec![
+                ToolDefinition::new(
+                    "native_tool",
+                    "Echoes its arguments",
+                    move |context: ToolContext, arguments: Value| {
+                        Family::note(&echo, "native_tool", &context, &arguments);
+                        async move { Ok(json!({"success": true, "echo": arguments})) }
+                    },
+                ),
+                ToolDefinition::new(
+                    "large_tool",
+                    "Answers a large success",
+                    move |context: ToolContext, arguments: Value| {
+                        Family::note(&large, "large_tool", &context, &arguments);
+                        async move { Ok(json!({"success": true, "text": "x".repeat(LARGE)})) }
+                    },
+                ),
+                ToolDefinition::new(
+                    "rust_only_tool",
+                    "A Native tool the Python registry lacks",
+                    move |context: ToolContext, arguments: Value| {
+                        Family::note(&rust_only, "rust_only_tool", &context, &arguments);
+                        async move { Ok(json!({"success": true, "rust_only": arguments})) }
+                    },
+                ),
+            ],
+        )
+    }
+}
+
+struct CountingLeases(Arc<Log>);
+
+impl LeaseStore for CountingLeases {
+    fn append<'a>(
+        &'a self,
+        _session: &'a str,
+        _entry: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            self.0.leases.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+
+/// Resolves [`CALLER_REF`] to the fixture caller in its own project, whatever project the
+/// call names, with the authority of its verified credential.
+struct Sessions(Arc<Pool>);
+
+impl CallerSessions for Sessions {
+    fn resolve<'a>(
+        &'a self,
+        inbound: &'a Parts,
+        reference: &'a str,
+        _project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async move {
+            if reference != CALLER_REF {
+                return None;
+            }
+            let authority = EffectAuthority::from_verified(inbound, &self.0)
+                .await
+                .ok()?;
+            Some(
+                CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into()))
+                    .with_authority(authority),
+            )
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The run database.
+
+struct Hub {
+    pool: Arc<Pool>,
+    runtime: tokio::runtime::Runtime,
+    run: RunDatabase,
+}
+
+impl Hub {
+    fn start() -> Self {
+        let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("DATABASE_URL names the isolated test hub");
+        let run = start_run_database(&guard).expect("start a run database");
+        let mut client =
+            connect_readwrite_without_grant(run.url()).expect("connect the run database");
+        SchemaRunner::new(&mut client, "public")
+            .expect("a schema runner")
+            .apply()
+            .expect("apply the schema");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO projects (id, name) VALUES ('{CALLER_PROJECT}', 'fixture-caller'), \
+                 ('{DISPATCH_PROJECT}', 'fixture-dispatch');"
+            ))
+            .expect("seed the fixture projects");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a tokio runtime");
+        let pool = runtime.block_on(async {
+            Pool::build(
+                run.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-mcp-proxy-compat-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .expect("a run database pool")
+        });
+        Self {
+            pool: Arc::new(pool),
+            runtime,
+            run,
+        }
+    }
+
+    /// Every stored result: its project, server and tool.
+    fn stored(&self) -> Vec<(String, String, String)> {
+        let mut client =
+            connect_readwrite_without_grant(self.run.url()).expect("connect the run database");
+        client
+            .query(
+                "SELECT project_id::text, server_name, tool_name FROM tool_results \
+                 ORDER BY created_at",
+                &[],
+            )
+            .expect("read the stored results")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The gateway fixture.
+
+struct Fixture {
+    door: FrontDoor,
+    log: Arc<Log>,
+    before: Arc<Mutex<VecDeque<Value>>>,
+    steps: Arc<Mutex<VecDeque<Ep>>>,
+    publish: watch::Sender<Option<ExchangeClient<Scripted>>>,
+    gap: Arc<Gap>,
+    runtime: Arc<NativeRuntime>,
+    _driver: ExchangeDriver,
+    _status: watch::Sender<BackendStatus>,
+}
+
+impl Fixture {
+    /// The native mount over the fixture tools, with the Proxy backend bound unless
+    /// `proxy` is false.
+    async fn new(hub: &Hub, proxy: bool) -> Self {
+        Self::with(hub, proxy, None).await
+    }
+
+    /// As [`Fixture::new`], with the endpoint client sending to `unreachable` instead of the
+    /// scripted endpoint when it is given.
+    async fn with(hub: &Hub, proxy: bool, unreachable: Option<SocketAddr>) -> Self {
+        let log = Arc::new(Log::default());
+        let before = Arc::new(Mutex::new(VecDeque::new()));
+        let steps = Arc::new(Mutex::new(VecDeque::new()));
+        let (driver, client) = generation(&log, &before, 7);
+        let (publish, current) = watch::channel(Some(client));
+        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log)))])
+            .expect("the fixture family composes");
+        let entries = ["native_tool", "large_tool", "rust_only_tool"]
+            .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
+        let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
+        let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
+            .expect("Native entries build with the preflight bound");
+        let scripted = endpoint(Arc::clone(&log), Arc::clone(&steps)).await;
+        let address = unreachable.unwrap_or(scripted);
+        let secret = AuthState::new("compat-boot-secret".into(), None, Default::default())
+            .expect("the endpoint client's auth");
+        let client = CompatClient::new(
+            InternalCaller::new(FrontDoorState::new(
+                address,
+                BackendState::Down,
+                Arc::new(secret),
+            )),
+            64 * 1024 * 1024,
+            2,
+        );
+        let mut tools =
+            NativeTools::new(registry, table, Arc::new(Sessions(Arc::clone(&hub.pool))))
+                .with_leases(Arc::new(Leases::new(Arc::new(CountingLeases(Arc::clone(
+                    &log,
+                ))))))
+                .with_post_dispatch(serve_completion(
+                    WorkerHandle::new(current.clone()),
+                    Arc::clone(&hub.pool),
+                ));
+        if proxy {
+            tools = tools.with_proxy(serve_proxy(WorkerHandle::new(current), client));
+        }
+        let gap = Arc::new(Gap::default());
+        let mut extensions = Extensions::new();
+        extensions.insert(Arc::new(NoInternal) as Arc<dyn InternalCall>);
+        extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
+        extensions.insert(tools);
+        let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
+        let context = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+            .install(extensions, GatewayMount::Native, no_node_name())
+            .await;
+        let runtime = context
+            .extension::<NativeRuntime>()
+            .expect("the native runtime");
+        let sessions = runtime.sessions().expect("the MCP session table");
+        sessions.admit(SESSION, api_key_owner(KEY), &sessions.snapshot());
+        let (backend, _) = stub_backend(Arc::new(Mutex::new(200))).await;
+        let state = FrontDoorState {
+            context: Arc::new(context),
+            ..FrontDoorState::new(backend, BackendState::Down, auth(Arc::new(FixedKey(KEY))))
+        };
+        let routes = RouteTable::new(
+            &GatewayMount::Native.families(FAMILIES),
+            &BTreeMap::new(),
+            &state,
+        );
+        Self {
+            door: FrontDoor::new(state, routes),
+            log,
+            before,
+            steps,
+            publish,
+            gap,
+            runtime,
+            _driver: driver,
+            _status: status,
+        }
+    }
+
+    fn decide(&self, reply: Value) {
+        self.before.lock().expect("the script").push_back(reply);
+    }
+
+    fn endpoint(&self, step: Ep) {
+        self.steps
+            .lock()
+            .expect("the endpoint script")
+            .push_back(step);
+    }
+
+    /// Publishes another worker generation in the gap between the op and the effect.
+    fn replace_in_gap(&self) -> ExchangeDriver {
+        let (driver, replacement) = generation(&self.log, &self.before, 8);
+        let publish = self.publish.clone();
+        self.gap.arm(move || {
+            publish.send_replace(Some(replacement));
+        });
+        driver
+    }
+
+    /// Ends the `/mcp` session in the gap between the op and the effect.
+    fn end_session_in_gap(&self) {
+        let runtime = Arc::clone(&self.runtime);
+        self.gap.arm(move || {
+            if let Some(sessions) = runtime.sessions() {
+                sessions.begin_delete(SESSION, &api_key_owner(KEY));
+            }
+        });
+    }
+
+    /// Calls `server:tool` with `arguments` through `call_tool`, naming `project` when
+    /// given, and answers the HTTP status and the call's result object.
+    async fn call(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        project: Option<&str>,
+    ) -> (u16, Value) {
+        let mut wrapper = json!({
+            "server_name": server, "tool_name": tool, "session_id": CALLER_REF,
+            "arguments": arguments,
+        });
+        if let Some(project) = project {
+            wrapper["project_id"] = json!(project);
+        }
+        let answered = send(
+            &self.door,
+            &Probe::post(&json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "call_tool", "arguments": wrapper},
+            })),
+        )
+        .await;
+        let result = answered
+            .body
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .and_then(|data| serde_json::from_str::<Value>(data).ok())
+            .map_or(Value::Null, |message| message["result"].clone());
+        (answered.status, result)
+    }
+
+    fn sends(&self) -> Vec<Value> {
+        self.log.sends()
+    }
+
+    fn phases(&self) -> Vec<String> {
+        self.log
+            .ops()
+            .iter()
+            .map(|op| op["phase"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+}
+
+/// The internal caller the session table probes with: every ping answers.
+struct NoInternal;
+
+impl InternalCall for NoInternal {
+    fn forward<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        outbound: gobby_core::admission::OutboundRequest,
+    ) -> BoxFut<
+        'a,
+        Result<axum::http::Response<axum::body::Body>, gobby_core::admission::InternalCallError>,
+    > {
+        Box::pin(async move {
+            let bytes = axum::body::to_bytes(outbound.body, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            let message: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            Ok(crate::mcp_intercept::json_response(
+                200,
+                &json!({"jsonrpc": "2.0", "id": message["id"], "result": {}}),
+            ))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Replies and readings.
+
+/// An allow deciding `server:tool` with `arguments`, with `extra` keys merged in.
+fn allow(server: &str, tool: &str, arguments: Value, extra: Value) -> Value {
+    let mut reply = json!({
+        "decision": "allow",
+        "server_name": server,
+        "tool_name": tool,
+        "arguments": arguments,
+        "effective_session_id": CALLER_SESSION,
+        "project_id": CALLER_PROJECT,
+        "dispatch_project_id": DISPATCH_PROJECT,
+        "outcome_class": "allowed",
+    });
+    if let Value::Object(extra) = extra {
+        for (key, value) in extra {
+            reply[key] = value;
+        }
+    }
+    reply
+}
+
+fn ticketed(server: &str, tool: &str, arguments: Value) -> Value {
+    allow(server, tool, arguments, json!({"ticket": TICKET}))
+}
+
+/// The text of a call result's first content block.
+fn text(result: &Value) -> String {
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The JSON a successful result's text carries.
+fn parsed(result: &Value) -> Value {
+    serde_json::from_str(&text(result)).unwrap_or(Value::Null)
+}
+
+// ---------------------------------------------------------------------------------------
+// Cases.
+
+/// A Proxy call takes one resolving op first, then reaches the endpoint once with the
+/// decided tuple, the caller's own references, the decided pair and the op's ticket. The
+/// endpoint's pair is the scope's, so the result answers and the after phase runs with the
+/// caller and the dispatched identities.
+#[test]
+fn a_proxy_call_reaches_the_endpoint_once_after_one_resolving_op_with_its_ticket() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({"q": 1})));
+        fixture.endpoint(Ep::Echo(json!({"success": true, "answer": 42}), untouched));
+        let (status, result) = fixture
+            .call(REMOTE, "remote_tool", json!({"q": 1}), Some(OTHER_PROJECT))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(parsed(&result), json!({"answer": 42}));
+        assert_eq!(fixture.log.events(), ["op before", "endpoint", "op after"]);
+        let ops = fixture.log.ops();
+        assert_eq!(
+            (
+                ops[0]["resolve"].clone(),
+                ops[0]["server_name"].clone(),
+                ops[0]["session_id"].clone(),
+            ),
+            (json!(true), json!(REMOTE), json!(CALLER_SESSION))
+        );
+        assert_eq!(
+            fixture.sends(),
+            [json!({"target": COMPAT_CALL_PATH, "body": {
+                "surface": "mcp",
+                "server_name": REMOTE,
+                "tool_name": "remote_tool",
+                "arguments": {"q": 1},
+                "session_id": CALLER_REF,
+                "project_id": OTHER_PROJECT,
+                "decided": {"session_id": CALLER_SESSION, "project_id": CALLER_PROJECT},
+                "prepared": {"ticket": TICKET},
+                "cli_internal": false,
+            }})]
+        );
+        assert_eq!(
+            (
+                ops[1]["final"].clone(),
+                ops[1]["effective_session_id"].clone(),
+                ops[1]["dispatch_project_id"].clone(),
+            ),
+            (
+                json!({"server_name": REMOTE, "tool_name": "remote_tool", "arguments": {"q": 1}}),
+                json!(CALLER_SESSION),
+                json!(DISPATCH_PROJECT),
+            )
+        );
+    });
+}
+
+/// A call whose caller session does not resolve still relays whole, as does a Proxy call
+/// on a gateway with no Proxy backend bound: no op runs and nothing reaches the endpoint.
+#[test]
+fn a_call_outside_the_interception_conditions_relays_whole() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let bound = Fixture::new(&hub, true).await;
+        let answered = send(
+            &bound.door,
+            &Probe::post(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "call_tool", "arguments": {
+                    "server_name": REMOTE, "tool_name": "remote_tool", "session_id": "#404",
+                }},
+            })),
+        )
+        .await;
+        assert!(answered.body.contains("relayed"), "{answered:?}");
+        let unbound = Fixture::new(&hub, false).await;
+        unbound.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        let (_, relayed) = unbound.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert_eq!(text(&relayed), "relayed");
+        assert_eq!(
+            (bound.log.events(), unbound.log.events()),
+            (Vec::<String>::new(), Vec::<String>::new())
+        );
+    });
+}
+
+/// After the op, a session that died answers the SDK's 404 and a replaced worker
+/// generation answers "policy evaluation unavailable"; neither sends anything to the
+/// endpoint or runs an after phase.
+#[test]
+fn a_dead_session_or_a_replaced_generation_after_the_op_sends_nothing() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let dead = Fixture::new(&hub, true).await;
+        dead.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        dead.end_session_in_gap();
+        let (status, _) = dead.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert_eq!(status, 404);
+        assert_eq!(dead.log.events(), ["op before"]);
+
+        let stale = Fixture::new(&hub, true).await;
+        stale.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        let _replacement = stale.replace_in_gap();
+        let (status, result) = stale.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert_eq!(
+            (status, text(&result)),
+            (200, "Error: policy evaluation unavailable".to_owned())
+        );
+        assert_eq!(stale.log.events(), ["op before"]);
+    });
+}
+
+/// A rewrite crosses backends. A Proxy call rewritten to a Native tool the Python registry
+/// lacks (so the op answers it unresolved) dispatches natively once with the decided
+/// arguments; a Native call rewritten to a Proxy tool reaches the endpoint once with its
+/// ticket and exactly the decided arguments; a Proxy call rewritten to a name neither
+/// backend serves answers the unresolved payload and sends nothing.
+#[test]
+fn a_rewrite_dispatches_the_decided_target_once_through_its_own_backend() {
+    let unresolved = |server: &str| {
+        json!({
+            "success": false,
+            "error": format!("Unknown server '{server}'"),
+            "error_code": "SERVER_NOT_FOUND",
+        })
+    };
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let to_native = Fixture::new(&hub, true).await;
+        to_native.decide(allow(
+            NATIVE,
+            "rust_only_tool",
+            json!({"title": "decided"}),
+            json!({"unresolved": unresolved(NATIVE)}),
+        ));
+        let (_, result) = to_native
+            .call(REMOTE, "remote_tool", json!({"title": "decided"}), None)
+            .await;
+        assert_eq!(parsed(&result), json!({"rust_only": {"title": "decided"}}));
+        assert_eq!(
+            to_native.log.events(),
+            ["op before", "native rust_only_tool", "op after"]
+        );
+        let handed = to_native.log.handed();
+        assert_eq!(handed[0].2, json!({"title": "decided"}));
+
+        let to_proxy = Fixture::new(&hub, true).await;
+        to_proxy.decide(ticketed(
+            REMOTE,
+            "create_fixture",
+            json!({"title": "decided"}),
+        ));
+        to_proxy.endpoint(Ep::Echo(
+            json!({"success": true, "created": true}),
+            untouched,
+        ));
+        let (_, result) = to_proxy
+            .call(NATIVE, "native_tool", json!({"title": "decided"}), None)
+            .await;
+        assert_eq!(parsed(&result), json!({"created": true}));
+        assert_eq!(to_proxy.log.events(), ["op before", "endpoint", "op after"]);
+        let sent = &to_proxy.sends()[0]["body"];
+        assert_eq!(
+            (
+                sent["server_name"].clone(),
+                sent["tool_name"].clone(),
+                sent["arguments"].clone(),
+                sent["prepared"].clone(),
+            ),
+            (
+                json!(REMOTE),
+                json!("create_fixture"),
+                json!({"title": "decided"}),
+                json!({"ticket": TICKET}),
+            )
+        );
+        assert_eq!(
+            sent["arguments"], handed[0].2,
+            "both arms carry the same decided arguments, with no added project"
+        );
+
+        let nowhere = Fixture::new(&hub, true).await;
+        nowhere.decide(allow(
+            "fixture-nowhere",
+            "missing_tool",
+            json!({}),
+            json!({"unresolved": unresolved("fixture-nowhere")}),
+        ));
+        let (_, result) = nowhere.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert_eq!(
+            (result["isError"].clone(), text(&result)),
+            (
+                json!(true),
+                "Error: Unknown server 'fixture-nowhere'".to_owned()
+            )
+        );
+        assert_eq!(nowhere.log.events(), ["op before"]);
+        assert!(nowhere.sends().is_empty());
+    });
+}
+
+/// A resolving allow that carries neither a ticket nor an unresolved payload is refused,
+/// and nothing reaches the endpoint.
+#[test]
+fn a_proxy_allow_without_a_ticket_is_refused_and_sends_nothing() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(allow(REMOTE, "remote_tool", json!({}), json!({})));
+        let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert_eq!(text(&result), "Error: policy evaluation refused");
+        assert_eq!(fixture.log.events(), ["op before"]);
+    });
+}
+
+/// A reply lost after the call was written answers that the call may have run, and runs
+/// no after phase; the call is sent once.
+#[test]
+fn a_lost_reply_answers_that_the_call_may_have_run_with_no_after_phase() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        fixture.endpoint(Ep::Lost);
+        let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert_eq!(
+            text(&result),
+            "Error: the call may have run; its reply was lost"
+        );
+        assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
+    });
+    assert!(hub.stored().is_empty());
+}
+
+/// A 17 MiB result runs once, is too large for the after phase, which is skipped, and
+/// still goes through offload, which answers its too-large envelope.
+#[test]
+fn an_oversized_result_runs_once_skips_the_after_phase_and_still_offloads() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        fixture.endpoint(Ep::Echo(
+            json!({"success": true, "text": "y".repeat(OVERSIZED)}),
+            untouched,
+        ));
+        let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+        let envelope = parsed(&result);
+        assert_eq!(
+            (envelope["reason"].clone(), envelope["offloaded"].clone()),
+            (json!("too_large"), json!(false)),
+            "{}",
+            text(&result).chars().take(400).collect::<String>()
+        );
+        assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
+    });
+}
+
+/// The endpoint's own too-large reply answers that the call ran and its result exceeded
+/// the bound, with no after phase.
+#[test]
+fn an_endpoint_too_large_reply_answers_that_the_call_ran() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        fixture.endpoint(Ep::Reply(json!({
+            "compat": 1, "dispatched": true, "outcome_class": "executed",
+            "result_type": "too_large", "result_bytes": 600_000_000_u64,
+        })));
+        let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert_eq!(
+            text(&result),
+            "Error: the call ran; its result exceeded the reply bound"
+        );
+        assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
+    });
+}
+
+/// A dispatched reply naming another tool, or changing or dropping a decided argument,
+/// answers "dispatch identity mismatch" with the one handler effect the endpoint reports
+/// and no after phase; an argument the endpoint injects is accepted.
+#[test]
+fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
+    fn other_tool(reply: &mut Value) {
+        reply["tool_name"] = json!("other_tool");
+    }
+    fn changed_argument(reply: &mut Value) {
+        reply["arguments"]["q"] = json!(2);
+    }
+    fn injected(reply: &mut Value) {
+        reply["arguments"]["session_id"] = json!(CALLER_SESSION);
+    }
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        for (tweak, mismatched) in [
+            (other_tool as fn(&mut Value), true),
+            (changed_argument, true),
+            (injected, false),
+        ] {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(REMOTE, "remote_tool", json!({"q": 1})));
+            fixture.endpoint(Ep::Echo(json!({"success": true}), tweak));
+            let (_, result) = fixture
+                .call(REMOTE, "remote_tool", json!({"q": 1}), None)
+                .await;
+            if mismatched {
+                assert_eq!(text(&result), "Error: dispatch identity mismatch");
+                assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
+            } else {
+                assert_eq!(result["isError"], false, "{result}");
+                assert_eq!(fixture.log.events(), ["op before", "endpoint", "op after"]);
+            }
+        }
+    });
+}
+
+/// A dispatched reply in another session or project than the call's authorized scope
+/// answers `DISPATCH_SCOPE_MISMATCH` with the one handler effect, no after phase, nothing
+/// stored and no lease.
+#[test]
+fn a_reply_in_another_pair_answers_dispatch_scope_mismatch() {
+    fn other_session(reply: &mut Value) {
+        reply["effective_session_id"] = json!(OTHER_SESSION);
+    }
+    fn other_project(reply: &mut Value) {
+        reply["project_id"] = json!(OTHER_PROJECT);
+    }
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        for tweak in [other_session as fn(&mut Value), other_project] {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+            fixture.endpoint(Ep::Echo(
+                json!({"success": true, "text": "z".repeat(LARGE)}),
+                tweak,
+            ));
+            let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+            assert_eq!(text(&result), "Error: dispatch scope mismatch");
+            assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
+            assert_eq!(fixture.log.leases.load(Ordering::SeqCst), 0);
+        }
+    });
+    assert!(hub.stored().is_empty());
+}
+
+/// An endpoint that cannot be reached answers the typed backend-unavailable failure.
+#[test]
+fn an_unreachable_endpoint_answers_backend_unavailable() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port to close");
+        let address = closed.local_addr().expect("its address");
+        drop(closed);
+        let fixture = Fixture::with(&hub, true, Some(address)).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert_eq!(text(&result), "Error: the MCP backend is unavailable");
+        assert_eq!(fixture.log.events(), ["op before"]);
+    });
+}
+
+/// A Native `/mcp` call is completed: the after phase runs after the dispatch, then the
+/// large result is offloaded into the scope's dispatch project. The handler is given the
+/// scope's session and dispatch project, not the project the call names.
+#[test]
+fn a_native_mcp_call_runs_the_after_phase_and_offload_with_the_scope_pair() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(allow(NATIVE, "large_tool", json!({}), json!({})));
+        let (_, result) = fixture
+            .call(NATIVE, "large_tool", json!({}), Some(OTHER_PROJECT))
+            .await;
+        let envelope = parsed(&result);
+        assert_eq!(envelope["offloaded"], json!(true), "{result}");
+        assert_eq!(
+            fixture.log.events(),
+            ["op before", "native large_tool", "op after"]
+        );
+        assert_eq!(fixture.phases(), ["before", "after"]);
+        let handed = fixture.log.handed();
+        assert_eq!(
+            (handed[0].0.clone(), handed[0].1.clone()),
+            (
+                Some(CALLER_SESSION.to_owned()),
+                Some(DISPATCH_PROJECT.to_owned())
+            )
+        );
+    });
+    assert_eq!(
+        hub.stored(),
+        [(
+            DISPATCH_PROJECT.to_owned(),
+            NATIVE.to_owned(),
+            "large_tool".to_owned()
+        )]
+    );
+}
+
+/// For a session with no project the policy's dispatch project is the explicit one the call
+/// names, and the handler is given exactly that project.
+#[test]
+fn a_native_mcp_call_for_a_session_with_no_project_hands_the_explicit_project() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(allow(
+            NATIVE,
+            "native_tool",
+            json!({}),
+            json!({"dispatch_project_id": OTHER_PROJECT}),
+        ));
+        let (_, result) = fixture
+            .call(NATIVE, "native_tool", json!({}), Some(OTHER_PROJECT))
+            .await;
+        assert_eq!(result["isError"], false, "{result}");
+        let handed = fixture.log.handed();
+        assert_eq!(
+            (handed[0].0.clone(), handed[0].1.clone()),
+            (
+                Some(CALLER_SESSION.to_owned()),
+                Some(OTHER_PROJECT.to_owned())
+            )
+        );
+        assert_eq!(fixture.phases(), ["before", "after"]);
+    });
+}
