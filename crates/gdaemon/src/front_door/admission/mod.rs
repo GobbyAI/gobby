@@ -19,6 +19,7 @@ pub mod agent;
 pub mod browser;
 pub mod confine;
 pub mod cookie;
+pub mod grant;
 pub mod grant_route;
 pub mod local;
 pub mod matrix;

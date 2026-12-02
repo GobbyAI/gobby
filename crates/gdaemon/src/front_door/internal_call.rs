@@ -106,6 +106,8 @@ impl VerifiedCredential {
                     bound,
                 })
             }
+            // Stub: a runtime-grant caller forwards no credential yet.
+            Caller::RuntimeGrant(_) => None,
             Caller::BreakGlass | Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
         }
     }

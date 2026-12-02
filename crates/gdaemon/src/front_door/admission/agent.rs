@@ -62,8 +62,44 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuthorityUnavailable;
 
+/// Why a hub lookup gave no answer: no connection could be had, or the query failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupError {
+    /// No hub connection could be made.
+    Pool,
+    /// The query failed or passed its deadline.
+    Query,
+}
+
 /// The hub state an agent token's admission reads on every request.
 pub trait AgentAuthority: Send + Sync {
+    /// Whether the session, agent run or managed execution behind `claims` is live, with a
+    /// failed query kept apart from a hub that cannot be reached. Only the runtime-grant
+    /// adapter reads the difference. The default reads [`AgentAuthority::is_live`], whose
+    /// failed query is already `Ok(false)`.
+    fn liveness<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, Result<bool, LookupError>> {
+        Box::pin(async move {
+            self.is_live(claims)
+                .await
+                .map_err(|AuthorityUnavailable| LookupError::Pool)
+        })
+    }
+
+    /// [`AgentAuthority::resolve_session`] with a failed query kept apart from an unresolved
+    /// reference. Only the runtime-grant adapter reads the difference. The default reads
+    /// `resolve_session`, whose failed query is already `Ok(None)`.
+    fn resolve_session_checked<'a>(
+        &'a self,
+        reference: &'a str,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, LookupError>> {
+        Box::pin(async move {
+            self.resolve_session(reference, project_id)
+                .await
+                .map_err(|AuthorityUnavailable| LookupError::Pool)
+        })
+    }
+
     /// Whether the session, agent run or managed execution behind `claims` is live. A query
     /// that fails reads as `Ok(false)`; `Err` means no query could be made.
     fn is_live<'a>(
