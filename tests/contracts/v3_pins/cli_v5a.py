@@ -89,4 +89,5 @@ CLI_V5A: tuple[str, ...] = (
     "cli_v5a_webhooks_list_unknown_option.json",
     "cli_v5a_webhooks_test.json",
     "cli_v5a_webhooks_test_unknown_endpoint.json",
+    "cli_v5a_rules_import_invalid_when.json",
 )

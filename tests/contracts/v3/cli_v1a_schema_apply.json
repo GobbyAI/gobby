@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+    "head:1ae45ebac046f0f501b89b6eabc15771e64e534c"
   ],
   "ledger_key": "CLI gobby schema apply",
   "invocation": {
@@ -19,7 +19,7 @@
   },
   "response": {
     "exit": 0,
-    "stdout": "Schema is at version 503\n",
+    "stdout": "Schema is at version 504\n",
     "stderr": ""
   },
   "mask": []
