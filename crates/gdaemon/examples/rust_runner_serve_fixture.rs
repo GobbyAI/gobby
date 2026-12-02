@@ -9,6 +9,14 @@ fn main() -> anyhow::Result<()> {
     // Before any thread exists, as gdaemon's own main does.
     logging::install_pre_config();
     logging::capture_local_offset();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [domain, action, flag, age] = args.as_slice()
+        && domain == "schema"
+        && action == "sweep-test-schemas"
+        && flag == "--age-hours"
+    {
+        return gobby_daemon::periodic::sweep::run_sweep_cli(age.parse()?);
+    }
     serve::run_form_with_runner(StartForm::Worker, RunnerMode::Rust, |_pool| {
         probes::PassingProbes
     })

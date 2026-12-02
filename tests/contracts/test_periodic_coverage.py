@@ -8,6 +8,7 @@ from gobby.scheduler.scheduler import CronScheduler
 from gobby.worker.periodic.automation import SystemAutomationLoop
 from gobby.worker.periodic.families import CapabilityRefreshCoordinator
 from gobby.worker.periodic.steps import build_groups
+from tests.contracts import test_periodic_families as family_cases
 
 PERIODIC = Path(__file__).parent / "periodic"
 
@@ -53,4 +54,19 @@ def test_every_operation_group_has_corpus_cases() -> None:
                 covered.add(case["group"])
     cron = json.loads((PERIODIC / "cases" / "cron.json").read_text())
     covered.update(f"cron-{name}" for name in ("tick", "cleanup") if cron[name])
+    # These groups expose effects through observed calls rather than table deltas. Keep
+    # their handwritten cases tied to the inventory through the actual test functions.
+    call_cases = {
+        family_cases.OAUTH_KEEPALIVE: (
+            family_cases.test_oauth_keepalive_runs_exactly_once_per_iteration,
+            family_cases.test_oauth_keepalive_pass_failure_is_caught_and_the_next_iteration_runs,
+        ),
+        family_cases.CODE_INDEX: (
+            family_cases.test_code_index_maintenance_runs_one_pass_per_iteration,
+            family_cases.test_code_index_maintenance_failure_is_caught_and_the_next_iteration_runs,
+            family_cases.test_code_index_gate_withholds_the_group,
+        ),
+    }
+    assert covered.isdisjoint(call_cases)
+    covered.update(call_cases)
     assert expected == covered
