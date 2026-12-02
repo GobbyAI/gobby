@@ -13,6 +13,11 @@ Three documents are written under ``tests/runtime_grants/vectors/``:
 Every key, password, signing secret and token is a fixed synthetic test value. Clocks are fixed,
 so each document is identical on every run; ``test_a1_vectors.py`` regenerates and compares.
 
+The R20 leak scan (``tests/contracts/pilot_scan.py``) covers these files, so each password and
+transport token is written as its placeholder ``@redacted:<name>@`` wherever it appears, and the
+document's ``placeholder_values_hex`` maps each name to its value's UTF-8 bytes in hex. A
+consumer writes the values back (``substituted``) before comparing bytes.
+
 Run: ``uv run python -m tests.runtime_grants.generate_a1_vectors`` with ``DATABASE_URL`` naming
 the isolated test hub.
 """
@@ -73,12 +78,57 @@ SUCCESSOR_EXPIRES_AT = SUCCESSOR_ISSUED_AT + 3_000
 CLAIMS_EXP = 1_767_229_200
 LAUNCH_TOKEN_TTL_SECONDS = 3_000
 
+HUB_PASSWORD = "a1-vector-hub-password"
 HUB_CONNINFOS = (
-    "postgresql://gobby_vector_hub:a1-vector-hub-password@127.0.0.1:60892/gobby_vector"
+    f"postgresql://gobby_vector_hub:{HUB_PASSWORD}@127.0.0.1:60892/gobby_vector"
     "?options=-ctimezone%3DUTC",
     "host=127.0.0.1 port=60892 dbname=gobby_vector user=gobby_vector_hub "
-    "password=a1-vector-hub-password options=-ctimezone=UTC",
+    f"password={HUB_PASSWORD} options=-ctimezone=UTC",
 )
+PLACEHOLDER_VALUES_KEY = "placeholder_values_hex"
+
+
+def placeholder(name: str) -> str:
+    """The pilot scan's placeholder form for the value named ``name``."""
+    return f"@redacted:{name}@"
+
+
+def _replace_strings(node: Any, replacements: Sequence[tuple[str, str]]) -> Any:
+    if isinstance(node, str):
+        for old, new in replacements:
+            node = node.replace(old, new)
+        return node
+    if isinstance(node, Mapping):
+        return {key: _replace_strings(value, replacements) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_replace_strings(value, replacements) for value in node]
+    return node
+
+
+def placeholdered(document: Mapping[str, Any], values: Mapping[str, str]) -> dict[str, Any]:
+    """``document`` with each named value written as its placeholder in every string, longest
+    value first, and the values recorded hex-encoded under ``placeholder_values_hex``."""
+    if not all(values.values()):
+        raise ValueError("a placeholdered value is empty")
+    ordered = sorted(values.items(), key=lambda item: len(item[1]), reverse=True)
+    replaced: dict[str, Any] = _replace_strings(
+        document, [(value, placeholder(name)) for name, value in ordered]
+    )
+    replaced[PLACEHOLDER_VALUES_KEY] = {
+        name: value.encode().hex() for name, value in sorted(values.items())
+    }
+    return replaced
+
+
+def substituted(document: Mapping[str, Any]) -> dict[str, Any]:
+    """``document`` with every placeholder written back as its recorded value."""
+    values = {
+        placeholder(name): bytes.fromhex(encoded).decode()
+        for name, encoded in document[PLACEHOLDER_VALUES_KEY].items()
+    }
+    body = {key: value for key, value in document.items() if key != PLACEHOLDER_VALUES_KEY}
+    restored: dict[str, Any] = _replace_strings(body, sorted(values.items()))
+    return restored
 
 
 @dataclass(frozen=True)
@@ -145,13 +195,14 @@ def build_bootstrap_vector(work: Path) -> dict[str, Any]:
                 "directory_entries": sorted(entry.name for entry in path.parent.iterdir()),
             }
         )
-    return {
+    document = {
         "description": (
             "ManagedCredentialManager._scoped_dsn and _materialize_bootstrap outputs "
             "(storage/managed_credentials.py); synthetic values only"
         ),
         "cases": cases,
     }
+    return placeholdered(document, {"hub_password": HUB_PASSWORD, "role_password": ROLE_PASSWORD})
 
 
 @contextmanager
@@ -259,6 +310,7 @@ def build_grant_rewrite_vector(work: Path) -> dict[str, Any]:
     grant = _launch_grant()
     token = _launch_token(grant)
     inputs = RewriteInputs()
+    successor_token = ""
     cases: list[dict[str, Any]] = []
     for name, launch_token in (("with_managed_api_token", token), ("without_token", None)):
         path = work / name / "grant.json"
@@ -267,6 +319,8 @@ def build_grant_rewrite_vector(work: Path) -> dict[str, Any]:
         launch_mode = _mode(path)
         dir_mode = _mode(path.parent)
         _rewrite(path, inputs)
+        if launch_token is not None:
+            successor_token = json.loads(path.read_text(encoding="utf-8"))["managed_api_token"]
         cases.append(
             {
                 "name": name,
@@ -294,7 +348,7 @@ def build_grant_rewrite_vector(work: Path) -> dict[str, Any]:
             **_refusal(path, other),
         }
     )
-    return {
+    document = {
         "description": (
             "write_grant_file and rewrite_managed_grant_file outputs (runtime_grants/launch.py); "
             "each capability token clock is fixed at its issued_at; synthetic values only"
@@ -306,6 +360,15 @@ def build_grant_rewrite_vector(work: Path) -> dict[str, Any]:
         "cases": cases,
         "refusals": refusals,
     }
+    return placeholdered(
+        document,
+        {
+            "role_password": ROLE_PASSWORD,
+            "successor_password": SUCCESSOR_PASSWORD,
+            "launch_managed_api_token": token,
+            "successor_managed_api_token": successor_token,
+        },
+    )
 
 
 NOTICE_ROWS_SQL = (

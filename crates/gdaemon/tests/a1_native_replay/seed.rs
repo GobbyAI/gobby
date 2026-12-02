@@ -540,14 +540,57 @@ pub(super) async fn role_names(db: &Client) -> Result<Vec<String>, String> {
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
+/// A Python vector with each `@redacted:<name>@` placeholder written back as the value its
+/// `placeholder_values_hex` records (`generate_a1_vectors.substituted`).
+fn substituted(mut vector: Value) -> Value {
+    fn restore(node: &mut Value, values: &[(String, String)]) {
+        match node {
+            Value::String(text) => {
+                for (placeholder, value) in values {
+                    *text = text.replace(placeholder, value);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| restore(item, values)),
+            Value::Object(object) => object.values_mut().for_each(|item| restore(item, values)),
+            _ => {}
+        }
+    }
+    let recorded = vector
+        .as_object_mut()
+        .and_then(|object| object.remove("placeholder_values_hex"))
+        .expect("the vector records its placeholder values");
+    let values: Vec<(String, String)> = recorded
+        .as_object()
+        .expect("placeholder values are an object")
+        .iter()
+        .map(|(name, hex)| {
+            let bytes = hex
+                .as_str()
+                .expect("a hex value")
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| {
+                    u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                        .expect("a hex byte")
+                })
+                .collect();
+            let value = String::from_utf8(bytes).expect("a UTF-8 value");
+            (format!("@redacted:{name}@"), value)
+        })
+        .collect();
+    restore(&mut vector, &values);
+    vector
+}
+
 #[test]
 fn the_tool_bootstrap_matches_the_python_vector() {
     // tests/runtime_grants/vectors/bootstrap_json.json: the scoped DSN and bootstrap bytes
     // Python's manager writes for each hub conninfo form, rebuilt here from the same inputs.
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/runtime_grants/vectors/bootstrap_json.json");
-    let vector: Value =
-        serde_json::from_str(&std::fs::read_to_string(path).expect("the vector")).expect("json");
+    let vector = substituted(
+        serde_json::from_str(&std::fs::read_to_string(path).expect("the vector")).expect("json"),
+    );
     let case = &vector["cases"][0];
     let text = |field: &str| case[field].as_str().expect(field).to_owned();
     let dsn = scoped_dsn(
