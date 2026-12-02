@@ -25,9 +25,10 @@ pub use resolve::{
     secret_marker_prefix,
 };
 pub use runtime_contract::{
-    CodecVector, DynamicSegmentError, decode_dynamic_segment, encode_dynamic_segment,
-    invalid_dynamic_segments, is_machine_config_key, is_registered_runtime_key,
-    is_secret_reference_key, runtime_contract_codec_vectors,
+    Activation, CodecVector, DynamicSegmentError, ValuePolicy, activation_of,
+    decode_dynamic_segment, encode_dynamic_segment, export_policy, invalid_dynamic_segments,
+    is_machine_config_key, is_registered_runtime_key, is_removed_key, is_secret_reference_key,
+    public_config_schema, public_policy, runtime_contract_codec_vectors, structured_identity_field,
 };
 pub use types::{
     AiCapability, AiRouting, AiTuning, CapabilityBinding, EmbeddingConfig,

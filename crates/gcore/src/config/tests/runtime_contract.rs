@@ -56,8 +56,8 @@ mod typed_contract {
     use serde_json::{Map, Value};
 
     use crate::config::{
-        Activation, ValuePolicy, activation_of, export_policy, is_removed_key, public_config_schema,
-        public_policy, structured_identity_field,
+        Activation, ValuePolicy, activation_of, export_policy, is_removed_key,
+        public_config_schema, public_policy, structured_identity_field,
     };
 
     const CONTRACT: &str = include_str!("../../../assets/config/runtime_config_contract.json");
@@ -218,7 +218,11 @@ mod typed_contract {
                 "{private} stays out of the public schema"
             );
         }
-        for property in schema["properties"].as_object().expect("properties").values() {
+        for property in schema["properties"]
+            .as_object()
+            .expect("properties")
+            .values()
+        {
             assert_eq!(property["visibility"], "public");
         }
     }

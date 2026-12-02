@@ -1,14 +1,21 @@
 //! Generated runtime configuration contract consumed by Rust clients.
+//!
+//! The asset is generated from the Python registry and compiled in, so the
+//! typed specs below mirror `registry._schema_metadata` plus the private
+//! carrier fields (`daemonKey`, `identityField`, `removedKeys`) that never
+//! reach the public schema.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 const CONTRACT_JSON: &str = include_str!("../../assets/config/runtime_config_contract.json");
 const SAFE_SEGMENT_BYTES: &[u8] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_~";
+const JSON_SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
 static CONTRACT: OnceLock<RuntimeConfigContract> = OnceLock::new();
 
@@ -18,47 +25,113 @@ struct RuntimeConfigContract {
     exact_keys: Vec<ExactKeySpec>,
     patterns: Vec<PatternSpec>,
     codec: CodecContract,
+    removed_keys: RemovedKeys,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+struct RemovedKeys {
+    keys: Vec<String>,
+    sections: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ExactKeySpec {
     key: String,
-    machine_export: bool,
-    #[serde(default)]
-    secrecy: Secrecy,
+    #[serde(flatten)]
+    meta: SpecMeta,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct PatternSpec {
     pattern: String,
-    machine_export: bool,
-    #[serde(default)]
-    secrecy: Secrecy,
-    #[serde(default)]
-    fields: BTreeMap<String, FieldSpec>,
+    #[serde(flatten)]
+    meta: SpecMeta,
 }
 
-#[derive(Debug, Deserialize)]
+/// One registry entry's metadata. Serializing it yields exactly the public
+/// schema metadata: the private carrier fields are skipped.
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FieldSpec {
-    #[serde(default)]
+struct SpecMeta {
+    #[serde(rename = "type")]
+    value_type: Value,
+    namespace: String,
     secrecy: Secrecy,
+    visibility: Visibility,
+    activation: Activation,
+    machine_export: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    default: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fields: BTreeMap<String, FieldSpec>,
+    #[serde(skip_serializing)]
+    daemon_key: bool,
+    #[serde(default, skip_serializing)]
+    identity_field: Option<String>,
 }
 
-/// Secrecy classification mirrored from the Python registry contract. Values
-/// other than `none`/`reference` deserialize as `Unknown` so a newer daemon
-/// contract never panics an older binary; `Unknown` is never treated as a
-/// resolvable secret reference.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
+struct FieldSpec {
+    #[serde(rename = "type")]
+    value_type: Value,
+    secrecy: Secrecy,
+    identity: bool,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    default: Option<Value>,
+}
+
+/// Secrecy classification mirrored from the Python registry contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Secrecy {
-    #[default]
     None,
     Reference,
-    #[serde(other)]
-    Unknown,
+    Payload,
+}
+
+/// The exposure partition that owns a key (`registry.ConfigVisibility`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Visibility {
+    Public,
+    Machine,
+    Restricted,
+}
+
+/// When a changed key takes effect (`registry.ActivationPolicy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activation {
+    Live,
+    RestartRequired,
+    Managed,
+}
+
+/// How one stored value is represented on an export or public read surface.
+/// `None` from the policy functions means the key is skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValuePolicy {
+    /// The stored value, unchanged.
+    Plain,
+    /// A secret reference: masked when set.
+    Reference,
+    /// A structured list whose items mask these reference fields when set.
+    MaskItems(Vec<String>),
+}
+
+/// A present JSON value, including `null`, as opposed to an absent field.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,11 +171,143 @@ pub fn is_machine_config_key(key: &str) -> bool {
     contract
         .exact_keys
         .iter()
-        .any(|spec| spec.machine_export && spec.key == key)
+        .any(|spec| spec.meta.machine_export && spec.key == key)
         || contract
             .patterns
             .iter()
-            .any(|spec| spec.machine_export && spec.matches(key))
+            .any(|spec| spec.meta.machine_export && spec.matches(key))
+}
+
+/// Activation of a contract key; `None` for unknown and restricted keys,
+/// which the contract does not carry.
+pub fn activation_of(key: &str) -> Option<Activation> {
+    resolve(key).map(|resolved| resolved.meta().activation)
+}
+
+/// `ConfigDocumentsService._dump`'s per-key decision: sourceless, restricted
+/// and managed keys are skipped.
+pub fn export_policy(key: &str) -> Option<ValuePolicy> {
+    let resolved = resolve(key)?;
+    let meta = resolved.meta();
+    if !meta.daemon_key
+        || meta.visibility == Visibility::Restricted
+        || meta.activation == Activation::Managed
+    {
+        return None;
+    }
+    Some(resolved.value_policy(key))
+}
+
+/// `ConfigValuesService._public_projection`'s per-key decision: only public
+/// keys are projected.
+pub fn public_policy(key: &str) -> Option<ValuePolicy> {
+    let resolved = resolve(key)?;
+    (resolved.meta().visibility == Visibility::Public).then(|| resolved.value_policy(key))
+}
+
+/// The registry-declared identity field of a structured secret-bearing list.
+pub fn structured_identity_field(key: &str) -> Option<&'static str> {
+    resolve(key)?.meta().identity_field.as_deref()
+}
+
+/// `registry.is_removed_config_store_key`: retired keys startup deletes.
+pub fn is_removed_key(key: &str) -> bool {
+    let removed = &contract().removed_keys;
+    removed.keys.iter().any(|removed| removed == key)
+        || removed.sections.iter().any(|section| {
+            key.strip_prefix(section.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+}
+
+/// `registry.json_schema(ConfigVisibility.PUBLIC)`: GET /api/config/schema.
+pub fn public_config_schema() -> Value {
+    let contract = contract();
+    let exact = contract
+        .exact_keys
+        .iter()
+        .map(|spec| (spec.key.as_str(), &spec.meta, None));
+    let patterns = contract.patterns.iter().map(|spec| {
+        (
+            spec.pattern.as_str(),
+            &spec.meta,
+            Some(spec.pattern.as_str()),
+        )
+    });
+    let properties: Map<String, Value> = exact
+        .chain(patterns)
+        .filter(|(_, meta, _)| meta.visibility == Visibility::Public)
+        .map(|(name, meta, pattern)| (name.to_owned(), public_metadata(meta, pattern)))
+        .collect();
+    let mut schema = Map::new();
+    schema.insert("$schema".into(), Value::from(JSON_SCHEMA_DIALECT));
+    schema.insert("type".into(), Value::from("object"));
+    schema.insert("additionalProperties".into(), Value::Bool(false));
+    schema.insert("properties".into(), Value::Object(properties));
+    Value::Object(schema)
+}
+
+fn public_metadata(meta: &SpecMeta, pattern: Option<&str>) -> Value {
+    let mut metadata = match serde_json::to_value(meta) {
+        Ok(Value::Object(metadata)) => metadata,
+        // SpecMeta is a plain struct of JSON-representable fields.
+        other => unreachable!("spec metadata serializes to an object: {other:?}"),
+    };
+    if let Some(pattern) = pattern {
+        metadata.insert("pattern".into(), Value::from(pattern));
+    }
+    Value::Object(metadata)
+}
+
+/// A key resolved like `ConfigRegistry.resolve`: the exact key first, then the
+/// one matching pattern (the registry refuses overlapping patterns).
+enum Resolved {
+    Exact(&'static ExactKeySpec),
+    Pattern(&'static PatternSpec),
+}
+
+impl Resolved {
+    fn meta(&self) -> &'static SpecMeta {
+        match self {
+            Self::Exact(spec) => &spec.meta,
+            Self::Pattern(spec) => &spec.meta,
+        }
+    }
+
+    /// `config_key_secrecy` first, then `config_structured_reference_fields`.
+    fn value_policy(&self, key: &str) -> ValuePolicy {
+        match self {
+            Self::Pattern(spec) if spec.reference_secrecy_for(key) => ValuePolicy::Reference,
+            Self::Pattern(_) => ValuePolicy::Plain,
+            Self::Exact(spec) if spec.meta.secrecy == Secrecy::Reference => ValuePolicy::Reference,
+            Self::Exact(spec) => {
+                let fields: Vec<String> = spec
+                    .meta
+                    .fields
+                    .iter()
+                    .filter(|(_, field)| field.secrecy == Secrecy::Reference)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                if spec.meta.value_type == "array" && !fields.is_empty() {
+                    ValuePolicy::MaskItems(fields)
+                } else {
+                    ValuePolicy::Plain
+                }
+            }
+        }
+    }
+}
+
+fn resolve(key: &str) -> Option<Resolved> {
+    let contract = contract();
+    if let Some(spec) = contract.exact_keys.iter().find(|spec| spec.key == key) {
+        return Some(Resolved::Exact(spec));
+    }
+    contract
+        .patterns
+        .iter()
+        .find(|spec| spec.matches(key))
+        .map(Resolved::Pattern)
 }
 
 /// True when `key` addresses a value the contract stores as a `secret-marker `
@@ -115,7 +320,7 @@ pub fn is_secret_reference_key(key: &str) -> bool {
     contract
         .exact_keys
         .iter()
-        .any(|spec| spec.secrecy == Secrecy::Reference && spec.key == key)
+        .any(|spec| spec.meta.secrecy == Secrecy::Reference && spec.key == key)
         || contract
             .patterns
             .iter()
@@ -199,8 +404,8 @@ impl PatternSpec {
                     return false;
                 };
                 placeholder != "field"
-                    || self.fields.is_empty()
-                    || self.fields.contains_key(&decoded)
+                    || self.meta.fields.is_empty()
+                    || self.meta.fields.contains_key(&decoded)
             })
     }
 
@@ -208,7 +413,7 @@ impl PatternSpec {
     /// secrecy, or the secrecy of the field spec addressed by the `{field}`
     /// segment when the pattern declares per-field specs.
     fn reference_secrecy_for(&self, key: &str) -> bool {
-        if self.secrecy == Secrecy::Reference {
+        if self.meta.secrecy == Secrecy::Reference {
             return true;
         }
         self.pattern
@@ -217,7 +422,8 @@ impl PatternSpec {
             .any(|(expected, actual)| {
                 expected == "{field}"
                     && decode_dynamic_segment(actual).is_ok_and(|decoded| {
-                        self.fields
+                        self.meta
+                            .fields
                             .get(&decoded)
                             .is_some_and(|field| field.secrecy == Secrecy::Reference)
                     })
