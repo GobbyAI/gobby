@@ -30,7 +30,7 @@ use gobby_core::admission::{AgentClaims, Caller};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::lifecycle::worker_exchange::{
-    ExchangeClient, ExchangeDriver, Request as ExchangeRequest, Retire,
+    ExchangeClient, ExchangeDriver, ExchangeState, Request as ExchangeRequest, Retire,
 };
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use gobby_daemon::mcp::authority::{DaemonOwnedAuthority, EffectAuthority};
@@ -1207,6 +1207,60 @@ async fn a_replaced_generation_admits_no_effect_and_no_policy_derived_lease() {
             gateway.sent(),
         ));
         wanted.push((label, Some(expected), dispatches, leases, 0));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A decision delivered after its exchange closed admission authorizes no effect, even while
+/// its generation is still the one published: an allow answers unavailable with nothing
+/// dispatched, and an invalid-call answer is answered with no schema lease written.
+#[tokio::test(start_paused = true)]
+async fn a_decision_consumed_after_its_exchange_closed_admits_no_effect_while_still_published() {
+    let mut observed = Vec::new();
+    let cases = [
+        ("allow", allow_as_called(), unavailable()),
+        ("invalid", invalid(invalid_payload()), invalid_payload()),
+    ];
+    let mut wanted = Vec::new();
+    for (label, answer, expected) in cases {
+        let worker = Worker::new(GENERATION);
+        let hold = Arc::new(Notify::new());
+        worker.script([held(&hold, answer)]);
+        let gateway = Gateway::new(&worker);
+        let call = gateway.spawn("native_tool");
+        assert!(
+            worker.framed(1).await,
+            "the {label} decision's frame is written"
+        );
+        worker.driver.stop_admission();
+        for _ in 0..1_000 {
+            if !matches!(worker.driver.state(), ExchangeState::Open) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let closed = worker.driver.state();
+        let published = worker.handle().generation();
+        hold.notify_one();
+        let got = call.await.expect("the call task");
+        observed.push((
+            label,
+            closed,
+            published,
+            got,
+            gateway.dispatched().len(),
+            gateway.leases(),
+            gateway.sent(),
+        ));
+        wanted.push((
+            label,
+            ExchangeState::Stopping,
+            Some(GENERATION),
+            Some(expected),
+            0,
+            0,
+            0,
+        ));
     }
     assert_eq!(observed, wanted);
 }

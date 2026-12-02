@@ -62,6 +62,14 @@ impl<C> WorkerHandle<C> {
             .map(ExchangeClient::generation)
     }
 
+    /// Whether the exchange published now serves `generation` and still admits requests.
+    fn admits(&self, generation: u64) -> bool {
+        self.current
+            .borrow()
+            .as_ref()
+            .is_some_and(|client| client.is_open() && client.generation() == generation)
+    }
+
     /// The exchange published now, if any.
     fn client(&self) -> Option<ExchangeClient<C>> {
         self.current.borrow().clone()
@@ -434,8 +442,9 @@ impl<C: WorkerChannel + Send + 'static> PreDispatch for Preflight<C> {
         })
     }
 
-    /// True only while the exchange that carried the decision is still the one published.
+    /// True only while the exchange that carried the decision is still the one published
+    /// and still admits requests.
     fn admits_effect(&self, stamp: &PolicyStamp) -> bool {
-        self.worker.generation() == Some(stamp.generation)
+        self.worker.admits(stamp.generation)
     }
 }
