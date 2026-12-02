@@ -81,8 +81,10 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
             capture=capture,
             next_delay_ms=lambda _capture: 30_000,
             steps=(
-                step("credential-rotation", rotate),
-                step("reconciliation-pending-reclassify", reclassify),
+                # The legacy loop catches these inside the reconcile callback, so a failure
+                # does not end the monitor pass.
+                step("credential-rotation", rotate, skip_rest_on_error=False),
+                step("reconciliation-pending-reclassify", reclassify, skip_rest_on_error=False),
                 step("closed-team-teardown", tear_down, skip_rest_on_error=False),
                 step("parked-non-task-resume", resume_non_task, skip_rest_on_error=False),
                 step("reconcile-pending-terminations", monitor.reconcile_pending_terminations),

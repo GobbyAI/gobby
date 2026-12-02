@@ -74,7 +74,7 @@ static ROWS: &[Row] = &[
     Row("session-kg", 0, 30 * MINUTE, None, &[S::CoreServices], None, true, &[Seg::Python(&["graph-queue"])]),
     Row("agent-monitor", 5_000, 30_000, None, &[S::AgentLifecycleMonitor], None, false, &[
         Seg::Python(&["credential-rotation"]),
-        Seg::Native("reconciliation-pending-reclassify", true),
+        Seg::Native("reconciliation-pending-reclassify", false),
         Seg::Python(&[
             "closed-team-teardown", "parked-non-task-resume", "reconcile-pending-terminations",
             "reap-stale-pending", "trust-prompts", "loop-prompts", "approval-prompts",
