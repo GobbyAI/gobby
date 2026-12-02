@@ -29,6 +29,7 @@ use crate::startup::family::StartupProgressFamily;
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
+    &gobby_codeindex::CodeIndexFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &HealthFamily,
     &PROJECTS,
     &StartupProgressFamily,

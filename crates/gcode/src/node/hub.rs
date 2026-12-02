@@ -17,6 +17,8 @@ use crate::node::{
     NodeScope, RouteError, SearchContentRequest, StatusReport, StatusRequest,
 };
 
+pub mod family_search;
+
 /// The verified principal a hub read runs as.
 #[derive(Debug, Clone)]
 pub struct HubScope {
