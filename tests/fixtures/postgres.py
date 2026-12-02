@@ -23,6 +23,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -45,6 +46,9 @@ _POSTGRES_IDENTIFIER_MAX_BYTES = 63
 _DEFAULT_POSTGRES_PORT = "5432"
 _TEST_SCHEMA_PREFIX = "gobby_test_"
 _WORKER_SCHEMA = "gobby_test_worker"
+_TEMPLATE_ACL_SQL = (
+    Path(__file__).resolve().parents[2] / "crates/gtest-support/src/template_database_acl.sql"
+).read_text(encoding="utf-8")
 # Per-process test databases: isolated_test_database's gobby_test_<pid>_<12 hex> and
 # test_postgres_safety's gobby_sweep_test_<pid>_<8 hex>. Exactly one PID group matches.
 # PID 0 names a process group, and seven digits cover Linux's 4194304 pid_max without
@@ -334,6 +338,16 @@ def isolated_test_database(url: str, *, _template: str | None = None) -> Iterato
         if _template is None:
             with psycopg.connect(isolated_url, autocommit=True) as connection:
                 connection.execute("CREATE EXTENSION pg_search")
+        else:
+            with (
+                psycopg.connect(maintenance_url, autocommit=True) as connection,
+                psycopg.RawCursor(connection) as cursor,
+            ):
+                row = cursor.execute(_TEMPLATE_ACL_SQL, (_template, database_name)).fetchone()
+                if row is None:
+                    raise RuntimeError(f"Missing test database template {_template}")
+                if row[0]:
+                    connection.execute(row[0])
         yield isolated_url
     finally:
         with (

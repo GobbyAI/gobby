@@ -872,7 +872,7 @@ fn random_hex() -> String {
 /// Read the candidate binary's embedded schema identity.
 fn schema_identity(gdaemon: &Path) -> Result<(u32, String), FullDaemonError> {
     let output = Command::new(gdaemon)
-        .args(["schema", "identity", "--json"])
+        .args(["schema", "version", "--json"])
         .env_clear()
         .env("PATH", SYSTEM_PATH)
         .output()

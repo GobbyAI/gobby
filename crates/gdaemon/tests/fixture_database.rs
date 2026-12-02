@@ -92,10 +92,34 @@ fn ready_databases_bootstrap_concurrently_without_the_catalog_lock() -> Result<(
         runs[0].name() != runs[1].name(),
         "fixtures must be isolated"
     );
+    let identity = schema_identity();
+    let template = format!(
+        "gobby_tpl_p{}_{}",
+        identity.runner_protocol_version,
+        &identity.root_hash[..40]
+    );
+    let metadata = observer.prepare(
+        "SELECT ARRAY(SELECT acl::text FROM aclexplode(d.datacl) AS acl ORDER BY acl::text), \
+                ARRAY(SELECT ROW(s.setrole, s.setconfig)::text FROM pg_db_role_setting s \
+                      WHERE s.setdatabase = d.oid ORDER BY s.setrole) \
+         FROM pg_database d WHERE d.datname = $1",
+    )?;
+    let template_metadata = observer.query_one(&metadata, &[&template])?;
     for run in runs {
         let mut client = connect_readwrite_without_grant(run.url())?;
         let version = SchemaRunner::new(&mut client, "public")?.current_version()?;
-        assert_eq!(version, schema_identity().latest_asset.version);
+        assert_eq!(version, identity.latest_asset.version);
+        let clone_metadata = observer.query_one(&metadata, &[&run.name()])?;
+        assert_eq!(
+            clone_metadata.get::<_, Vec<String>>(0),
+            template_metadata.get::<_, Vec<String>>(0),
+            "the clone must preserve database privileges"
+        );
+        assert_eq!(
+            clone_metadata.get::<_, Vec<String>>(1),
+            template_metadata.get::<_, Vec<String>>(1),
+            "the clone must preserve database settings"
+        );
     }
     ensure!(
         !used_catalog_lock,

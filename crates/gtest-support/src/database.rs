@@ -208,20 +208,43 @@ fn start_run_database_from(
     let url = hub_guard::derive_run_url(guard, &name, None)?;
     hub_guard::check_derived_url(&url, &name, None)?;
     create_database_from(&admin, &name, template)?;
+    let setup = match template {
+        Some(template) => restore_template_acl(&admin, template, &name),
+        None => install_search_extension(&url),
+    };
     let run = RunDatabase {
         name: Some(name),
         url,
         admin_url: Some(admin),
         dropped: false,
     };
-    if template.is_none()
-        && let Err(error) = install_search_extension(run.url())
-    {
-        // The run is unusable: drop what was just created and report the install failure.
+    if let Err(error) = setup {
+        // Drop the unusable clone or raw database and report the setup failure.
         let _ = run.teardown();
         return Err(error);
     }
     Ok(run)
+}
+
+fn restore_template_acl(admin: &str, template: &str, clone: &str) -> Result<(), DatabaseError> {
+    block_on(async {
+        let client = connect(admin, "connect to restore test database ACL").await?;
+        let row = client
+            .query_one(
+                include_str!("template_database_acl.sql"),
+                &[&template, &clone],
+            )
+            .await
+            .map_err(|error| postgres("read test database template ACL", &error))?;
+        let commands: &str = row.get(0);
+        if !commands.is_empty() {
+            client
+                .batch_execute(commands)
+                .await
+                .map_err(|error| postgres("restore test database ACL", &error))?;
+        }
+        Ok(())
+    })
 }
 
 /// A fresh run suffix: 12 lowercase hex digits (48 random bits).
