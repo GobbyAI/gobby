@@ -13,6 +13,8 @@ const CATALOG_KEY: &str = "ai.embeddings.catalog_key";
 const JOURNAL_KEY: &str = "ai.embeddings.switch_run";
 const COMPLETED_KEY: &str = "ai.embeddings.completed_switch";
 
+pub(super) const LIFECYCLE_KEYS: &[&str] = &[JOURNAL_KEY, COMPLETED_KEY];
+
 pub(super) const SNAPSHOT_KEYS: &[&str] = &[
     AI_MODEL,
     AI_DIM,
@@ -50,6 +52,7 @@ impl EmbeddingGenerationSnapshot {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Completion {
     run_id: String,
     committed_revision: i64,
@@ -129,21 +132,49 @@ pub fn managed_projection_targets(
 ) -> Result<Vec<String>, EmbeddingGenerationError> {
     snapshot.validate()?;
     let completed = Completion::read(snapshot)?;
-    let staged = snapshot
+    let staged = physical_target(snapshot, JOURNAL_KEY, kind);
+    let active = completed.as_ref().and_then(|proof| proof.collection(kind));
+    Ok(ordered_targets(primary, [staged, active]))
+}
+
+pub(super) fn durable_projection_targets(
+    snapshot: &EmbeddingGenerationSnapshot,
+    kind: ProjectionSourceKind,
+    primary: &str,
+) -> Vec<String> {
+    // Writer fan-out follows Python's lifecycle rows. Serving separately
+    // verifies the completion against the structural settings.
+    ordered_targets(
+        primary,
+        [
+            physical_target(snapshot, JOURNAL_KEY, kind),
+            physical_target(snapshot, COMPLETED_KEY, kind),
+        ],
+    )
+}
+
+fn physical_target<'a>(
+    snapshot: &'a EmbeddingGenerationSnapshot,
+    key: &str,
+    kind: ProjectionSourceKind,
+) -> Option<&'a str> {
+    snapshot
         .rows
         .iter()
-        .find(|row| row.key == JOURNAL_KEY)
+        .find(|row| row.key == key)
         .and_then(|row| row.value.get("physical_names"))
         .and_then(|names| names.get(kind.collection_key()))
-        .and_then(Value::as_str);
-    let active = completed.as_ref().and_then(|proof| proof.collection(kind));
+        .and_then(Value::as_str)
+}
+
+fn ordered_targets(primary: &str, names: [Option<&str>; 2]) -> Vec<String> {
     let mut targets = vec![primary.to_owned()];
-    for target in [staged, active].into_iter().flatten() {
+    for target in names.into_iter().flatten() {
         if !target.is_empty() && !targets.iter().any(|existing| existing == target) {
             targets.push(target.to_owned());
         }
     }
-    Ok(targets)
+    targets
 }
 
 /// Bind the resolved embedding config to the serving generation of the same snapshot.

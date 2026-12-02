@@ -6,8 +6,9 @@ use gobby_core::{
     config::EmbeddingConfig,
     embedding_generation::{
         EmbeddingGenerationError as Error, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
-        EmbeddingServingBinding, EmbeddingServingSlot, ProjectionChange,
-        ProjectionSourceKind::Memory, managed_projection_targets,
+        EmbeddingServingBinding, EmbeddingServingSlot, ProjectionChange, ProjectionChangeKind,
+        ProjectionSourceKind::{Memory, Tool},
+        managed_projection_targets,
     },
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
@@ -91,7 +92,8 @@ fn append_change_rolls_back_with_source_and_serializes_watermark() {
                         &[],
                     )
                     .await?;
-                EmbeddingGenerationState::append_change(transaction, Memory, "rolled-back", false)
+                state
+                    .append_change(transaction, Memory, "rolled-back", false)
                     .await
                     .expect("append in the same transaction as the source");
                 Err(Error::InvalidSnapshot)
@@ -111,7 +113,9 @@ fn append_change_rolls_back_with_source_and_serializes_watermark() {
                         .await?
                         .is_none()
                 );
-                EmbeddingGenerationState::append_change(transaction, Memory, "deleted", true).await
+                state
+                    .append_change(transaction, Memory, "deleted", true)
+                    .await
             })
             .await
             .unwrap();
@@ -120,7 +124,7 @@ fn append_change_rolls_back_with_source_and_serializes_watermark() {
             state.changes_after(0, Some(sequence)).await.unwrap(),
             [ProjectionChange {
                 sequence,
-                source_kind: Memory,
+                source_kind: ProjectionChangeKind::Managed(Memory),
                 source_id: "deleted".into(),
                 is_tombstone: true,
             }]
@@ -136,21 +140,79 @@ fn append_change_rolls_back_with_source_and_serializes_watermark() {
 }
 
 #[test]
+fn replay_preserves_retired_ledger_kind() {
+    with_state(async |pool, state| {
+        pool.transaction::<_, Error, _>(None, async |transaction| {
+            transaction
+                .execute(
+                    "INSERT INTO embedding_projection_changes (source_kind, source_id) VALUES
+                       ('memory', 'first'), ('github_issue', 'retired'), ('tool', 'last')",
+                    &[],
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let watermark = state.watermark().await.unwrap();
+        let changes = state.changes_after(0, Some(watermark)).await.unwrap();
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.source_id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "retired", "last"]
+        );
+        assert!(changes[0].sequence < changes[1].sequence);
+        assert!(changes[1].sequence < changes[2].sequence);
+        assert_eq!(changes[2].sequence, watermark);
+        assert_eq!(
+            changes[0].source_kind,
+            ProjectionChangeKind::Managed(Memory)
+        );
+        assert_eq!(
+            changes[1].source_kind,
+            ProjectionChangeKind::RetiredGithubIssue
+        );
+        assert_eq!(changes[2].source_kind, ProjectionChangeKind::Managed(Tool));
+        let retired_only = state
+            .changes_after(changes[0].sequence, Some(changes[1].sequence))
+            .await
+            .unwrap();
+        assert_eq!(retired_only, &changes[1..2]);
+    });
+}
+
+#[test]
+fn append_rejects_empty_source_id() {
+    with_state(async |pool, state| {
+        pool.transaction::<_, Error, _>(None, async |transaction| {
+            assert!(matches!(
+                state.append_change(transaction, Memory, "", false).await,
+                Err(Error::MissingSourceId)
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.watermark().await.unwrap(), 0);
+    });
+}
+
+#[test]
 fn shared_appends_overlap_while_watermark_waits() {
     with_state(async |pool, state| {
         let (appended, ready) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let parent_pool = Arc::clone(pool);
+        let writer = state.clone();
         let first = tokio::spawn(async move {
             parent_pool
                 .transaction::<_, Error, _>(None, async |transaction| {
-                    let sequence = EmbeddingGenerationState::append_change(
-                        transaction,
-                        Memory,
-                        "first",
-                        false,
-                    )
-                    .await?;
+                    let sequence = writer
+                        .append_change(transaction, Memory, "first", false)
+                        .await?;
                     appended.send(()).unwrap();
                     released.await.unwrap();
                     Ok(sequence)
@@ -169,7 +231,9 @@ fn shared_appends_overlap_while_watermark_waits() {
                     .await?
                     .get(0);
                 assert!(shares, "the first append should hold a shared ledger lock");
-                EmbeddingGenerationState::append_change(transaction, Memory, "second", false).await
+                state
+                    .append_change(transaction, Memory, "second", false)
+                    .await
             })
             .await
             .unwrap();
@@ -414,7 +478,7 @@ fn gc_waits_for_unexpired_incompatible_ack() {
     with_state(async |pool, state| {
         assert!(state.can_collect("new", 9).await.unwrap());
         for (generation, revision, acknowledged) in [
-            ("new", 9, false),
+            ("new", 9_i64, false),
             ("old", 9, true),
             ("new", 8, true),
             ("new", 9, true),

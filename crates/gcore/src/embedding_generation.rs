@@ -1,12 +1,18 @@
 //! Shared serving binding and projection state for a managed embedding generation.
 
+mod lease;
+mod ledger;
 mod managed;
+mod seam;
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+pub use lease::EmbeddingServingLease;
+pub use ledger::{EmbeddingGenerationState, ProjectionChange, ProjectionChangeKind};
 pub use managed::{managed_projection_targets, serving_binding};
+pub use seam::{CollectionRebuildSeam, EmbeddingServingSlot, RetargetCapture, ServingGeneration};
 
 use crate::{
     config::EmbeddingConfig,
@@ -36,6 +42,10 @@ pub struct EmbeddingGenerationSnapshot {
 impl EmbeddingGenerationSnapshot {
     /// Read the selected non-secret rows and their global revision in one SQL snapshot.
     pub async fn read(pool: &Pool) -> Result<Self, EmbeddingGenerationError> {
+        Self::read_keys(pool, managed::SNAPSHOT_KEYS).await
+    }
+
+    async fn read_keys(pool: &Pool, keys: &[&str]) -> Result<Self, EmbeddingGenerationError> {
         pool.transaction(None, async |transaction| {
             let rows = transaction
                 .query(
@@ -44,7 +54,7 @@ impl EmbeddingGenerationSnapshot {
                      LEFT JOIN config_store AS c
                          ON c.key = ANY($1::text[]) AND NOT c.is_secret
                      WHERE s.id IS TRUE",
-                    &[&managed::SNAPSHOT_KEYS],
+                    &[&keys],
                 )
                 .await?;
             let revision = rows
@@ -81,6 +91,7 @@ pub struct CapturedEmbeddingConfig {
 }
 
 /// The model and collection state a consumer serves together.
+#[derive(Clone, PartialEq)]
 pub struct EmbeddingServingBinding {
     pub config: EmbeddingConfig,
     pub dim: u32,
@@ -127,163 +138,14 @@ pub enum EmbeddingGenerationError {
     LeaseRenewTransient(#[source] TransactionError),
     #[error("embedding serving retarget is no longer current")]
     StaleRetarget,
+    #[error("embedding serving lease duration is invalid")]
+    InvalidLeaseDuration,
+    #[error("embedding projection source kind is unsupported")]
+    UnsupportedSourceKind,
+    #[error("embedding projection source ID is required")]
+    MissingSourceId,
     #[error("embedding generation is unavailable")]
     Unavailable,
     #[error(transparent)]
     Storage(#[from] TransactionError),
-}
-
-/// A source mutation in projection replay order.
-#[derive(Debug, Eq, PartialEq)]
-pub struct ProjectionChange {
-    pub sequence: i64,
-    pub source_kind: ProjectionSourceKind,
-    pub source_id: String,
-    pub is_tombstone: bool,
-}
-
-pub struct EmbeddingGenerationState;
-
-impl EmbeddingGenerationState {
-    pub fn new(_pool: std::sync::Arc<Pool>) -> Self {
-        Self
-    }
-
-    pub async fn append_change(
-        _transaction: &crate::postgres_pool::Transaction<'_>,
-        _kind: ProjectionSourceKind,
-        _source_id: &str,
-        _is_tombstone: bool,
-    ) -> Result<i64, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub async fn watermark(&self) -> Result<i64, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub async fn changes_after(
-        &self,
-        _sequence: i64,
-        _up_to: Option<i64>,
-    ) -> Result<Vec<ProjectionChange>, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub async fn projection_targets(
-        &self,
-        _kind: ProjectionSourceKind,
-        primary: &str,
-    ) -> Result<Vec<String>, EmbeddingGenerationError> {
-        Ok(vec![primary.to_owned()])
-    }
-
-    pub async fn can_collect(
-        &self,
-        _generation: &str,
-        _revision: i64,
-    ) -> Result<bool, EmbeddingGenerationError> {
-        Ok(false)
-    }
-
-    pub fn prepare_serving_lease(
-        &self,
-        _daemon_instance_id: uuid::Uuid,
-        _binding: &EmbeddingServingBinding,
-        _lease_duration: std::time::Duration,
-        _required_watermark: i64,
-    ) -> EmbeddingServingLease {
-        EmbeddingServingLease
-    }
-}
-
-pub struct EmbeddingServingLease;
-
-impl EmbeddingServingLease {
-    pub async fn activate(&self) -> Result<(), EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub async fn renew(&self) -> Result<(), EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub fn assert_serving(&self) -> Result<(), EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub fn fence(&self) {}
-}
-
-pub struct RetargetCapture {
-    pub rebuild_required: bool,
-}
-
-pub struct ServingGeneration {
-    pub binding: EmbeddingServingBinding,
-    pub lease: std::sync::Arc<EmbeddingServingLease>,
-}
-
-/// Holds the published, coherent model, collection and lease.
-#[derive(Default)]
-pub struct EmbeddingServingSlot;
-
-impl EmbeddingServingSlot {
-    pub fn begin_retarget(
-        &self,
-        _binding: &EmbeddingServingBinding,
-    ) -> Result<RetargetCapture, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub fn publish_retarget(
-        &self,
-        _capture: RetargetCapture,
-        _binding: EmbeddingServingBinding,
-        _lease: std::sync::Arc<EmbeddingServingLease>,
-    ) -> Result<(), EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub fn current(&self) -> Option<std::sync::Arc<ServingGeneration>> {
-        None
-    }
-
-    pub fn dispose(&self) {}
-}
-
-pub trait CollectionRebuildSeam: Send + Sync {
-    fn rebuild<'a>(
-        &'a self,
-        _physical_name: &'a str,
-        _config: &'a EmbeddingConfig,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), EmbeddingGenerationError>> + Send + 'a>>
-    {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn project_change<'a>(
-        &'a self,
-        _source_id: &'a str,
-        _physical_name: &'a str,
-        _config: &'a EmbeddingConfig,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), EmbeddingGenerationError>> + Send + 'a>>
-    {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn promote<'a>(
-        &'a self,
-        _config: &'a EmbeddingConfig,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), EmbeddingGenerationError>> + Send + 'a>>
-    {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn discard(
-        &self,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), EmbeddingGenerationError>> + Send + '_>>
-    {
-        Box::pin(async { Ok(()) })
-    }
 }
