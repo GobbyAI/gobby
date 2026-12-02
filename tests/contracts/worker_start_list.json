@@ -20,7 +20,6 @@
   ],
   "lifespan": [
     "pending_interaction_expire",
-    "vision_temp_sweep",
     "interactive_attention_monitor",
     "session_liveness_monitor"
   ],

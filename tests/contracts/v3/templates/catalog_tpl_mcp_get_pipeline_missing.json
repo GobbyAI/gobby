@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_get_pipeline_missing",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "MCP gobby-workflows:get_pipeline",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "get_pipeline",
+    "arguments": {
+      "name": "synthetic-tpl-absent"
+    }
+  },
+  "mask": []
+}

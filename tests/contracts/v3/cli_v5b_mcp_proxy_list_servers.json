@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_list_servers",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy list-servers",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "list-servers"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "MCP Servers (22/24 connected):\nNAME  SCOPE  TEMPLATE  STATE\ngobby-decisions      connected\ngobby-tasks      connected\ngobby-tasks-ops      connected\ngobby-plans      connected\ngobby-feedback      connected\ngobby-results      connected\ngobby-sessions      connected\ngobby-memory      connected\ngobby-review-learning      connected\ngobby-workflows      connected\ngobby-metrics      connected\ngobby-agents      connected\ngobby-worktrees      connected\ngobby-workspaces      connected\ngobby-clones      connected\ngobby-merge      connected\ngobby-hub      connected\ngobby-config      connected\ngobby-voice      connected\ngobby-skills      connected\ngobby-cron      connected\ngobby-communications      connected\ncli-v5b-fixture  global    pending\ncli-v5b-retired-server  global    disabled\n",
+    "stderr": ""
+  },
+  "mask": []
+}

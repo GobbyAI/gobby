@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+import gobby.llm.base as llm_base
 from gobby.llm.base import VisionInputError
 from gobby.llm.image_payloads import (
     MAX_IMAGE_BYTES,
@@ -21,6 +22,19 @@ from gobby.llm.image_payloads import (
     prepare_image_data,
     prepare_image_inputs,
 )
+
+
+def test_llm_base_keeps_only_the_image_input_error() -> None:
+    removed = {
+        "VisionProviderError",
+        "VisionProviderUnavailableError",
+        "_VISION_ERROR_SENTINEL_PREFIXES",
+        "validate_vision_description",
+    }
+
+    assert removed.isdisjoint(vars(llm_base))
+    assert llm_base.VisionInputError is VisionInputError
+    assert issubclass(VisionInputError, ValueError)
 
 
 async def test_oversized_image_is_rejected_before_open_or_encoding(tmp_path: Path) -> None:

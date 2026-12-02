@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_list_skills_default",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "daemon": "own",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:list_skills",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "list_skills",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_list_skills_default.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "count": 2,
+      "skills": [
+        {
+          "id": "351f331b-822e-54cc-a7b1-46edd99a968c",
+          "name": "syn-g-e539f35cb8",
+          "description": "Synthetic skill g for a corpus case.",
+          "category": null,
+          "tags": [],
+          "enabled": true,
+          "source": "installed",
+          "loads": 0,
+          "last_used": null
+        },
+        {
+          "id": "0f95b16f-7a49-5a85-b4e7-db93f405a0ca",
+          "name": "syn-off-4c070d704e",
+          "description": "Synthetic skill off for a corpus case.",
+          "category": null,
+          "tags": [],
+          "enabled": false,
+          "source": "installed",
+          "loads": 0,
+          "last_used": null
+        }
+      ]
+    }
+  },
+  "mask": []
+}

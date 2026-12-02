@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_get_plan_not_found",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:get_plan",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "get_plan",
+    "arguments": {
+      "plan_id_or_ref": "task-9-synthetic-missing",
+      "project": "de36700f-523c-5d36-8364-887de8ffdc70"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_get_plan_not_found.sql"
+    }
+  ],
+  "response": {
+    "ok": false,
+    "error": "plan_not_found",
+    "message": "plan not found: task-9-synthetic-missing",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "plans",
+      "key": [
+        "project_id",
+        "plan_id"
+      ],
+      "columns": [
+        "project_id",
+        "plan_id",
+        "plan_path",
+        "plan_hash",
+        "plan_kind",
+        "state",
+        "root_task_ref"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

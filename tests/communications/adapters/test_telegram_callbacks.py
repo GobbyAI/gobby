@@ -377,7 +377,6 @@ async def test_inbound_callback_preserves_registry_session_after_identity_resolu
         session_id="identity-session",
     )
     manager.get_voice_transcriber.return_value = None
-    manager.get_vision_extract_service.return_value = None
     manager.event_callback = None
     manager.reaction_handler = None
     callback = CommsMessage(

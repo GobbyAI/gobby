@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_all_failed",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_dec_partial",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {
+        "ranking": {
+          "type": "score",
+          "instructions": "Score the fixture.",
+          "levels": [
+            "Low",
+            "High"
+          ]
+        }
+      }
+    }
+  },
+  "response": {
+    "success": false,
+    "reason": "http_status",
+    "detail": "HTTP 400",
+    "error": "http_status: HTTP 400",
+    "answers": {
+      "ranking": {
+        "type": "score",
+        "success": false,
+        "reason": "http_status",
+        "detail": "HTTP 400"
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "rejection"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "rejection",
+          "method": "POST",
+          "path": "/v1/systemone",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-score-model",
+            "state": {
+              "fixture": "synthetic decision"
+            },
+            "questions": {
+              "ranking": {
+                "type": "score",
+                "instructions": "Score the fixture.",
+                "criteria": [
+                  "Low",
+                  "High"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

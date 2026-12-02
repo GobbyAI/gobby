@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_doctor_grant_forged_identity",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "forged-project"
+    },
+    "body": null
+  },
+  "mask": []
+}

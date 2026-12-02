@@ -1,0 +1,179 @@
+{
+  "schema_version": 1,
+  "family": "catalog_cron",
+  "cases": [
+    {
+      "id": "route_protected_runs_no_runner",
+      "kind": "vector",
+      "target": "protected_runs",
+      "kwargs": {
+        "runner": "none"
+      },
+      "expect": {
+        "result": {
+          "status": 503,
+          "body": {
+            "detail": "runner unavailable"
+          }
+        }
+      }
+    },
+    {
+      "id": "route_protected_runs_no_scheduler",
+      "kind": "vector",
+      "target": "protected_runs",
+      "kwargs": {
+        "runner": "no_scheduler"
+      },
+      "expect": {
+        "result": {
+          "status": 200,
+          "body": {
+            "runs": []
+          }
+        }
+      }
+    },
+    {
+      "id": "route_protected_runs_own_protected_run",
+      "kind": "vector",
+      "target": "protected_runs",
+      "kwargs": {
+        "runner": "scheduler",
+        "runs": [
+          {
+            "label": "protected",
+            "protected": true,
+            "started_seconds_ago": 600
+          }
+        ]
+      },
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.scheduler.scheduler:utc_now"
+        ]
+      },
+      "expect": {
+        "result": {
+          "status": 200,
+          "body": {
+            "runs": [
+              {
+                "run_id": "run:protected",
+                "job_id": "job:protected",
+                "job_name": "catalog-cron-protected",
+                "started_at": "<set at runtime>",
+                "elapsed_seconds": 600.0,
+                "remaining_seconds": 840.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "route_protected_runs_own_unprotected_run_excluded",
+      "kind": "vector",
+      "target": "protected_runs",
+      "kwargs": {
+        "runner": "scheduler",
+        "runs": [
+          {
+            "label": "unprotected",
+            "protected": false,
+            "started_seconds_ago": 600
+          }
+        ]
+      },
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.scheduler.scheduler:utc_now"
+        ]
+      },
+      "expect": {
+        "result": {
+          "status": 200,
+          "body": {
+            "runs": []
+          }
+        }
+      }
+    },
+    {
+      "id": "route_protected_runs_expired_lease_is_excluded",
+      "kind": "vector",
+      "target": "protected_runs",
+      "kwargs": {
+        "runner": "scheduler",
+        "runs": [
+          {
+            "label": "expired",
+            "protected": true,
+            "started_seconds_ago": 2000
+          },
+          {
+            "label": "live",
+            "protected": true,
+            "started_seconds_ago": 1439
+          }
+        ]
+      },
+      "clock": {
+        "instant": "2027-01-01T12:00:00+00:00",
+        "targets": [
+          "gobby.scheduler.scheduler:utc_now"
+        ]
+      },
+      "expect": {
+        "result": {
+          "status": 200,
+          "body": {
+            "runs": [
+              {
+                "run_id": "run:live",
+                "job_id": "job:live",
+                "job_name": "catalog-cron-live",
+                "started_at": "<set at runtime>",
+                "elapsed_seconds": 1439.0,
+                "remaining_seconds": 1.0
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "route_run_now_scheduler_unavailable",
+      "kind": "vector",
+      "target": "run_now_without_scheduler",
+      "expect": {
+        "result": {
+          "status": 503,
+          "body": {
+            "detail": {
+              "code": "cron_scheduler_unavailable",
+              "message": "Cron scheduler is not available"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "tool_run_cron_job_scheduler_unavailable",
+      "kind": "vector",
+      "target": "run_tool_without_scheduler",
+      "kwargs": {
+        "job_id": "b3c5e7a9-1d2f-4a6b-8c0e-2f4a6b8c0e1d"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "cron_scheduler_unavailable",
+          "error": "Cron scheduler is not available"
+        }
+      }
+    }
+  ]
+}

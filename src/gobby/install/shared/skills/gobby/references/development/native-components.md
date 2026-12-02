@@ -29,7 +29,8 @@ Use [code-index guidance](../code-index/overview.md) for indexing/navigation
 operations. Native graph transport belongs to core; graph facts and projection
 policy belong to gcode. `ghook --diagnose --cli codex --type SessionStart` is a
 non-dispatch probe; `ghook schema-identity --json` does not apply schema.
-`ghook --version` writes a runtime stamp. Fabricated `--gobby-owned` events and
+`ghook --version` writes a runtime stamp.
+`ghook --runtime-stamp` prints that runtime stamp. Fabricated `--gobby-owned` events and
 spool recovery require isolated state, not live sessions.
 
 ## Build, install and verify
@@ -83,4 +84,4 @@ or any rule active. Template defaults are source evidence only. Native spawning
 requires an available host and has no silent fallback; use typed failures
 and the relevant agent/session recovery procedure.
 
-_Version: 1.1.3_
+_Version: 1.1.4_

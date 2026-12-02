@@ -1,0 +1,153 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_chat_codex_events",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "group": "llm_tool_chat_cli",
+  "tags": [
+    "head:2ca2649e4bf885fa96318c28d3daeb44d205bead"
+  ],
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Inspect the synthetic fixture."
+        }
+      ],
+      "project_path": "@checkout@",
+      "tool_policy": {
+        "cli": "gcode",
+        "tools": [
+          "search"
+        ],
+        "allow_mutation": false
+      },
+      "caller": "synthetic-tester",
+      "request_id": "11335577-1133-4133-8133-113355771133",
+      "provider": "codex",
+      "model": "synthetic-codex-model"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "choices": [
+        {
+          "message": {
+            "role": "assistant",
+            "content": "The synthetic fixture is ready."
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "model": "synthetic-codex-model",
+      "investigation": {
+        "caller": "synthetic-tester",
+        "request_id": "11335577-1133-4133-8133-113355771133",
+        "tool_use_count": 0,
+        "turns": 1,
+        "tools": {},
+        "adapter_style": "daemon",
+        "stop_reason": "completed"
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "codex"
+        ]
+      },
+      "recorded": [
+        {
+          "name": "codex",
+          "argv": [
+            "app-server",
+            "-c",
+            "mcp_servers={}",
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.unified_exec=false",
+            "-c",
+            "features.apply_patch_freeform=false",
+            "-c",
+            "features.web_search_cached=false",
+            "-c",
+            "features.web_search_request=false",
+            "-c",
+            "features.standalone_web_search=false",
+            "-c",
+            "features.image_generation=false",
+            "-c",
+            "features.browser_use=false",
+            "-c",
+            "features.browser_use_external=false",
+            "-c",
+            "features.browser_use_full_cdp_access=false",
+            "-c",
+            "features.in_app_browser=false",
+            "-c",
+            "features.computer_use=false",
+            "-c",
+            "features.js_repl=false",
+            "-c",
+            "features.code_mode=false",
+            "-c",
+            "features.code_mode_host=false",
+            "-c",
+            "features.artifact=false",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.enable_mcp_apps=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.skill_search=false",
+            "-c",
+            "features.skill_mcp_dependency_install=false",
+            "-c",
+            "features.tool_suggest=false",
+            "-c",
+            "features.goals=false",
+            "-c",
+            "features.request_permissions_tool=false",
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.multi_agent_v2=false",
+            "-c",
+            "tools.web_search=false"
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

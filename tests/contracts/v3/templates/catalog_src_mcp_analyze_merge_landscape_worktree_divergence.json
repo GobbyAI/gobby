@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_analyze_merge_landscape_worktree_divergence",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:analyze_merge_landscape",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "analyze_merge_landscape",
+    "arguments": {
+      "project_id": "a8138497-8b77-59fd-8b1a-bddf5933d222"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_analyze_merge_landscape_worktree_divergence.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

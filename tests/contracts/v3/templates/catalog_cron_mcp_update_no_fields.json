@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_update_no_fields",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:update_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "update_cron_job",
+    "arguments": {
+      "job_id": "393e0f51-4253-532f-b7b3-d62c453ac3be"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_update_no_fields.sql"
+    }
+  ],
+  "mask": []
+}

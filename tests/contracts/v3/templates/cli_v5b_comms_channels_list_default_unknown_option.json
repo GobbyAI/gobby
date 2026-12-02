@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_list_default_unknown_option",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms channels list-default",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "list-default",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

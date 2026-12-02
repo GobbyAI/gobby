@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plans_validate_plan_fixture",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby plans validate",
+  "invocation": {
+    "argv": [
+      "plans",
+      "validate",
+      "cli-fixture-plan.md"
+    ],
+    "stdin": null,
+    "cwd": "plan"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Plan: @root:cwd@/cli-fixture-plan.md\nPhases: 1\n  1: Setup\n",
+    "stderr": "Warning: No code index is available for project @uuid:1@\n"
+  },
+  "mask": []
+}

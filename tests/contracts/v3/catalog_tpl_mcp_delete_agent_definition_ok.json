@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_delete_agent_definition_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:delete_agent_definition",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "delete_agent_definition",
+    "arguments": {
+      "name": "synthetic-tpl-ma-delete"
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_delete_agent_definition_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "deleted": {
+        "id": "dd38e32d-e783-56d8-8354-6995c61cd4db",
+        "name": "synthetic-tpl-ma-delete"
+      }
+    }
+  },
+  "mask": []
+}

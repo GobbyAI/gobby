@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_predict_conflicts_no_branch_case",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:predict_conflicts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "predict_conflicts",
+    "arguments": {
+      "worktree_ids": [
+        "d1000258-4000-4f00-8a01-000000000001"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_predict_conflicts_no_branch_case.sql"
+    }
+  ],
+  "mask": []
+}

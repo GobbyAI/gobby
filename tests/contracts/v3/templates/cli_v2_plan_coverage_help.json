@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plan_coverage_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby plan coverage",
+  "invocation": {
+    "argv": [
+      "plan",
+      "coverage",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "mask": []
+}

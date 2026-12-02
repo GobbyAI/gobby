@@ -1,0 +1,8 @@
+-- Three synthetic expansion runs of the epic #1, after the task fixture. The compiled run and the
+-- failed run hold one valid compiled spec (one phase, one synthetic child); the completed run
+-- holds an empty spec and created no task.
+INSERT INTO expansion_runs (id, parent_task_id, project_id, status, input_source, compiled_spec_json, task_id_map_json, created_task_ids_json, error, created_at, updated_at, completed_at)
+VALUES
+  ('c2000000-0000-4000-8000-0000000000e1', 'c2000000-0000-4000-8000-000000000001', '00000000-0000-0000-0000-000000000e2e', 'compiled', 'task', '{"phases": [{"id": "synthetic-phase", "title": "Synthetic phase", "task_ids": ["synthetic-child"]}], "tasks": [{"id": "synthetic-child", "phase_id": "synthetic-phase", "title": "Synthetic expanded child", "description": "Synthetic expanded child.", "category": "code"}], "dependencies": []}', NULL, NULL, NULL, '2026-01-11T00:00:00Z', '2026-01-11T00:00:00Z', NULL),
+  ('c2000000-0000-4000-8000-0000000000e2', 'c2000000-0000-4000-8000-000000000001', '00000000-0000-0000-0000-000000000e2e', 'completed', 'task', '{"tasks": []}', '{}', '[]', NULL, '2026-01-12T00:00:00Z', '2026-01-12T00:00:00Z', '2026-01-12T00:00:00Z'),
+  ('c2000000-0000-4000-8000-0000000000e3', 'c2000000-0000-4000-8000-000000000001', '00000000-0000-0000-0000-000000000e2e', 'failed', 'task', '{"phases": [{"id": "synthetic-phase", "title": "Synthetic phase", "task_ids": ["synthetic-child"]}], "tasks": [{"id": "synthetic-child", "phase_id": "synthetic-phase", "title": "Synthetic expanded child", "description": "Synthetic expanded child.", "category": "code"}], "dependencies": []}', NULL, NULL, 'Synthetic apply failure.', '2026-01-13T00:00:00Z', '2026-01-13T00:00:00Z', NULL);

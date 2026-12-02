@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_create_agent_run",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP POST /api/skills",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "11b35761-9c06-56fe-916d-f8bc34a0afdf"
+    },
+    "body": {
+      "name": "syn-a-155c1c2d58",
+      "description": "Synthetic skill created by a corpus case.",
+      "content": "# Synthetic\n\nCreated.\n",
+      "project_id": "11b35761-9c06-56fe-916d-f8bc34a0afdf"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": []
+}

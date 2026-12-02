@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_send",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby comms send",
+  "invocation": {
+    "argv": [
+      "comms",
+      "send",
+      "cli-v5b-slack",
+      "cli-v5b message"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Message sent to cli-v5b-slack\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+            "direction": "outbound",
+            "content": "cli-v5b message",
+            "content_type": "text",
+            "platform_message_id": "1700000000.000100",
+            "status": "sent"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      },
+      "recorded": [
+        {
+          "host": "slack.com",
+          "method": "POST",
+          "path": "/api/chat.postMessage",
+          "semantic": {
+            "destination": "C0CLIV5B0001",
+            "text": "cli-v5b message",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

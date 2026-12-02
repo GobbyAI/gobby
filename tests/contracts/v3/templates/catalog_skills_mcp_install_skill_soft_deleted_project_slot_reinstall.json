@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_soft_deleted_project_slot_reinstall",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "group": "consumer_replay",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:install_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "install_skill",
+    "arguments": {
+      "source": "@checkout@/skills/synthetic-reinstall-guide",
+      "project_scoped": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_install_skill_soft_deleted_project_slot_reinstall.sql"
+    },
+    {
+      "file": {
+        "path": "skills/synthetic-reinstall-guide/SKILL.md",
+        "text": "---\nname: synthetic-reinstall-guide\ndescription: Synthetic installed guide.\n---\n\nSynthetic live guide.\n",
+        "mtime": "2026-01-01T00:00:00+00:00"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "source_type",
+        "project_id",
+        "source",
+        "enabled"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

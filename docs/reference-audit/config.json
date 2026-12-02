@@ -67,7 +67,6 @@
         "capability-status-routes",
         "consumed-routes",
         "d1-voice-transcription-and-translation",
-        "d2-vision-extraction",
         "d3-text-generation",
         "d4-provider-and-model-discovery",
         "per-request-resolution",

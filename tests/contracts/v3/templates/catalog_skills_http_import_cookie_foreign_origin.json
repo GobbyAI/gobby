@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_import_cookie_foreign_origin",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/skills/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/import",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "ed62b937-f56f-5368-8a9f-dcca0a401137",
+      "Origin": "http://foreign.corpus.test"
+    },
+    "body": {
+      "source": "./skills/absent-synthetic-skill",
+      "project_id": "ed62b937-f56f-5368-8a9f-dcca0a401137"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

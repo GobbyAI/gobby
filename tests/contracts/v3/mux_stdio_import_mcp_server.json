@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5",
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f",
     "known_bad_candidate:stdio-mcp-registry-tools-refused"
   ],
   "ledger_key": "MCP stdio gobby:import_mcp_server",

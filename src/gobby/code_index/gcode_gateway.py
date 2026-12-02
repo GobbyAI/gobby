@@ -10,13 +10,37 @@ import signal
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
-from pathlib import Path, PurePath, PureWindowsPath
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+from gobby.code_index.gcode_errors import (
+    GcodeBusyError,
+    GcodeCommandError,
+    GcodeCommandResult,
+    GcodeDaemonConfigUnavailableError,
+    GcodeEmbeddingTransportError,
+    GcodeFalkorTransportError,
+    GcodeGatewayError,
+    GcodeIndexedFileNotFoundError,
+    GcodeInputValidationError,
+    GcodeJsonError,
+    GcodeProjectNotFoundError,
+    GcodeTimeoutError,
+    GcodeUnavailableError,
+    GcodeVersionError,
+    _validate_user_gcode_value,
+)
+
+# Private helpers re-exported for importers that predate gcode_errors.
+from gobby.code_index.gcode_errors import (
+    _classify_gcode_command_error as _classify_gcode_command_error,
+)
+from gobby.code_index.gcode_errors import (
+    _typed_gcode_error as _typed_gcode_error,
+)
 from gobby.code_index.gcode_reconcile import GcodeReconcileMixin
 from gobby.code_index.gcode_versions import (
     GCODE_ALLOW_MISSING_INDEXED_FILE_VERSION,
@@ -41,11 +65,6 @@ class GcodeIndexLock(Enum):
 
 
 _VERSION_PATTERN = re.compile(r"\b(\d+\.\d+\.\d+(?:\.\d+)?)\b")
-_PROJECT_NOT_FOUND_PATTERN = re.compile(r"Project '([^']+)' not found")
-# gcode reports an unregistered or moved checkout as a one-line typed JSON
-# payload on stderr: {"error": "checkout_required" | "checkout_mismatch",
-# "message": ..., "recovery": ...} (since #21444).
-_CHECKOUT_ERROR_CODES = frozenset({"checkout_required", "checkout_mismatch"})
 _TIMEOUT_OUTPUT_LIMIT_BYTES = 4096
 _PROCESS_CLEANUP_TIMEOUT_SECONDS = 1.0
 # Process-wide reader installed by the daemon; None keeps pinning on.
@@ -147,273 +166,6 @@ async def _kill_collect_and_reap(
         raise cleanup_error
     assert result is not None
     return result
-
-
-def _typed_gcode_error(stderr_text: str) -> dict[str, Any] | None:
-    """Return gcode's typed JSON error payload from stderr, when it printed one."""
-    for line in reversed(stderr_text.strip().splitlines()):
-        candidate = line.strip()
-        if not candidate.startswith("{"):
-            continue
-        try:
-            payload = json.loads(candidate)
-        except ValueError:
-            continue
-        if isinstance(payload, dict) and isinstance(payload.get("error"), str):
-            return payload
-    return None
-
-
-# Stderr signatures for embedding-endpoint transport failures (incident #18196
-# logged: "embedding response was invalid: AI transport failed: error sending
-# request for url (http://localhost:1234/v1/embeddings)").
-_EMBEDDING_TRANSPORT_SIGNATURES = (
-    "ai transport failed",
-    "embedding response was invalid",
-)
-_FALKOR_TRANSPORT_SIGNATURES = (
-    "os error 35",
-    "resource temporarily unavailable",
-    "would block",
-    "query timed out",
-    "max execution time",
-)
-_INDEXED_FILE_NOT_FOUND_PATTERN = re.compile(
-    r"indexed file `([^`]+)` was not found for project (\S+)"
-)
-
-
-class GcodeGatewayError(RuntimeError):
-    """Base error for gcode graph gateway failures."""
-
-
-class GcodeUnavailableError(GcodeGatewayError):
-    """Raised when the gcode binary cannot be executed."""
-
-
-class GcodeVersionError(GcodeGatewayError):
-    """Raised when gcode is too old for daemon graph cutover."""
-
-
-class GcodeTimeoutError(GcodeGatewayError):
-    """Raised when gcode or one of its grant operations exceeds its timeout."""
-
-    def __init__(self, message: str, *, stdout: str = "", stderr: str = "") -> None:
-        self.stdout = stdout
-        self.stderr = stderr
-        super().__init__(message)
-
-
-class GcodeCommandError(GcodeGatewayError):
-    """Raised when gcode exits non-zero."""
-
-    def __init__(
-        self,
-        command: Sequence[str],
-        returncode: int,
-        stderr: str,
-        *,
-        stdout: str = "",
-    ) -> None:
-        self.command = tuple(command)
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-        detail = stderr or "<no stderr>"
-        super().__init__(f"gcode exited {returncode}: {detail}")
-
-
-class GcodeDaemonConfigUnavailableError(GcodeCommandError):
-    """Raised when gcode cannot fetch daemon-served effective configuration."""
-
-
-class GcodeBusyError(GcodeCommandError):
-    """Raised when every requested gcode file lock is contended."""
-
-    def __init__(
-        self,
-        command: Sequence[str],
-        returncode: int,
-        stdout: str,
-        busy_files: Sequence[str],
-    ) -> None:
-        self.busy_files = tuple(busy_files)
-        super().__init__(command, returncode, "gcode file locks busy", stdout=stdout)
-
-
-@dataclass(frozen=True)
-class GcodeCommandResult:
-    """Captured gcode command outcome for maintenance logging."""
-
-    command: tuple[str, ...]
-    returncode: int | None
-    stdout: str
-    stderr: str
-    started_at: str
-    completed_at: str
-    duration_seconds: float
-    timeout_seconds: float | None
-    timed_out: bool = False
-
-    @property
-    def success(self) -> bool:
-        return not self.timed_out and self.returncode == 0
-
-
-class GcodeProjectNotFoundError(GcodeCommandError):
-    """Raised when gcode no longer has a project for the requested root."""
-
-    def __init__(
-        self,
-        command: Sequence[str],
-        returncode: int,
-        stderr: str,
-        project_path: str,
-        *,
-        stdout: str = "",
-    ) -> None:
-        self.project_path = project_path
-        super().__init__(command, returncode, stderr, stdout=stdout)
-
-
-class GcodeIndexedFileNotFoundError(GcodeCommandError):
-    """Raised when an indexed file is not found in the gcode index."""
-
-    def __init__(
-        self,
-        command: Sequence[str],
-        returncode: int,
-        stderr: str,
-        file_path: str,
-        project_id: str,
-        *,
-        stdout: str = "",
-    ) -> None:
-        self.file_path = file_path
-        self.project_id = project_id
-        super().__init__(command, returncode, stderr, stdout=stdout)
-
-
-class GcodeEmbeddingTransportError(GcodeCommandError):
-    """Raised when gcode fails because the embedding endpoint is unreachable.
-
-    Distinct from generic ``GcodeCommandError`` so the vector-sync circuit
-    breaker trips only on embedding-transport failures, never on unrelated
-    per-file command errors.
-    """
-
-
-class GcodeFalkorTransportError(GcodeCommandError):
-    """Raised when gcode fails because FalkorDB I/O timed out or returned EAGAIN.
-
-    Distinct from generic ``GcodeCommandError`` so graph sync can retry
-    transient Redis/FalkorDB contention without treating Cypher errors as
-    transport failures.
-    """
-
-
-class GcodeJsonError(GcodeGatewayError):
-    """Raised when gcode returns invalid JSON."""
-
-
-class GcodeInputValidationError(GcodeGatewayError):
-    """Raised when user-controlled gcode argv values fail daemon validation."""
-
-    def __init__(self, parameter: str, value: str, reason: str) -> None:
-        self.parameter = parameter
-        self.value = value
-        self.reason = reason
-        super().__init__(f"Invalid {parameter}: {reason}")
-
-
-def _validate_user_gcode_value(parameter: str, value: str) -> str:
-    # A value may start with '-' (a repository file can be named that way), so callers
-    # attach it to its option (``--file=<value>``) where gcode cannot read it as an option.
-    if PurePath(value).is_absolute() or PureWindowsPath(value).is_absolute():
-        raise GcodeInputValidationError(parameter, value, "value must not be an absolute path")
-    if ".." in PurePath(value).parts or ".." in PureWindowsPath(value).parts:
-        raise GcodeInputValidationError(parameter, value, "value must not contain '..' segments")
-    return value
-
-
-def _command_project_path(command: Sequence[str]) -> str | None:
-    try:
-        project_arg_index = command.index("--project")
-    except ValueError:
-        return None
-    project_path_index = project_arg_index + 1
-    if project_path_index >= len(command):
-        return None
-    return command[project_path_index]
-
-
-def _classify_gcode_command_error(
-    command: Sequence[str],
-    returncode: int,
-    stderr_text: str,
-    stdout_text: str = "",
-) -> GcodeCommandError | GcodeTimeoutError:
-    if returncode == 3:
-        try:
-            payload = json.loads(stdout_text)
-        except ValueError:
-            payload = None
-        busy = payload.get("busy_files") if isinstance(payload, dict) else None
-        completed = payload.get("completed_files") if isinstance(payload, dict) else None
-        if (
-            isinstance(busy, list)
-            and busy
-            and all(isinstance(path, str) for path in busy)
-            and completed == []
-        ):
-            return GcodeBusyError(command, returncode, stdout_text, busy)
-    if is_daemon_effective_config_transport_error(stderr_text):
-        return GcodeDaemonConfigUnavailableError(
-            command,
-            returncode,
-            stderr_text,
-            stdout=stdout_text,
-        )
-    if match := _INDEXED_FILE_NOT_FOUND_PATTERN.search(stderr_text):
-        return GcodeIndexedFileNotFoundError(
-            command,
-            returncode,
-            stderr_text,
-            match.group(1),
-            match.group(2),
-            stdout=stdout_text,
-        )
-    if match := _PROJECT_NOT_FOUND_PATTERN.search(stderr_text):
-        return GcodeProjectNotFoundError(
-            command,
-            returncode,
-            stderr_text,
-            match.group(1),
-            stdout=stdout_text,
-        )
-    payload = _typed_gcode_error(stderr_text)
-    if payload is not None and payload.get("error") == "timeout":
-        return GcodeTimeoutError(
-            f"gcode exited {returncode}: {stderr_text}",
-            stdout=stdout_text,
-            stderr=stderr_text,
-        )
-    if payload is not None and payload.get("error") in _CHECKOUT_ERROR_CODES:
-        project_path = _command_project_path(command)
-        if project_path is not None:
-            return GcodeProjectNotFoundError(
-                command,
-                returncode,
-                stderr_text,
-                project_path,
-                stdout=stdout_text,
-            )
-    lowered = stderr_text.lower()
-    if any(signature in lowered for signature in _EMBEDDING_TRANSPORT_SIGNATURES):
-        return GcodeEmbeddingTransportError(command, returncode, stderr_text, stdout=stdout_text)
-    if any(signature in lowered for signature in _FALKOR_TRANSPORT_SIGNATURES):
-        return GcodeFalkorTransportError(command, returncode, stderr_text, stdout=stdout_text)
-    return GcodeCommandError(command, returncode, stderr_text, stdout=stdout_text)
 
 
 class GcodeGateway(GcodeReconcileMixin):
@@ -559,10 +311,41 @@ class GcodeGateway(GcodeReconcileMixin):
         )
 
     async def graph_clear(
-        self, project_id: str, *, env: Mapping[str, str] | None = None
+        self,
+        project_id: str,
+        *,
+        orphan_only: bool = False,
+        env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         project_id = _validate_user_gcode_value("project_id", project_id)
-        return await self._run_json(["graph", "clear", f"--project-id={project_id}"], env=env)
+        args = ["graph", "clear", f"--project-id={project_id}"]
+        if orphan_only:
+            args.append("--orphan-only")
+        return await self._run_json(args, env=env)
+
+    async def graph_projects(
+        self, project_root: Path, *, env: Mapping[str, str] | None = None
+    ) -> list[str]:
+        """Every project namespace the code-index graph holds, read through ``project_root``."""
+        return await self._graph_projects("--project", str(project_root), env=env)
+
+    async def graph_projects_for_id(
+        self, project_id: str, *, env: Mapping[str, str] | None = None
+    ) -> list[str]:
+        """List namespaces under a maintenance grant for a project with no local checkout."""
+        project_id = _validate_user_gcode_value("project_id", project_id)
+        return await self._graph_projects("--project-id", project_id, env=env)
+
+    async def _graph_projects(
+        self, flag: str, value: str, *, env: Mapping[str, str] | None
+    ) -> list[str]:
+        result = await self._run_json(["graph", "projects", flag, value], env=env)
+        project_ids = result.get("project_ids")
+        if not isinstance(project_ids, list) or not all(
+            isinstance(project_id, str) for project_id in project_ids
+        ):
+            raise GcodeJsonError("gcode graph projects returned no project_ids string list")
+        return list(project_ids)
 
     async def graph_rebuild(self, project_root: Path) -> dict[str, Any]:
         return await self._run_json(
@@ -600,18 +383,23 @@ class GcodeGateway(GcodeReconcileMixin):
         *,
         project_id: str | None = None,
         drop_collection: bool = False,
+        orphan_only: bool = False,
         env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Clear a project's code-symbol vectors; ``drop_collection`` deletes the collection."""
         if project_id is not None:
             project_id = _validate_user_gcode_value("project_id", project_id)
             args = ["vector", "clear", f"--project-id={project_id}"]
+        elif orphan_only:
+            raise GcodeInputValidationError("project_id", "", "orphan clear requires a project ID")
         elif project_root is not None:
             args = ["vector", "clear", "--project", str(project_root)]
         else:
             raise GcodeInputValidationError("project", "", "project root or project_id is required")
         if drop_collection:
             args.append("--drop-collection")
+        if orphan_only:
+            args.append("--orphan-only")
         return await self._run_json(
             args,
             timeout=self._rebuild_timeout_seconds,
@@ -995,6 +783,7 @@ __all__ = [
     "GcodeBusyError",
     "GcodeCommandError",
     "GcodeCommandResult",
+    "GcodeDaemonConfigUnavailableError",
     "GcodeEmbeddingTransportError",
     "GcodeFalkorTransportError",
     "GcodeGateway",

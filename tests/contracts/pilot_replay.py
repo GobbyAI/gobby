@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from gobby.sessions.liveness_monitor import _DEFAULT_POLL_INTERVAL
-from tests.contracts import pilot_large_body, pilot_policy
+from tests.contracts import b64json_placeholder, pilot_large_body, pilot_policy
 from tests.contracts.comms.fake_edge import FakeEdge as FakeEdge
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.recorder_v3_redact import (
@@ -420,6 +420,8 @@ def collect_redact_normalize(
     capture_grant_files(daemon.registry, daemon.run_home, leaves=_grant_file_leaves())
     # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
     raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
+    # It also encoded the case's base64url-JSON placeholders; each declared answer is made clear.
+    raw = b64json_placeholder.contract_answer(case, raw)
     # The raw answer is not yet name redacted: declared fields are captured from their values, a
     # listed confined place is written as its placeholder, and name redaction then leaves every
     # place the registry wrote.
@@ -553,10 +555,21 @@ def _daemon_write_lines(run_root: Path) -> list[str]:
     return [str(json.loads(line)) for line in log.read_text().splitlines() if line.strip()]
 
 
+def group_run_root(scratch: Path, attempt: int, ordinal: int) -> Path:
+    """The run root of a group daemon's start: ``start-<attempt>/group-<ordinal>``.
+
+    The run root is the family project, and a CLI answer can name its directory (a worktree
+    path does), so the directory is named by the group's ordinal alone. The start attempt names
+    its parent, so a start made again gets a fresh root under the same name.
+    """
+    return scratch / f"start-{attempt}" / f"group-{ordinal}"
+
+
 @contextmanager
 def _group_run(
     scratch: Path,
     run_roots: list[Path],
+    ordinal: int,
     startup: Mapping[str, Any] | None,
     edge: ProviderEdgeLog | None,
 ) -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
@@ -567,7 +580,7 @@ def _group_run(
     """
     from tests.contracts import recorder_v3, recorder_v3_isolation
 
-    run_root = scratch / f"group-{len(run_roots)}"
+    run_root = group_run_root(scratch, len(run_roots), ordinal)
     run_roots.append(run_root)
     with recorder_v3.open_run_database() as run:
         with recorder_v3_isolation.isolated_recorder_daemon(
@@ -601,13 +614,14 @@ def record_family(
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
     worktree places under it, is not counted.
     """
-    from tests.contracts import pilot_policy, recorder_v3, recorder_v3_isolation
+    from tests.contracts import corpus_v3, pilot_policy, recorder_v3, recorder_v3_isolation
     from tests.contracts.recorder_daemon_v3 import started_on_fresh_ports
 
     recorder_v3_isolation.require_provider_edge(edge, "a family recording")
     hooks = hooks or RecordHooks()
     policy = pilot_policy.load_policy()
-    manifest = json.loads((corpus_dir / "manifest.json").read_text())
+    # The replay's own loader, so a recording never takes a manifest the replay refuses.
+    manifest = corpus_v3.load_manifest(corpus_dir)
     every = _templates(corpus_dir, manifest)
     plan = select_plan(every, manifest, family=family, cases=cases, reverse=reverse)
     templates = {str(t["name"]): t for t in every if t.get("family") == family}
@@ -622,7 +636,7 @@ def record_family(
     for index, (group, names) in enumerate(plan.groups.items()):
         audit_log = scratch / f"group-{index}-in-process.log"
         startup = group_startup(group, family, manifest)
-        start = partial(_group_run, scratch, run_roots, startup, edge)
+        start = partial(_group_run, scratch, run_roots, index, startup, edge)
         with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
             with started_on_fresh_ports(start) as (run, daemon):
                 registry = SecretRegistry()
@@ -737,7 +751,8 @@ class GroupDaemon:
 
     ``run_case`` runs a committed case through the recorder's case sequence, which calls the
     one pipeline around its send, and returns the response and the recorded deltas it observed.
-    A missing provider edge is refused before the run database opens.
+    A missing provider edge is refused before the run database opens. ``scratch`` is the case
+    scratch, outside the run root; it is the run root's parent when not given.
     """
 
     def __init__(
@@ -748,6 +763,7 @@ class GroupDaemon:
         run_root: Path,
         *,
         edge: ProviderEdgeLog | None = None,
+        scratch: Path | None = None,
     ):
         from contextlib import ExitStack
 
@@ -756,7 +772,9 @@ class GroupDaemon:
         recorder_v3_isolation.require_provider_edge(edge, "a replay group daemon")
         self._stack = ExitStack()
         self.startup = group_startup(group, family, manifest)
-        self.scratch = run_root
+        # The run root is the daemon's e2e project and git repo; cases get a scratch outside it,
+        # as record_family gives them, so a CLI cwd never resolves that project or repo.
+        self.scratch = run_root.parent if scratch is None else scratch
         self.edge = edge
         try:
             self.run = self._stack.enter_context(recorder_v3.open_run_database())
@@ -864,13 +882,21 @@ class ReplayGroups:
         group = group_key(case, manifest)
         daemon = self._daemons.get(group)
         if daemon is None:
+            ordinal = len(self._daemons)
 
             def start() -> GroupDaemon:
-                run_root = self.scratch / f"group-{self._start_attempts}"
+                run_root = group_run_root(self.scratch, self._start_attempts, ordinal)
                 self._start_attempts += 1
-                return GroupDaemon(group, family, manifest, run_root, edge=self._started_edge())
+                return GroupDaemon(
+                    group,
+                    family,
+                    manifest,
+                    run_root,
+                    edge=self._started_edge(),
+                    scratch=self.scratch,
+                )
 
-            # A start that loses a picked port is made again in the next run root.
+            # A start that loses a picked port is made again in a fresh run root of that name.
             daemon = first_start_on_fresh_ports(start)
             self._daemons[group] = daemon
         return daemon

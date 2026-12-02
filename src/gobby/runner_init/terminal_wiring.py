@@ -97,7 +97,8 @@ def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
         attach_history_lines=config.terminals.attach_history_lines,
     )
     # One composer ledger: host input, daemon writes, and spawns all feed it.
-    composer_ledger = load_ledger(composer_ledger_path())
+    ledger_file = composer_ledger_path()
+    composer_ledger = load_ledger(ledger_file)
     runner.terminal_host_manager.composer_ledger = composer_ledger
     bind_composer_ledger(composer_ledger)
 
@@ -107,6 +108,7 @@ def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
         terminal_manager=runner.terminal_manager,
         spawn_in_doubt_seconds=config.terminals.spawn_in_doubt_seconds,
         composer_ledger=composer_ledger,
+        composer_ledger_file=ledger_file,
     )
     terminal_runtime_registry.register(native_runtime)
 

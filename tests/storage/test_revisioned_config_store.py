@@ -331,7 +331,11 @@ def test_startup_secrecy_repair_preserves_values_and_revision(revision_db: HubDa
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("removed.setting", "true"), ("terminals.default_backend", '"native"')],
+    [
+        ("removed.setting", "true"),
+        ("terminals.default_backend", '"native"'),
+        ("ai.generation.endpoints.lm-studio.vision_extract", "true"),
+    ],
 )
 def test_unknown_residual_row_fails_closed(revision_db: HubDatabase, key: str, value: str) -> None:
     revision_db.execute(

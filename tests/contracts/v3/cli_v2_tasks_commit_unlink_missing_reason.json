@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_commit_unlink_missing_reason",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks commit unlink",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "commit",
+      "unlink",
+      "c2000000-0000-4000-8000-000000000004",
+      "26ef6873dd35f86efbc5cd66a5849f88ba4f2d73"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tasks commit unlink [OPTIONS] TASK COMMIT_SHA\nTry 'gobby tasks commit unlink --help' for help.\n\nError: Missing option '--reason'.\n"
+  },
+  "mask": []
+}

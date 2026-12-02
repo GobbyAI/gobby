@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_approve_dirty_paths",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby sessions approve-dirty-paths",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "approve-dirty-paths",
+      "a3110000-0000-4000-8000-000000000001",
+      "--checkout",
+      "@root:cwd@",
+      "--reason",
+      "Synthetic approval.",
+      "README.md"
+    ],
+    "stdin": "",
+    "cwd": "git"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

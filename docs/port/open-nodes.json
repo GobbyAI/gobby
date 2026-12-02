@@ -4019,22 +4019,6 @@
    "status": "open"
   },
   {
-   "ref": "#25104",
-   "seq": 25104,
-   "title": "Native vision extraction",
-   "type": "feature",
-   "parent_ref": "#25088",
-   "path": "21542.21544.21568.21587.25088.25104",
-   "labels": [
-    "covers:gdaemon-ai-providers-family:4.1:4.1.1",
-    "covers:gdaemon-ai-providers-family:4.1:4.1.2",
-    "covers:gdaemon-ai-providers-family:4.1:4.1.3",
-    "tdd:required",
-    "expansion-run:98503020-abe8-426e-9904-975b0ef56ceb"
-   ],
-   "status": "blocked"
-  },
-  {
    "ref": "#25105",
    "seq": 25105,
    "title": "Full capability snapshot with Voice audio bindings",

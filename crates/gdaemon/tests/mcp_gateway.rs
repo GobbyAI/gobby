@@ -21,7 +21,7 @@
 //! The existing corpus on code defaults is replayed unchanged by the driver's own self-replay
 //! (`v3_cases_proxy_self_replay`), whose listeners are the compiled door this file names.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -58,6 +58,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+use crate::http_replay::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use crate::http_replay::corpus::{Case, Kind, load_manifest};
 use crate::http_replay::mcp_session::{
     replay_bearer, session_call_as, session_door, stub_answer, transport,
@@ -443,6 +444,34 @@ async fn every_gateway_case_answers_its_recording_on_the_native_mount_with_a_fix
     );
 }
 
+/// The wire form of a recorded `/mcp` request, every body placeholder expanded, and the
+/// large-body sizes its answer is contracted with.
+fn recorded_wire(request: &Value) -> (Received, BTreeSet<usize>) {
+    let (request, _, lengths) =
+        expand_body_placeholders(request, Value::Null).expect("the request's placeholders expand");
+    let sent = (
+        request["method"].as_str().expect("a method").to_owned(),
+        request["path"].as_str().expect("a path").to_owned(),
+        serde_json::to_vec(&request["body"]).expect("a body"),
+    );
+    (sent, lengths)
+}
+
+#[test]
+fn a_recorded_request_carries_its_body_placeholders_expanded() {
+    let ((_, _, body), lengths) = recorded_wire(&json!({
+        "method": "POST",
+        "path": "/mcp",
+        "body": {"cursor": {"@b64json": {"p": "x"}}, "text": "@large_body:40@"},
+    }));
+
+    assert_eq!(
+        String::from_utf8(body).expect("utf-8"),
+        r#"{"cursor":"eyJwIjoieCJ9","text":"synthetic large body text. synthetic lar"}"#
+    );
+    assert_eq!(lengths, BTreeSet::from([40]));
+}
+
 #[tokio::test]
 async fn the_native_mount_refuses_each_agent_run_mcp_case_itself_and_relays_nothing() {
     let native = Native::new().await;
@@ -461,19 +490,20 @@ async fn the_native_mount_refuses_each_agent_run_mcp_case_itself_and_relays_noth
         if request["path"] != "/mcp" {
             continue;
         }
-        let sent = (
-            request["method"].as_str().expect("a method").to_owned(),
-            request["path"].as_str().expect("a path").to_owned(),
-            serde_json::to_vec(&request["body"]).expect("a body"),
-        );
+        let (sent, lengths) = recorded_wire(request);
         let (backend, received) = recording_backend().await;
         let home = tempfile::tempdir().expect("home");
         let (addr, task) = start_door_task(&door, &Backends::new([]), backend, home.path()).await;
         let (status, body) = send(addr, &bearer, &sent).await;
         task.abort();
         let body: Value = serde_json::from_slice(&body).expect("a JSON answer");
+        let answer = contract_body_placeholders(
+            json!({"status": status, "body": body}),
+            &lengths,
+            &case.b64json_answers,
+        );
         assert_eq!(
-            (status, body),
+            (status, answer["body"].clone()),
             (
                 u16::try_from(recorded["response"]["status"].as_u64().expect("a status"))
                     .expect("an HTTP status"),

@@ -16,7 +16,6 @@ from uuid import UUID
 
 import psycopg
 
-from gobby.ai.vision import build_daemon_vision_extract_service
 from gobby.app_context import ServiceContainer, set_app_context
 from gobby.config.ai import model_metadata_alias_source_key
 from gobby.config.app import DaemonConfig
@@ -229,9 +228,6 @@ def init_servers(runner: GobbyRunner) -> None:
 
         runner.communications_manager.reaction_handler = ReactionHandler(
             runner.communications_manager.store, services
-        )
-        runner.communications_manager.set_vision_extract_service(
-            build_daemon_vision_extract_service(config)
         )
 
     codex_client = None

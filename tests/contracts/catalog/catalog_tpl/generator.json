@@ -1,0 +1,500 @@
+{
+  "schema_version": 1,
+  "family": "catalog_tpl",
+  "cases": [
+    {
+      "id": "generator_tree_empty",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {}
+      },
+      "expect": {
+        "result": {
+          "rules": {},
+          "agents": {},
+          "pipelines": {},
+          "variables": {},
+          "mcp_templates": {},
+          "prompts": {}
+        }
+      }
+    },
+    {
+      "id": "generator_tree_one_file_per_family",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/workflows/rules/synth/one.yaml": "rules:\n  synth-block:\n    event: before_tool\n    effect:\n      type: block\n      reason: synthetic stop\n",
+          "shared/workflows/agents/synth-agent.yaml": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\n",
+          "shared/workflows/pipelines/synth-pipe.yaml": "name: synth-pipe\ntype: pipeline\nsteps:\n  - id: one\n    exec: \"true\"\n",
+          "shared/workflows/variables/synth.yaml": "variables:\n  synth_flag:\n    value: true\n",
+          "shared/mcp/templates/synth-template.yaml": "name: synth-template\nversion: 1\ntransport: stdio\ncommand: synth-cmd\n",
+          "shared/prompts/synth/prompt.md": "---\ndescription: synthetic\n---\nHello\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {
+            "ce93cd4e62a5f4e48a1fb974e9ced811a3c81055d3a120e1a9350a0e0bf4235a": {
+              "generic": {
+                "reports": [
+                  {
+                    "issues": [],
+                    "trace": [
+                      {
+                        "effect_type": "block",
+                        "fields_sha256": "b83673f77c65b1a40e7ea1c1a290b2f92f552f254321023ad311b880ff763a8e"
+                      }
+                    ]
+                  }
+                ],
+                "error_count": 0
+              },
+              "sync": {
+                "synced": 1,
+                "skipped": 0,
+                "errors": [],
+                "warnings": [],
+                "created": [
+                  "8ace11c18a2a532caf14fb88e99654a5e45896874a3c67a4ed75f5662a4986da"
+                ]
+              },
+              "error_count": 0
+            }
+          },
+          "agents": {
+            "9620511c2dc12fc2fcb2b1be7a32902eb33c826a4b3c11936b6e4e8d8aa2d17d": {
+              "evaluation": {
+                "valid": true,
+                "items": [
+                  {
+                    "layer": "structure",
+                    "level": "info",
+                    "code": "NO_STEP_WORKFLOW",
+                    "message": "Agent '<name>' has no step workflow"
+                  }
+                ],
+                "step_trace": [],
+                "lifecycle_path": [],
+                "variables_declared": []
+              },
+              "error_count": 0
+            }
+          },
+          "pipelines": {
+            "7543e049cacfbd3d2109c9cff7a2b32f508fc9818987b3689cf02a136ed90141": {
+              "evaluation": {
+                "valid": true,
+                "items": [
+                  {
+                    "layer": "structure",
+                    "level": "info",
+                    "code": "PIPELINE_TYPE",
+                    "message": "'<name>' is a pipeline workflow — step checks skipped"
+                  }
+                ],
+                "step_trace": [],
+                "lifecycle_path": [],
+                "variables_declared": []
+              },
+              "error_count": 0
+            }
+          },
+          "variables": {
+            "544f27805157f9fcda2973c2f9c6a5f1ac89a075979411ed6360215f29b14c77": {
+              "entries": [
+                {
+                  "value_type": "bool"
+                }
+              ],
+              "error_count": 0
+            }
+          },
+          "mcp_templates": {
+            "111fd298babd631d94d2b52feaf843b42c9b5c27acfe7397d5e5fc30eda959ed": {
+              "template": {
+                "version": 1,
+                "transport": "stdio",
+                "command": "synth-cmd",
+                "args": [],
+                "url": null,
+                "env": {},
+                "headers": {},
+                "connect_timeout": 30.0,
+                "params": [],
+                "require_one_of": [],
+                "require_when": [],
+                "runtime_hook": null,
+                "override": false,
+                "enabled": true
+              },
+              "error_count": 0
+            }
+          },
+          "prompts": {
+            "bb76dec0c22e38fb8d0dc5e2fc80e69f774cecc2ee1de2e6674d176a3df0b0d7": {
+              "frontmatter": {},
+              "variables": null,
+              "body_sha256": "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
+              "error_count": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "generator_tree_deprecated_rule_dir_skipped",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/workflows/rules/synth/one.yaml": "rules:\n  synth-block:\n    event: before_tool\n    effect:\n      type: block\n      reason: synthetic stop\n",
+          "shared/workflows/rules/deprecated/old.yaml": "rules:\n  synth-old:\n    event: before_tool\n    effect:\n      type: block\n      reason: synthetic stop\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {
+            "ce93cd4e62a5f4e48a1fb974e9ced811a3c81055d3a120e1a9350a0e0bf4235a": {
+              "generic": {
+                "reports": [
+                  {
+                    "issues": [],
+                    "trace": [
+                      {
+                        "effect_type": "block",
+                        "fields_sha256": "b83673f77c65b1a40e7ea1c1a290b2f92f552f254321023ad311b880ff763a8e"
+                      }
+                    ]
+                  }
+                ],
+                "error_count": 0
+              },
+              "sync": {
+                "synced": 1,
+                "skipped": 0,
+                "errors": [],
+                "warnings": [],
+                "created": [
+                  "8ace11c18a2a532caf14fb88e99654a5e45896874a3c67a4ed75f5662a4986da"
+                ]
+              },
+              "error_count": 0
+            }
+          },
+          "agents": {},
+          "pipelines": {},
+          "variables": {},
+          "mcp_templates": {},
+          "prompts": {}
+        }
+      }
+    },
+    {
+      "id": "generator_tree_deprecated_mcp_template_dir_skipped",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/mcp/templates/a.yaml": "name: synth-template\nversion: 1\ntransport: stdio\ncommand: synth-cmd\n",
+          "shared/mcp/templates/deprecated/b.yaml": "name: synth-old\nversion: 1\ntransport: stdio\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {},
+          "agents": {},
+          "pipelines": {},
+          "variables": {},
+          "mcp_templates": {
+            "111fd298babd631d94d2b52feaf843b42c9b5c27acfe7397d5e5fc30eda959ed": {
+              "template": {
+                "version": 1,
+                "transport": "stdio",
+                "command": "synth-cmd",
+                "args": [],
+                "url": null,
+                "env": {},
+                "headers": {},
+                "connect_timeout": 30.0,
+                "params": [],
+                "require_one_of": [],
+                "require_when": [],
+                "runtime_hook": null,
+                "override": false,
+                "enabled": true
+              },
+              "error_count": 0
+            }
+          },
+          "prompts": {}
+        }
+      }
+    },
+    {
+      "id": "generator_tree_nested_agent_not_enumerated",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/workflows/agents/top.yaml": "name: synth-agent\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\n",
+          "shared/workflows/agents/nested/inner.yaml": "name: synth-inner\ndescription: synthetic agent\nprompts:\n  agent: synthetic prompt\nworkflows:\n  rule_selectors: {}\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {},
+          "agents": {
+            "9620511c2dc12fc2fcb2b1be7a32902eb33c826a4b3c11936b6e4e8d8aa2d17d": {
+              "evaluation": {
+                "valid": true,
+                "items": [
+                  {
+                    "layer": "structure",
+                    "level": "info",
+                    "code": "NO_STEP_WORKFLOW",
+                    "message": "Agent '<name>' has no step workflow"
+                  }
+                ],
+                "step_trace": [],
+                "lifecycle_path": [],
+                "variables_declared": []
+              },
+              "error_count": 0
+            }
+          },
+          "pipelines": {},
+          "variables": {},
+          "mcp_templates": {},
+          "prompts": {}
+        }
+      }
+    },
+    {
+      "id": "generator_tree_nested_variables_not_enumerated",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/workflows/variables/top.yaml": "variables:\n  synth_ax:\n    value: 1\n",
+          "shared/workflows/variables/nested/inner.yaml": "variables:\n  synth_bx:\n    value: 2\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {},
+          "agents": {},
+          "pipelines": {},
+          "variables": {
+            "43069f2359d0e7a1c3c37c1ed69c3ad65f24d601c866706a99250cf4942867ec": {
+              "entries": [
+                {
+                  "value_type": "int"
+                }
+              ],
+              "error_count": 0
+            }
+          },
+          "mcp_templates": {},
+          "prompts": {}
+        }
+      }
+    },
+    {
+      "id": "generator_tree_nested_prompt_enumerated",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/prompts/top.md": "top\n",
+          "shared/prompts/deep/er/inner.md": "---\nversion: \"1.1\"\n---\ninner\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {},
+          "agents": {},
+          "pipelines": {},
+          "variables": {},
+          "mcp_templates": {},
+          "prompts": {
+            "92a8fcd6986ebd8ab79106b1e66f2145dc0bf457dd6abbfce684fac3ab6abe7c": {
+              "frontmatter": {
+                "version": "1.1"
+              },
+              "variables": null,
+              "body_sha256": "33bf6fbd7cd8379785a21e233d8e09f824e7bab459168a96312c1c882c1d7e1f",
+              "error_count": 0
+            },
+            "f7de2947c64cb6435e15fb2bef359d1ed5f6356b2aebb7b20535e3772904e6db": {
+              "frontmatter": {},
+              "variables": null,
+              "body_sha256": "28720365c5e7476a011e4f43ac003ee5f16247a263b9d623aa85ed311d73bf39",
+              "error_count": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "generator_tree_workflows_root_yaml_is_pipeline",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/workflows/root.yaml": "name: synth-root\ntype: pipeline\nsteps:\n  - id: one\n    exec: \"true\"\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {},
+          "agents": {},
+          "pipelines": {
+            "35ec81041c943ae3192fd97dcaf1dc93c258aa606e2632aa703d6db0f5ab9d8c": {
+              "evaluation": {
+                "valid": true,
+                "items": [
+                  {
+                    "layer": "structure",
+                    "level": "info",
+                    "code": "PIPELINE_TYPE",
+                    "message": "'<name>' is a pipeline workflow — step checks skipped"
+                  }
+                ],
+                "step_trace": [],
+                "lifecycle_path": [],
+                "variables_declared": []
+              },
+              "error_count": 0
+            }
+          },
+          "variables": {},
+          "mcp_templates": {},
+          "prompts": {}
+        }
+      }
+    },
+    {
+      "id": "generator_tree_identical_bytes_one_key",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/workflows/rules/a/one.yaml": "rules:\n  synth-block:\n    event: before_tool\n    effect:\n      type: block\n      reason: synthetic stop\n",
+          "shared/workflows/rules/b/two.yaml": "rules:\n  synth-block:\n    event: before_tool\n    effect:\n      type: block\n      reason: synthetic stop\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {
+            "ce93cd4e62a5f4e48a1fb974e9ced811a3c81055d3a120e1a9350a0e0bf4235a": {
+              "generic": {
+                "reports": [
+                  {
+                    "issues": [],
+                    "trace": [
+                      {
+                        "effect_type": "block",
+                        "fields_sha256": "b83673f77c65b1a40e7ea1c1a290b2f92f552f254321023ad311b880ff763a8e"
+                      }
+                    ]
+                  }
+                ],
+                "error_count": 0
+              },
+              "sync": {
+                "synced": 1,
+                "skipped": 0,
+                "errors": [],
+                "warnings": [],
+                "created": [
+                  "c03acfbb03005bad39de991f5a28e98452deb0f6eb23198a3e9c9d4fc2b93a66"
+                ]
+              },
+              "error_count": 0
+            }
+          },
+          "agents": {},
+          "pipelines": {},
+          "variables": {},
+          "mcp_templates": {},
+          "prompts": {}
+        }
+      }
+    },
+    {
+      "id": "generator_tree_rule_error_and_warning_both_paths",
+      "kind": "vector",
+      "target": "generator",
+      "kwargs": {
+        "files": {
+          "shared/workflows/rules/synth/mixed.yaml": "rules:\n  synth-bad:\n    event: before_tool\n    when: \"((\"\n    effect:\n      type: block\n      reason: a\n  synth-unresolved:\n    event: turn_start\n    effect:\n      type: inject_context\n      template: \"{{ synth_missing_value }}\"\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "rules": {
+            "27d8f696e7a6a0d8e1879e83a5814e053b24033b8e352934f8d464db5cf6e9d7": {
+              "generic": {
+                "reports": [
+                  {
+                    "issues": [
+                      {
+                        "field": "when",
+                        "code": "expression",
+                        "message": "'(' was never closed (<unknown>, line 1)",
+                        "level": "error"
+                      }
+                    ],
+                    "trace": [
+                      {
+                        "effect_type": "block",
+                        "fields_sha256": "c7496c6cc944bb2ff5c823ec0c826347520c12ade4abacc13bf623b7f36dc1a7"
+                      }
+                    ]
+                  },
+                  {
+                    "issues": [
+                      {
+                        "field": "effects.0.template",
+                        "code": "unresolved",
+                        "message": "'synth_missing_value' is undefined",
+                        "level": "warning"
+                      }
+                    ],
+                    "trace": [
+                      {
+                        "effect_type": "inject_context",
+                        "fields_sha256": "a034cd1e3a11d7246cde25ade7e1c3a2c7c2545433a11450c9f8ad6f3a282bcc"
+                      }
+                    ]
+                  }
+                ],
+                "error_count": 1
+              },
+              "sync": {
+                "synced": 1,
+                "skipped": 0,
+                "errors": [
+                  "Failed to sync rule '<rule>' from <file>: Rule '<rule>': when: '(' was never closed (<unknown>, line 1)"
+                ],
+                "warnings": [],
+                "created": [
+                  "558b642181930fd46f3ddf0d538c72ccd681457f06a9ce36c50dfef354fc5174"
+                ]
+              },
+              "error_count": 2
+            }
+          },
+          "agents": {},
+          "pipelines": {},
+          "variables": {},
+          "mcp_templates": {},
+          "prompts": {}
+        }
+      }
+    }
+  ]
+}

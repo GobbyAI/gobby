@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_nodes_list_json",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby nodes list",
+  "invocation": {
+    "argv": [
+      "nodes",
+      "list",
+      "--node",
+      "21000000-0000-4000-8000-000000000002",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_node_identity.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"nodes\": [\n    {\n      \"id\": \"@uuid:1@\",\n      \"hostname\": \"synthetic-cli-node\",\n      \"os\": \"synthetic-os\",\n      \"label\": null,\n      \"tailscale_name\": null,\n      \"owner_user_id\": \"@uuid:2@\",\n      \"first_seen\": \"@ts:1@\",\n      \"last_seen\": \"@ts:1@\",\n      \"ref\": 0,\n      \"local\": true\n    }\n  ]\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

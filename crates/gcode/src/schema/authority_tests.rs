@@ -6,6 +6,36 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Runs `batch` while holding the database's schema-apply advisory lock.
+///
+/// A database-level `GRANT`, and the `DROP OWNED BY` that takes it back, rewrite the one
+/// `pg_database` row every schema apply also rewrites. Two sessions doing so at once fail with
+/// "tuple concurrently updated", so these statements take the lock the applies serialize on. The
+/// lock is polled, never waited on inside a transaction, for the reason the schema runner gives.
+fn batch_under_apply_lock(
+    owner: &mut postgres::Client,
+    batch: &str,
+) -> Result<(), postgres::Error> {
+    const LOCK: &str = "hashtext('postgres_migrations_apply'), 0";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let acquired: bool = owner
+            .query_one(&format!("SELECT pg_try_advisory_lock({LOCK})"), &[])?
+            .get(0);
+        if acquired {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the schema-apply advisory lock stayed held for 120 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let outcome = owner.batch_execute(batch);
+    let released = owner.batch_execute(&format!("SELECT pg_advisory_unlock({LOCK})"));
+    outcome.and(released)
+}
+
 /// Drops the login role created for one test. Runs on a fresh owner connection
 /// because the restricted client must already be closed by the time it runs.
 struct LoginRoleCleanup {
@@ -26,7 +56,10 @@ impl Drop for LoginRoleCleanup {
             }
         };
         let role = quote_ident(&self.role);
-        if let Err(err) = owner.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};")) {
+        if let Err(err) = batch_under_apply_lock(
+            &mut owner,
+            &format!("DROP OWNED BY {role}; DROP ROLE {role};"),
+        ) {
             eprintln!(
                 "LoginRoleCleanup: dropping role {} failed: {err}",
                 self.role
@@ -55,16 +88,18 @@ fn credential_without_table_privileges_reports_refresh_not_migration_debt() {
         .query_one("SELECT current_database()", &[])
         .expect("resolve current database")
         .get(0);
-    owner
-        .batch_execute(&format!(
+    batch_under_apply_lock(
+        &mut owner,
+        &format!(
             "CREATE ROLE {role} LOGIN PASSWORD '{password}';
              GRANT CONNECT ON DATABASE {database} TO {role};
              GRANT USAGE ON SCHEMA {schema} TO {role};",
             role = quote_ident(&role),
             database = quote_ident(&database),
             schema = quote_ident(&schema),
-        ))
-        .expect("create login role without table privileges");
+        ),
+    )
+    .expect("create login role without table privileges");
     let _cleanup = LoginRoleCleanup {
         database_url: database_url.clone(),
         role: role.clone(),
@@ -158,8 +193,9 @@ fn nologin_open_connection_with_missing_column_reports_refresh_not_migration_deb
             )
         })
         .collect();
-    owner
-        .batch_execute(&format!(
+    batch_under_apply_lock(
+        &mut owner,
+        &format!(
             "CREATE ROLE {role} LOGIN PASSWORD '{password}';
              GRANT CONNECT ON DATABASE {database} TO {role};
              GRANT USAGE ON SCHEMA {schema} TO {role};
@@ -167,8 +203,9 @@ fn nologin_open_connection_with_missing_column_reports_refresh_not_migration_deb
             role = quote_ident(&role),
             database = quote_ident(&database),
             schema = quote_ident(&schema),
-        ))
-        .expect("create fully granted login role");
+        ),
+    )
+    .expect("create fully granted login role");
     let _cleanup = LoginRoleCleanup {
         database_url: database_url.clone(),
         role: role.clone(),

@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_status_idle_error",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP GET /api/embeddings/switch/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/switch/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_idle_flipping.sql"
+    }
+  ],
+  "mask": []
+}

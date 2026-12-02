@@ -7,8 +7,8 @@ use crate::grant::{EXPECTED_API_CONTRACT, GRANT_VERSION, expected_schema_identit
 
 const SECRET: &[u8] = b"presentation-test-secret";
 /// Checksum and signature Python's `sign_grant` produces for the golden grant.
-const PYTHON_CHECKSUM: &str = "72a2f89dbed9ca52b55f2b3ff8cc6699e002320f55f3d321dab7430e74c1fff5";
-const PYTHON_SIGNATURE: &str = "c0b65d5c3b4a54ba2a427031564a81403fa0d402da36e0ed297b0af65d79ff7f";
+const PYTHON_CHECKSUM: &str = "460789720b60b0f541650b27819e36b19bb36fca083170c0fa7ae058c2aae79c";
+const PYTHON_SIGNATURE: &str = "bba4706681db1be1aa41274dcf44b493e24d0563aca18959c19ec957dd1e7312";
 const TOKEN: &str = "cafebabedeadbeef";
 const EPOCH: i64 = 7;
 const NOW: i64 = 1_700_000_100;
@@ -166,5 +166,33 @@ fn checks_run_in_python_order() {
     for (name, grant, code) in cases {
         let rejection = verify_static(&grant, &context, NOW).expect_err(name);
         assert_eq!(rejection.code(), code, "{name}");
+    }
+}
+
+fn header_for(value: &serde_json::Value) -> String {
+    openssl::base64::encode_block(value.to_string().as_bytes())
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+#[test]
+fn header_carrying_image_extraction_capability_is_malformed() {
+    let mut wire = serde_json::to_value(resigned(|_| {})).expect("json");
+    assert!(
+        decode_grant_header(&header_for(&wire)).is_ok(),
+        "the raw header encoding decodes a presentable grant"
+    );
+    wire["capabilities"]
+        .as_object_mut()
+        .expect("capabilities")
+        .insert("vision_extract".into(), json!({"mode": "daemon"}));
+    match decode_grant_header(&header_for(&wire)) {
+        Err(GrantError::Malformed(detail)) => assert!(
+            detail.contains("vision_extract"),
+            "the refusal must name the refused capability: {detail}"
+        ),
+        other => panic!("expected Malformed, got {other:?}"),
     }
 }

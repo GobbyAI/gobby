@@ -1,0 +1,84 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_agent_definitions_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:list_agent_definitions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_agent_definitions",
+    "arguments": {}
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "agents": [
+        {
+          "id": "@uuid:1@",
+          "name": "default",
+          "description": null,
+          "provider": null,
+          "mode": null,
+          "model": null,
+          "checkout_mode": null,
+          "surfaces": [
+            "spawn"
+          ],
+          "has_steps": false,
+          "step_count": 0,
+          "enabled": true,
+          "source": "installed",
+          "project_id": null
+        },
+        {
+          "id": "@uuid:2@",
+          "name": "synthetic-plain",
+          "description": null,
+          "provider": null,
+          "mode": null,
+          "model": null,
+          "checkout_mode": null,
+          "surfaces": [
+            "spawn"
+          ],
+          "has_steps": false,
+          "step_count": 0,
+          "enabled": true,
+          "source": "installed",
+          "project_id": null
+        },
+        {
+          "id": "@uuid:3@",
+          "name": "synthetic-tpl-agent",
+          "description": null,
+          "provider": null,
+          "mode": null,
+          "model": null,
+          "checkout_mode": null,
+          "surfaces": [
+            "spawn"
+          ],
+          "has_steps": false,
+          "step_count": 0,
+          "enabled": true,
+          "source": "installed",
+          "project_id": null
+        }
+      ],
+      "count": 3
+    }
+  },
+  "normalizers": {
+    "/response/result/agents/0/id": "uuid_ordinal",
+    "/response/result/agents/1/id": "uuid_ordinal",
+    "/response/result/agents/2/id": "uuid_ordinal"
+  },
+  "mask": []
+}

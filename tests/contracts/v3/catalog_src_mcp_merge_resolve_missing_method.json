@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_resolve_missing_method",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_resolve",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_resolve",
+    "arguments": {
+      "conflict_id": "d1000225-4000-4f00-8a01-000000000003",
+      "use_ai": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_resolve_missing_method.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "No resolution method specified"
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

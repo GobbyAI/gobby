@@ -2,6 +2,7 @@ use crate::graph::typed_query::{TypedQuery, TypedValue};
 
 use super::support::{sync_token_param, typed_query};
 
+#[cfg(test)]
 const PROJECT_NODE_PREDICATE: &str =
     "n:CodeFile OR n:CodeSymbol OR n:CodeModule OR n:UnresolvedCallee OR n:ExternalSymbol";
 
@@ -356,18 +357,20 @@ pub(super) fn retirement_scope_queries(
 }
 
 /// One arbitrary-edge scan per bounded batch keeps unknown relationship types
-/// visible without repeating a full graph scan for every missing file.
+/// visible without repeating a full graph scan for every missing file. A CALLS
+/// relationship stores its path only as `file`, so the path is read from either.
 pub(super) fn retirement_detached_query(
     project_id: &str,
     file_paths: &[String],
 ) -> anyhow::Result<TypedQuery> {
     typed_query(
-        "MATCH ()-[r]->() WHERE r.source_file_path IN $file_paths
-         WITH r, startNode(r) AS s, endNode(r) AS n
+        "MATCH ()-[r]->() WHERE coalesce(r.source_file_path, r.file) IN $file_paths
+         WITH r, coalesce(r.source_file_path, r.file) AS edge_path,
+              startNode(r) AS s, endNode(r) AS n
          WHERE (s.project=$project OR n.project=$project)
-           AND NOT ((s:CodeFile AND coalesce(s.path,'')=r.source_file_path)
-                 OR (s:CodeSymbol AND coalesce(s.file_path,'')=r.source_file_path))
-         RETURN r.source_file_path AS file_path,
+           AND NOT ((s:CodeFile AND coalesce(s.path,'')=edge_path)
+                 OR (s:CodeSymbol AND coalesce(s.file_path,'')=edge_path))
+         RETURN edge_path AS file_path,
                 collect(DISTINCT {detached_type:type(r),content_hash:r.content_hash,
                   source_project:s.project,target_project:n.project}) AS identities",
         [
@@ -413,6 +416,22 @@ pub(crate) fn count_file_projection_nodes_query(
     )
 }
 
+/// The content hashes of one path's graph versions, read from its file node's DEFINES and
+/// IMPORTS edges so the read stays anchored on that one node.
+pub(crate) fn path_version_hashes_query(
+    project_id: &str,
+    file_path: &str,
+) -> anyhow::Result<TypedQuery> {
+    typed_query(
+        "MATCH (f:CodeFile {project: $project, path: $file_path})-[r:DEFINES|IMPORTS]->()
+         RETURN DISTINCT r.content_hash AS h",
+        [
+            ("project", TypedValue::String(project_id.to_string())),
+            ("file_path", TypedValue::String(file_path.to_string())),
+        ],
+    )
+}
+
 /// Remove the file node only when no facts anchor to it any more. A file node
 /// still holding DEFINES/IMPORTS edges (e.g. another machine's content hash)
 /// must survive a no-fact sync from this machine.
@@ -446,13 +465,13 @@ fn cleanup_orphans_cypher_segments() -> [&'static str; 3] {
     [
         "MATCH (m:CodeModule {project: $project})
              WHERE NOT (:CodeFile {project: $project})-[:IMPORTS]->(m)
-             DETACH DELETE m",
+             WITH m LIMIT $limit DETACH DELETE m RETURN count(*) AS deleted",
         "MATCH (n {project: $project})
              WHERE (n:UnresolvedCallee OR n:ExternalSymbol)
                AND NOT ({project: $project})-[:CALLS]->(n)
                AND NOT ({project: $project})-[:INHERITS|EXTENDS|IMPLEMENTS]->(n)
                AND NOT (n)-[:INHERITS|EXTENDS|IMPLEMENTS]->({project: $project})
-             DETACH DELETE n",
+             WITH n LIMIT $limit DETACH DELETE n RETURN count(*) AS deleted",
         "MATCH (s:CodeSymbol {project: $project})
              WHERE s.file_path IS NULL
                AND NOT (:CodeFile {project: $project})-[:DEFINES]->(s)
@@ -460,19 +479,53 @@ fn cleanup_orphans_cypher_segments() -> [&'static str; 3] {
                AND NOT (s)-[:CALLS]->({project: $project})
                AND NOT ({project: $project})-[:INHERITS|EXTENDS|IMPLEMENTS]->(s)
                AND NOT (s)-[:INHERITS|EXTENDS|IMPLEMENTS]->({project: $project})
-             DETACH DELETE s",
+             WITH s LIMIT $limit DETACH DELETE s RETURN count(*) AS deleted",
     ]
 }
 
-pub(crate) fn clear_project_query(project_id: &str) -> anyhow::Result<TypedQuery> {
-    typed_query(
+/// Labels whose outgoing relationships a project clear deletes before any node.
+const RELATIONSHIP_LABELS: [&str; 4] = [
+    "CodeSymbol",
+    "CodeFile",
+    "ExternalSymbol",
+    "UnresolvedCallee",
+];
+
+/// Every code-index node label, symbols (the largest) first. The one list: the namespace clear
+/// and `gcode graph projects` both read it, so a new label reaches both.
+pub(crate) const NODE_LABELS: [&str; 5] = [
+    "CodeSymbol",
+    "CodeFile",
+    "CodeModule",
+    "UnresolvedCallee",
+    "ExternalSymbol",
+];
+
+/// The bounded-batch clear of one project namespace, each query taking `$limit`: label-anchored
+/// relationship deletes first, so no batch is sized by a hub node's degree, then node deletes.
+/// Every query is anchored on a label's `project` index, never on an unlabeled scan.
+pub(crate) fn clear_project_queries(project_id: &str) -> anyhow::Result<Vec<TypedQuery>> {
+    let relationships = RELATIONSHIP_LABELS.iter().map(|label| {
         format!(
-            "MATCH (n {{project: $project}})
-             WHERE {PROJECT_NODE_PREDICATE}
-             DETACH DELETE n"
-        ),
-        [("project", TypedValue::String(project_id.to_string()))],
-    )
+            "MATCH (:{label} {{project:$project}})-[r]->()
+             WITH r LIMIT $limit DELETE r RETURN count(*) AS deleted"
+        )
+    });
+    let nodes = NODE_LABELS.iter().map(|label| {
+        format!(
+            "MATCH (n:{label} {{project:$project}})
+             WITH n LIMIT $limit DETACH DELETE n RETURN count(*) AS deleted"
+        )
+    });
+    relationships
+        .chain(nodes)
+        .map(|cypher| {
+            typed_query(
+                cypher,
+                [("project", TypedValue::String(project_id.to_string()))],
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

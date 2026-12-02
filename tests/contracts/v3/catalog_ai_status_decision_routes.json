@@ -1,0 +1,593 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_status_decision_routes",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_dec_split",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP GET /api/llm/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "capabilities": {
+        "embed": {
+          "capability": "embed",
+          "available": false,
+          "state": "unavailable",
+          "reason": "Embedding capability requires an API base for local/OpenAI-compatible models or an API key for OpenAI cloud models.",
+          "bindings": [
+            {
+              "capability": "embed",
+              "provider": "local",
+              "adapter_style": "openai_compatible",
+              "available": false,
+              "reason": "Embedding capability requires an API base for local/OpenAI-compatible models or an API key for OpenAI cloud models.",
+              "models": [
+                "qwen3-embedding:0.6b-q8_0"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "api_base_configured": false,
+                "dim": 1024
+              }
+            }
+          ]
+        },
+        "audio_transcribe": {
+          "capability": "audio_transcribe",
+          "available": false,
+          "state": "unavailable",
+          "reason": "voice.enabled is false.",
+          "bindings": [
+            {
+              "capability": "audio_transcribe",
+              "provider": "whisper",
+              "adapter_style": "local",
+              "available": false,
+              "reason": "voice.enabled is false.",
+              "models": [
+                "base"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "device": "auto",
+                "compute_type": "int8"
+              }
+            }
+          ]
+        },
+        "audio_translate": {
+          "capability": "audio_translate",
+          "available": false,
+          "state": "unavailable",
+          "reason": "voice.enabled is false.",
+          "bindings": [
+            {
+              "capability": "audio_translate",
+              "provider": "whisper",
+              "adapter_style": "local",
+              "available": false,
+              "reason": "voice.enabled is false.",
+              "models": [
+                "base"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "device": "auto",
+                "compute_type": "int8"
+              }
+            }
+          ]
+        },
+        "vision_extract": {
+          "capability": "vision_extract",
+          "available": false,
+          "state": "unavailable",
+          "reason": "Claude Code CLI is not installed.; No daemon vision_extract adapter has proven image payload support for Codex.; No daemon vision_extract adapter has proven image payload support for Droid.; No daemon vision_extract adapter has proven image payload support for Grok.; Antigravity accepts no image input; vision requires the model to open a file path itself",
+          "bindings": [
+            {
+              "capability": "vision_extract",
+              "provider": "claude",
+              "adapter_style": "llm_provider",
+              "available": false,
+              "reason": "Claude Code CLI is not installed.",
+              "models": [
+                "haiku",
+                "opus",
+                "sonnet"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Claude Code",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "vision_extract",
+              "provider": "codex",
+              "adapter_style": "daemon",
+              "available": false,
+              "reason": "No daemon vision_extract adapter has proven image payload support for Codex.",
+              "models": [
+                "gpt-5.6-luna",
+                "gpt-5.6-sol",
+                "gpt-6-luna"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Codex",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "vision_extract",
+              "provider": "droid",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "No daemon vision_extract adapter has proven image payload support for Droid.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Droid",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "vision_extract",
+              "provider": "grok",
+              "adapter_style": "acp",
+              "available": false,
+              "reason": "No daemon vision_extract adapter has proven image payload support for Grok.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Grok",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "vision_extract",
+              "provider": "agy",
+              "adapter_style": "unavailable",
+              "available": false,
+              "reason": "Antigravity accepts no image input; vision requires the model to open a file path itself",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "agy_installed_version": null,
+                "agy_required_version": "1.1.18",
+                "agy_supported": false
+              }
+            }
+          ]
+        },
+        "text_generate": {
+          "capability": "text_generate",
+          "available": false,
+          "state": "unavailable",
+          "reason": "Claude Code CLI is not installed.; Codex CLI is not installed.; Droid CLI is not installed.; Grok CLI is not installed.; Antigravity CLI is not installed.",
+          "bindings": [
+            {
+              "capability": "text_generate",
+              "provider": "claude",
+              "adapter_style": "llm_provider",
+              "available": false,
+              "reason": "Claude Code CLI is not installed.",
+              "models": [
+                "haiku",
+                "opus",
+                "sonnet"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Claude Code",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "text_generate",
+              "provider": "codex",
+              "adapter_style": "daemon",
+              "available": false,
+              "reason": "Codex CLI is not installed.",
+              "models": [
+                "gpt-5.6-luna",
+                "gpt-5.6-sol",
+                "gpt-6-luna"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Codex",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "text_generate",
+              "provider": "droid",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Droid CLI is not installed.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Droid",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "text_generate",
+              "provider": "grok",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Grok CLI is not installed.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Grok",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "text_generate",
+              "provider": "agy",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Antigravity CLI is not installed.",
+              "models": [
+                "gemini-3.7-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash",
+                "gemini-3.1-pro",
+                "claude-sonnet-4-6",
+                "claude-opus-4-6",
+                "gpt-oss-120b"
+              ],
+              "strict_models": true,
+              "metadata": {
+                "display_name": "Antigravity",
+                "deprecated": false,
+                "deprecation_message": null,
+                "model_catalog_source": "bundled"
+              }
+            }
+          ]
+        },
+        "tool_chat": {
+          "capability": "tool_chat",
+          "available": false,
+          "state": "unavailable",
+          "reason": "Claude Code CLI is not installed.; Codex CLI is not installed.; Droid CLI is not installed.; Grok CLI is not installed.; Antigravity configures MCP servers only globally; a per-request controlled-tool set cannot be confined to one process",
+          "bindings": [
+            {
+              "capability": "tool_chat",
+              "provider": "claude",
+              "adapter_style": "llm_provider",
+              "available": false,
+              "reason": "Claude Code CLI is not installed.",
+              "models": [
+                "haiku",
+                "opus",
+                "sonnet"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Claude Code",
+                "deprecated": false,
+                "deprecation_message": null,
+                "supports_tools": true
+              }
+            },
+            {
+              "capability": "tool_chat",
+              "provider": "codex",
+              "adapter_style": "daemon",
+              "available": false,
+              "reason": "Codex CLI is not installed.",
+              "models": [
+                "gpt-5.6-luna",
+                "gpt-5.6-sol",
+                "gpt-6-luna"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Codex",
+                "deprecated": false,
+                "deprecation_message": null,
+                "supports_tools": true
+              }
+            },
+            {
+              "capability": "tool_chat",
+              "provider": "droid",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Droid CLI is not installed.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Droid",
+                "deprecated": false,
+                "deprecation_message": null,
+                "supports_tools": true
+              }
+            },
+            {
+              "capability": "tool_chat",
+              "provider": "grok",
+              "adapter_style": "acp",
+              "available": false,
+              "reason": "Grok CLI is not installed.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Grok",
+                "deprecated": false,
+                "deprecation_message": null,
+                "supports_tools": true
+              }
+            },
+            {
+              "capability": "tool_chat",
+              "provider": "agy",
+              "adapter_style": "unavailable",
+              "available": false,
+              "reason": "Antigravity configures MCP servers only globally; a per-request controlled-tool set cannot be confined to one process",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "agy_installed_version": null,
+                "agy_required_version": "1.1.18",
+                "agy_supported": false
+              }
+            }
+          ]
+        },
+        "agent_spawn": {
+          "capability": "agent_spawn",
+          "available": false,
+          "state": "unavailable",
+          "reason": "Claude Code CLI is not installed.; Codex CLI is not installed.; Droid CLI is not installed.; Grok CLI is not installed.; Installed Antigravity version none does not meet required version 1.1.18.",
+          "bindings": [
+            {
+              "capability": "agent_spawn",
+              "provider": "claude",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Claude Code CLI is not installed.",
+              "models": [
+                "haiku",
+                "opus",
+                "sonnet"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Claude Code",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "agent_spawn",
+              "provider": "codex",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Codex CLI is not installed.",
+              "models": [
+                "gpt-5.6-luna",
+                "gpt-5.6-sol",
+                "gpt-6-luna"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Codex",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "agent_spawn",
+              "provider": "droid",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Droid CLI is not installed.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Droid",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "agent_spawn",
+              "provider": "grok",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Grok CLI is not installed.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Grok",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "agent_spawn",
+              "provider": "agy",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Installed Antigravity version none does not meet required version 1.1.18.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "agy_installed_version": null,
+                "agy_required_version": "1.1.18",
+                "agy_supported": false
+              }
+            }
+          ]
+        },
+        "web_chat": {
+          "capability": "web_chat",
+          "available": false,
+          "state": "unavailable",
+          "reason": "Claude Code CLI is not installed.; Codex CLI is not installed.; Droid CLI is not installed.; Grok CLI is not installed.; Installed Antigravity version none does not meet required version 1.1.18.",
+          "bindings": [
+            {
+              "capability": "web_chat",
+              "provider": "claude",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Claude Code CLI is not installed.",
+              "models": [
+                "haiku",
+                "opus",
+                "sonnet"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Claude Code",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "web_chat",
+              "provider": "codex",
+              "adapter_style": "daemon",
+              "available": false,
+              "reason": "Codex CLI is not installed.",
+              "models": [
+                "gpt-5.6-luna",
+                "gpt-5.6-sol",
+                "gpt-6-luna"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Codex",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "web_chat",
+              "provider": "droid",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Droid CLI is not installed.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Droid",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "web_chat",
+              "provider": "grok",
+              "adapter_style": "acp",
+              "available": false,
+              "reason": "Grok CLI is not installed.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "display_name": "Grok",
+                "deprecated": false,
+                "deprecation_message": null
+              }
+            },
+            {
+              "capability": "web_chat",
+              "provider": "agy",
+              "adapter_style": "cli",
+              "available": false,
+              "reason": "Installed Antigravity version none does not meet required version 1.1.18.",
+              "models": [],
+              "strict_models": false,
+              "metadata": {
+                "agy_installed_version": null,
+                "agy_required_version": "1.1.18",
+                "agy_supported": false
+              }
+            }
+          ]
+        },
+        "decide": {
+          "capability": "decide",
+          "available": true,
+          "state": "available",
+          "reason": null,
+          "bindings": [
+            {
+              "capability": "decide",
+              "provider": "systemone",
+              "adapter_style": "llm_provider",
+              "available": true,
+              "reason": null,
+              "models": [
+                "synthetic-decision-model",
+                "synthetic-noul-model",
+                "synthetic-score-model"
+              ],
+              "strict_models": false,
+              "metadata": {
+                "routes": {
+                  "choice": {
+                    "available": true,
+                    "provider": "systemone",
+                    "wire_api": "systemone",
+                    "model": "synthetic-decision-model",
+                    "max_input_tokens": 8192
+                  },
+                  "noul": {
+                    "available": true,
+                    "provider": "systemone",
+                    "wire_api": "systemone",
+                    "model": "synthetic-noul-model",
+                    "max_input_tokens": 8192
+                  },
+                  "score": {
+                    "available": true,
+                    "provider": "systemone",
+                    "wire_api": "systemone",
+                    "model": "synthetic-score-model",
+                    "max_input_tokens": 8192
+                  },
+                  "box": {
+                    "available": false,
+                    "reason": "box cannot run on wire_api 'systemone'; route box to a backend that can serve it: openrouter-decisions"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "mask": []
+}

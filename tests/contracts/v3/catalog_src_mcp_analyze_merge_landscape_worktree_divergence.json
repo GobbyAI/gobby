@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_analyze_merge_landscape_worktree_divergence",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:analyze_merge_landscape",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "analyze_merge_landscape",
+    "arguments": {
+      "project_id": "a8138497-8b77-59fd-8b1a-bddf5933d222"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_analyze_merge_landscape_worktree_divergence.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "worktrees": [
+        {
+          "worktree_id": "d1000254-4000-4f00-8a01-000000000001",
+          "branch": "trunk",
+          "base": "synthetic-side",
+          "task_ref": null,
+          "status": "active",
+          "merge_state": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "commits_ahead": 1,
+          "commits_behind": 1,
+          "divergence_commits": 2,
+          "files_touched": [
+            "notes/trunk.txt"
+          ],
+          "last_commit_at": "2026-01-01T00:00:03Z"
+        }
+      ]
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

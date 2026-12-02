@@ -1,0 +1,70 @@
+{
+  "fixtures": ["scratch", "project", "git", "archive", "plan", "checkout"],
+  "checkout": {
+    "marker_mtime": "2026-01-01T00:00:00Z",
+    "marker_probe": {
+      "case_name": "cli_checkout_marker",
+      "policy": {"note": "café"},
+      "text": "{\"id\":\"67160401-0f6a-5e01-a67b-ef4f4670d6d1\",\"name\":\"cli_checkout_marker\",\"task_protection_policy\":{\"note\":\"café\"}}"
+    }
+  },
+  "git": {
+    "dir": "git",
+    "branch": "main",
+    "files": {"README.md": "# CLI fixture repository\n"},
+    "name": "CLI Fixture",
+    "email": "cli-fixture@example.invalid",
+    "date": "2026-01-01T00:00:00+00:00",
+    "message": "CLI fixture",
+    "head": "26ef6873dd35f86efbc5cd66a5849f88ba4f2d73"
+  },
+  "archive": {
+    "dir": "archive",
+    "file": "gobby-pack-fixture.tar.gz",
+    "default_variant": "with_manifest",
+    "mtime": 1767225600,
+    "manifest": {
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "docker_volumes": [],
+      "hostname": "cli-fixture-host",
+      "items": ["gobby/session_summaries/cli-fixture.md"],
+      "postgres_backup": false,
+      "version": 1
+    },
+    "files": {"gobby/session_summaries/cli-fixture.md": "# CLI fixture summary\n"},
+    "variants": {
+      "with_manifest": {"manifest": true, "sha256": "877aeefae8080e6454f4c7f53e07e30a3dac5c03ab9a05eb9e5262b686c9ff9e"},
+      "without_manifest": {"manifest": false, "sha256": "44cb11c01c00c9beeae5c0f15dfb40a7feb4435fea510a152289c17657a27c8c"}
+    }
+  },
+  "plan": {
+    "dir": "plan",
+    "file": "cli-fixture-plan.md",
+    "files": {".gobby/project.json": "{\"id\": \"5a4db0c5-0000-4000-8000-00000000c11b\", \"name\": \"cli-plan-fixture\"}\n"},
+    "default_variant": "valid",
+    "variants": {
+      "valid": {"text": "> **Plan ID:** cli-plan-fixture\n\n# CLI Plan Fixture\n\n## P1: Setup\n`kind: framing`\n\n### 1.1 Fixture behavior [category: code]\n`kind: deliverable`\n\nTarget: `src/fixture.py`\n\nImplement the fixture behavior.\n\n**Acceptance:**\n- 1.1.1 - The fixture behavior exists. file: `src/fixture.py`\n"},
+      "no_deliverable": {"text": "> **Plan ID:** cli-plan-fixture\n\n# CLI Plan Fixture\n\n## P1: Setup\n`kind: framing`\n\nNothing is delivered yet.\n"}
+    }
+  },
+  "transcript_archive": {
+    "dir": "session_transcripts",
+    "variants": {
+      "cli-fixture-transcript": {
+        "gzip_base64": "H4sIAAAAAAAA/wExAM7/eyJ0eXBlIjoibWVzc2FnZSIsInRleHQiOiJzeW50aGV0aWMgdHJhbnNjcmlwdCJ9CpIaxnExAAAA",
+        "jsonl": "{\"type\":\"message\",\"text\":\"synthetic transcript\"}\n",
+        "sha256": "8e361efd835af805a13e1383fc5ad6381bc9423762b5d6a2c8aca41118b68db6"
+      }
+    }
+  },
+  "aged_build_cache": {
+    "dir": "cache/sandbox/cargo-target",
+    "mtime": 946684800,
+    "variants": {
+      "cli-fixture-stale": {
+        "file": "build.txt",
+        "text": "synthetic build output\n"
+      }
+    }
+  }
+}

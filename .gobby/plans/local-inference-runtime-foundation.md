@@ -9,7 +9,7 @@ Plan artifact: `.gobby/plans/local-inference-runtime-foundation.md`
 
 Replace the current collection of local generation and embedding paths with one
 machine-local runtime contract for LM Studio, Ollama, and vLLM. Gobby exposes
-optional local `text`, `coding`, `vision`, and `embeddings` roles through one
+optional local `text`, `coding`, and `embeddings` roles through one
 normalized model catalog, lifecycle service, API, CLI, and Settings surface.
 Cloud and generic remote providers remain independent.
 
@@ -37,8 +37,10 @@ CLIs, and unclassified Responses endpoints keep their complete feature sets.
   `endpoint:<name>/<model>` selectors remain for independent remote endpoints.
 - Roles map to daemon capabilities as follows: `text` owns `text_generate`;
   `coding` owns `tool_chat`, `agent_spawn`, and repository-aware `web_chat`;
-  `vision` owns `vision_extract`; `embeddings` owns `embed`. Multimodal is
-  capability metadata, not another role.
+  `embeddings` owns `embed`. Multimodal is capability metadata, not another
+  role: chat image input rides the `text` or `coding` model when its
+  modalities include `image`. There is no vision role, because the vision
+  extraction capability was removed (Josh, 2026-11-30).
 - Every role uses a `model` reference. A normalized model record carries the
   provider-native id, canonical family/version, quantization, artifact
   digest/revision, context or dimensions, modalities, preprocessing/query
@@ -233,7 +235,6 @@ class LocalRuntimeConfig(BaseModel):
     api_key: str | None = None
     text: LocalRoleConfig | None = None
     coding: CodingRoleConfig | None = None
-    vision: LocalRoleConfig | None = None
     embeddings: LocalRoleConfig | None = None
 ```
 
@@ -253,13 +254,12 @@ CLI, and Settings projections redact `api_key`. Join-only machines reject the
 whole block, including these two fields.
 
 Ship `DEFAULT_ROLE_MODELS: dict[LocalFamily, dict[str, str]]` in
-`src/gobby/config/local_runtime.py` with exactly these twelve references:
+`src/gobby/config/local_runtime.py` with exactly these nine references:
 
 | role | `lmstudio` | `ollama` | `vllm` (Hugging Face id) |
 |---|---|---|---|
 | `text` | `qwen/qwen3-8b` | `qwen3:8b` | `Qwen/Qwen3-8B` |
 | `coding` | `qwen/qwen3-coder-30b` | `qwen3-coder:30b` | `Qwen/Qwen3-Coder-30B-A3B-Instruct` |
-| `vision` | `qwen/qwen2.5-vl-7b` | `qwen2.5vl:7b` | `Qwen/Qwen2.5-VL-7B-Instruct` |
 | `embeddings` | `text-embedding-nomic-embed-text-v1.5` | `nomic-embed-text:v1.5` | `nomic-ai/nomic-embed-text-v1.5` |
 
 Beside each `coding` default record `DEFAULT_CODING_CONTEXT` as the
@@ -387,7 +387,7 @@ removed pre-0.5 local endpoint shapes such as `local:lm-studio/<model>`.
 - 1.1.5 - Feature candidate labels and local agent detection accept the typed
   `local:` grammar and still reject removed pre-0.5 shapes. test:
   `tests/config/test_feature_base.py` and `tests/llm/test_local_detection.py`.
-- 1.1.6 - `DEFAULT_ROLE_MODELS` equals the twelve-entry table above exactly,
+- 1.1.6 - `DEFAULT_ROLE_MODELS` equals the nine-entry table above exactly,
   every `coding` default records context 262,144 (`>= 65_536`), and a role
   block without `model` is rejected instead of defaulted. test:
   `tests/config/test_local_runtime.py`.
@@ -403,7 +403,6 @@ removed pre-0.5 local endpoint shapes such as `local:lm-studio/<model>`.
   `tests/config/test_embedding_keys.py` and `tests/config/test_persistence.py`.
 - 1.1.9 - The text-role defaults equal the LM Studio, Ollama, and vLLM references in the text row and retain exact provider-catalog provenance. test: `tests/config/test_local_runtime.py::test_default_role_models_text`.
 - 1.1.10 - The coding-role defaults equal the three coding references, record context 262,144, and retain exact provider-catalog provenance. test: `tests/config/test_local_runtime.py::test_default_role_models_coding`.
-- 1.1.11 - The vision-role defaults equal the LM Studio, Ollama, and vLLM references in the vision row and retain exact provider-catalog provenance. test: `tests/config/test_local_runtime.py::test_default_role_models_vision`.
 - 1.1.12 - The embeddings-role defaults equal the LM Studio, Ollama, and vLLM references in the embeddings row and retain exact provider-catalog provenance. test: `tests/config/test_local_runtime.py::test_default_role_models_embeddings`.
 - 1.1.13 - `base_url` defaults per family, rejects non-loopback origins, paths,
   and any value for `vllm`; `api_key` accepts a literal or `$secret:` reference,
@@ -904,10 +903,10 @@ runtime controls fail closed applies here: with no evaluator injected, a
 coding acquisition is refused after the context refresh with the typed
 reason `coding_evaluator_unavailable`, releases the activation, and grants
 no lease (the `None` default exists only so the service is constructible
-before 4.1 lands; text, vision, and embeddings acquisition never consult it).
+before 4.1 lands; text and embeddings acquisition never consult it).
 A failed evaluation records the evaluator's typed reasons, releases the
 activation, and lets the load policy decide whether the model unloads; a
-cancelled waiter never cancels the shared activation. `text`, `vision`, and
+cancelled waiter never cancels the shared activation. `text` and
 `embeddings` acquisition use the same path without the evaluator step. 4.1
 implements the evaluator (required-wire probe plus eligibility) and wires it
 into the daemon-constructed service.
@@ -1043,7 +1042,7 @@ preview/mutation/cancel, and switch status. Model deletion has no endpoint.
 **Goal:** Route daemon capabilities through role leases and integrate local
 embedding changes with recoverable family activation.
 
-### 3.1 Route text, coding tools, vision, and embeddings through roles [category: code] (depends: P2)
+### 3.1 Route text, coding tools, and embeddings through roles [category: code] (depends: P2)
 `kind: deliverable`
 
 Targets:
@@ -1057,7 +1056,6 @@ Targets:
 - `src/gobby/ai/registry_builder.py::*` — scope-reason: replace local endpoint bindings with role-derived capability bindings while preserving cloud bindings
 - `src/gobby/ai/_text_generation_builder.py::*` — scope-reason: resolve local text candidates through role/model leases before transport construction
 - `src/gobby/ai/_tool_chat_builder.py::*` — scope-reason: resolve local coding tool-chat while preserving bounded ToolPolicy execution
-- `src/gobby/ai/vision.py::*` — scope-reason: acquire and validate the vision role before image extraction
 - `src/gobby/ai/embeddings.py::*` — scope-reason: move config binding out of the 992-line module and consume leased resolved embeddings
 - `src/gobby/runner_init/local_runtime.py`
 - `src/gobby/runner_init/services.py::*` — scope-reason: move local embedding and runtime assembly out of the 850-line service module
@@ -1066,7 +1064,6 @@ Targets:
 - `tests/ai/test_text_generation.py::*` — scope-reason: cover local text leases and existing fallback ordering
 - `tests/ai/test_tool_chat_builder.py::*` — scope-reason: cover role resolution and preserved bounded gcode tool policy
 - `tests/ai/test_embedding_binding.py`
-- `tests/ai/test_vision_extraction.py::*` — scope-reason: cover vision-role lease acquisition and release around extraction
 - `tests/search/test_embedding_provider_policy.py::*` — scope-reason: re-point provider resolution coverage at the moved binding module
 - `tests/search/test_embeddings_availability.py::*` — scope-reason: re-point configured/reachable coverage at the moved binding module
 - `tests/test_runner_init.py::*` — scope-reason: cover the extracted local runtime and embedding service assembly
@@ -1197,8 +1194,8 @@ disabled in the ephemeral adapter, requested gcode subcommands remain explicit
 dynamic tools, and all budget/result controls stay in force.
 
 Short-context models may bind `text_generate`. The coding role requires later
-eligibility and remains unavailable until proven. Vision requires image input;
-a shared text/coding VLM may also satisfy vision through one underlying lease.
+eligibility and remains unavailable until proven. A text or coding request
+that carries images needs a model whose modalities include `image`.
 
 **Acceptance:**
 
@@ -1211,9 +1208,9 @@ a shared text/coding VLM may also satisfy vision through one underlying lease.
 - 3.1.3 - Tool chat can execute allowlisted gcode dynamic tools and cannot reach
   disabled native tools or undeclared commands. test:
   `tests/ai/test_tool_chat_builder.py`.
-- 3.1.4 - Embedding and vision leases cover the full request/batch and release
+- 3.1.4 - Embedding leases cover the full request/batch and release
   on success, error, timeout, or cancellation. test:
-  `tests/ai/test_embedding_binding.py` and `tests/ai/test_vision_extraction.py`.
+  `tests/ai/test_embedding_binding.py`.
 - 3.1.5 - The three split source files (`embeddings.py`,
   `runner_init/services.py`, `_text_generation_service.py`) each end below
   their pre-change line count and below 1,000 lines, and new behavior lives
@@ -1301,7 +1298,7 @@ skips vector rebuild but still uses pending-profile validation and atomic
 promotion. Successful preparation returns `restart_required=true`. After the
 flip the live daemon serves `embed` from the target family's leased embeddings
 model (the target lease is retained until restart promotes the profile) while
-`text`, `coding`, and `vision` stay on the old family until restart; that
+`text` and `coding` stay on the old family until restart; that
 mixed window is the documented state between flip and restart and status
 reports it as `pending restart`. `gcode`/`gwiki` embed through the daemon's
 `/api/embeddings` route and then search Qdrant by alias in a separate
@@ -3070,3 +3067,17 @@ family role instead.
   daemon on DB-stored config the operator can only repair through the daemon's
   own API. Surfaced while removing two stale vLLM test endpoints from live
   config revision 46 on 2026-08-23.
+
+**Human edit** `kind: verification`
+
+- editor: Claude under task #26139
+- change: the `vision` role is removed: Constraints no longer map a role to
+  `vision_extract`, `LocalRuntimeConfig` has no `vision` field,
+  `DEFAULT_ROLE_MODELS` holds nine references, 1.1.11 is deleted (the other
+  1.1 item numbers are kept), and 3.1 drops the vision-extraction Targets and
+  the vision lease from 3.1.4. Image modality metadata, image inspection in
+  local coding profiles, and chat image input on image-capable `text` or
+  `coding` models stay in scope.
+- rationale: Josh's decision of 2026-11-30 removed the vision extraction
+  feature ("We can probably cut the vision code." and "Make it so"), so no
+  capability is left for a vision role to own.

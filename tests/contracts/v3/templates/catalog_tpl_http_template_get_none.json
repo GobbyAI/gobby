@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_template_get_none",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "none",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/config/template",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

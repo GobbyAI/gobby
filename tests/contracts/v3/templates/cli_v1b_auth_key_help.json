@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_key_help",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby auth key",
+  "invocation": {
+    "argv": [
+      "auth",
+      "key",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "mask": []
+}

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_init_git_repo",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby init",
+  "invocation": {
+    "argv": [
+      "init",
+      "--name",
+      "cli-v1b-init-fixture"
+    ],
+    "stdin": null,
+    "cwd": "git",
+    "sandbox": "test_hub"
+  },
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

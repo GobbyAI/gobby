@@ -690,3 +690,29 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       items above, whatever word spells it; no scan can find a concept, so review covers it.
       Review also covers a third-party server that is not a bundled template, which has no
       file to derive it from.
+40. No new recorder lanes; a family is recorded just before it is ported (Josh, 2026-12-01
+    ~19:50 CT, over Telegram to the port session). The port session asked for a yes or no on
+    "starting no new recorder lanes (REC-WORKFLOWS, S3-FREEZE) and recording each family just
+    before it is ported". Josh: "Yes to the first two open questions." (This was the second.)
+    The port session's reading, which Josh corrects where it is wrong.
+    - REC-WORKFLOWS and S3-FREEZE are not launched as standing recorder chunks. The chunk that
+      ports a family records what it needs for that family first, with the existing recorder.
+    - Recorder chunks already running or landed (REC-PLATFORM, REC-CATALOG, REC-SESSIONS-AGENTS,
+      REC-MEMORY-COMMS, REC-CLI) finish as they are.
+    - This amends ruling 38's second item for REC-WORKFLOWS only. Every family is still
+      recorded before its Rust route is trusted; the recording moves into the porting chunk.
+41. No numeric caps without Josh's authorization, and load is his call (Josh, 2026-12-01
+    ~19:50 and ~19:58 CT, over Telegram). "No numeric caps unless authorized by me. You should
+    stop and alert me when load gets excessive. It should decrease dramatically once we're
+    off the python runner." and "You can make temporary calls based on load if I'm
+    unavailable, but they should persist as open questions."
+    - No session adds or raises a numeric cap, limit or bound (slot counts, timeouts, test or
+      gate bounds, resource sizes) on its own. Earlier that day: "18 isn't high load on this
+      machine".
+    - When load is excessive the port session stops adding work and alerts Josh. If he is
+      unavailable it may make a temporary call, which stays listed as an open question until
+      he rules on it.
+42. Reboot recovery of panes and CLI sessions is built in the Rust port (Josh, 2026-12-01
+    ~11:50 CT, over Telegram): "24763 fix it in the rust port". #24763 "Restore
+    operator-launched panes and CLI sessions after a reboot" gets no Python work. Both halves,
+    the tab and CLI relaunch and the claim hold, belong to the Rust port.

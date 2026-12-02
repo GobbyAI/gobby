@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_status_no_active",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby merge status",
+  "invocation": {
+    "argv": [
+      "merge",
+      "status",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_merge_reset.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "[]\n",
+    "stderr": ""
+  },
+  "mask": []
+}

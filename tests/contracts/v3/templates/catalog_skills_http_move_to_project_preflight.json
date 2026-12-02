@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_move_to_project_preflight",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/skills/{skill_id}/move-to-project",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/skills/7676eddb-eb78-56e7-9717-75fa7b78826c/move-to-project",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "5bff59c7-c941-52e3-90c1-d53c6abf912b",
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_move_to_project_preflight.sql"
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

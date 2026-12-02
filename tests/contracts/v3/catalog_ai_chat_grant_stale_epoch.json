@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_chat_grant_stale_epoch",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:grant_stale_epoch",
+  "tags": [
+    "head:75a77fd71f0833ff610a28ee234f69df6790c283"
+  ],
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Inspect the synthetic fixture."
+        }
+      ],
+      "project_path": "@checkout@",
+      "tool_policy": {
+        "cli": "gcode",
+        "tools": [
+          "search"
+        ],
+        "allow_mutation": false
+      },
+      "caller": "synthetic-tester",
+      "request_id": "11335577-1133-4133-8133-113355771133",
+      "provider": "endpoint:synthetic-chat",
+      "model": "synthetic-chat-model"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "grant fencing epoch is stale",
+      "code": "stale_epoch"
+    }
+  },
+  "mask": []
+}

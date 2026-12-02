@@ -721,8 +721,8 @@ The entries, in start order:
 | 16 | `startup_ready` | Finishes the startup tracker and sets `startup_ready` on the HTTP services. |
 
 The lifespan starts run inside `http_serve`, in this order: `pending_interaction_expire`,
-`vision_temp_sweep`, `interactive_attention_monitor` and `session_liveness_monitor`. A start whose
-name is missing from the `lifespan` param does not run. The check is `_entry_on` in
+`interactive_attention_monitor` and `session_liveness_monitor`. A start whose name is missing
+from the `lifespan` param does not run. The check is `_entry_on` in
 `src/gobby/servers/_app_lifecycle.py`. A process with no list runs every start.
 
 Two communications ops sit outside the list:

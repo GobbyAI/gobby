@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_remote_machine_disconnected",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "b5447540-2b16-57fb-bd90-62d614fe5a72",
+      "machine_id": "a38a35af-c75b-5c75-8f29-335b423e33a7"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_http_status_remote_machine_disconnected.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "current_branch": null,
+      "branch_count": 0,
+      "ahead": null,
+      "behind": null,
+      "worktree_count": 0,
+      "clone_count": 0,
+      "repo_path": "/synthetic/remote/checkout"
+    }
+  },
+  "mask": []
+}

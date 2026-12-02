@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_datastores_expose_missing_bind",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby datastores expose",
+  "invocation": {
+    "argv": [
+      "datastores",
+      "expose",
+      "--host",
+      "cli-v1a.example.invalid"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby datastores expose [OPTIONS]\nTry 'gobby datastores expose --help' for help.\n\nError: Missing option '--bind'.\n"
+  },
+  "mask": []
+}

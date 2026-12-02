@@ -1,0 +1,181 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_resolve_ai_resolves_current_hunks",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_ai_resolved",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_resolve",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_resolve",
+    "arguments": {
+      "conflict_id": "d1000219-4000-4f00-8a01-000000000003"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_resolve_ai_resolves_current_hunks.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-merge/tools/cherry_pick_into_worktree",
+        "credential": "operator",
+        "body": {
+          "worktree_id": "d1000219-4000-4f00-8a01-000000000001",
+          "commits": [
+            "85c0deca4ad57c91598b678c5bfbd7e34ee8762a"
+          ]
+        },
+        "expect": "tool_failure"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "conflict": {
+        "id": "d1000219-4000-4f00-8a01-000000000003",
+        "resolution_id": "d1000219-4000-4f00-8a01-000000000002",
+        "file_path": "README.md",
+        "status": "resolved",
+        "created_at": "@pattern@",
+        "updated_at": "@pattern@",
+        "ours_content": "Synthetic stored ours.",
+        "theirs_content": "Synthetic stored theirs.",
+        "resolved_content": "Synthetic combined content.\n"
+      },
+      "resolution_method": "ai",
+      "tier": "conflict_only_ai"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "merge_conflicts",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "resolution_id",
+        "file_path",
+        "status",
+        "ours_content",
+        "theirs_content",
+        "resolved_content"
+      ],
+      "where": {
+        "resolution_id": "d1000219-4000-4f00-8a01-000000000002"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "d1000219-4000-4f00-8a01-000000000003"
+            },
+            "column": "resolved_content",
+            "before": null,
+            "after": "Synthetic combined content.\n"
+          },
+          {
+            "key": {
+              "id": "d1000219-4000-4f00-8a01-000000000003"
+            },
+            "column": "status",
+            "before": "pending",
+            "after": "resolved"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    },
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic-resolver"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "synthetic-resolver",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "synthetic-resolver",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "Resolve the following merge conflicts in README.md.\n\nReturn raw source only: no markdown fences, no explanations, no headings, and no conflict markers.\nReturn exactly one output chunk per conflict hunk, in the same order, separated by a line containing exactly ---HUNK SEPARATOR---.\nIf a hunk resolves to no code, output exactly __GOBBY_EMPTY_HUNK__ for that hunk.\nAn empty ours/theirs side below is intentional and means that side contributes no lines.\n\nCONFLICT 1:\n<<<<<<< HEAD\nSynthetic worktree.\n=======\nSynthetic incoming.\n>>>>>>> INCOMING\n\nReturn the resolved code chunks separated only by ---HUNK SEPARATOR---."
+              }
+            ],
+            "model": "synthetic-model",
+            "max_tokens": 8000
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/result/conflict/created_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    },
+    "/response/result/conflict/updated_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    }
+  },
+  "mask": []
+}

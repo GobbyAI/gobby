@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_partial_routing",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_baseline",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture.",
+      "provider": "endpoint:synthetic-absent"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "provider and model must be supplied together for explicit text generation routing"
+    }
+  },
+  "mask": []
+}

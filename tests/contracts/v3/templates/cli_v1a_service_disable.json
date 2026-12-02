@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_disable",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby service disable",
+  "invocation": {
+    "argv": [
+      "service",
+      "disable"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "launchctl",
+          "systemctl"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

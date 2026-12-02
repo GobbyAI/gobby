@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_update_by_id",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/variables/{ref}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/variables/11ddab50-094f-51e4-bec1-6a345c09754b",
+    "query": {},
+    "headers": {},
+    "body": {
+      "value": false
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_variables_update_by_id.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "variable": {
+        "id": "11ddab50-094f-51e4-bec1-6a345c09754b",
+        "name": "synthetic_tpl_update_id",
+        "variable": "synthetic_tpl_update_id",
+        "value": false,
+        "description": "Synthetic seeded row.",
+        "enabled": true,
+        "source": "custom",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null,
+        "kind": "variable",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@mask@",
+        "deleted_at": null,
+        "definition_json": "{\"description\": \"Synthetic seeded row.\", \"value\": false, \"variable\": \"synthetic_tpl_update_id\"}"
+      }
+    }
+  },
+  "mask": [
+    "/response/body/variable/updated_at"
+  ]
+}

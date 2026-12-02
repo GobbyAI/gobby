@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_test_types_suppressions_clean",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby test-types suppressions",
+  "invocation": {
+    "argv": [
+      "test-types",
+      "suppressions",
+      "tests/test_synthetic_orchard.py",
+      "--baseline",
+      "synthetic-suppressions.json"
+    ],
+    "stdin": null,
+    "cwd": "checkout",
+    "sandbox": "live"
+  },
+  "seed": [
+    {
+      "file": {
+        "path": "tests/test_synthetic_orchard.py",
+        "mtime": "2026-01-01T00:00:00Z",
+        "text": "def test_synthetic_orchard() -> None:\n    fruit_count = len(['apple', 'pear'])\n    assert fruit_count == 2\n"
+      }
+    },
+    {
+      "file": {
+        "path": "synthetic-suppressions.json",
+        "mtime": "2026-01-01T00:00:00Z",
+        "text": "{\"schema_version\":1,\"site_count\":0,\"sites\":[]}\n"
+      }
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Python suppression ratchet\nFiles scanned: 1\nSuppressions: 0\nBaseline: 0\nNew: 0\nStale: 0\n",
+    "stderr": ""
+  },
+  "mask": []
+}

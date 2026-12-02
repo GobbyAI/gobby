@@ -1,0 +1,125 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_cancel_expansion_run_active_unscheduled_run",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:cancel_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "cancel_expansion_run",
+    "arguments": {
+      "run_id": "97f1fcf0-039e-58fe-8fcb-21d6c9521dbe"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_cancel_expansion_run_active_unscheduled_run.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run": {
+        "run_id": "97f1fcf0-039e-58fe-8fcb-21d6c9521dbe",
+        "id": "97f1fcf0-039e-58fe-8fcb-21d6c9521dbe",
+        "parent_task_id": "15844587-581f-5d52-b7c5-eb3c334faa37",
+        "project_id": "3ba14638-bb86-5c86-aee1-75191f4d3f3d",
+        "triggering_session_id": null,
+        "status": "cancelled",
+        "input_source": "plan",
+        "plan_file": ".gobby/plans/task-1-synthetic.md",
+        "provider": null,
+        "model": null,
+        "options": {
+          "auto_apply": true
+        },
+        "compiled_spec": null,
+        "qa_result": null,
+        "task_id_map": null,
+        "created_task_ids": null,
+        "error": "Expansion run cancelled by user",
+        "logs": null,
+        "checkpoints": null,
+        "started_at": "@mask@",
+        "completed_at": "@mask@",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "compiled_summary": {
+          "phase_count": 0,
+          "task_count": 0,
+          "dependency_count": 0
+        }
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "expansion_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "error",
+        "qa_result_json"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "error",
+            "before": null,
+            "after": "Expansion run cancelled by user"
+          },
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "status",
+            "before": "running",
+            "after": "cancelled"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

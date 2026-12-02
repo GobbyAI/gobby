@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_prompts_delete_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompts",
+  "ledger_key": "HTTP DELETE /api/config/prompts/{path:path}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/config/prompts/synthetic/area/delete",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "credential": "operator",
+        "method": "PUT",
+        "path": "/api/config/prompts/synthetic/area/delete",
+        "query": {},
+        "headers": {},
+        "body": {
+          "content": "---\ndescription: Synthetic prompt\n---\nSynthetic prompt body for {{ subject }}."
+        }
+      }
+    }
+  ],
+  "mask": []
+}

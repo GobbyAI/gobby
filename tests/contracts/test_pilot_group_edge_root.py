@@ -40,16 +40,18 @@ class _StubDaemon:
         run_root: Path,
         *,
         edge: Any = None,
+        scratch: Path | None = None,
     ) -> None:
         self.run_root = run_root
         self.edge = edge
+        self.scratch = scratch
 
     def close(self) -> None:
         return None
 
 
 @pytest.mark.unit
-def test_the_group_edge_root_is_a_sibling_of_every_group_run_root(
+def test_the_group_edge_root_lies_in_the_replay_scratch_outside_every_group_run_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     edges: list[_StubEdge] = []
@@ -62,8 +64,9 @@ def test_the_group_edge_root_is_a_sibling_of_every_group_run_root(
         run_root: Path,
         *,
         edge: Any = None,
+        scratch: Path | None = None,
     ) -> _StubDaemon:
-        daemon = _StubDaemon(group, family, manifest, run_root, edge=edge)
+        daemon = _StubDaemon(group, family, manifest, run_root, edge=edge, scratch=scratch)
         daemons.append(daemon)
         return daemon
 
@@ -86,8 +89,10 @@ def test_the_group_edge_root_is_a_sibling_of_every_group_run_root(
     edge_root = edges[0].root
     run_roots = [daemon.run_root for daemon in daemons]
     assert len(set(run_roots)) == len(CASES), f"two groups shared a run root: {run_roots}"
+    assert edge_root.parent == tmp_path, f"{edge_root} is not in the replay scratch {tmp_path}"
     for run_root in run_roots:
-        assert edge_root.parent == run_root.parent, f"{edge_root} is not beside {run_root}"
+        inside = run_root.is_relative_to(tmp_path)
+        assert inside, f"{run_root} is outside the replay scratch {tmp_path}"
         assert not edge_root.is_relative_to(run_root), f"{edge_root} is inside {run_root}"
         assert not run_root.is_relative_to(edge_root), f"{run_root} is inside {edge_root}"
     assert all(daemon.edge is edges[0] for daemon in daemons), "a group got another edge"

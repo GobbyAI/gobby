@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_patch_rule_selectors_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/agents/definitions/{definition_id}/rule-selectors",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/agents/definitions/b6f3f8a0-aaee-58ed-ac26-01c535544f08/rule-selectors",
+    "query": {},
+    "headers": {},
+    "body": {
+      "add_include": [
+        "tag:synthetic"
+      ],
+      "add_exclude": [
+        "name:synthetic-tpl-beta"
+      ]
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_agents_patch_rule_selectors_ok.sql"
+    }
+  ]
+}

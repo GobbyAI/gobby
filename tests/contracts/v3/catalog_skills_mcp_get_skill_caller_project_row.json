@@ -1,0 +1,84 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_caller_project_row",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "consumer_replay",
+  "tags": [
+    "head:408e2b10df936a36dab12bd6ef7c551703bf55b8"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill",
+    "arguments": {
+      "name": "synthetic-caller-guide",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_caller_project_row.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "view": "brief",
+      "skill": {
+        "name": "synthetic-caller-guide",
+        "content": "Synthetic caller-project guide.\n"
+      },
+      "page": {
+        "complete": true,
+        "next_cursor": null
+      },
+      "references": {
+        "entries": [],
+        "remaining_count": 0,
+        "next_after_path": null
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "@uuid:1@",
+            "skill_name": "synthetic-caller-guide"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

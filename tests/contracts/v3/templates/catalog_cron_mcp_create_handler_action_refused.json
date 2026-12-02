@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_handler_action_refused",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_handler_action_refused.job",
+      "action_type": "handler",
+      "action_config": {
+        "handler": "synthetic-handler"
+      },
+      "project_id": "06519672-5ae8-5e17-880c-ab7fbe020155",
+      "cron_expr": "0 3 * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

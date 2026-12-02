@@ -1,0 +1,95 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_missing_binaries",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "providers": [
+        {
+          "name": "claude",
+          "available": false,
+          "path": null,
+          "startup_error": "claude CLI not found in PATH",
+          "display_name": "Claude Code",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        },
+        {
+          "name": "codex",
+          "available": false,
+          "path": null,
+          "startup_error": "codex CLI not found in PATH",
+          "display_name": "Codex",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        },
+        {
+          "name": "droid",
+          "available": false,
+          "path": null,
+          "startup_error": "droid CLI not found in PATH",
+          "display_name": "Droid",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        },
+        {
+          "name": "grok",
+          "available": false,
+          "path": null,
+          "startup_error": null,
+          "display_name": "Grok",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null
+        },
+        {
+          "name": "agy",
+          "available": false,
+          "path": null,
+          "startup_error": "Installed Antigravity version none does not meet required version 1.1.18.",
+          "display_name": "Antigravity",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": "Installed Antigravity version none does not meet required version 1.1.18."
+        }
+      ]
+    }
+  },
+  "mask": []
+}

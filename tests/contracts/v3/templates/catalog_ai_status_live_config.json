@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_status_live_config",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "daemon": "own",
+  "ledger_key": "HTTP GET /api/llm/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "PATCH",
+        "path": "/api/config/values",
+        "credential": "operator",
+        "body": {
+          "expected_revision": 2,
+          "values": {
+            "voice.enabled": true,
+            "voice.stt_enabled": false
+          },
+          "unset": []
+        }
+      }
+    }
+  ],
+  "mask": []
+}

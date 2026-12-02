@@ -271,8 +271,8 @@ impl AgentAuthority for Counting {
 }
 
 #[test]
-fn the_matrix_has_python_s_39_rows_and_8_of_them_unbound() {
-    assert_eq!(AGENT_CAPABILITY_MATRIX.len(), 39, "row count");
+fn the_matrix_has_python_s_37_rows_and_8_of_them_unbound() {
+    assert_eq!(AGENT_CAPABILITY_MATRIX.len(), 37, "row count");
     let unbound = AGENT_CAPABILITY_MATRIX
         .iter()
         .filter(|row| !row.bind_identity)

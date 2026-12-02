@@ -1,0 +1,131 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_create_explicit_project",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP POST /api/cron/jobs",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "03974e00-79cb-51a4-becc-82c29e838f2f"
+    },
+    "body": {
+      "name": "catalog-cron-http_create_explicit_project.job",
+      "project_id": "f54d22aa-b57c-5899-b887-4ca76b7a20ba",
+      "timezone": "UTC",
+      "cron_expr": "0 2 * * *",
+      "action_type": "shell",
+      "action_config": {
+        "command": "printf",
+        "args": [
+          "ok"
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "job": {
+        "id": "@uuid:1@",
+        "project_id": "f54d22aa-b57c-5899-b887-4ca76b7a20ba",
+        "name": "catalog-cron-http_create_explicit_project.job",
+        "display_name": "catalog-cron-http_create_explicit_project.job",
+        "description": null,
+        "schedule_type": "cron",
+        "cron_expr": "0 2 * * *",
+        "interval_seconds": null,
+        "run_at": null,
+        "timezone": "UTC",
+        "action_type": "shell",
+        "action_config": {
+          "command": "printf",
+          "args": [
+            "ok"
+          ]
+        },
+        "enabled": true,
+        "is_system": false,
+        "next_run_at": "@mask@",
+        "last_run_at": null,
+        "last_status": null,
+        "consecutive_failures": 0,
+        "created_at": "@ts@",
+        "updated_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "f54d22aa-b57c-5899-b887-4ca76b7a20ba",
+            "name": "catalog-cron-http_create_explicit_project.job",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 2 * * *",
+            "interval_seconds": null,
+            "action_type": "shell",
+            "enabled": true,
+            "is_system": false
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/job/id": "uuid_ordinal",
+    "/response/body/job/created_at": "timestamp",
+    "/response/body/job/updated_at": "timestamp"
+  },
+  "mask": [
+    "/response/body/job/next_run_at"
+  ]
+}

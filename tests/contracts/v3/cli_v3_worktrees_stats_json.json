@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_stats_json",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby worktrees stats",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "stats",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_created_reset.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"project_id\": \"@uuid:1@\",\n  \"counts\": {\n    \"active\": 1\n  },\n  \"total\": 1\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

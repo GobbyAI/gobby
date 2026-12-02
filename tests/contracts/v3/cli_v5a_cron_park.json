@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_park",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby cron park",
+  "invocation": {
+    "argv": [
+      "cron",
+      "park",
+      "cli-v5a-park"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Parked system cron job @uuid:1@ (cli-v5a-park)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "enabled",
+        "is_system",
+        "next_run_at"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "name": "cli-v5a-park"
+            },
+            "column": "next_run_at",
+            "before": "2099-01-01T00:00:00+00:00",
+            "after": null
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_import_wrong_type",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/import",
+    "query": {},
+    "headers": {},
+    "body": {
+      "yaml_content": "name: synthetic-tpl-pl-wrong\ntype: agent\n"
+    }
+  },
+  "mask": []
+}

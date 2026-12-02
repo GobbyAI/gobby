@@ -18,9 +18,6 @@ fn deny_bundle_capability(cfg: &mut AiContext, capability: AiCapability) {
         AiCapability::Embed => {
             state.bundle.capabilities.embed = crate::grant::AiCapability::Unavailable {};
         }
-        AiCapability::VisionExtract => {
-            state.bundle.capabilities.vision_extract = crate::grant::AiCapability::Unavailable {};
-        }
         AiCapability::AudioTranscribe | AiCapability::AudioTranslate => {
             state.bundle.capabilities.audio_transcribe = crate::grant::AiCapability::Unavailable {};
         }
@@ -145,21 +142,6 @@ fn embed_gates_acquired_bundle_capability() {
     match error {
         AiError::CapabilityUnavailable { capability, .. } => {
             assert_eq!(capability, "embed");
-        }
-        other => panic!("expected CapabilityUnavailable, got {other:?}"),
-    }
-}
-
-#[test]
-fn describe_gates_acquired_bundle_capability() {
-    let (_home, _env) = isolated_home();
-    let mut cfg = test_context(None);
-    deny_bundle_capability(&mut cfg, AiCapability::VisionExtract);
-    let error = describe_image_via_daemon(&cfg, b"png".to_vec(), "figure.png", "image/png")
-        .expect_err("bundle without vision must fail");
-    match error {
-        AiError::CapabilityUnavailable { capability, .. } => {
-            assert_eq!(capability, "vision_extract");
         }
         other => panic!("expected CapabilityUnavailable, got {other:?}"),
     }

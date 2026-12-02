@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_chat_grok_stop_reason",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "group": "llm_tool_chat",
+  "tags": [
+    "head:17b03ec1ff2763f8c81bde324ebaff77168317d2"
+  ],
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Inspect the synthetic fixture."
+        }
+      ],
+      "project_path": "@checkout@",
+      "tool_policy": {
+        "cli": "gcode",
+        "tools": [
+          "search"
+        ],
+        "allow_mutation": false
+      },
+      "caller": "synthetic-tester",
+      "request_id": "11335577-1133-4133-8133-113355771133",
+      "provider": "grok",
+      "model": "synthetic-grok-model"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "choices": [
+        {
+          "message": {
+            "role": "assistant",
+            "content": "The synthetic fixture is ready."
+          },
+          "finish_reason": "length"
+        }
+      ],
+      "model": "synthetic-grok-model",
+      "investigation": {
+        "caller": "synthetic-tester",
+        "request_id": "11335577-1133-4133-8133-113355771133",
+        "tool_use_count": 0,
+        "turns": null,
+        "tools": {},
+        "adapter_style": "acp",
+        "stop_reason": "max_turns"
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "gcode",
+          "grok"
+        ],
+        "order": "argv"
+      },
+      "recorded": [
+        {
+          "name": "grok",
+          "argv": [
+            "--single",
+            "User:\nInspect the synthetic fixture.\n\nYou are investigating an indexed codebase via the read-only `gcode` CLI. Run `gcode <subcommand> --project @checkout@ <args>` in the shell to gather evidence. Available read-only subcommands: search. Always pass --project @run@/.gobby-home/projects/catalog_ai_chat_grok_stop_reason. Ground every claim in `file:line` citations from the index. Do NOT modify anything. Output ONLY the finished documentation, with no preamble or tool transcripts.",
+            "--output-format",
+            "json",
+            "--sandbox",
+            "workspace",
+            "--always-approve",
+            "--no-subagents",
+            "--no-memory",
+            "--disallowed-tools",
+            "Edit,Write,MultiEdit,NotebookEdit,Agent,Task",
+            "--model",
+            "synthetic-grok-model"
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

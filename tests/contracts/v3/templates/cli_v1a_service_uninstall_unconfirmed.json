@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_uninstall_unconfirmed",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby service uninstall",
+  "invocation": {
+    "argv": [
+      "service",
+      "uninstall"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "launchctl",
+          "systemctl"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

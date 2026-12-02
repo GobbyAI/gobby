@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_update_unknown",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP PUT /api/skills/{skill_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/skills/83657253-157b-5562-9210-00b340c59d57",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "e31ba109-620e-5fcc-a42a-062fcd4708ff"
+    },
+    "body": {
+      "description": "Nobody."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Skill 83657253-157b-5562-9210-00b340c59d57 not found"
+    }
+  },
+  "mask": []
+}

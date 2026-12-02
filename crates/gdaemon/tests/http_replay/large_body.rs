@@ -1,10 +1,10 @@
 //! The send-time large body: a placeholder in the corpus, the generated text on the wire.
 //!
-//! A recorded case holds `@large_body:<bytes>@` where it sends a large text value. The
-//! self-replay expands each placeholder into the generated text of that many bytes before the
-//! request leaves and before the stub answers the recording, and contracts the observed answer
-//! back to the placeholder, so no corpus file holds the large text itself. The Python recorder
-//! and replay generate the same bytes.
+//! A recorded case holds `@large_body:<bytes>@` where it sends a large text value. Every replay
+//! leg, through `body_placeholders.rs`, expands each placeholder into the generated text of that
+//! many bytes before the request leaves and before a stub answers the recording, and contracts
+//! the observed answer back to the placeholder, so no corpus file holds the large text itself.
+//! The Python recorder and replay generate the same bytes.
 
 use std::collections::BTreeSet;
 

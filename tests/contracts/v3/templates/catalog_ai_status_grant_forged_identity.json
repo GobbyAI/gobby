@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_status_grant_forged_identity",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "ledger_key": "HTTP GET /api/llm/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/status",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "forged-project"
+    },
+    "body": null
+  },
+  "mask": []
+}

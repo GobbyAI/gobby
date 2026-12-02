@@ -1,0 +1,153 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_render_plan_changelog_round_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:alpha",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:render_plan_changelog_round",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "render_plan_changelog_round",
+    "arguments": {
+      "evidence_id": "d6c9a6c0-2dcc-5d8e-a5e3-adce48341be6",
+      "round_result": {
+        "verdict": "needs_review",
+        "findings": [],
+        "coverage_attestation": {
+          "version": 1,
+          "evidence_id": "d6c9a6c0-2dcc-5d8e-a5e3-adce48341be6",
+          "lanes": [
+            {
+              "lane_id": "requirements_traceability",
+              "status": "completed",
+              "candidate_count": 0
+            },
+            {
+              "lane_id": "repository_blast_radius",
+              "status": "delegated-verified",
+              "candidate_count": 0
+            },
+            {
+              "lane_id": "runtime_invariants",
+              "status": "completed",
+              "candidate_count": 0
+            }
+          ],
+          "source_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "disposition_counts": {
+            "total": 0,
+            "emitted_findings": 0,
+            "dismissed": 0
+          },
+          "cross_lane_interaction_complete": true,
+          "adjacent_variant_complete": true,
+          "shadow_manifest_status": {
+            "status": "invalid",
+            "diagnostics": [
+              {
+                "code": "synthetic_shadow_failure",
+                "message": "invalid"
+              }
+            ]
+          },
+          "attestation_digest": "5f5187cd214878ce50af46d93a361e43f7c39c566937a25270dc1a0e57f18b28"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain",
+        "fixed_session": true
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_render_plan_changelog_round_ok.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/prepare_plan_review_round",
+        "credential": "session:alpha",
+        "body": {
+          "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+          "round_number": 2,
+          "project": "10479e42-7cc6-5c2e-8eb6-477f4249d456",
+          "session_id": "@session_id:alpha@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_render_plan_changelog_round_ok_rename.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "evidence_id": "d6c9a6c0-2dcc-5d8e-a5e3-adce48341be6",
+      "checkpoint": "```json plan-review-round\n{\"evidence_id\":\"d6c9a6c0-2dcc-5d8e-a5e3-adce48341be6\",\"plan_hash\":\"8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1\",\"round_number\":2,\"round_result\":{\"coverage_attestation\":{\"adjacent_variant_complete\":true,\"attestation_digest\":\"5f5187cd214878ce50af46d93a361e43f7c39c566937a25270dc1a0e57f18b28\",\"cross_lane_interaction_complete\":true,\"disposition_counts\":{\"dismissed\":0,\"emitted_findings\":0,\"total\":0},\"evidence_id\":\"d6c9a6c0-2dcc-5d8e-a5e3-adce48341be6\",\"lanes\":[{\"candidate_count\":0,\"lane_id\":\"requirements_traceability\",\"status\":\"completed\"},{\"candidate_count\":0,\"lane_id\":\"repository_blast_radius\",\"status\":\"delegated-verified\"},{\"candidate_count\":0,\"lane_id\":\"runtime_invariants\",\"status\":\"completed\"}],\"shadow_manifest_status\":{\"diagnostics\":[{\"code\":\"synthetic_shadow_failure\",\"message\":\"invalid\"}],\"status\":\"invalid\"},\"source_digest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"version\":1},\"findings\":[],\"verdict\":\"needs_review\"},\"session_id\":\"0634590c-edd2-5848-9032-f3019583caad\"}\n```\n"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

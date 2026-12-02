@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_auth_cookie_revoked",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "ledger_key": "HTTP GET /api/providers",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "holder",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "mask": []
+}

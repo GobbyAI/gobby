@@ -40,6 +40,7 @@ gterm-pty = { max-threads = 1 }
 gdaemon-lease = { max-threads = 1 }
 gdaemon-native-ws = { max-threads = 1 }
 harness-full-daemon = { max-threads = 1 }
+falkor-store = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(gobby-hooks)'
@@ -93,6 +94,11 @@ test-group = 'serial-db'
 [[profile.default.overrides]]
 filter = 'package(gobby-code) & (test(::serial_db::) | test(serial_db::))'
 test-group = 'serial-db'
+
+[[profile.default.overrides]]
+# Live tests change the isolated FalkorDB store's store-wide save schedule.
+filter = '(package(gobby-core) | package(gobby-code)) & test(/falkor_store::/)'
+test-group = 'falkor-store'
 
 [[profile.default.overrides]]
 # These fixtures create hub roles under one advisory lock; run in parallel they

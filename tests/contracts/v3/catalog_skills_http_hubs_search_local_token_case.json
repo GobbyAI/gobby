@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_search_local_token_case",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/hubs/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/hubs/search",
+    "query": {
+      "q": "synthetic",
+      "hub_name": "synthetic-absent-hub"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "d0f90de2-cee5-5ca1-9157-5406eed73ead"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "query": "synthetic",
+      "results": [],
+      "count": 0,
+      "hub_errors": {
+        "synthetic-absent-hub": "Unknown hub: synthetic-absent-hub"
+      }
+    }
+  },
+  "mask": []
+}

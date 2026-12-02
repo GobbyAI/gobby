@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_create_conflict",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/definitions",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/definitions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-ag-taken",
+      "prompts": {
+        "agent": "Synthetic agent prompt."
+      },
+      "workflows": {
+        "rule_selectors": {
+          "include": [
+            "name:synthetic-tpl-*"
+          ],
+          "exclude": []
+        }
+      }
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_agents_create_conflict.sql"
+    }
+  ]
+}

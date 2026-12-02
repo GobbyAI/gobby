@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_graph_counts_unconfigured",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory graph-counts",
+  "invocation": {
+    "argv": [
+      "memory",
+      "graph-counts",
+      "--json"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: Count failed (HTTP 404): {\"detail\":\"FalkorDB not configured\"}\n"
+  },
+  "mask": []
+}

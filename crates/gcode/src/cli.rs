@@ -473,11 +473,20 @@ pub(crate) enum GraphCommand {
         /// Clear graph projection for this project id without resolving cwd project context
         #[arg(long)]
         project_id: Option<String>,
+        /// Clear only if the project is still orphaned under the maintenance grant
+        #[arg(long, requires = "project_id")]
+        orphan_only: bool,
     },
     /// Rebuild the current project's code-index graph projection from PostgreSQL facts
     Rebuild,
     /// Remove project-wide orphaned graph nodes (run periodically; not on every file sync)
     CleanupOrphans,
+    /// List every project namespace the code-index graph holds
+    Projects {
+        /// Use a maintenance target without resolving a checkout
+        #[arg(long, conflicts_with = "project")]
+        project_id: Option<String>,
+    },
     /// Generate a project graph report
     Report {
         /// Number of top hotspot and target rows to include
@@ -545,6 +554,9 @@ pub(crate) enum VectorCommand {
         /// Delete the project's whole code-symbol collection instead of its points (project purge)
         #[arg(long)]
         drop_collection: bool,
+        /// Clear only if the project is still orphaned under the maintenance grant
+        #[arg(long, requires = "project_id")]
+        orphan_only: bool,
     },
     /// Rebuild the current project's code-symbol vector projection from PostgreSQL facts.
     /// Resumes an interrupted rebuild by embedding only files not yet synced.

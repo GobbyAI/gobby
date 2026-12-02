@@ -53,7 +53,6 @@ from gobby.utils.datetime import utc_now
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from gobby.ai.vision import VisionExtractService
     from gobby.communications.telegram_actions import TelegramActionController
     from gobby.config.communications import CommunicationsConfig
     from gobby.storage.communications import LocalCommunicationsStore
@@ -107,7 +106,6 @@ class CommunicationsManager:
         self._websocket_broadcast: Any | None = None
         self._voice_transcriber_getter: VoiceTranscriberGetter | None = None
         self._voice_transcription_timeout_seconds = 120.0
-        self._vision_extract_service: VisionExtractService | None = None
         self._telegram_actions: TelegramActionController | None = None
         self._conversation_attachments: dict[tuple[str, str], str] = {}
         self._attachment_mirror_offsets: dict[str, int] = {}
@@ -221,8 +219,6 @@ class CommunicationsManager:
             raise
         await self._outbound.stop()
         await self._lifecycle.stop()
-        if self._vision_extract_service is not None:
-            await self._vision_extract_service.stop()
 
     async def _init_adapter(self, channel: ChannelConfig) -> BaseChannelAdapter:
         """Lookup adapter class from registry, instantiate, and initialize."""
@@ -590,10 +586,6 @@ class CommunicationsManager:
         """Return the configured per-message speech-to-text deadline."""
         return self._voice_transcription_timeout_seconds
 
-    def set_vision_extract_service(self, service: VisionExtractService | None) -> None:
-        """Wire the daemon's configured vision extraction service."""
-        self._vision_extract_service = service
-
     def set_telegram_action_controller(
         self,
         controller: TelegramActionController,
@@ -830,10 +822,6 @@ class CommunicationsManager:
         if self._telegram_actions is None:
             return False
         return await self._telegram_actions.handle(channel_name, message)
-
-    def get_vision_extract_service(self) -> VisionExtractService | None:
-        """Return the configured daemon vision extraction service."""
-        return self._vision_extract_service
 
     def get_channel(self, channel_id: str) -> ChannelConfig | None:
         """Get a channel by ID."""

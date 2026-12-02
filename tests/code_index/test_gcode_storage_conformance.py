@@ -93,6 +93,7 @@ def test_real_gcode_writer_matches_python_model_contract(
     tmp_path: Path,
     postgres_database_url: str,
     postgres_schema: str,
+    postgres_db: PostgresHubDatabase,
     request: pytest.FixtureRequest,
 ) -> None:
     """The production Rust writer and Python models share one storage contract."""
@@ -102,13 +103,14 @@ def test_real_gcode_writer_matches_python_model_contract(
     root.mkdir()
     _write_fixture(root, INITIAL_SOURCE)
 
+    # gcode writes shared content (code_calls rows among it) that deleting the project
+    # selector deliberately keeps, so the test runs inside the per-test schema reset: the
+    # worker's baseline seed is captured before gcode writes and every row is reset after.
     separator = "&" if "?" in postgres_database_url else "?"
     scoped_database_url = (
         postgres_database_url + f"{separator}options=-csearch_path%3D{postgres_schema}"
     )
-    code_db = PostgresHubDatabase(scoped_database_url)
-    code_db.apply_migrations()
-    request.addfinalizer(code_db.close)
+    code_db = postgres_db
     code_storage = CodeIndexStorage(code_db)
 
     env = os.environ.copy()
@@ -116,29 +118,6 @@ def test_real_gcode_writer_matches_python_model_contract(
     gobby_home.mkdir()
     machine_id = get_machine_id()
     assert machine_id is not None
-    from tests.fixtures.postgres import (
-        TEST_USER_EMAIL,
-        TEST_USER_ID,
-        TEST_USER_NAME,
-        TEST_USER_PASSWORD_HASH,
-    )
-
-    code_db.execute(
-        """
-        INSERT INTO users (id, email, name, password_hash)
-        VALUES (%s, %s, %s, %s)
-        ON CONFLICT (id) DO NOTHING
-        """,
-        (TEST_USER_ID, TEST_USER_EMAIL, TEST_USER_NAME, TEST_USER_PASSWORD_HASH),
-    )
-    code_db.execute(
-        """
-        INSERT INTO machines (id, owner_user_id)
-        VALUES (%s, %s)
-        ON CONFLICT (id) DO NOTHING
-        """,
-        (machine_id, TEST_USER_ID),
-    )
     (gobby_home / "machine_id").write_text(machine_id, encoding="utf-8")
     env["GOBBY_HOME"] = str(gobby_home)
     # The isolated interactive cache works offline and never contacts the daemon.

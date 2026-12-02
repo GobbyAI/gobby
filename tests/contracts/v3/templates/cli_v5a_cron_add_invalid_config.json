@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_add_invalid_config",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby cron add",
+  "invocation": {
+    "argv": [
+      "cron",
+      "add",
+      "-n",
+      "cli-v5a-invalid",
+      "-s",
+      "24h",
+      "-t",
+      "handler",
+      "-c",
+      "not-json",
+      "-p",
+      "c5a00000-0000-4000-8000-000000000001"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

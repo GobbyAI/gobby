@@ -29,6 +29,7 @@ from gobby.runtime_grants.schema import (
     API_CONTRACT,
     BrokeredCapability,
     BrokerOperation,
+    GrantCapabilities,
     PostgresDirect,
 )
 from gobby.runtime_grants.signing import signature_matches
@@ -62,7 +63,6 @@ REQUIRED_MODES: dict[str, frozenset[str]] = {
     "embed": frozenset({"daemon", "unavailable"}),
     "text_generate": frozenset({"daemon", "unavailable"}),
     "tool_chat": frozenset({"daemon", "unavailable"}),
-    "vision_extract": frozenset({"daemon", "unavailable"}),
     "audio_transcribe": frozenset({"daemon", "unavailable"}),
 }
 
@@ -96,7 +96,6 @@ def test_grant_vectors_round_trip() -> None:
         found["embed"].add(grant.capabilities.embed.mode)
         found["text_generate"].add(grant.capabilities.text_generate.mode)
         found["tool_chat"].add(grant.capabilities.tool_chat.mode)
-        found["vision_extract"].add(grant.capabilities.vision_extract.mode)
         found["audio_transcribe"].add(grant.capabilities.audio_transcribe.mode)
 
     for name, required in REQUIRED_MODES.items():
@@ -203,6 +202,19 @@ def test_payload_skew_unknown_field_golden_rejects() -> None:
     extras = [err for err in exc_info.value.errors() if err["type"] == "extra_forbidden"]
     assert extras, exc_info.value.errors()
     assert any(err["loc"] == ("future_capability_probe",) for err in extras)
+
+
+@pytest.mark.unit
+def test_image_extraction_capability_key_is_refused_as_extra() -> None:
+    assert GrantCapabilities.model_config.get("extra") == "forbid"
+    payload = json.loads((GOLDEN_DIR / "direct_datastores.json").read_bytes())
+    payload["capabilities"]["vision_extract"] = {"mode": "daemon"}
+    with pytest.raises(ValidationError) as exc_info:
+        GrantBundle.model_validate(payload)
+    errors = exc_info.value.errors()
+    assert [(err["type"], err["loc"]) for err in errors] == [
+        ("extra_forbidden", ("capabilities", "vision_extract"))
+    ], errors
 
 
 @pytest.mark.unit

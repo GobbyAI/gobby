@@ -341,6 +341,7 @@ CLI gobby worktrees show	V3
 CLI gobby worktrees stale	V3
 CLI gobby worktrees stats	V3
 CLI gobby worktrees sync	V3
+Cron display per-word override	CRON
 Gate native terminal default flip #21357	TERM-HOST
 HTTP * /mcp	GW-1
 HTTP DELETE /api/admin/test/unregister-agent/{run_id}	P0-HARNESS
@@ -366,6 +367,7 @@ HTTP DELETE /api/tasks/{task_id}/comments/{comment_id}	B0-WRITE
 HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}	B0-WRITE
 HTTP DELETE /api/variables/{ref}	RULE-2
 HTTP GET /api/admin/config	OBS
+HTTP GET /api/admin/cron/active-run-count	CRON
 HTTP GET /api/admin/cron/protected-runs	CRON
 HTTP GET /api/admin/metrics	OBS
 HTTP GET /api/admin/startup-progress	R2
@@ -430,7 +432,6 @@ HTTP GET /api/files/tree	PROJ-2
 HTTP GET /api/files/user-md	PROJ-2
 HTTP GET /api/health	OBS
 HTTP GET /api/llm/status	AI-1A
-HTTP GET /api/llm/vision/status	AI-1A
 HTTP GET /api/mcp/bridge/tool-timeouts	MUX-1
 HTTP GET /api/mcp/servers	MUX-2
 HTTP GET /api/mcp/status	MUX-1
@@ -571,7 +572,6 @@ HTTP POST /api/hooks/codex-thread-credential	HOOK-3
 HTTP POST /api/hooks/execute	HOOK-3
 HTTP POST /api/llm/chat/completions	AI-1B
 HTTP POST /api/llm/generate	AI-1B
-HTTP POST /api/llm/vision/extract	AI-1B
 HTTP POST /api/mcp/bridge/ready	MUX-1
 HTTP POST /api/mcp/refresh	MUX-1
 HTTP POST /api/mcp/servers	MUX-2

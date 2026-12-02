@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_attach",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms attach",
+  "invocation": {
+    "argv": [
+      "comms",
+      "attach",
+      "cli-v5b-slack",
+      "cli-v5b-log.txt",
+      "--caption",
+      "cli-v5b caption"
+    ],
+    "stdin": "cli-v5b attachment line\n"
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com",
+          "upload.corpus.test"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

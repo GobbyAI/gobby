@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_search_cookie",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/search",
+    "query": {
+      "q": "synwb2400d6d2c",
+      "project_id": "20805bbb-ea01-5bee-b19d-d0e91714a5b6"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "20805bbb-ea01-5bee-b19d-d0e91714a5b6"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_search_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "query": "synwb2400d6d2c",
+      "results": [
+        {
+          "id": "9778df94-4b18-509e-a058-60b9eb0cf2f8",
+          "name": "syn-a-41171eec13",
+          "description": "Synthetic synwb2400d6d2c skill.",
+          "content": "# Synthetic a\n\nStep one.\n",
+          "version": "1.0.0",
+          "license": null,
+          "compatibility": null,
+          "allowed_tools": null,
+          "metadata": null,
+          "source_path": null,
+          "source_type": "local",
+          "source_ref": null,
+          "hub_name": null,
+          "hub_slug": null,
+          "hub_version": null,
+          "enabled": true,
+          "always_apply": false,
+          "injection_format": "summary",
+          "project_id": "20805bbb-ea01-5bee-b19d-d0e91714a5b6",
+          "source": "project",
+          "deleted_at": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ],
+      "count": 1
+    }
+  },
+  "mask": []
+}

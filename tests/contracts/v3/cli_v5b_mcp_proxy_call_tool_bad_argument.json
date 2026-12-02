@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_call_tool_bad_argument",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy call-tool",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "call-tool",
+      "cli-v5b-fixture",
+      "echo",
+      "-a",
+      "text"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: Invalid argument format 'text'. Use key=value\n"
+  },
+  "mask": []
+}

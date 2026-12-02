@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_run_dry_run",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby hooks run",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "run",
+      "pre-commit",
+      "--dry-run"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "mask": []
+}

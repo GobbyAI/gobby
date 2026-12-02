@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_install_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "tags": [
+    "head:81e52006568c9e0d496cfe3b062ef529670ba630"
+  ],
+  "ledger_key": "HTTP POST /api/skills/hubs/install",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/hubs/install",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "9d6f7a75-9bfe-527a-be73-07d0fcc49f00"
+    },
+    "body": {
+      "hub_name": "synthetic-absent-hub",
+      "slug": "synthetic-slug"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "invalid_token"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_show_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory show",
+  "invocation": {
+    "argv": [
+      "memory",
+      "show",
+      "b4440000-0000-4000-8000-000000000001"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "ID: @uuid:1@\nType: fact\nCreated: @ts:1@\nUpdated: @ts:1@\nSource: user\nAccess Count: 0\nSurfaced: 0\nTags: synthetic-orchard\nContent:\nSynthetic orchard reference.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

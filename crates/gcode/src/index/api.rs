@@ -13,7 +13,9 @@ pub use crate::index::indexer::{
 };
 
 use super::checkout_fence;
+use super::import_resolution::UNPARSED_IMPORT_PREFIX;
 use crate::db::{id_param, id_params, opt_id_param};
+use crate::graph::code_graph::WrittenEdgeKinds;
 use crate::models::{
     CallRelation, ContentChunk, ImportRelation, IndexedFile, IndexedProject, InheritanceRelation,
     Symbol,
@@ -27,6 +29,8 @@ mod call_tests;
 pub struct GraphSyncedFile {
     pub file_path: String,
     pub content_hash: String,
+    /// The edge kinds the graph writer gives the version, each of which its copy must hold.
+    pub writes: WrittenEdgeKinds,
 }
 
 const SYMBOL_UPSERT_BATCH_SIZE: usize = 500;
@@ -491,28 +495,101 @@ pub fn project_indexer_version(
         .flatten())
 }
 
+/// Restore the prior stamp when repair's graph write stopped after the index pass.
+pub(crate) fn restore_project_indexer_version(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    project_id: &str,
+    interrupted_version: &str,
+    previous_version: Option<&str>,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "UPDATE code_indexed_project_states
+         SET indexer_version = $4
+         WHERE machine_id = $1 AND project_id = $2 AND indexer_version = $3",
+        &[
+            &id_param(machine_id)?,
+            &id_param(project_id)?,
+            &interrupted_version,
+            &previous_version,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The SQL condition that the `code_indexed_files` row aliased `f` names a version the DEFINES
+/// writer gives an edge: a symbol row of that version with a non-empty name. The writer also drops
+/// a symbol with an empty id, which a stored row never has (its id is a non-null uuid).
+const WRITES_DEFINES_CONDITION: &str = "EXISTS (
+              SELECT 1 FROM code_symbols sy
+              WHERE sy.project_id = f.project_id
+                AND sy.file_path = f.file_path
+                AND sy.file_content_hash = f.content_hash
+                AND sy.name <> ''
+          )";
+
+/// The SQL select-list columns `writes_defines` and `writes_imports` for the `code_indexed_files`
+/// row aliased `f`: whether the graph writer gives its version a DEFINES edge (a symbol the
+/// DEFINES writer keeps) and an IMPORTS edge (an import row whose module name the IMPORTS writer
+/// keeps: not empty and not an unparsed import). The caller binds [`UNPARSED_IMPORT_PREFIX`] to
+/// placeholder `$prefix_param`.
+pub(crate) fn written_edge_kind_columns(prefix_param: usize) -> String {
+    format!(
+        "{WRITES_DEFINES_CONDITION} AS writes_defines,
+         EXISTS (
+              SELECT 1 FROM code_imports i
+              WHERE i.project_id = f.project_id
+                AND i.source_file = f.file_path
+                AND i.content_hash = f.content_hash
+                AND i.target_module <> ''
+                AND NOT starts_with(i.target_module, ${prefix_param})
+          ) AS writes_imports"
+    )
+}
+
+/// Reads the `writes_defines` and `writes_imports` columns of [`written_edge_kind_columns`].
+pub(crate) fn written_edge_kinds(row: &postgres::Row) -> anyhow::Result<WrittenEdgeKinds> {
+    Ok(WrittenEdgeKinds {
+        defines: row.try_get("writes_defines")?,
+        imports: row.try_get("writes_imports")?,
+    })
+}
+
+/// The files of `project_id` selected on `machine_id` whose selected version is graph-synced and
+/// writes a DEFINES or an IMPORTS edge, in path order: the versions repair expects in the graph.
+/// Each carries the edge kinds its version writes, the copies repair then checks it against.
 pub fn graph_synced_files(
     conn: &mut impl GenericClient,
     machine_id: &str,
     project_id: &str,
 ) -> anyhow::Result<Vec<GraphSyncedFile>> {
     let rows = conn.query(
-        "SELECT f.file_path, f.content_hash
-         FROM code_indexed_file_states s
-         JOIN code_indexed_files f
-           ON f.project_id = s.project_id
-          AND f.file_path = s.file_path
-          AND f.content_hash = s.content_hash
-         WHERE s.machine_id = $1 AND s.project_id = $2
-           AND f.graph_synced AND f.symbol_count > 0
-         ORDER BY f.file_path",
-        &[&id_param(machine_id)?, &id_param(project_id)?],
+        &format!(
+            "SELECT * FROM (
+                 SELECT f.file_path, f.content_hash, {}
+                 FROM code_indexed_file_states s
+                 JOIN code_indexed_files f
+                   ON f.project_id = s.project_id
+                  AND f.file_path = s.file_path
+                  AND f.content_hash = s.content_hash
+                 WHERE s.machine_id = $1 AND s.project_id = $2 AND f.graph_synced
+             ) v
+             WHERE v.writes_defines OR v.writes_imports
+             ORDER BY v.file_path",
+            written_edge_kind_columns(3)
+        ),
+        &[
+            &id_param(machine_id)?,
+            &id_param(project_id)?,
+            &UNPARSED_IMPORT_PREFIX,
+        ],
     )?;
     rows.into_iter()
         .map(|row| {
             Ok(GraphSyncedFile {
                 file_path: row.try_get("file_path")?,
                 content_hash: row.try_get("content_hash")?,
+                writes: written_edge_kinds(&row)?,
             })
         })
         .collect()

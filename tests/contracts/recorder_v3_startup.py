@@ -30,6 +30,8 @@ import psycopg
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 
+# A startup key that leaves the family project holding no bundled definition copy.
+SYNTHETIC_ONLY_KEY = "synthetic_only"
 PILOT_STARTUP_KEYS = frozenset(
     {
         "definitions",
@@ -40,6 +42,7 @@ PILOT_STARTUP_KEYS = frozenset(
         "engines",
         "code_index_project",
         "files_home_files",
+        SYNTHETIC_ONLY_KEY,
     }
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
@@ -234,12 +237,15 @@ def apply_pilot_startup(
     name, after the rows and the files listed before it are written. Startup ``sql`` names files
     under ``seed_dir``, the corpus seed directory when omitted. ``families`` are the loaded
     family policy files (read from the family policy directory when None); their daemon-side
-    entries join the pilot's for the daemon-side call check.
+    entries join the pilot's for the daemon-side call check. A ``synthetic_only`` entry also
+    removes the harness's bundled definition copies from the project, so the daemon starts with
+    only the entry's synthetic definitions.
     """
     from gobby.storage.definitions.agents import AgentDefinitionManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
     from gobby.storage.definitions.rules import RuleDefinitionManager
     from tests.contracts import pilot_policy
+    from tests.contracts.recorder_v3_stores import refuse_engine_owned_keys
 
     unknown = sorted(set(entry) - PILOT_STARTUP_KEYS)
     if unknown:
@@ -266,6 +272,7 @@ def apply_pilot_startup(
 
         seed_dir = V3_DIR / "seeds"
     sql_files = _startup_sql_paths(entry.get("sql", []) or [], seed_dir)
+    refuse_engine_owned_keys(entry, seed_dir=seed_dir)
     if "files_home_files" in entry:
         from tests.contracts.recorder_v3_files_home import FilesHomeStartupError, checked_files
 
@@ -280,6 +287,10 @@ def apply_pilot_startup(
             apply_git_histories(entry["git_histories"] or {}, run_root=project_root)
         except GitHistoryError as error:
             raise StartupError(str(error)) from error
+    if entry.get(SYNTHETIC_ONLY_KEY) is True:
+        from tests.contracts.recorder_v3_cli_fixtures import strip_bundled_definitions
+
+        strip_bundled_definitions(project_root)
     for kind in DEFINITION_KINDS:
         for item in definitions.get(kind, []) or []:
             validate_definition(kind, item["definition"])
@@ -346,10 +357,16 @@ def apply_family_startup(
     ``signer_secrets`` are the daemon's halves of the run's signer keys, by secret name. An
     entry with ``engines`` that also declares a key the engines own is refused before any write.
     """
+    from tests.contracts.catalog.harness_startup import HARNESS_STARTUP_KEYS
     from tests.contracts.recorder_v3_stores import refuse_engine_owned_keys
     from tests.contracts.recorder_v3_support import apply_startup
 
-    refuse_engine_owned_keys(entry)
+    # The harness keys are applied by the recorder daemon, which removes them before this call;
+    # one that reaches here would otherwise be dropped silently with the landed passthrough.
+    harness = sorted(HARNESS_STARTUP_KEYS & set(entry))
+    if harness:
+        raise StartupError(f"the {harness[0]} startup key is applied by the recorder daemon")
+    refuse_engine_owned_keys(entry, seed_dir=seed_dir)
     landed = {
         key: value
         for key, value in entry.items()

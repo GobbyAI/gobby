@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_template_get_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP GET /api/config/template",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "revision": 1,
+      "content": "@mask@"
+    }
+  },
+  "mask": [
+    "/response/body/content"
+  ]
+}

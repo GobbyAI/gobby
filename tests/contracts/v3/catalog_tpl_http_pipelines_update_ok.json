@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_update_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/pipelines/definitions/{definition_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/pipelines/definitions/7fd2193b-8840-5e26-879b-219437a165aa",
+    "query": {},
+    "headers": {},
+    "body": {
+      "description": "Synthetic updated.",
+      "version": "1.1"
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_update_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "definition": {
+        "id": "7fd2193b-8840-5e26-879b-219437a165aa",
+        "name": "synthetic-tpl-pl-update",
+        "kind": "pipeline",
+        "description": "Synthetic updated.",
+        "version": "1.1",
+        "enabled": true,
+        "source": "custom",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null,
+        "definition_json": "{\"name\": \"synthetic-tpl-pl-update\", \"steps\": [{\"exec\": \"true\", \"id\": \"step-1\"}], \"type\": \"pipeline\"}",
+        "canvas_json": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@mask@",
+        "deleted_at": null
+      }
+    }
+  },
+  "mask": [
+    "/response/body/definition/updated_at"
+  ]
+}

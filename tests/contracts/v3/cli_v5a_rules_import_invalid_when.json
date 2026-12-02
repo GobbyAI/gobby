@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_import_invalid_when",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:1ae45ebac046f0f501b89b6eabc15771e64e534c"
+  ],
+  "ledger_key": "CLI gobby rules import",
+  "invocation": {
+    "argv": [
+      "rules",
+      "import",
+      "@root:cwd@/cli-v5a-mixed.yaml"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "checkout"
+  },
+  "seed": [
+    {
+      "file": {
+        "path": "cli-v5a-mixed.yaml",
+        "mtime": "2026-01-01T00:00:00Z",
+        "text": "group: cli-v5a-mixed\nrules:\n  cli-v5a-mixed-valid:\n    event: stop\n    when: \"False\"\n    effects:\n      - type: block\n        reason: cli-v5a-mixed-valid\n  cli-v5a-mixed-invalid:\n    event: stop\n    when: \"((\"\n    effects:\n      - type: block\n        reason: cli-v5a-mixed-invalid\n"
+      }
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Failed to sync rule 'cli-v5a-mixed-invalid' from cli-v5a-mixed.yaml: Rule 'cli-v5a-mixed-invalid': when: '(' was never closed (<unknown>, line 1)\nError: Failed to sync rule 'cli-v5a-mixed-invalid' from cli-v5a-mixed.yaml: Rule 'cli-v5a-mixed-invalid': when: '(' was never closed (<unknown>, line 1)\n"
+  },
+  "db_delta": [
+    {
+      "table": "rule_definitions",
+      "key": [
+        "name",
+        "project_id"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "enabled",
+        "source",
+        "definition_json"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "name": "cli-v5a-mixed-valid",
+            "project_id": "c0196fc9-f738-5948-b691-b59bc9a27c57",
+            "enabled": true,
+            "source": "installed",
+            "definition_json": {
+              "when": "False",
+              "event": "stop",
+              "group": "cli-v5a-mixed",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "cli-v5a-mixed-valid"
+                }
+              ]
+            }
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

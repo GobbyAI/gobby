@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plans_archive_strategy",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby plans archive",
+  "invocation": {
+    "argv": [
+      "plans",
+      "archive",
+      "cli-v2-archive",
+      "--reason",
+      "Superseded",
+      "--project",
+      "cli_v2_plans_archive_strategy"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "plan_checkout",
+      "dirty": {
+        ".gobby/plans/cli-v2-archive.md": "# Synthetic strategy plan\n"
+      }
+    },
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_archive.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Archived cli-v2-archive: .gobby/plans/completed/cli-v2-archive.md\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "plans",
+      "key": [
+        "plan_id"
+      ],
+      "columns": [
+        "plan_id",
+        "plan_path",
+        "plan_kind",
+        "state",
+        "root_task_ref"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "plan_id": "cli-v2-archive"
+            },
+            "column": "plan_path",
+            "before": ".gobby/plans/cli-v2-archive.md",
+            "after": ".gobby/plans/completed/cli-v2-archive.md"
+          },
+          {
+            "key": {
+              "plan_id": "cli-v2-archive"
+            },
+            "column": "state",
+            "before": "active",
+            "after": "archived"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

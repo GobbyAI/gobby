@@ -1,0 +1,2 @@
+-- One seeded job.
+INSERT INTO cron_jobs (id, project_id, name, display_name, description, schedule_type, cron_expr, interval_seconds, run_at, timezone, action_type, action_config, enabled, is_system, next_run_at, created_at, updated_at) VALUES ('8bafe72e-3887-5ac8-a29a-30e7df5da1b2', '5b0a0839-58f9-50fa-876d-70e579887943', 'catalog-cron-mcp_update_name.job', NULL, NULL, 'cron', '0 2 * * *', NULL, NULL, 'UTC', 'shell', '{"args": ["ok"], "command": "printf"}'::jsonb, true, false, '2027-01-01T02:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_feedback_status_json",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby feedback status",
+  "invocation": {
+    "argv": [
+      "feedback",
+      "status",
+      "--json"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_feedback.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"success\": true,\n  \"backlog\": 0,\n  \"latest_run\": {\n    \"id\": \"@uuid:1@\",\n    \"status\": \"completed\",\n    \"dry_run\": true,\n    \"window_start\": null,\n    \"window_end\": null,\n    \"rows_considered\": 1,\n    \"findings\": {},\n    \"actions\": {},\n    \"digest_md\": \"# Synthetic orchard feedback\",\n    \"error\": null,\n    \"created_at\": \"@ts:1@\",\n    \"completed_at\": \"@ts:2@\"\n  },\n  \"schedule\": {\n    \"enabled\": true,\n    \"cron_expr\": \"0 3 * * *\",\n    \"timezone\": \"America/Chicago\",\n    \"next_run_at\": \"@ts:3@\",\n    \"last_status\": null\n  }\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,88 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_move_skill_to_project_soft_deleted_destination_slot",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "consumer_replay",
+  "tags": [
+    "head:408e2b10df936a36dab12bd6ef7c551703bf55b8"
+  ],
+  "ledger_key": "MCP gobby-skills:move_skill_to_project",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "move_skill_to_project",
+    "arguments": {
+      "skill_id": "0e2d8dd9-7289-51b7-a711-000000000131",
+      "target_project_id": "56e28b53-b02e-5ede-a038-b62818fb0b00"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_move_skill_to_project_soft_deleted_destination_slot.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "skill_id": "0e2d8dd9-7289-51b7-a711-000000000131",
+      "skill_name": "synthetic-move-project",
+      "source": "project",
+      "project_id": "56e28b53-b02e-5ede-a038-b62818fb0b00"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "source_type",
+        "project_id",
+        "source",
+        "enabled"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "0e2d8dd9-7289-51b7-a711-000000000131"
+            },
+            "column": "project_id",
+            "before": null,
+            "after": "56e28b53-b02e-5ede-a038-b62818fb0b00"
+          },
+          {
+            "key": {
+              "id": "0e2d8dd9-7289-51b7-a711-000000000131"
+            },
+            "column": "source",
+            "before": "installed",
+            "after": "project"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

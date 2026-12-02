@@ -1,6 +1,5 @@
-"""Restore proofs skip unavailable seat credentials and retain the real installer path."""
+"""Restore proofs skip without the isolated graph store and retain the real installer path."""
 
-import subprocess
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -12,24 +11,18 @@ from tests.e2e import test_runtime_boundary
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize("docker_result", ["unavailable", "no-credential"])
+@pytest.mark.parametrize("password", [None, ""])
 def test_restore_skips_before_datastore_changes_without_credentials(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, docker_result: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, password: str | None
 ) -> None:
-    monkeypatch.delenv("GOBBY_FALKORDB_PASSWORD", raising=False)
-    with (
-        patch("tests.e2e.test_runtime_boundary.subprocess.run") as inspect,
-        patch.object(test_runtime_boundary, "_start_qdrant_key_proxy") as proxy,
-    ):
-        if docker_result == "unavailable":
-            inspect.side_effect = OSError("Docker unavailable")
-        else:
-            inspect.return_value = subprocess.CompletedProcess(
-                ["docker"], 0, stdout="OTHER_SETTING=value\n"
-            )
-        with pytest.raises(
-            pytest.skip.Exception, match="FalkorDB credential unavailable inside the seat sandbox"
-        ):
+    monkeypatch.delenv("GOBBY_TEST_FALKOR_HOST", raising=False)
+    monkeypatch.delenv("GOBBY_TEST_FALKOR_PORT", raising=False)
+    if password is None:
+        monkeypatch.delenv("GOBBY_TEST_FALKOR_PASSWORD", raising=False)
+    else:
+        monkeypatch.setenv("GOBBY_TEST_FALKOR_PASSWORD", password)
+    with patch.object(test_runtime_boundary, "_start_qdrant_key_proxy") as proxy:
+        with pytest.raises(pytest.skip.Exception, match="GOBBY_TEST_FALKOR_PASSWORD is unset"):
             test_runtime_boundary.test_restore_replay_rejected(
                 cast(test_runtime_boundary.BoundaryHarness, None),
                 None,
@@ -43,7 +36,9 @@ def test_restore_skips_before_datastore_changes_without_credentials(
 def test_restore_uses_installer_when_credentials_resolve(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("GOBBY_FALKORDB_PASSWORD", "fixture-only-password")
+    monkeypatch.delenv("GOBBY_TEST_FALKOR_HOST", raising=False)
+    monkeypatch.delenv("GOBBY_TEST_FALKOR_PORT", raising=False)
+    monkeypatch.setenv("GOBBY_TEST_FALKOR_PASSWORD", "fixture-only-password")
     # The installer probe raises before the harness or database is accessed.
     boundary = cast(test_runtime_boundary.BoundaryHarness, None)
     with (

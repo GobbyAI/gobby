@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_status_configured",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_one",
+  "ledger_key": "HTTP GET /api/embeddings/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "normalizers": {
+    "/response/body/endpoint": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    },
+    "/response/body/metadata/endpoint": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_doctor_no_config",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

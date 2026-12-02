@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_toggle_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/rules/{name}/toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/rules/synthetic-tpl-rule-toggle/toggle",
+    "query": {},
+    "headers": {},
+    "body": {
+      "enabled": false
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_rules_toggle_ok.sql"
+    }
+  ]
+}

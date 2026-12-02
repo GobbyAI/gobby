@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_update_empty",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/pipelines/definitions/{definition_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/pipelines/definitions/66383c64-7b5d-5b87-843f-c879dfa7eb55",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_update_empty.sql"
+    }
+  ]
+}

@@ -538,7 +538,7 @@ def test_family_inventory_leaves_the_pilot_inventory_and_its_counts_unchanged(
     reached, refusal = _send(tmp_path / "pilot", pilot, families, policy=policy)
     assert reached == 0 and refusal is not None, "a pilot case was admitted on a refusal-only pair"
     assert policy == snapshot, "loading or applying a family file changed the pilot policy"
-    assert len(policy["routes"]["matrix_post_refusal_only"]) == 8, "the refusal-only count moved"
+    assert len(policy["routes"]["matrix_post_refusal_only"]) == 7, "the refusal-only count moved"
     assert len(policy["cannot_record"]) == 37, "the pilot cannot-record count moved"
 
 

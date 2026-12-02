@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_cutover_not_a_workspace",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby cutover",
+  "invocation": {
+    "argv": [
+      "cutover",
+      "--path",
+      "."
+    ],
+    "stdin": null,
+    "sandbox": "stub",
+    "cwd": "git"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "cargo"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,141 @@
+{
+  "description": "Shape vectors for a v3 case's post_answer_wait declaration, read by the Python loader test (test_catalog_harness_post_answer_wait.py) and the Rust loader test (post_answer_wait_tests.rs). Each vector's wait is set on one pilot case in the loader's key order; a null refusal means both loaders accept it, otherwise both refuse it with a message holding that text. Every table, column and path is synthetic.",
+  "vectors": [
+    {
+      "id": "row_status_set",
+      "wait": {
+        "row": {
+          "table": "synthetic_runs",
+          "where": {"id": "@run_id:probe@", "attempt": 1},
+          "column": "status",
+          "in": ["completed", "failed"]
+        },
+        "deadline_seconds": 30
+      },
+      "refusal": null
+    },
+    {
+      "id": "file_exists",
+      "wait": {"file": {"path": "outputs/marker.txt"}, "deadline_seconds": 5},
+      "refusal": null
+    },
+    {
+      "id": "file_contains",
+      "wait": {"file": {"path": "outputs/marker.txt", "contains": "settled"}, "deadline_seconds": 0.5},
+      "refusal": null
+    },
+    {
+      "id": "not_an_object",
+      "wait": ["row"],
+      "refusal": "post_answer_wait must be an object"
+    },
+    {
+      "id": "unknown_key",
+      "wait": {
+        "row": {"table": "synthetic_runs", "where": {"id": "x"}, "column": "status", "in": ["done"]},
+        "deadline_seconds": 5,
+        "interval": 1
+      },
+      "refusal": "post_answer_wait has unknown key 'interval'"
+    },
+    {
+      "id": "missing_deadline",
+      "wait": {
+        "row": {"table": "synthetic_runs", "where": {"id": "x"}, "column": "status", "in": ["done"]}
+      },
+      "refusal": "post_answer_wait needs deadline_seconds"
+    },
+    {
+      "id": "zero_deadline",
+      "wait": {"file": {"path": "outputs/marker.txt"}, "deadline_seconds": 0},
+      "refusal": "post_answer_wait deadline_seconds must be a positive number"
+    },
+    {
+      "id": "negative_deadline",
+      "wait": {"file": {"path": "outputs/marker.txt"}, "deadline_seconds": -1},
+      "refusal": "post_answer_wait deadline_seconds must be a positive number"
+    },
+    {
+      "id": "bool_deadline",
+      "wait": {"file": {"path": "outputs/marker.txt"}, "deadline_seconds": true},
+      "refusal": "post_answer_wait deadline_seconds must be a positive number"
+    },
+    {
+      "id": "string_deadline",
+      "wait": {"file": {"path": "outputs/marker.txt"}, "deadline_seconds": "5"},
+      "refusal": "post_answer_wait deadline_seconds must be a positive number"
+    },
+    {
+      "id": "both_conditions",
+      "wait": {
+        "row": {"table": "synthetic_runs", "where": {"id": "x"}, "column": "status", "in": ["done"]},
+        "file": {"path": "outputs/marker.txt"},
+        "deadline_seconds": 5
+      },
+      "refusal": "post_answer_wait needs exactly one of row or file"
+    },
+    {
+      "id": "no_condition",
+      "wait": {"deadline_seconds": 5},
+      "refusal": "post_answer_wait needs exactly one of row or file"
+    },
+    {
+      "id": "row_unknown_key",
+      "wait": {
+        "row": {
+          "table": "synthetic_runs",
+          "where": {"id": "x"},
+          "column": "status",
+          "in": ["done"],
+          "order": "newest"
+        },
+        "deadline_seconds": 5
+      },
+      "refusal": "post_answer_wait row has unknown key 'order'"
+    },
+    {
+      "id": "row_missing_column",
+      "wait": {
+        "row": {"table": "synthetic_runs", "where": {"id": "x"}, "in": ["done"]},
+        "deadline_seconds": 5
+      },
+      "refusal": "post_answer_wait row needs column"
+    },
+    {
+      "id": "row_empty_where",
+      "wait": {
+        "row": {"table": "synthetic_runs", "where": {}, "column": "status", "in": ["done"]},
+        "deadline_seconds": 5
+      },
+      "refusal": "post_answer_wait row where must be a non-empty object of column values"
+    },
+    {
+      "id": "row_empty_in",
+      "wait": {
+        "row": {"table": "synthetic_runs", "where": {"id": "x"}, "column": "status", "in": []},
+        "deadline_seconds": 5
+      },
+      "refusal": "post_answer_wait row in must be a non-empty list of values"
+    },
+    {
+      "id": "file_absolute_path",
+      "wait": {"file": {"path": "/synthetic/marker.txt"}, "deadline_seconds": 5},
+      "refusal": "post_answer_wait file path must be relative to the run root with no '..' segment"
+    },
+    {
+      "id": "file_parent_segment",
+      "wait": {"file": {"path": "outputs/../../marker.txt"}, "deadline_seconds": 5},
+      "refusal": "post_answer_wait file path must be relative to the run root with no '..' segment"
+    },
+    {
+      "id": "file_unknown_key",
+      "wait": {"file": {"path": "outputs/marker.txt", "mode": "exists"}, "deadline_seconds": 5},
+      "refusal": "post_answer_wait file has unknown key 'mode'"
+    },
+    {
+      "id": "file_contains_not_text",
+      "wait": {"file": {"path": "outputs/marker.txt", "contains": 5}, "deadline_seconds": 5},
+      "refusal": "post_answer_wait file contains must be a string"
+    }
+  ]
+}

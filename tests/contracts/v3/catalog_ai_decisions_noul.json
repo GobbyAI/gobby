@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_noul",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_dec_noul",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {
+        "binary": {
+          "type": "noul",
+          "instructions": "Determine whether the fixture is present."
+        }
+      }
+    }
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "answers": {
+        "binary": {
+          "type": "noul",
+          "success": true,
+          "answer": {
+            "probability": 0.75
+          },
+          "response_model": "synthetic-decision-response",
+          "backend_identity": null
+        }
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "decision"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "decision",
+          "method": "POST",
+          "path": "/v1/systemone",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-decision-model",
+            "state": {
+              "fixture": "synthetic decision"
+            },
+            "questions": {
+              "binary": {
+                "type": "noul",
+                "instructions": "Determine whether the fixture is present."
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

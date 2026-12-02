@@ -273,7 +273,6 @@ fn outage_degrades_with_warning() {
                 embed: gobby_core::grant::AiCapability::Daemon {},
                 text_generate: gobby_core::grant::AiCapability::Daemon {},
                 tool_chat: gobby_core::grant::AiCapability::Daemon {},
-                vision_extract: gobby_core::grant::AiCapability::Daemon {},
                 audio_transcribe: gobby_core::grant::AiCapability::Daemon {},
                 broker_operations: Vec::new(),
             },

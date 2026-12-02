@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_start_human",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby merge start",
+  "invocation": {
+    "argv": [
+      "merge",
+      "start",
+      "synthetic-branch",
+      "--strategy",
+      "human"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_merge_worktree.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Started merge: @uuid:1@\n  Source: synthetic-branch\n  Target: main\n  Strategy: human\n  Status: pending\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "source_branch"
+      ],
+      "columns": [
+        "source_branch",
+        "target_branch",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "source_branch": "synthetic-branch",
+            "target_branch": "main",
+            "status": "pending"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

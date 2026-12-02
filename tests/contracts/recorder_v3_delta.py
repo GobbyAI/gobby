@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import stat
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -220,6 +222,45 @@ def snapshot_files(root: Path, glob: str) -> dict[str, str]:
         if path.is_file():
             found[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     return found
+
+
+@dataclass
+class CliFileSnapshot:
+    files: dict[str, str] = field(default_factory=dict)
+    directories: set[str] = field(default_factory=set)
+
+
+def snapshot_cli_files(root: Path, glob: str) -> CliFileSnapshot:
+    """Snapshot matches under a canonical capture root without traversing symbolic links."""
+    snapshot = CliFileSnapshot()
+    if not root.is_dir(follow_symlinks=False) or root.resolve() != root:
+        return snapshot
+    pending = [root]
+    while pending:
+        for path in pending.pop().iterdir():
+            mode = path.lstat().st_mode
+            relative = path.relative_to(root)
+            if stat.S_ISDIR(mode):
+                pending.append(path)
+                if relative.full_match(glob, case_sensitive=True):
+                    snapshot.directories.add(relative.as_posix())
+            elif (
+                stat.S_ISREG(mode)
+                and not glob.endswith("/")
+                and relative.full_match(glob, case_sensitive=True)
+            ):
+                snapshot.files[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return snapshot
+
+
+def cli_files_captures(before: CliFileSnapshot, after: CliFileSnapshot) -> list[dict[str, str]]:
+    """Add presence changes for directories that their captured files do not imply."""
+    delta = files_delta(before.files, after.files)
+    for change, snapshot, other in (("created", after, before), ("removed", before, after)):
+        populated = {parent.as_posix() for path in snapshot.files for parent in Path(path).parents}
+        directories = snapshot.directories - other.directories - populated
+        delta[change] = sorted([*delta[change], *(f"{path}/" for path in directories)])
+    return files_captures(delta)
 
 
 def files_delta(before: Mapping[str, str], after: Mapping[str, str]) -> dict[str, list[str]]:

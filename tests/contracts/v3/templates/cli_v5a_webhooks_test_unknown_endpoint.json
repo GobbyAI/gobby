@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_webhooks_test_unknown_endpoint",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby webhooks test",
+  "invocation": {
+    "argv": [
+      "webhooks",
+      "test",
+      "cli-v5a-absent-endpoint"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

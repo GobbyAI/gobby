@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_init_missing_path",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby init",
+  "invocation": {
+    "argv": [
+      "init",
+      "-C",
+      "@root:home@/absent-directory"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby init [OPTIONS]\nTry 'gobby init --help' for help.\n\nError: Invalid value for '-C' / '--path': Directory '@root:home@/absent-directory' does not exist.\n"
+  },
+  "mask": []
+}

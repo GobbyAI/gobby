@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_rules_brief",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "MCP gobby-workflows:list_rules",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_rules",
+    "arguments": {
+      "brief": true,
+      "enabled": true
+    }
+  },
+  "mask": []
+}

@@ -10,7 +10,6 @@ AI work is routed per capability. The shared capability names are stable wire va
 |---|---|---|---|
 | Audio transcription | `audio_transcribe` | Speech to source-language text | `/api/voice/*` |
 | Audio translation | `audio_translate` | Speech to translated text | `/api/voice/*` |
-| Vision extraction | `vision_extract` | Image description and optional OCR text | `/api/llm/vision/*` |
 | Text generation | `text_generate` | Prompted text generation | `/api/llm/*` |
 | Embeddings | `embed` | Semantic vectors | `/api/embeddings` and `/api/embeddings/status` |
 
@@ -35,13 +34,12 @@ The daemon advertises capability support on these status routes:
 |---|---:|---|---|
 | `audio_transcribe` | `GET` | `/api/voice/status` | `transcription_enabled: true` |
 | `audio_translate` | `GET` | `/api/voice/status` | `translation_enabled: true` |
-| `vision_extract` | `GET` | `/api/llm/vision/status` | `available: true` in the returned capability status object |
 | `text_generate` | `GET` | `/api/llm/status` | `capabilities.text_generate.available: true` |
 | `embed` | `GET` | `/api/embeddings/status` | Diagnostic status; the grant remains the availability authority |
 
 Registry capability status objects contain `capability`, `available`, `state`,
-`reason`, and `bindings`. `/api/llm/status` nests them under `capabilities`;
-the vision status route returns one directly. These shapes are defined by
+`reason`, and `bindings`. `/api/llm/status` nests them under `capabilities`.
+These shapes are defined by
 `AICapabilityRegistry` in `src/gobby/ai/registry.py` and the LLM route handlers.
 The voice route supplies its two top-level audio availability booleans.
 Do not treat loosely named boolean aliases as the wire contract.
@@ -93,36 +91,6 @@ Response:
 ```
 
 `task` is the faster-whisper task value, `transcribe` or `translate`. `text` is the aggregate transcript in the structured response; the daemon must also surface faster-whisper `segments` and detected language instead of discarding them.
-
-### D2 Vision Extraction
-
-`GET /api/llm/vision/status`
-
-The body must advertise `vision_extract` support at capability level.
-
-`POST /api/llm/vision/extract`
-
-Request is multipart form data:
-
-| Field | Required | Meaning |
-|---|---:|---|
-| `file` | yes | Image file bytes. |
-| `provider` | no | Per-request provider override. |
-| `model` | no | Per-request model override. |
-| `context` | no | Additional image-description context. |
-
-Response:
-
-```json
-{
-  "description": "A diagram of the index pipeline.",
-  "ocr_text": "optional verbatim text",
-  "model": "llava",
-  "provider": "ollama"
-}
-```
-
-`ocr_text` is optional and reserved for verbatim extracted text. If absent, the CLI treats it as `None` and renders description-only. `POST /api/chat/attachments` is upload ingress only; it is not a fallback for image description.
 
 ### D3 Text Generation
 
@@ -230,7 +198,7 @@ Each request resolves capability, provider, and model in this order:
 2. Daemon feature default for that capability.
 3. Off, with a capability-unavailable degradation.
 
-When `routing=daemon`, the CLI forwards the requested capability where the route requires it and any resolved provider/model values. The daemon owns final provider selection for daemon-routed work. Voice and vision form endpoints do not accept a project selector.
+When `routing=daemon`, the CLI forwards the requested capability where the route requires it and any resolved provider/model values. The daemon owns final provider selection for daemon-routed work. Voice form endpoints do not accept a project selector.
 
 Provider-model execution requests carry no speed parameter. Speed is model
 selection: see [Providers And Models](providers-and-models.md#speed-is-model-selection-not-a-mode).
@@ -239,16 +207,16 @@ selection: see [Providers And Models](providers-and-models.md#speed-is-model-sel
 
 Capability errors are typed. If a provider exists but does not support the requested capability, the daemon returns a capability error, not an unknown-provider error.
 
-For generation and vision, HTTP 400 carries the following shape, defined by
+For text generation, HTTP 400 carries the following shape, defined by
 `_capability_error_detail` in `src/gobby/servers/routes/llm.py`:
 
 ```json
 {
   "code": "capability_unavailable",
-  "capability": "vision_extract",
+  "capability": "text_generate",
   "provider": "ollama",
   "model": "qwen2.5-coder",
-  "reason": "provider exists but does not support vision_extract"
+  "reason": "provider exists but does not support text_generate"
 }
 ```
 

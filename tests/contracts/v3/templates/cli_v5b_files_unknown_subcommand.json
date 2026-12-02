@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_files_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby files",
+  "invocation": {
+    "argv": [
+      "files",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_runs_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby pipelines runs",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "runs",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

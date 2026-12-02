@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plan_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby plan",
+  "invocation": {
+    "argv": [
+      "plan",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby plan [OPTIONS] COMMAND [ARGS]...\n\n  Plan commands.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  coverage  Evaluate plan coverage.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

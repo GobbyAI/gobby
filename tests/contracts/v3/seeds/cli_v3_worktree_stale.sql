@@ -1,0 +1,3 @@
+UPDATE worktrees
+SET last_activity_at = '2025-01-01T00:00:00Z', updated_at = '2025-01-01T00:00:00Z'
+WHERE id = 'a3110000-0000-4000-8000-000000000003';

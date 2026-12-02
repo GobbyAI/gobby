@@ -165,11 +165,7 @@
   },
   "HTTP GET /api/llm/status": {
     "status": "proxied",
-    "note": "Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:231` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route."
-  },
-  "HTTP GET /api/llm/vision/status": {
-    "status": "proxied",
-    "note": "Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:397` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route."
+    "note": "Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:215` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route."
   },
   "HTTP GET /api/metrics/current": {
     "status": "proxied",
@@ -249,15 +245,11 @@
   },
   "HTTP POST /api/llm/chat/completions": {
     "status": "proxied",
-    "note": "Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:296` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route."
+    "note": "Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:280` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route."
   },
   "HTTP POST /api/llm/generate": {
     "status": "proxied",
-    "note": "Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:237` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route."
-  },
-  "HTTP POST /api/llm/vision/extract": {
-    "status": "proxied",
-    "note": "Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:403` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route."
+    "note": "Blocked on #21568 item 8 (AI providers, LLM routing and local models): port Python handler `src/gobby/servers/routes/llm.py:221` to Rust embedding/LLM provider services and HTTP handlers; gdaemon still proxies this route."
   },
   "MCP gobby-decisions:evaluate": {
     "status": "proxied",

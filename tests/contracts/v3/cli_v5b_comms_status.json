@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_status",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby comms status",
+  "invocation": {
+    "argv": [
+      "comms",
+      "status"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "\nChannel Status\n========================================\nName                    | Type       | Enabled | Status         \n----------------------------------------------------------------\ncli-v5b-slack           | slack      | Yes     | active\ncli-v5b-retired-channel | gobby_chat | Yes     | active\n",
+    "stderr": ""
+  },
+  "mask": []
+}

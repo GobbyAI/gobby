@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_attach",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby comms attach",
+  "invocation": {
+    "argv": [
+      "comms",
+      "attach",
+      "cli-v5b-slack",
+      "cli-v5b-log.txt",
+      "--caption",
+      "cli-v5b caption"
+    ],
+    "stdin": "cli-v5b attachment line\n"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "cli-v5b-log.txt attached to cli-v5b-slack\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+            "direction": "outbound",
+            "content": "cli-v5b caption",
+            "content_type": "attachment",
+            "platform_message_id": "1700000000.000200",
+            "status": "sent"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com",
+          "upload.corpus.test"
+        ]
+      },
+      "recorded": [
+        {
+          "host": "slack.com",
+          "method": "POST",
+          "path": "/api/files.getUploadURLExternal",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "cli-v5b-log.txt",
+            "payload_sha256": ""
+          }
+        },
+        {
+          "host": "upload.corpus.test",
+          "method": "PUT",
+          "path": "/upload/corpus-1",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "",
+            "payload_sha256": "99e292409442cdc28281d147c8b8f7e752131652c4f959795cdf4e1cb72cabc2"
+          }
+        },
+        {
+          "host": "slack.com",
+          "method": "POST",
+          "path": "/api/files.completeUploadExternal",
+          "semantic": {
+            "destination": "C0CLIV5B0001",
+            "text": "cli-v5b caption",
+            "filename": "cli-v5b-log.txt",
+            "payload_sha256": ""
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

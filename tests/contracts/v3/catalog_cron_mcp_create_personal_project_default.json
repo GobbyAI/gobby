@@ -1,0 +1,113 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_personal_project_default",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_personal_project_default.job",
+      "action_type": "agent_spawn",
+      "action_config": {
+        "prompt": "Synthetic prompt."
+      },
+      "schedule_type": "interval",
+      "interval_seconds": 3600,
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "job": {
+        "id": "@uuid:1@",
+        "project_id": "00000000-0000-0000-0000-000000060887",
+        "name": "catalog-cron-mcp_create_personal_project_default.job",
+        "display_name": null,
+        "description": null,
+        "schedule_type": "interval",
+        "cron_expr": null,
+        "interval_seconds": 3600,
+        "run_at": null,
+        "timezone": "UTC",
+        "action_type": "agent_spawn",
+        "action_config": {
+          "prompt": "Synthetic prompt."
+        },
+        "enabled": true,
+        "is_system": false,
+        "next_run_at": "@mask@",
+        "last_run_at": null,
+        "last_status": null,
+        "consecutive_failures": 0,
+        "created_at": "@ts@",
+        "updated_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "00000000-0000-0000-0000-000000060887",
+            "name": "catalog-cron-mcp_create_personal_project_default.job",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "interval",
+            "cron_expr": null,
+            "interval_seconds": 3600,
+            "action_type": "agent_spawn",
+            "enabled": true,
+            "is_system": false
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/job/id": "uuid_ordinal",
+    "/response/result/job/created_at": "timestamp",
+    "/response/result/job/updated_at": "timestamp"
+  },
+  "mask": [
+    "/response/result/job/next_run_at"
+  ]
+}

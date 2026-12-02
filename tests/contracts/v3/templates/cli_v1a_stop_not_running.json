@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_stop_not_running",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby stop",
+  "invocation": {
+    "argv": [
+      "stop"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

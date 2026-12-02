@@ -122,10 +122,19 @@ def apply_startup(
 
 
 @contextmanager
-def declared_step(client: httpx.Client, method: str, path: str, credential: str) -> Iterator[None]:
+def declared_step(
+    client: httpx.Client,
+    method: str,
+    path: str,
+    credential: str,
+    *,
+    multipart: Sequence[Mapping[str, str]] | None = None,
+) -> Iterator[None]:
     """Check the requests inside the block as one declared step of the client's bound case.
 
-    A client that does not send through the send policy (a unit test's mock) is used as it is.
+    ``multipart`` is the step's own part list, declared with the step so the send policy admits
+    the binary parts it lists. A client that does not send through the send policy (a unit
+    test's mock) is used as it is.
     """
     from tests.contracts.pilot_send import PolicyTransport
 
@@ -133,7 +142,10 @@ def declared_step(client: httpx.Client, method: str, path: str, credential: str)
     if not isinstance(transport, PolicyTransport):
         yield
         return
-    with transport.declaring({"method": method, "path": path}, credential=credential):
+    step: dict[str, Any] = {"method": method, "path": path}
+    if multipart is not None:
+        step[http_corpus.MULTIPART_KEY] = list(multipart)
+    with transport.declaring(step, credential=credential):
         yield
 
 
@@ -283,6 +295,9 @@ def send_seed_http(
     runs (``pilot_minted``). Its pointers are declared to the edge before the step is sent, and a
     step that declares it is refused, unsent, when the run's edge keeps no such values. The run's
     edge may be any provider edge log; only one that is also a ``MintedValueEdge`` keeps them.
+
+    A step whose ``multipart`` key lists parts sends them as ``multipart/form-data`` instead of a
+    JSON body, built by ``http_corpus.request_body_arguments`` and checked by the send policy.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
@@ -297,12 +312,19 @@ def send_seed_http(
         raise RecorderError(f"seed {path} declares both status and expected_status")
     expects_failure = _expects_tool_failure(step)
     capture: Mapping[str, str] = step.get("capture_header") or {}
+    http_corpus.check_multipart(step, f"seed {path}")
     edge_capture: Mapping[str, Any] | None = step.get("capture_edge")
     if edge_capture is not None:
         if not isinstance(edge, MintedValueEdge):
             raise RecorderError(f"seed {path} declares capture_edge and the run's edge keeps none")
         edge.declare_fields(str(edge_capture["host"]), list(edge_capture["fields"]))
-    with declared_step(client, step["method"], path, step["credential"]):
+    with declared_step(
+        client,
+        step["method"],
+        path,
+        step["credential"],
+        multipart=step.get(http_corpus.MULTIPART_KEY),
+    ):
         headers = case_headers(
             str(step["credential"]),
             context=context,
@@ -312,7 +334,11 @@ def send_seed_http(
         if context is not None:
             headers.update(step.get("headers") or {})
         response = client.request(
-            step["method"], path, headers=headers, params=step.get("query"), json=step.get("body")
+            step["method"],
+            path,
+            headers=headers,
+            params=step.get("query"),
+            **http_corpus.request_body_arguments(step),
         )
     if declared is not None:
         if response.status_code != declared:

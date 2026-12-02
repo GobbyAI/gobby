@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_init_initialized",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills init",
+  "invocation": {
+    "argv": [
+      "skills",
+      "init"
+    ],
+    "stdin": null,
+    "cwd": "git",
+    "sandbox": "live"
+  },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": ".gobby/skills"
+      }
+    }
+  ],
+  "mask": []
+}

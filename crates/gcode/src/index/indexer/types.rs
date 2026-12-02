@@ -57,8 +57,11 @@ pub enum IndexDegradation {
     ProjectionSyncSkipped {
         reason: String,
     },
+    /// `file_path` names the path the cleanup failed on; a failure that reached no path, such
+    /// as a refused hub connection, omits it.
     ProjectionCleanupFailed {
-        file_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
         target: ProjectionTarget,
         message: String,
     },
@@ -117,6 +120,11 @@ pub struct IndexOutcome {
     pub overlay: Option<OverlayIndexMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub communities: Option<Box<CommunityRefreshReport>>,
+    /// Overlay paths whose selector this run deleted or replaced with a tombstone. The index
+    /// command and the read freshness refresh retire their unreferenced graph versions while
+    /// they still hold the lock; the list is in-process routing, not part of the printed outcome.
+    #[serde(skip)]
+    pub deselected_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

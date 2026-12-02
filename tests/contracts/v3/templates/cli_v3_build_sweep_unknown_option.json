@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_build_sweep_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby build-sweep",
+  "invocation": {
+    "argv": [
+      "build-sweep",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_create_session",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP POST /api/agents/definitions",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/definitions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-ag-refused"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "mask": []
+}

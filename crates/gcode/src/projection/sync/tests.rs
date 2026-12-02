@@ -40,7 +40,8 @@ fn bounded_phase_degrades_and_releases_when_worker_stalls() {
             graph: ProjectionSyncReport::ok(3, 0),
             vector: ProjectionSyncReport::ok(0, 0),
         })
-    });
+    })
+    .expect("a stall returns degraded reports");
     let elapsed = start.elapsed();
 
     assert!(reports.graph.degraded);
@@ -70,7 +71,8 @@ fn bounded_phase_passes_through_successful_reports() {
             graph: ProjectionSyncReport::ok(0, 0),
             vector: ProjectionSyncReport::ok(1, 4),
         })
-    });
+    })
+    .expect("a successful worker returns its reports");
 
     assert!(!reports.vector.degraded);
     assert_eq!(reports.vector.status, ProjectionStatus::Ok);
@@ -108,7 +110,8 @@ fn bounded_phase_does_not_time_out_while_progress_continues() {
                 graph: ProjectionSyncReport::ok(8, 16),
                 vector: ProjectionSyncReport::ok(0, 0),
             })
-        });
+        })
+        .expect("a worker making progress returns its reports");
 
     assert!(
         !reports.graph.degraded,
@@ -145,7 +148,8 @@ fn bounded_phase_degrades_when_worker_panics() {
     let mut progress = CollectingProgress::default();
     let reports = run_projection_phase_bounded(Duration::from_secs(5), &mut progress, |_sink| {
         panic!("simulated projection backend panic")
-    });
+    })
+    .expect("a panicking worker returns degraded reports");
 
     assert!(reports.graph.degraded);
     assert!(reports.vector.degraded);
@@ -350,6 +354,8 @@ pub(crate) mod serial_db {
     use std::io::Write as _;
     use std::net::{TcpListener, TcpStream};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    mod pin_events;
 
     pub(crate) const FILE: &str = "src/lib.rs";
 

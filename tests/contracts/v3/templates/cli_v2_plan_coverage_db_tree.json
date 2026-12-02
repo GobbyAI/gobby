@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plan_coverage_db_tree",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby plan coverage",
+  "invocation": {
+    "argv": [
+      "plan",
+      "coverage",
+      "--plan",
+      "README.md",
+      "--plan-id",
+      "cli-v2-plan",
+      "--plan-hash",
+      "a816eb9ed12d5778afcb36e30975afae0246a315996149f9218bdda6dd82ca96",
+      "--task-tree",
+      "db",
+      "--root-task",
+      "#1",
+      "--project-id",
+      "00000000-0000-0000-0000-000000000e2e",
+      "--manifest",
+      "@root:cwd@/cli-v2-coverage.yaml"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": "*.yaml"
+      }
+    }
+  ],
+  "mask": []
+}

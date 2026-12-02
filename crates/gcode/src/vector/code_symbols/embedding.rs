@@ -593,7 +593,6 @@ mod tests {
                 embed: binding.clone(),
                 audio_transcribe: binding.clone(),
                 audio_translate: binding.clone(),
-                vision_extract: binding.clone(),
                 text_generate: binding,
             },
             tuning: gobby_core::config::AiTuning {

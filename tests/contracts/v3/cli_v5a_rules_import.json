@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_import",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby rules import",
+  "invocation": {
+    "argv": [
+      "rules",
+      "import",
+      "git-histories/cli-v5a-files/cli-v5a-rules.yaml"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Imported rules: 1 new, 0 updated (project @uuid:1@)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "rule_definitions",
+      "key": [
+        "name",
+        "project_id"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "enabled",
+        "source",
+        "definition_json"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "name": "cli-v5a-imported-rule",
+            "project_id": "00000000-0000-0000-0000-000000000e2e",
+            "enabled": true,
+            "source": "installed",
+            "definition_json": {
+              "when": "False",
+              "event": "stop",
+              "group": "cli-v5a-imported",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "cli-v5a-imported"
+                }
+              ]
+            }
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

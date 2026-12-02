@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_create_pipeline_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:create_pipeline",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "create_pipeline",
+    "arguments": {
+      "yaml_content": "name: synthetic-tpl-mp-created\ntype: pipeline\nsteps:\n  - id: step-1\n    exec: 'true'\n"
+    }
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/result/definition/id": "uuid_ordinal"
+  }
+}

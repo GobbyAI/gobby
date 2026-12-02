@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_runs",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby cron runs",
+  "invocation": {
+    "argv": [
+      "cron",
+      "runs",
+      "cli-v5a-system"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

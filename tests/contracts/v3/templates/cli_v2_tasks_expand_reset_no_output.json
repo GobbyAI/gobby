@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_reset_no_output",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks expand reset",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "reset",
+      "#1"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_expansion.sql"
+    }
+  ],
+  "mask": []
+}

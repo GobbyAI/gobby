@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_meta_get_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby skills meta get",
+  "invocation": {
+    "argv": [
+      "skills",
+      "meta",
+      "get",
+      "synthetic-orchard",
+      "category"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_skills.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "fixture\n",
+    "stderr": ""
+  },
+  "mask": []
+}

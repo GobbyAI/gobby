@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_stop_not_running",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui stop",
+  "invocation": {
+    "argv": [
+      "ui",
+      "stop"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

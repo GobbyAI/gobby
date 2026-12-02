@@ -1,0 +1,100 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_refresh",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy refresh",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "refresh",
+      "--server",
+      "cli-v5b-fixture"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "MCP Tools Refresh Complete\n  Servers processed: 1\n  New tools: 8\n  Changed tools: 0\n  Unchanged tools: 0\n  Removed tools: 0\n  Embeddings generated: 0\n\nBy Server:\n  ● @uuid:1@: 8 new, 0 changed, 0 unchanged\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "tool_schema_hashes",
+      "key": [
+        "project_id",
+        "server_name",
+        "tool_name"
+      ],
+      "columns": [
+        "project_id",
+        "server_name",
+        "tool_name",
+        "schema_hash"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "cli-v5b-fixture",
+            "tool_name": "after_fails",
+            "schema_hash": "74fb4e20fc025d6d"
+          },
+          {
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "cli-v5b-fixture",
+            "tool_name": "always_fail",
+            "schema_hash": "f4a1135585cb9618"
+          },
+          {
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "cli-v5b-fixture",
+            "tool_name": "big",
+            "schema_hash": "b589df0960546dba"
+          },
+          {
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "cli-v5b-fixture",
+            "tool_name": "big_exempt",
+            "schema_hash": "269bc8b82d3bb6d4"
+          },
+          {
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "cli-v5b-fixture",
+            "tool_name": "blocked_tool",
+            "schema_hash": "4bbc98abf9ed4759"
+          },
+          {
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "cli-v5b-fixture",
+            "tool_name": "echo",
+            "schema_hash": "77915fd32abea7e2"
+          },
+          {
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "cli-v5b-fixture",
+            "tool_name": "fail_once",
+            "schema_hash": "69162564b4b5c363"
+          },
+          {
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "server_name": "cli-v5b-fixture",
+            "tool_name": "rewrite_me",
+            "schema_hash": "5dd484741793e122"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

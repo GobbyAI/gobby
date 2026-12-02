@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_stats_cookie_foreign_origin",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "daemon": "own",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/stats",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "4d279f40-99d5-52a4-aebb-bf325702bdad",
+      "Origin": "http://foreign.corpus.test"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_stats_cookie_foreign_origin.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total": 0,
+      "enabled": 0,
+      "disabled": 0,
+      "bundled": 0,
+      "from_hubs": 0,
+      "templates": 0,
+      "installed_count": 0,
+      "by_category": {},
+      "by_source_type": {}
+    }
+  },
+  "mask": []
+}

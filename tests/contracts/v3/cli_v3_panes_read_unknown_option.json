@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_read_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby panes read",
+  "invocation": {
+    "argv": [
+      "panes",
+      "read",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby panes read [OPTIONS] PANE\nTry 'gobby panes read --help' for help.\n\nError: No such option '--synthetic-unknown'.\n"
+  },
+  "mask": []
+}

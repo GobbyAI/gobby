@@ -58,8 +58,6 @@ pub const AGENT_CAPABILITY_MATRIX: &[AgentRoute] = &[
     row("GET", "/api/llm/status", true),
     row("POST", "/api/llm/generate", true),
     row("POST", "/api/llm/chat/completions", true),
-    row("GET", "/api/llm/vision/status", true),
-    row("POST", "/api/llm/vision/extract", true),
     row("GET", "/api/voice/status", true),
     row("POST", "/api/voice/transcribe", true),
     row("GET", "/api/providers/models", false),

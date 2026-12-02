@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_duplicate_conflict",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/duplicate",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/ff746c0c-ebde-5f3a-8262-826eceb9b8ff/duplicate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "new_name": "synthetic-tpl-pl-dup-source"
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_duplicate_conflict.sql"
+    }
+  ]
+}

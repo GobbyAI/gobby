@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_create_stored",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory create",
+  "invocation": {
+    "argv": [
+      "memory",
+      "create",
+      "Inspect the synthetic pear tree.",
+      "--rationale",
+      "When verifying synthetic fruit counts."
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "db_delta": [
+    {
+      "table": "memories",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "content",
+        "source_type",
+        "tags",
+        "rationale"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 import secrets
 import time
@@ -24,7 +25,7 @@ from typing import Any
 import httpx
 
 from gobby.runtime_grants.handshake import decode_grant_header, encode_grant_header
-from gobby.runtime_grants.schema import GrantBundle
+from gobby.runtime_grants.schema import GrantBundle, GrantCapabilities
 from gobby.runtime_grants.signed_request import NONCE_PATH as SIGNED_NONCE_PATH
 from gobby.runtime_grants.signed_request import (
     derive_signed_request_key,
@@ -61,7 +62,8 @@ CREDENTIAL_KINDS = frozenset(
 )
 # The invalid forms that present the operator bearer with a grant the daemon mints and then
 # refuses: its signature tampered, one field re-signed wrong under the run's grant signing
-# secret, or the grant revoked after it was minted.
+# secret, the grant revoked after it was minted, or the capability the case's grant route
+# requires withdrawn and the grant re-signed.
 INVALID_GRANT_FORMS = (
     "grant_tampered",
     "grant_wrong_deployment",
@@ -70,7 +72,12 @@ INVALID_GRANT_FORMS = (
     "grant_stale_epoch",
     "grant_expired",
     "grant_revoked",
+    "grant_wrong_capability",
 )
+# The grant form that withdraws the capability the case's grant route requires.
+WRONG_CAPABILITY_FORM = "grant_wrong_capability"
+# The mode of a withdrawn capability: every grant capability has an unavailable variant.
+UNAVAILABLE_MODE = "unavailable"
 # In the corpus loader's order.
 INVALID_FORMS = (
     "bearer_garbage",
@@ -391,13 +398,92 @@ def _revoke_grant(context: RecipeContext, grant: GrantBundle) -> None:
         )
 
 
-def _invalid_grant(context: RecipeContext, form: str) -> dict[str, str]:
+def _required_capability(context: RecipeContext, request: Mapping[str, Any] | None) -> str:
+    """The capability the case's grant route requires, by name, refused off a grant route.
+
+    The route is matched in the daemon's own grant route table, on the method and path the case
+    sends, as the daemon matches it.
+    """
+    from gobby.servers.grant_auth import match_grant_route
+
+    if request is None:
+        raise CredentialError("the wrong-capability form needs the request whose route it targets")
+    method = str(request.get("method", "GET")).upper()
+    path = context.client.build_request(method, str(request.get("path", ""))).url.path
+    route = match_grant_route(method, path)
+    if route is None:
+        raise CredentialError(f"{method} {path} is not a grant route: it requires no capability")
+    return route.required.name
+
+
+def _operation_set(operations: list[Any]) -> frozenset[str]:
+    """Broker operations as a set: their order and repeats grant nothing."""
+    return frozenset(json.dumps(operation, sort_keys=True) for operation in operations)
+
+
+def _capability_forms(grant: GrantBundle) -> tuple[dict[str, Any], frozenset[str]]:
+    """The grant's capabilities by name and its broker operations, operations as sets."""
+    capabilities = grant.capabilities.model_dump(mode="json")
+    operations = _operation_set(capabilities.pop("broker_operations"))
+    forms = {
+        name: {**value, "operations": _operation_set(value["operations"])}
+        if "operations" in value
+        else value
+        for name, value in capabilities.items()
+    }
+    return forms, operations
+
+
+def check_capability_removal(minted: GrantBundle, presented: GrantBundle) -> None:
+    """Refuse ``presented`` unless it is ``minted`` with capabilities withdrawn and none added.
+
+    Every capability ``presented`` holds must be the one ``minted`` holds or be unavailable, its
+    broker operations must be among the minted ones, it must withdraw at least one capability or
+    operation, and no field outside the capabilities, checksum and signature may differ.
+    Operations compare as sets, so a reorder or a repeat neither adds nor withdraws one.
+    """
+    unsigned = {"capabilities", "payload_checksum", "signature"}
+    rest = presented.model_dump(mode="json", exclude=unsigned)
+    if rest != minted.model_dump(mode="json", exclude=unsigned):
+        raise CredentialError("the changed grant alters a field outside its capabilities")
+    before, before_operations = _capability_forms(minted)
+    after, after_operations = _capability_forms(presented)
+    if not after_operations <= before_operations:
+        raise CredentialError(
+            "the changed grant lists a broker operation the minted grant does not"
+        )
+    changed = sorted(name for name, value in after.items() if value != before[name])
+    added = [name for name in changed if after[name].get("mode") != UNAVAILABLE_MODE]
+    if added:
+        raise CredentialError(
+            f"the changed grant holds capabilities the mint did not issue: {added}"
+        )
+    if not changed and after_operations == before_operations:
+        raise CredentialError("the changed grant withdraws no capability the minted grant holds")
+
+
+def _withdrawn(grant: GrantBundle, name: str) -> GrantBundle:
+    """The minted grant with the capability ``name`` made unavailable, not yet re-signed."""
+    capabilities = GrantCapabilities.model_validate(
+        {**grant.capabilities.model_dump(), name: {"mode": UNAVAILABLE_MODE}}
+    )
+    changed = grant.model_copy(update={"capabilities": capabilities})
+    check_capability_removal(grant, changed)
+    return changed
+
+
+def _invalid_grant(
+    context: RecipeContext, form: str, request: Mapping[str, Any] | None = None
+) -> dict[str, str]:
     """The operator bearer with a minted grant changed as ``form`` names.
 
     A tampered grant keeps its payload and loses its signature; a re-signed grant changes one
     field and is signed again under the run's grant signing secret; a revoked grant is the
-    minted grant after its revocation. Each presented header is registered.
+    minted grant after its revocation; the wrong-capability grant is the minted grant with the
+    capability ``request``'s grant route requires made unavailable, re-signed. Each presented
+    header is registered.
     """
+    capability = _required_capability(context, request) if form == WRONG_CAPABILITY_FORM else None
     grant = decode_grant_header(_grant(context))
     if form == "grant_revoked":
         _revoke_grant(context, grant)
@@ -408,6 +494,8 @@ def _invalid_grant(context: RecipeContext, form: str) -> dict[str, str]:
             presented = grant.model_copy(update={"signature": _flip_hex(grant.signature)})
             if signature_matches(presented, secret):
                 raise CredentialError("the tampered grant still verifies")
+        elif capability is not None:
+            presented = sign_grant(_withdrawn(grant, capability), secret)
         else:
             presented = sign_grant(_changed_grant(grant, form), secret)
     header = encode_grant_header(presented)
@@ -641,7 +729,7 @@ def _invalid(
     if form == "signed_reused_nonce":
         return _reused_nonce(context, request)
     if form in INVALID_GRANT_FORMS:
-        return _invalid_grant(context, form)
+        return _invalid_grant(context, form, request)
     raise CredentialError(f"the invalid form {form!r} has no recipe")
 
 

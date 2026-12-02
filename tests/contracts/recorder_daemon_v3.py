@@ -11,6 +11,7 @@ database.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -24,12 +25,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from cryptography.fernet import Fernet
 
 from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
+from gobby.storage.config_repository import ConfigRepository
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.local_token import read_managed_signing_key
-from tests.contracts import pilot_key_set, pilot_policy, pilot_signing, pilot_teardown
+from tests.contracts import (
+    pilot_key_set,
+    pilot_policy,
+    pilot_signing,
+    pilot_teardown,
+    recorder_v3_engines,
+)
+from tests.contracts.catalog.fakes.provider_http import LoopbackProvider, ScriptedReply
+from tests.contracts.catalog.harness_startup import QDRANT_URL_KEY
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.recorder_v3_agents import (
     FAKE_AGENTS_KEY,
@@ -43,13 +54,17 @@ from tests.contracts.recorder_v3_code_index import (
 from tests.contracts.recorder_v3_isolation import (
     GtermHostNotReadyError,
     isolated_daemon_env,
+    issued_vector_urls,
     prebuild_native_bin,
+    refuse_unissued_vector_url,
     require_provider_edge,
     start_isolated_daemon,
+    stores_issued_since,
 )
 from tests.contracts.recorder_v3_mcp_fixtures import stop_mcp_fixtures
+from tests.contracts.recorder_v3_redact import KEK_NAME
 from tests.contracts.recorder_v3_startup import daemon_variables
-from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
+from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID, RecorderError
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
@@ -81,6 +96,33 @@ QUIET_RUN_CONFIG: dict[str, object] = {
     "session_lifecycle.expire_check_interval_minutes": SESSION_EXPIRY_INTERVAL_MINUTES,
     "terminal_host.health_interval_seconds": TERMINAL_HOST_HEALTH_INTERVAL_SECONDS,
 }
+# The name of the run-owned loopback fake a home's vector store URL defaults to.
+DEFAULT_VECTORS_FAKE = "vectors"
+# The one token a recorded or replayed answer holds in place of the default vectors fake's base
+# URL, whose port differs on every run.
+DEFAULT_VECTORS_TOKEN = "@default_vectors_url@"
+_QDRANT_OK = {"status": "ok", "time": 0.0}
+# The vector client's start calls, answered at once, so a daemon whose startup names no vector
+# store neither reaches another Qdrant nor waits on unscripted replies. The same set the
+# manifest's loopback vectors fakes script for the start.
+DEFAULT_VECTOR_REPLIES: tuple[ScriptedReply, ...] = (
+    ScriptedReply("GET", "/", body={"title": "qdrant", "version": "1.19.0"}),
+    *(
+        reply
+        for collection in ("memories", "tool_embeddings")
+        for reply in (
+            ScriptedReply(
+                "GET",
+                f"/collections/{collection}/exists",
+                body={"result": {"exists": False}, **_QDRANT_OK},
+            ),
+            ScriptedReply("PUT", f"/collections/{collection}", body={"result": True, **_QDRANT_OK}),
+        )
+    ),
+    ScriptedReply(
+        "POST", "/collections/memories/points/count", body={"result": {"count": 0}, **_QDRANT_OK}
+    ),
+)
 
 
 class RecorderDaemonError(RuntimeError):
@@ -100,12 +142,18 @@ class RecorderDaemon:
     test_user_password_hash: str = field(default="", repr=False)
     # The startup's named git histories, which a case's git seed builds in its checkout.
     git_histories: Mapping[str, Any] = field(default_factory=dict)
+    launch: (
+        tuple[e2e.DaemonInstance, Callable[[], AbstractContextManager[e2e.DaemonInstance | None]]]
+        | None
+    ) = field(default=None, repr=False, compare=False)
     # The run's signer keys by signed header block; the daemon holds their halves as secrets.
     signer_keys: Mapping[str, pilot_signing.SignerKey] = field(default_factory=dict, repr=False)
     # Every family's issued token declarations by block name, and the run's key for each, whose
     # public half this daemon's provider edge serves as the declared key set.
     issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     issued_keys: Mapping[str, pilot_key_set.RunKey] = field(default_factory=dict, repr=False)
+    # The base URL of the run-owned loopback vectors fake the home's seed patch names.
+    default_vectors_url: str = ""
 
     def operator_headers(self) -> dict[str, str]:
         """Bearer headers for the bootstrap key, read from the isolated home."""
@@ -113,6 +161,11 @@ class RecorderDaemon:
 
     def operator_token(self) -> str:
         return e2e.daemon_token(self.home)
+
+    @property
+    def envelope_key(self) -> Path:
+        """The home's envelope key file, which a sealed CLI home bound to this daemon holds too."""
+        return self.home / KEK_NAME
 
 
 def _backend_port_is_free(port: int) -> bool:
@@ -181,10 +234,25 @@ def _lost_a_picked_port(error: e2e.DaemonHealthTimeoutError) -> bool:
     return exited and "failed to bind" in tail and ADDRESS_IN_USE in tail
 
 
+def _write_envelope_key(path: Path) -> None:
+    """Write a fresh synthetic Fernet key to ``path``, created at mode 0600 and never shown."""
+    path.unlink(missing_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(Fernet.generate_key())
+    path.chmod(0o600)
+
+
 def _write_home(home: Path, *, database_url: str, http_port: int, ws_port: int) -> Path:
-    """Write the isolated home the e2e config fixture writes; return the config path."""
+    """Write the isolated home the e2e config fixture writes; return the config path.
+
+    The home also holds the secret store's envelope key: a synthetic key generated for this home
+    at mode 0600, so each run's daemon wraps its data key with a key of its own, never one of the
+    account's real home. A sealed CLI home bound to this daemon holds the same key.
+    """
     home.mkdir(parents=True, exist_ok=True)
     (home / "machine_id").write_text(E2E_MACHINE_ID)
+    _write_envelope_key(home / KEK_NAME)
     log_dir = home / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     files_home = home / "files"
@@ -297,19 +365,76 @@ def _seed_rows(database: PostgresHubDatabase, password_hash: str) -> None:
 
 
 def seed_runtime_config(
-    database: PostgresHubDatabase, project_root: Path, socket_dir: Path
+    database: PostgresHubDatabase,
+    project_root: Path,
+    socket_dir: Path,
+    *,
+    vectors_url: str | None = None,
 ) -> None:
     """Write the e2e runtime state and the quiet run intervals as the daemon's config rows.
 
     Both go in the e2e seed's one config patch, so the configuration revision a recorded case
-    reads is the same as without the quiet intervals.
+    reads is the same as without the quiet intervals. ``vectors_url``, the run's default vector
+    store, rides the same patch; a later startup writer that names its own store replaces it.
     """
+    values = dict(QUIET_RUN_CONFIG)
+    if vectors_url is not None:
+        values[QDRANT_URL_KEY] = vectors_url
     e2e._seed_e2e_runtime_state(
         database,
         project_root,
         terminal_host_socket_dir=socket_dir,
-        extra_values=QUIET_RUN_CONFIG,
+        extra_values=values,
     )
+
+
+def default_vectors_fake() -> LoopbackProvider:
+    """A run-owned loopback vectors fake, not yet started, that answers the vector client's
+    start calls (``DEFAULT_VECTOR_REPLIES``)."""
+    return LoopbackProvider(DEFAULT_VECTORS_FAKE, DEFAULT_VECTOR_REPLIES)
+
+
+def require_five_digit_port(port: int) -> int:
+    """Return ``port`` when it has five digits; refuse any other.
+
+    A recorded size counts the characters of a config answer, the default vectors URL's port
+    among them, so a port of another length would move the size. The kernel's default ephemeral
+    ranges have only five-digit ports.
+    """
+    if not 10_000 <= port <= 65_535:
+        raise RecorderError(f"the default vectors fake needs a five-digit port, not {port}")
+    return port
+
+
+def default_vectors_as_token(value: Any, url: str) -> Any:
+    """Return a copy of ``value`` with each occurrence of ``url`` in its strings written as
+    ``DEFAULT_VECTORS_TOKEN``; an empty ``url`` masks nothing.
+
+    A match ends where no further port digit follows, so a longer port is never cut short.
+    """
+    if not url:
+        return value
+    pattern = re.compile(re.escape(url) + r"(?![0-9])")
+
+    def rewrite(node: Any) -> Any:
+        if isinstance(node, str):
+            return pattern.sub(DEFAULT_VECTORS_TOKEN, node)
+        if isinstance(node, Mapping):
+            return {key: rewrite(item) for key, item in node.items()}
+        if isinstance(node, list):
+            return [rewrite(item) for item in node]
+        return node
+
+    return rewrite(value)
+
+
+def effective_vector_url(database: PostgresHubDatabase) -> object:
+    """The vector store URL the daemon will resolve from the run database's config rows.
+
+    A stored key the registry no longer knows is skipped: the daemon's first boot drops it.
+    """
+    snapshot = ConfigRepository(database).read(resolve_secrets=False, unknown_keys="skip")
+    return snapshot.values.get(QDRANT_URL_KEY)
 
 
 def worktree_override_accepted(base_url: str) -> bool:
@@ -473,14 +598,21 @@ def isolated_daemon(
     run_root: Path | None = None,
     audit_root: Path | None = None,
     path_bin_entries: Sequence[str] = (),
+    loopback_urls: Sequence[str] = (),
 ) -> Iterator[RecorderDaemon]:
     """Start one daemon through the recorder's own launcher, with an explicit child map.
 
     The run root is the e2e project directory and holds the run home, the run-owned native bin
     directory and the write-audit log. A root the caller does not pass is a fresh temporary
     directory, removed on exit; a passed root is left for the caller. A missing provider edge
-    is refused before any directory, project or process is prepared.
-    Startup declares its PATH files alongside the caller's declared entries.
+    is refused before any directory, project or process is prepared. ``path_bin_entries``
+    names the files this start already wrote into the run's ``path-bin``; startup declares its
+    own PATH files alongside them.
+
+    The home's vector store URL is seeded with a run-owned loopback vectors fake, which stops
+    when this scope exits; a startup that names its own store replaces it. Before the spawn the
+    effective URL is read back from the run database and refused unless the run issued it: an
+    issued store, the fake, or one of ``loopback_urls`` (the run's harness fakes and proxy).
     """
     present_edge = require_provider_edge(edge, "an isolated daemon")
     if not worktree_override_accepted(base_url):
@@ -491,8 +623,9 @@ def isolated_daemon(
     socket_dir = e2e.create_host_socket_dir()
     database: PostgresHubDatabase | None = None
     password = secrets.token_urlsafe(32)
+    vectors_scope = ExitStack()
     try:
-        e2e.build_e2e_project(root)
+        e2e.build_e2e_project(root, initial_branch="main")
         home = root / ".gobby-home"
         http_port, ws_port = _free_port_pair()
         config_path = _write_home(
@@ -503,7 +636,9 @@ def isolated_daemon(
         database = PostgresHubDatabase(database_url)
         password_hash = hash_password(password)
         _seed_rows(database, password_hash)
-        seed_runtime_config(database, root, socket_dir)
+        vectors = vectors_scope.enter_context(default_vectors_fake())
+        require_five_digit_port(vectors.port)
+        seed_runtime_config(database, root, socket_dir, vectors_url=vectors.base_url)
         ensure_local_api_key(database, E2E_MACHINE_ID, home / "bootstrap.yaml")
         # The persistent capability key exists before the start, so it is registered before the
         # first case and the daemon reads the same key rather than creating one.
@@ -512,12 +647,19 @@ def isolated_daemon(
         written: tuple[str, ...] = ()
         issued_tokens: dict[str, Mapping[str, Any]] = {}
         issued_keys: dict[str, pilot_key_set.RunKey] = {}
+        # The process-wide issue log before this run's startup writers: only what they add is
+        # this run's own.
+        stores_before = recorder_v3_engines.issued_stores()
         if startup is not None:
             signer_keys, written = apply_signed_startup(
                 startup, database=database, home=home, project_root=root
             )
             # Served before the start, so the daemon's first key-set fetch reads this run's.
             issued_tokens, issued_keys = serve_issued_keys(present_edge)
+        # Every startup writer has run, so the run's own stores are fixed now: a store issued
+        # later belongs to another run, and none of this run's spawns may reach it.
+        own_stores = stores_issued_since(stores_before, recorder_v3_engines.issued_stores())
+        issued = issued_vector_urls(own_stores, (*loopback_urls, vectors.base_url))
         # The seeding pool is closed before the start: a daemon a replay module shares across
         # its tests holds no pool of this process open past the test that started it.
         database.close()
@@ -530,9 +672,20 @@ def isolated_daemon(
             path_bin_entries=(*path_bin_entries, *written) if written else path_bin_entries,
         )
         env.update(daemon_variables(startup))
-        with start_isolated_daemon(
-            root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
-        ) as instance:
+
+        def launch() -> AbstractContextManager[e2e.DaemonInstance | None]:
+            # Before a restart every case seed has run too: the URL this spawn will resolve is
+            # in the rows now, so each spawn reads it first.
+            reader = PostgresHubDatabase(database_url)
+            try:
+                refuse_unissued_vector_url(effective_vector_url(reader), issued)
+            finally:
+                reader.close()
+            return start_isolated_daemon(
+                root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
+            )
+
+        with launch() as instance:
             try:
                 assert instance is not None
                 daemon = RecorderDaemon(
@@ -544,9 +697,11 @@ def isolated_daemon(
                     test_user_password=password,
                     test_user_password_hash=password_hash,
                     git_histories=dict((startup or {}).get("git_histories") or {}),
+                    launch=(instance, launch),
                     signer_keys=signer_keys,
                     issued_tokens=issued_tokens,
                     issued_keys=issued_keys,
+                    default_vectors_url=vectors.base_url,
                 )
                 if startup is not None and startup.get("channels"):
                     _await_live_channel(daemon, present_edge)
@@ -565,6 +720,8 @@ def isolated_daemon(
                 # process of the run is left as its scope exits, so the fixtures stop here.
                 stop_mcp_fixtures(root)
     finally:
+        # The daemon has stopped by now, so its default vectors fake stops first.
+        vectors_scope.close()
         if database is not None:
             database.close()
         # A backstop for fixtures started before a start that never reached its scope.

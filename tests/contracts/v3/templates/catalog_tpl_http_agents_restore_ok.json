@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_restore_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/definitions/{definition_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/definitions/f315efd5-6c5a-51ab-952b-4fa021a4b890/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/definition/updated_at"
+  ],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_agents_restore_ok.sql"
+    }
+  ]
+}

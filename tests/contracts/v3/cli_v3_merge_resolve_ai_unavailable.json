@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_resolve_ai_unavailable",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a",
+    "known_bad_candidate:cli-merge-resolver-without-llm-service"
+  ],
+  "ledger_key": "CLI gobby merge resolve",
+  "invocation": {
+    "argv": [
+      "merge",
+      "resolve",
+      "README.md",
+      "--strategy",
+      "ai"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_merge_worktree.sql"
+    },
+    {
+      "sql": "cli_v3_merge_pending.sql"
+    },
+    {
+      "sql": "cli_v3_merge_conflict.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "Resolving README.md with AI...\n",
+    "stderr": "No LLM service available for resolution\nNo LLM service available for resolution\nError resolving conflict: AI resolution failed\n"
+  },
+  "mask": []
+}

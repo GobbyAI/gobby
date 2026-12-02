@@ -411,23 +411,17 @@ async def test_agy_capability_registry_uses_published_support_record_without_sec
     web_chat = service.registry.binding(AICapability.WEB_CHAT, "agy")
     spawn = service.registry.binding(AICapability.AGENT_SPAWN, "agy")
     tool_chat = service.registry.binding(AICapability.TOOL_CHAT, "agy")
-    vision = service.registry.binding(AICapability.VISION_EXTRACT, "agy")
     entry = await _agy_provider_entry()
 
     assert web_chat is not None
     assert spawn is not None
     assert tool_chat is not None
-    assert vision is not None
     assert web_chat.available is True
     assert spawn.available is True
     assert tool_chat.available is False
     assert tool_chat.reason == (
         "Antigravity configures MCP servers only globally; a per-request controlled-tool set "
         "cannot be confined to one process"
-    )
-    assert vision.available is False
-    assert vision.reason == (
-        "Antigravity accepts no image input; vision requires the model to open a file path itself"
     )
     assert web_chat.metadata["agy_supported"] is True
     assert web_chat.metadata["agy_installed_version"] == "1.1.18"

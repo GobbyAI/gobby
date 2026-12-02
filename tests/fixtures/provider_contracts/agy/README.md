@@ -312,8 +312,8 @@ $ python3 probe/inputfmt.py shapes4      # stdin line: {"event": "user", "messag
 ```
 
 `@path` is plain text (the model searched for it with `find_by_name`); the only
-image path is the model's own `view_file`, so `VISION_EXTRACT` stays unavailable as a
-Gobby binding. Interactive (`pane-captures/1.1.4-interactive-image.txt`, gpt-oss): the
+image path is the model's own `view_file`, so Gobby has no image-input binding for
+AGY. Interactive (`pane-captures/1.1.4-interactive-image.txt`, gpt-oss): the
 same prompt produced only `● ListDir(<WORKSPACE>)` and the reply `I don’t have a way
 to directly render or analyze the raw contents of img.png from the filesystem.` —
 no attachment surface exists in either mode.

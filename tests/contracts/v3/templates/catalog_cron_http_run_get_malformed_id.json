@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_run_get_malformed_id",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/runs/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/runs/not-a-run-id",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

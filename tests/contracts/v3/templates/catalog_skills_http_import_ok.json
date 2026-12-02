@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_import_ok",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/skills/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/import",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "fc7911d0-db48-5f04-9183-97dd5dc33541"
+    },
+    "body": {
+      "source": "./skills/syn-a-5c462e6c87",
+      "project_id": "fc7911d0-db48-5f04-9183-97dd5dc33541"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "file": {
+        "path": "skills/syn-a-5c462e6c87/SKILL.md",
+        "text": "---\nname: syn-a-5c462e6c87\ndescription: Synthetic imported skill.\n---\n\n# I\n\nOne.\n",
+        "mtime": "2026-01-01T00:00:00+00:00"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/skills/0/source_path"
+  ],
+  "normalizers": {
+    "/response/body/skills/0/created_at": "ts_rank",
+    "/response/body/skills/0/updated_at": "ts_rank"
+  }
+}

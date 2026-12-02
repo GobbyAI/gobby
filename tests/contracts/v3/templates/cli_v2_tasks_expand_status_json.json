@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_status_json",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks expand status",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "status",
+      "c2000000-0000-4000-8000-0000000000e2",
+      "--json-output"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_expansion.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_label_add_unknown_task",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks label add",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "label",
+      "add",
+      "#99",
+      "synthetic-urgent"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Task '#99' not found: Task #99 not found in project\nError: Could not resolve task '#99'\n"
+  },
+  "mask": []
+}

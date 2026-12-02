@@ -435,7 +435,7 @@ STATIC_LIFESPAN_CITES: dict[str, dict[str, Any]] = {
             "wake": "event",
         },
     },
-    "src/gobby/servers/_app_lifecycle.py:289": {
+    "src/gobby/servers/_app_lifecycle.py:285": {
         "creator": "gobby.servers._app_lifecycle:create_lifespan.<locals>.lifespan",
         "target": (
             "gobby.servers._app_lifecycle:"

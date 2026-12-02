@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_export_variable_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:export_variable",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "export_variable",
+    "arguments": {
+      "name": "synthetic_tpl_mv_export"
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_export_variable_ok.sql"
+    }
+  ]
+}

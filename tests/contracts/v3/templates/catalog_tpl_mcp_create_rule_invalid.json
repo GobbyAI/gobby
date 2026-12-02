@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_create_rule_invalid",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:create_rule",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "create_rule",
+    "arguments": {
+      "name": "synthetic-tpl-mr-invalid",
+      "definition": {
+        "effects": []
+      }
+    }
+  },
+  "mask": []
+}

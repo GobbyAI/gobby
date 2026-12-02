@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_toggle_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/variables/{ref}/toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/variables/synthetic_tpl_absent/toggle",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_usage_no_reporter_empty",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "usage_agy",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers/{provider}/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/droid/usage",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "provider": "droid",
+      "supported": false,
+      "state": "unknown",
+      "observed_at": null,
+      "windows": [],
+      "reason": "no droid quota observation",
+      "source_version": null,
+      "details": {}
+    }
+  },
+  "mask": []
+}

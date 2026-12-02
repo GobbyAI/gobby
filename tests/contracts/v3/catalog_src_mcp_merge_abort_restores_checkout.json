@@ -1,0 +1,181 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_abort_restores_checkout",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_offline",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_abort",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_abort",
+    "arguments": {
+      "resolution_id": "9392b824-bda6-50c5-a250-0dd7faa64643"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_abort_restores_checkout.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-merge/tools/merge_start",
+        "credential": "operator",
+        "body": {
+          "worktree_id": "d1000238-4000-4f00-8a01-000000000001",
+          "source_branch": "trunk",
+          "target_branch": "synthetic-incoming"
+        },
+        "expect": "tool_failure"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "message": "Merge aborted successfully",
+      "resolution_id": "9392b824-bda6-50c5-a250-0dd7faa64643"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "worktree_id",
+        "source_branch",
+        "target_branch",
+        "status",
+        "tier_used"
+      ],
+      "where": {
+        "worktree_id": "d1000238-4000-4f00-8a01-000000000001"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "9392b824-bda6-50c5-a250-0dd7faa64643",
+            "worktree_id": "d1000238-4000-4f00-8a01-000000000001",
+            "source_branch": "trunk",
+            "target_branch": "synthetic-incoming",
+            "status": "pending",
+            "tier_used": null
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "merge_conflicts",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "resolution_id",
+        "file_path",
+        "status",
+        "ours_content",
+        "theirs_content",
+        "resolved_content"
+      ],
+      "where": {
+        "resolution_id": "9392b824-bda6-50c5-a250-0dd7faa64643"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "336fbac3-3a05-5988-bec1-f16070e7b34e",
+            "resolution_id": "9392b824-bda6-50c5-a250-0dd7faa64643",
+            "file_path": "README.md",
+            "status": "pending",
+            "ours_content": "Synthetic worktree.",
+            "theirs_content": "Synthetic incoming.",
+            "resolved_content": null
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {
+            "files": {
+              "before": {
+                "README.md": "1683cded5574a17c59c85f981eb54a99d72d2910c95cbab2c7cfc62f32a879e2",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              },
+              "after": {
+                "README.md": "f8e90579c6cd00b6e94902d02f198c86769f9c590c8055f24c0e2cfcd7b6ce4c",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              }
+            },
+            "markers": {
+              "before": [
+                "MERGE_HEAD",
+                "ORIG_HEAD"
+              ],
+              "after": [
+                "ORIG_HEAD"
+              ]
+            },
+            "status": {
+              "before": [
+                "UU README.md"
+              ],
+              "after": []
+            },
+            "unmerged": {
+              "before": [
+                "100644 d2790bdb946d1095347ac0aa3c82f4c3de744b1f 1\tREADME.md",
+                "100644 128f1b44eae7f3378b938018a2029c03d658b319 2\tREADME.md",
+                "100644 8ab0cf68270345fdb73f6d09cf101bb604818117 3\tREADME.md"
+              ],
+              "after": []
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_force_revoke_run_not_a_uuid",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby postgres force-revoke-run",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "force-revoke-run",
+      "not-a-uuid"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

@@ -1,0 +1,106 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_move_skill_to_installed_ok",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:move_skill_to_installed",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "move_skill_to_installed",
+    "arguments": {
+      "skill_id": "9c4dcf8f-2d83-599a-b99f-17158b2c3b8e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_move_skill_to_installed_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "skill_id": "9c4dcf8f-2d83-599a-b99f-17158b2c3b8e",
+      "skill_name": "syn-a-713f7820a9",
+      "source": "installed"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "9c4dcf8f-2d83-599a-b99f-17158b2c3b8e"
+            },
+            "column": "project_id",
+            "before": "eeec2a26-ee70-59ef-a06c-e2663af4ff41",
+            "after": null
+          },
+          {
+            "key": {
+              "id": "9c4dcf8f-2d83-599a-b99f-17158b2c3b8e"
+            },
+            "column": "source",
+            "before": "project",
+            "after": "installed"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

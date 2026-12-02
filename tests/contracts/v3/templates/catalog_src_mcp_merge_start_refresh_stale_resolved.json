@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_start_refresh_stale_resolved",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_start",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_start",
+    "arguments": {
+      "worktree_id": "d1000214-4000-4f00-8a01-000000000001",
+      "source_branch": "trunk",
+      "target_branch": "synthetic-side"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_start_refresh_stale_resolved.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "worktree_id",
+        "source_branch",
+        "target_branch",
+        "status",
+        "tier_used"
+      ],
+      "where": {
+        "worktree_id": "d1000214-4000-4f00-8a01-000000000001"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

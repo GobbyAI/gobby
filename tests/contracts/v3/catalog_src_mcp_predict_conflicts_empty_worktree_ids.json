@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_predict_conflicts_empty_worktree_ids",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:predict_conflicts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "predict_conflicts",
+    "arguments": {
+      "worktree_ids": []
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "worktree_ids must be non-empty"
+  },
+  "mask": []
+}

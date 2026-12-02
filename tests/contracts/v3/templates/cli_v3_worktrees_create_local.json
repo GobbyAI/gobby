@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_create_local",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby worktrees create",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "create",
+      "synthetic-cli-branch",
+      "--base",
+      "main",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {"project": {}},
+    {"git": "synthetic_merge"},
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "branch_name"
+      ],
+      "columns": [
+        "branch_name",
+        "base_branch",
+        "status",
+        "agent_session_id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

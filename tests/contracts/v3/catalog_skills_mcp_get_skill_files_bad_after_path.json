@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_files_bad_after_path",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill_files",
+    "arguments": {
+      "name": "syn-a-aa38a468a8",
+      "after_path": "@checkout@/absent.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_files_bad_after_path.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "skill_id": "888ff8ee-085a-5e6f-8658-f1f98e3d0636",
+      "name": "syn-a-aa38a468a8",
+      "files": [
+        {
+          "file_type": "reference",
+          "path": "references/guide.md",
+          "size_bytes": 18
+        }
+      ],
+      "total_files": 1,
+      "remaining_file_count": 0,
+      "next_after_path": null,
+      "omitted_oversized_path_count": 0
+    }
+  },
+  "mask": []
+}

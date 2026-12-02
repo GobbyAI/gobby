@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plan_coverage_missing_options",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby plan coverage",
+  "invocation": {
+    "argv": [
+      "plan",
+      "coverage",
+      "--plan",
+      "README.md"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby plan coverage [OPTIONS]\nTry 'gobby plan coverage --help' for help.\n\nError: Missing option '--plan-id'.\n"
+  },
+  "mask": []
+}

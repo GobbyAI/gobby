@@ -114,6 +114,8 @@ class ToolProxyErrorCode(str, Enum):
 class HealthState(str, Enum):
     """Connection health state for monitoring."""
 
+    # No health check or call has been observed yet.
+    UNKNOWN = "unknown"
     HEALTHY = "healthy"
     DEGRADED = "degraded"
     UNHEALTHY = "unhealthy"
@@ -130,7 +132,7 @@ class MCPConnectionHealth:
 
     name: str
     state: ConnectionState
-    health: HealthState = HealthState.HEALTHY
+    health: HealthState = HealthState.UNKNOWN
     last_health_check: datetime | None = None
     consecutive_failures: int = 0
     last_error: str | None = None

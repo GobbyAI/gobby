@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_delete_unknown",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP DELETE /api/skills/{skill_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/skills/8e7f1090-9033-514f-a222-c682f1b2c29b",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "862d43a8-327f-57eb-95d7-ba8287f4e364"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Skill not found"
+    }
+  },
+  "mask": []
+}

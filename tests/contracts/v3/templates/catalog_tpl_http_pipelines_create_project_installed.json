@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_create_project_installed",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-pl-scoped",
+      "project_id": "28af756f-5ca2-522a-a862-83d1da8539c5",
+      "source": "installed",
+      "definition_json": "{\"name\": \"synthetic-tpl-pl-scoped\", \"type\": \"pipeline\", \"steps\": [{\"id\": \"step-1\", \"exec\": \"true\"}]}"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

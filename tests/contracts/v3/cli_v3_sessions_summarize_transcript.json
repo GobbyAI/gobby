@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_summarize_transcript",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby sessions summarize",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "summarize",
+      "--session-id",
+      "a3110000-0000-4000-8000-000000000001",
+      "--output",
+      "db",
+      "--notes",
+      "Synthetic archival note."
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "file": {
+        "path": "synthetic-session.jsonl",
+        "text": "{\"type\":\"response_item\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Inspect the synthetic checkout.\"}]}}\n",
+        "mtime": "2025-01-01T00:00:00Z"
+      }
+    },
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_session_summary.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Saved summary to database: 192 chars\n\nCreated handoff context for session a3110000-000\n  Output: db\n  Summary length: 192 chars\n  Active task: No\n  Files modified: 0\n  Git commits: 1\n  Initial goal: No\n  Notes: Synthetic archival note.\n",
+    "stderr": "feature_llm_call\nFailed to generate full summary\nTraceback (most recent call last):\n  File \"@root:checkout@/src/gobby/ai/_text_generation_service.py\", line 477, in _try_generate_result_candidates\n    binding = self._select_binding(candidate)\n  File \"@root:checkout@/src/gobby/ai/_text_generation_service.py\", line 796, in _select_binding\n    return self._registry.select(\n           ~~~~~~~~~~~~~~~~~~~~~^\n        AICapability.TEXT_GENERATE,\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n        provider=request.provider,\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^\n        model=request.model,\n        ^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"@root:checkout@/src/gobby/ai/registry.py\", line 435, in select\n    raise CapabilityUnavailableError(\n    ...<4 lines>...\n    )\ngobby.ai.registry.CapabilityUnavailableError: Claude Code CLI is not installed. (provider=claude) (model=haiku)\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"@root:checkout@/src/gobby/sessions/summary_generation.py\", line 149, in _generate_full_summary\n    full_markdown = await llm_service.call_feature(\n                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    ...<15 lines>...\n    )\n    ^\n  File \"@root:checkout@/src/gobby/llm/service.py\", line 118, in call_feature\n    return await self._text_generation.generate(\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    ...<9 lines>...\n    )\n    ^\n  File \"@root:checkout@/src/gobby/ai/_text_generation_service.py\", line 359, in generate\n    return (await self.generate_result(request)).text\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"@root:checkout@/src/gobby/ai/_text_generation_service.py\", line 364, in generate_result\n    return await self._generate_result(request)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"@root:checkout@/src/gobby/ai/_text_generation_service.py\", line 403, in _generate_result\n    raise unavailable_error from last_error\ngobby.ai.registry.CapabilityUnavailableError: All text generation candidates unavailable: codex/gpt-5.6-luna: CapabilityUnavailableError: Codex CLI is not installed. (provider=codex) (model=gpt-5.6-luna); claude/haiku: CapabilityUnavailableError: Claude Code CLI is not installed. (provider=claude) (model=haiku)\nWarning: LLM summary failed (Unable to generate a valid session summary), using code-only fallback\n"
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "summary_markdown"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "a3110000-0000-4000-8000-000000000001"
+            },
+            "column": "summary_markdown",
+            "before": null,
+            "after": "### Commits This Session\n- `ca0731c` Initial commit\n\n### Uncommitted Changes\n```\n?? .gobby-home/\n?? .gobby/\n?? git-histories/\n?? native-bin/\n?? path-bin/\n```\n\n## Notes\nSynthetic archival note."
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

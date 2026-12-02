@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_export_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory export",
+  "invocation": {
+    "argv": [
+      "memory",
+      "export",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby memory export [OPTIONS]\nTry 'gobby memory export --help' for help.\n\nError: No such option '--synthetic-no-such-option'.\n"
+  },
+  "mask": []
+}

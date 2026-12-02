@@ -8,12 +8,23 @@ recording live in the replay and recorder modules.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from tests.contracts.b64json_placeholder import ANSWERS_KEY, answers_problem
+from tests.contracts.catalog.daemon_restart import RESTART_KEY, restart_problem
+from tests.contracts.catalog.fakes.stubs import STUB_CALLS_CHANNEL, stub_calls_problem
+from tests.contracts.catalog.harness_startup import (
+    HARNESS_STARTUP_KEYS,
+    harness_startup_problem,
+    qdrant_hold_problem,
+    qdrant_state_problem,
+)
+from tests.contracts.catalog.post_answer_wait import WAIT_KEY, wait_problem
 from tests.contracts.http_corpus import (
     BACKEND_VALUES,
     CORPUS_DIR,
@@ -27,10 +38,10 @@ from tests.contracts.http_corpus import (
     check_multipart,
     is_known_credential,
 )
-from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
+from tests.contracts.normalizers_v3 import FIELD_NORMALIZERS, NormalizationError, pattern_of
 from tests.contracts.pilot_minted import capture_edge_admitted
 from tests.contracts.platform_http import case_key_refusal
-from tests.contracts.recorder_v3_seeds import SEED_KINDS
+from tests.contracts.recorder_v3_seeds import HOLD_QDRANT_SEED, SEED_KINDS
 
 V2_DIR = CORPUS_DIR
 V3_DIR = Path(__file__).resolve().parent / "v3"
@@ -44,29 +55,23 @@ CHANNELS = frozenset(
         "ws_publish",
         "files_home_write",
         "provider_edge",
+        "external_argv",
+        "cli_files_write",
         "llm_edge",
+        "provider_loopback",
+        "qdrant_state",
+        "git_delta",
+        STUB_CALLS_CHANNEL,
         "shutdown_marker",
     }
 )
 # A seed step that names one recorder fixture (recorder_admin.FIXTURES) by a non-empty string.
 FIXTURE_SEED_KIND = "fixture"
+# The roots a cli case's cli_files_write side effect may snapshot: the CLI home or its cwd.
+CLI_FILES_ROOTS = frozenset({"home", "cwd"})
 # The run home directories a files_home_write capture may snapshot; a match without a root names
 # the first.
 HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
-FIELD_NORMALIZERS = frozenset(
-    {
-        "uuid_ordinal",
-        "monotonic",
-        "timestamp",
-        "bytes",
-        "none",
-        "ts_rank",
-        "seq_rank",
-        "alias",
-        "run_home",
-        "seconds_text",
-    }
-)
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
@@ -78,7 +83,7 @@ PATTERN_KINDS = frozenset({"http", "mcp"})
 PATTERN_PLACEMENT = "a pattern rule belongs on a response string of an http or mcp case"
 MCP_TRANSPORTS = frozenset({"http", "stdio", "rest"})
 TARGETS = frozenset({"front_door", "backend"})
-GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
+GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty", "staged", "removed", "origin", "hooks"})
 # The REST tool route, the one path on which an http seed step may expect a tool failure.
 REST_TOOL_SEED_PREFIX = "/api/mcp/"
 # The ledger's method for a route served under every method: its key admits any request method.
@@ -97,7 +102,8 @@ RUN_STARTUP_KEYS = frozenset({"engines", "fake_agents", "mcp_fixtures"})
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
 # The first three are applied as landed, the next five are the pilot keys the startup applier owns,
 # keep_cors_origins sets a variable in the daemon's environment, and the run startup keys are
-# applied by the daemon start.
+# applied by the daemon start; synthetic_only removes the harness's bundled definition copies from
+# the family project before the daemon starts.
 STARTUP_KEYS = frozenset(
     {
         "config",
@@ -110,6 +116,10 @@ STARTUP_KEYS = frozenset(
         "git_histories",
         "sql",
         "keep_cors_origins",
+        "synthetic_only",
+        # The catalog harness keys (stubs, loopback fakes): the recorder daemon applies them
+        # itself, before the start, and they never reach the startup applier.
+        *HARNESS_STARTUP_KEYS,
         *RUN_STARTUP_KEYS,
         # a pilot key too: recorder_v3_code_index seeds it before the start, indexes it after
         "code_index_project",
@@ -127,6 +137,10 @@ _SHA_TEXT = re.compile(r"[0-9a-f]{40}")
 # The definition kinds of a pilot startup entry; each item names itself and carries its body.
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
+# The config registry's generated contract: each key's type, and the fields a list item declares.
+CONFIG_CONTRACT_PATH = (
+    Path(__file__).resolve().parents[2] / "crates/gcore/assets/config/runtime_config_contract.json"
+)
 SECRET_REFERENCE = "$secret:"
 _SECRET_NAME = re.compile(r"[a-z][a-z0-9_]*")
 _ROUTE_PARAMETER = re.compile(r"\{[^{}/]+\}")
@@ -150,9 +164,11 @@ V3_KEY_ORDER = (
     "response",
     "db_delta",
     "side_effects",
+    WAIT_KEY,
     "cors_headers",
     "platform_http",
     "normalizers",
+    ANSWERS_KEY,
     "mask",
     "waiver",
     "native_response",
@@ -175,7 +191,8 @@ _KEY_PATTERNS = {
     "http": re.compile(r"HTTP (?P<method>[A-Z]+|\*) (?P<template>/\S*)"),
     "mcp": re.compile(r"MCP (?:(?P<transport>HTTP|stdio) )?(?P<server>[^\s:]+):(?P<tool>\S+)"),
     "ws": re.compile(r"WS message (?P<type>\S+)"),
-    "cli": re.compile(r"CLI gobby (?P<verb>\S+)"),
+    # A full Click command path: one or more words, each separated by a single space.
+    "cli": re.compile(r"CLI gobby (?P<words>\S+(?: \S+)*)"),
 }
 
 
@@ -238,9 +255,32 @@ def load_cases(corpus_dir: Path) -> list[dict[str, Any]]:
         _validate_case(case, file_name=file_name, version=version, families=families)
         if version == 3:
             _check_pilot_keys(case, file_name, manifest.get("groups", {}))
+            _check_request_loopbacks(case, file_name, manifest)
         cases.append(case)
     _check_backend_twins(cases)
     return cases
+
+
+def _check_request_loopbacks(
+    case: Mapping[str, Any], file_name: str, manifest: Mapping[str, Any]
+) -> None:
+    from tests.contracts.catalog.daemon_cases import map_request_loopbacks
+    from tests.contracts.pilot_replay import group_key, group_startup
+
+    names: set[str] = set()
+
+    def collect(found: re.Match[str]) -> str:
+        names.add(found.group(1))
+        return found.group(0)
+
+    map_request_loopbacks(case, collect)
+    if names:
+        startup = group_startup(group_key(case, manifest), case["family"], manifest) or {}
+        unknown = sorted(names.difference(startup.get("loopback_fakes", {})))
+        if unknown:
+            raise CorpusError(
+                f"{file_name}: request names the undeclared loopback fake {unknown[0]}"
+            )
 
 
 def _check_listed_files(corpus_dir: Path, listed: list[str]) -> None:
@@ -341,14 +381,21 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
         _check_invocation(case, kind, key_match, file_name)
     if "response" in case and not _is_rest_call(case):
         _check_response(case["response"], kind, file_name)
+    _check_native_response(case, kind, file_name)
     _check_mask_shape(case, file_name)
     for name in ("seed", "db_delta", "side_effects", "normalizers", "waiver"):
         if name in case:
             _check_optional(case, name, file_name)
+    if ANSWERS_KEY in case and (problem := answers_problem(case[ANSWERS_KEY])) is not None:
+        raise CorpusError(f"{file_name}: {problem}")
+    if WAIT_KEY in case and (problem := wait_problem(case[WAIT_KEY])) is not None:
+        raise CorpusError(f"{file_name}: {problem}")
     for entry in case.get("db_delta", []):
         _check_db_delta(entry, file_name)
     for effect in case.get("side_effects", []):
         _check_side_effect(effect, file_name)
+        _check_external_argv(effect, kind, file_name)
+        _check_cli_files(effect, kind, file_name)
     _check_mask_resolves(case, file_name)
 
 
@@ -379,6 +426,20 @@ def _check_response_presence(case: Mapping[str, Any], file_name: str) -> None:
         )
 
 
+def _check_native_response(case: Mapping[str, Any], kind: str, file_name: str) -> None:
+    """A case carries a ``native_response`` exactly when it cites a waiver, in its kind's shape."""
+    if "waiver" not in case:
+        if "native_response" in case:
+            raise CorpusError(
+                f"{file_name}: native_response is only for a case that cites a waiver"
+            )
+        return
+    if "native_response" not in case:
+        raise CorpusError(f"{file_name}: a case that cites a waiver requires a native_response")
+    if not _is_rest_call(case):
+        _check_response(case["native_response"], kind, file_name, subject="native_response")
+
+
 def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
     value = case[name]
     if name == "waiver":
@@ -402,6 +463,15 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
             _check_seed_expect(step, file_name)
             _check_seed_capture(step, file_name, bound)
             _check_seed_capture_edge(step, file_name, bound)
+            if HOLD_QDRANT_SEED in step:
+                problem = qdrant_hold_problem(step[HOLD_QDRANT_SEED])
+                if problem is not None:
+                    raise CorpusError(f"{file_name}: {HOLD_QDRANT_SEED} {problem}")
+            if RESTART_KEY in step:
+                if case.get("daemon") != "own":
+                    raise CorpusError(f'{file_name}: {RESTART_KEY} requires "daemon": "own"')
+                if (problem := restart_problem(step[RESTART_KEY])) is not None:
+                    raise CorpusError(f"{file_name}: {RESTART_KEY} {problem}")
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
@@ -417,7 +487,7 @@ def _is_seed_step(step: Any) -> bool:
     if FIXTURE_SEED_KIND in step:
         fixture = step[FIXTURE_SEED_KIND]
         return isinstance(fixture, str) and bool(fixture)
-    return next(iter(step)) in SEED_KINDS
+    return next(iter(step)) in SEED_KINDS | {RESTART_KEY}
 
 
 def _check_seed_expect(step: Mapping[str, Any], file_name: str) -> None:
@@ -558,7 +628,8 @@ def _check_request(case: Mapping[str, Any], file_name: str) -> None:
     check_multipart(request, file_name)
 
 
-def _check_response(response: Any, kind: str, file_name: str) -> None:
+def _check_response(response: Any, kind: str, file_name: str, *, subject: str = "response") -> None:
+    """``response`` (or the ``subject`` that carries a response) has ``kind``'s response shape."""
     if kind == "ws":
         valid = isinstance(response, list) and all(isinstance(frame, str) for frame in response)
     elif kind == "cli":
@@ -579,7 +650,7 @@ def _check_response(response: Any, kind: str, file_name: str) -> None:
     else:
         valid = isinstance(response, dict) and isinstance(response.get("status"), int)
     if not valid:
-        raise CorpusError(f"{file_name}: response has the wrong shape for kind {kind}")
+        raise CorpusError(f"{file_name}: {subject} has the wrong shape for kind {kind}")
 
 
 def _check_mask_shape(case: Mapping[str, Any], file_name: str) -> None:
@@ -694,13 +765,26 @@ def _check_invocation(
         argv = invocation.get("argv")
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
             raise CorpusError(f"{file_name}: invocation.argv must be a non-empty string list")
-        if argv[0] != key["verb"]:
-            raise CorpusError(
-                f"{file_name}: argv[0] {argv[0]!r} differs from ledger_key verb {key['verb']!r}"
-            )
+        _check_argv_prefix(argv, case["ledger_key"], str(key["words"]), file_name)
         stdin = invocation.get("stdin")
         if stdin is not None and not isinstance(stdin, str):
             raise CorpusError(f"{file_name}: invocation.stdin must be text or null")
+
+
+def _check_argv_prefix(argv: list[str], ledger_key: str, words: str, file_name: str) -> None:
+    """A cli argv starts with every word of its ledger key, in order."""
+    expected = words.split(" ")
+    if len(argv) < len(expected):
+        raise CorpusError(
+            f"{file_name}: argv {argv!r} is shorter than the {len(expected)} words of "
+            f"ledger_key {ledger_key!r}"
+        )
+    for index, (arg, word) in enumerate(zip(argv, expected, strict=False)):
+        if arg != word:
+            raise CorpusError(
+                f"{file_name}: argv[{index}] {arg!r} differs from ledger_key word {word!r} "
+                f"of {ledger_key!r}"
+            )
 
 
 def _frame_type(frame: str, file_name: str) -> Any:
@@ -845,6 +929,83 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         glob = effect["match"].get("glob")
         if not isinstance(glob, str) or not glob:
             raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
+    if effect["channel"] == "provider_loopback":
+        _check_provider_loopback(effect["match"], file_name)
+    if effect["channel"] == "qdrant_state" and (problem := qdrant_state_problem(effect["match"])):
+        raise CorpusError(f"{file_name}: a qdrant_state capture {problem}")
+    if effect["channel"] == "git_delta":
+        _check_git_delta(effect["match"], file_name)
+    if effect["channel"] == STUB_CALLS_CHANNEL and (problem := stub_calls_problem(effect["match"])):
+        raise CorpusError(f"{file_name}: a stub_calls capture {problem}")
+
+
+def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
+    """A ``provider_loopback`` effect lists the loopback fakes whose requests it captures. Its
+    optional ``order`` is ``"request"``: the capture is sorted by request content, for a case
+    whose requests reach the fakes concurrently."""
+    fakes = match.get("fakes")
+    named = isinstance(fakes, list) and all(isinstance(fake, str) and fake for fake in fakes)
+    if not named or not fakes:
+        raise CorpusError(f"{file_name}: a provider_loopback side effect needs a fakes list")
+    if "order" in match and match["order"] != "request":
+        raise CorpusError(
+            f'{file_name}: a provider_loopback side effect\'s order is absent or "request",'
+            f" not {match['order']!r}"
+        )
+
+
+def _check_git_delta(match: Mapping[str, Any], file_name: str) -> None:
+    """A ``git_delta`` effect lists the repositories it snapshots, each a relative path that
+    stays under the run root (``checkout`` names the case checkout). Its optional ``paths`` list
+    the repository-relative files whose content hashes each state carries."""
+    repos = match.get("repos")
+    named = isinstance(repos, list) and all(_is_run_relative(repo) for repo in repos)
+    if not named or not repos:
+        raise CorpusError(
+            f"{file_name}: a git_delta side effect needs a repos list of paths under the run root"
+        )
+    paths = match.get("paths", [])
+    if not isinstance(paths, list) or not all(_is_run_relative(path) for path in paths):
+        raise CorpusError(
+            f"{file_name}: a git_delta side effect's paths are relative paths in the repository"
+        )
+
+
+def _is_run_relative(path: Any) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    parts = PurePosixPath(path).parts
+    return not PurePosixPath(path).is_absolute() and ".." not in parts and "\\" not in path
+
+
+def _check_external_argv(effect: Mapping[str, Any], kind: str, file_name: str) -> None:
+    """An ``external_argv`` side effect belongs to a cli case and names at least one tool."""
+    if effect["channel"] != "external_argv":
+        return
+    if kind != "cli":
+        raise CorpusError(f"{file_name}: an external_argv side effect is only for kind cli")
+    tools = effect["match"].get("tools")
+    named = isinstance(tools, list) and all(isinstance(tool, str) and tool for tool in tools)
+    if not named or not tools:
+        raise CorpusError(f"{file_name}: an external_argv side effect needs a tools list")
+
+
+def _check_cli_files(effect: Mapping[str, Any], kind: str, file_name: str) -> None:
+    """A ``cli_files_write`` side effect belongs to a cli case; its ``match`` names a root in
+    CLI_FILES_ROOTS and a non-empty relative glob with no ``..`` segment."""
+    if effect["channel"] != "cli_files_write":
+        return
+    if kind != "cli":
+        raise CorpusError(f"{file_name}: a cli_files_write side effect is only for kind cli")
+    root = effect["match"].get("root")
+    if not isinstance(root, str) or root not in CLI_FILES_ROOTS:
+        raise CorpusError(
+            f"{file_name}: a cli_files_write side effect needs a root in {sorted(CLI_FILES_ROOTS)}"
+        )
+    if not _relative_file(effect["match"].get("glob")):
+        raise CorpusError(
+            f"{file_name}: a cli_files_write side effect needs a relative glob with no .. segment"
+        )
 
 
 def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> None:
@@ -859,11 +1020,56 @@ def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> Non
         _check_startup_entry(entry, family, label)
 
 
-def _is_config_value(value: Any) -> bool:
-    """A startup config value: a scalar, or a list whose members are all strings."""
+@functools.cache
+def _registry_list_fields() -> dict[str, dict[str, Any]]:
+    """The declared fields of each config key the config registry types as a list of objects."""
+    contract = json.loads(CONFIG_CONTRACT_PATH.read_text())
+    return {
+        row["key"]: row["fields"]
+        for row in contract["exactKeys"]
+        if row.get("type") == "array" and isinstance(row.get("fields"), dict)
+    }
+
+
+def _is_config_value(key: str, value: Any) -> bool:
+    """A startup config value: a scalar, a list of strings, or a list on a fielded list key."""
     if isinstance(value, list):
-        return all(isinstance(item, str) for item in value)
+        return key in _registry_list_fields() or all(isinstance(item, str) for item in value)
     return isinstance(value, str | int | float | bool)
+
+
+def _json_typed(value: Any, declared: Any) -> bool:
+    """Whether value has the declared JSON type (or one of a declared list), with no coercion."""
+    names = declared if isinstance(declared, list) else [declared]
+    checks = {
+        "string": isinstance(value, str),
+        "boolean": isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, int | float) and not isinstance(value, bool),
+        "array": isinstance(value, list),
+        "object": isinstance(value, dict),
+        "null": value is None,
+    }
+    return any(checks.get(name, False) for name in names if isinstance(name, str))
+
+
+def _check_config_list(key: str, value: Any, where: str) -> None:
+    """A list on a fielded list key holds objects with only the declared fields, each typed."""
+    fields = _registry_list_fields().get(key)
+    if fields is None or not isinstance(value, list):
+        return
+    for index, item in enumerate(value):
+        shaped = (
+            isinstance(item, dict)
+            and set(item) <= set(fields)
+            and all(name in item for name, spec in fields.items() if "default" not in spec)
+            and all(_json_typed(item[name], fields[name]["type"]) for name in item)
+        )
+        if not shaped:
+            raise CorpusError(
+                f"{where} item {index} must be an object with the fields the config registry "
+                "declares"
+            )
 
 
 def _check_startup_entry(entry: Any, family: str, label: str) -> None:
@@ -872,13 +1078,18 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     unknown = sorted(set(entry) - STARTUP_KEYS)
     if unknown:
         raise CorpusError(f"{label}: startup {family!r} has unknown key {unknown[0]!r}")
+    harness = harness_startup_problem(entry)
+    if harness is not None:
+        raise CorpusError(f"{label}: startup {family!r}: {harness}")
     config = entry.get("config", {})
     if not isinstance(config, dict) or not all(
-        isinstance(key, str) and _is_config_value(value) for key, value in config.items()
+        isinstance(key, str) and _is_config_value(key, value) for key, value in config.items()
     ):
         raise CorpusError(
             f"{label}: startup {family!r} config maps keys to scalar values or lists of strings"
         )
+    for key, value in config.items():
+        _check_config_list(key, value, f"{label}: startup {family!r} config {key!r}")
     secrets = entry.get("secrets", [])
     if not isinstance(secrets, list):
         raise CorpusError(f"{label}: startup {family!r} secrets must be a list of names")
@@ -897,6 +1108,8 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
         raise CorpusError(f"{label}: startup {family!r} break_glass must be true or false")
     if "keep_cors_origins" in entry and entry["keep_cors_origins"] is not True:
         raise CorpusError(f"{label}: startup {family!r} keep_cors_origins, when present, is true")
+    if "synthetic_only" in entry and entry["synthetic_only"] is not True:
+        raise CorpusError(f"{label}: startup {family!r} synthetic_only must be true when present")
     _check_startup_mcp_servers(entry.get("mcp_servers", []), family, label)
     _check_startup_git_histories(entry.get("git_histories", {}), family, label)
     sql = entry.get("sql", [])

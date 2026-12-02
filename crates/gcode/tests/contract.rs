@@ -82,9 +82,9 @@ fn output_keys(contract: &Value, name: &str) -> Vec<String> {
 }
 
 #[test]
-fn contract_is_version_thirteen_without_ask() {
+fn contract_is_version_fourteen_without_ask() {
     let contract = serde_json::to_value(gobby_code::contract::contract()).expect("contract json");
-    assert_eq!(contract["contract_version"], serde_json::json!(13));
+    assert_eq!(contract["contract_version"], serde_json::json!(14));
     assert!(
         contract["commands"]
             .as_array()
@@ -525,11 +525,29 @@ fn code_graph_writer_matches_shared_schema_contract() {
         );
     }
 
+    let declared = schema_relationship_properties(shared_graph_schema_doc());
     for shape in relationships {
+        assert!(
+            declared.contains_key(&shape.name),
+            "schema docs must declare the property set of {}",
+            shape.name
+        );
         assert!(
             writer.relationship_shapes.contains(&shape),
             "writer missing relationship shape {shape:?}"
         );
+    }
+
+    for (relationship, properties) in declared {
+        let Some(written) = writer.relationship_properties.get(&relationship) else {
+            panic!("{relationship} missing from gcode writer");
+        };
+        for written_properties in written {
+            assert_eq!(
+                written_properties, &properties,
+                "every {relationship} the writer merges stores exactly the documented properties"
+            );
+        }
     }
 }
 
@@ -550,6 +568,8 @@ enum SchemaSection {
 struct CypherSnippets {
     node_merges: BTreeMap<String, Vec<BTreeSet<String>>>,
     relationship_shapes: BTreeSet<RelationshipShape>,
+    /// For each relationship type, the properties each merging statement keys and sets on it.
+    relationship_properties: BTreeMap<String, Vec<BTreeSet<String>>>,
 }
 
 fn schema_node_identities(docs: &str) -> BTreeMap<String, BTreeSet<String>> {
@@ -575,6 +595,9 @@ fn schema_relationship_shapes(docs: &str) -> BTreeSet<RelationshipShape> {
     let mut active_relationship = None::<String>;
 
     for span in markdown_section_code_spans(docs, SchemaSection::Relationships) {
+        if property_set(&span).is_some() {
+            continue;
+        }
         if let Some((source, target)) = span.split_once(" -> ") {
             let name = active_relationship
                 .as_ref()
@@ -590,6 +613,40 @@ fn schema_relationship_shapes(docs: &str) -> BTreeSet<RelationshipShape> {
     }
 
     shapes
+}
+
+/// The `{a, b}` property set the docs declare after each relationship name.
+fn schema_relationship_properties(docs: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut declared = BTreeMap::new();
+    let mut active_relationship = None::<String>;
+
+    for span in markdown_section_code_spans(docs, SchemaSection::Relationships) {
+        if let Some(properties) = property_set(&span) {
+            let name = active_relationship
+                .clone()
+                .unwrap_or_else(|| panic!("property set `{span}` missing active name"));
+            assert!(
+                declared.insert(name.clone(), properties).is_none(),
+                "{name} declares its property set twice"
+            );
+        } else if !span.contains(" -> ") {
+            active_relationship = Some(span);
+        }
+    }
+
+    declared
+}
+
+fn property_set(span: &str) -> Option<BTreeSet<String>> {
+    let inner = span.strip_prefix('{')?.strip_suffix('}')?;
+    Some(
+        inner
+            .split(',')
+            .map(str::trim)
+            .filter(|property| !property.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 fn markdown_section_code_spans(docs: &str, target: SchemaSection) -> Vec<String> {
@@ -659,6 +716,8 @@ fn parse_cypher_text(
     aliases: &mut BTreeMap<String, String>,
 ) {
     aliases.clear();
+    // The relationship the statement merges, its alias and the properties keyed or set on it.
+    let mut merged: Option<(String, String, BTreeSet<String>)> = None;
     for line in cypher.lines().map(str::trim) {
         if line.starts_with("const ") {
             aliases.clear();
@@ -677,13 +736,69 @@ fn parse_cypher_text(
                 .get(&target_alias)
                 .unwrap_or_else(|| panic!("missing label for alias {target_alias}"))
                 .clone();
+            if let Some((alias, keys)) = parse_relationship_keys(line) {
+                record_relationship_properties(snippets, merged.take());
+                merged = Some((relationship.clone(), alias, keys));
+            }
             snippets.relationship_shapes.insert(RelationshipShape {
                 name: relationship,
                 source,
                 target,
             });
+            continue;
+        }
+        if let Some((_, alias, properties)) = merged.as_mut() {
+            let assignment = line.strip_prefix("SET ").unwrap_or(line);
+            if let Some(property) = assignment
+                .strip_prefix(alias.as_str())
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|rest| rest.split_once(" ="))
+                .map(|(property, _)| property.trim())
+            {
+                properties.insert(property.to_string());
+            }
         }
     }
+    record_relationship_properties(snippets, merged);
+}
+
+fn record_relationship_properties(
+    snippets: &mut CypherSnippets,
+    merged: Option<(String, String, BTreeSet<String>)>,
+) {
+    if let Some((relationship, _, properties)) = merged {
+        snippets
+            .relationship_properties
+            .entry(relationship)
+            .or_default()
+            .push(properties);
+    }
+}
+
+/// The relationship alias and the property names in its MERGE map, as in
+/// `MERGE (a)-[r:CALLS {file: x, line: y}]->(b)`.
+fn parse_relationship_keys(line: &str) -> Option<(String, BTreeSet<String>)> {
+    let relationship_part = line
+        .strip_prefix("MERGE (")?
+        .split_once(")-[")?
+        .1
+        .split_once("]->(")?
+        .0;
+    let (alias, rest) = relationship_part.split_once(':')?;
+    let keys = rest
+        .split_once('{')
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(props, _)| {
+            props
+                .split(',')
+                .filter_map(|prop| {
+                    prop.split_once(':')
+                        .map(|(name, _)| name.trim().to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((alias.trim().to_string(), keys))
 }
 
 fn identity_props(text: &str) -> Option<BTreeSet<String>> {
@@ -748,7 +863,7 @@ fn markdown_schema_parser_reads_code_spans_from_target_sections() {
 ## Relationships
 
 `IMPORTS`
-: `CodeFile -> CodeModule`.
+: `CodeFile -> CodeModule`. Stores `{content_hash, sync_token}`.
 
 ## Consumer Contract
 
@@ -759,12 +874,20 @@ fn markdown_schema_parser_reads_code_spans_from_target_sections() {
         schema_node_identities(docs)["CodeFile"],
         BTreeSet::from(["project".to_string(), "path".to_string()])
     );
-    assert!(
-        schema_relationship_shapes(docs).contains(&RelationshipShape {
+    assert_eq!(
+        schema_relationship_shapes(docs),
+        BTreeSet::from([RelationshipShape {
             name: "IMPORTS".to_string(),
             source: "CodeFile".to_string(),
             target: "CodeModule".to_string(),
-        })
+        }])
+    );
+    assert_eq!(
+        schema_relationship_properties(docs),
+        BTreeMap::from([(
+            "IMPORTS".to_string(),
+            BTreeSet::from(["content_hash".to_string(), "sync_token".to_string()])
+        )])
     );
 }
 
@@ -773,10 +896,22 @@ fn cypher_parser_reads_rust_string_constants() {
     let writer = r#"
 const TEST_CYPHER: &str = "MERGE (f:CodeFile {path: $path, project: $project})
 MERGE (m:CodeModule {name: $name, project: $project})
-MERGE (f)-[r:IMPORTS]->(m)";
+MERGE (f)-[r:IMPORTS {content_hash: $content_hash}]->(m)
+SET r.sync_token = $sync_token,
+    r.provenance = $provenance,
+    m.updated_at = timestamp()";
 "#;
 
     let snippets = parse_cypher_snippets(writer);
+
+    assert_eq!(
+        snippets.relationship_properties["IMPORTS"],
+        vec![BTreeSet::from([
+            "content_hash".to_string(),
+            "provenance".to_string(),
+            "sync_token".to_string(),
+        ])]
+    );
 
     assert!(
         snippets.node_merges["CodeFile"]

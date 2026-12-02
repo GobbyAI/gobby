@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_refresh_verification_outside_project",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby projects refresh-verification",
+  "invocation": {
+    "argv": [
+      "projects",
+      "refresh-verification",
+      "--ai",
+      "off"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_list_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/variables",
+  "request": {
+    "method": "GET",
+    "path": "/api/variables",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

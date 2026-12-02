@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_schema_get_skill_file",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "get_skill_file",
+      "project_id": "1f45c5b3-874c-5687-9b20-6f1f951b1e9e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

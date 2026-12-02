@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_compile_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks expand compile",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "compile",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby tasks expand compile [OPTIONS] TASK_REF\n\n  Compile a task into a stored expansion run.\n\nOptions:\n  --plan-file TEXT  Optional plan file path relative to the project root.\n  --provider TEXT   Optional provider override.\n  --model TEXT      Optional model override.\n  --json-output     Emit JSON.\n  --help            Show this message and exit.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

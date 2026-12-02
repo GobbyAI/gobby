@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_audit_no_scope",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tokens audit",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "audit"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

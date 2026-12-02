@@ -1,0 +1,127 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_reset_expansion_output_applied_run",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:reset_expansion_output",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "reset_expansion_output",
+    "arguments": {
+      "task_id": "#1",
+      "project": "11c2e420-2548-5e44-8c5a-a8c7cd4fb07c"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_reset_expansion_output_applied_run.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "reset": {
+        "parent_task_id": "caf749e9-5bd3-5cf3-8dd1-ecbc2a5afc8d",
+        "run_id": "1a2f7e5a-865d-5c09-9a62-be3a8750db04",
+        "deleted_task_ids": [
+          "32193e2d-a369-5c44-9afb-f0930dbd2d7c"
+        ]
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "parent_task_id",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "@uuid:1@",
+            "parent_task_id": "caf749e9-5bd3-5cf3-8dd1-ecbc2a5afc8d",
+            "title": "Implement the foundation",
+            "state_bucket": "open",
+            "closed_reason": null
+          }
+        ],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:2@"
+            },
+            "column": "closed_reason",
+            "before": null,
+            "after": "done"
+          },
+          {
+            "key": {
+              "id": "@uuid:2@"
+            },
+            "column": "state_bucket",
+            "before": "open",
+            "after": "closed"
+          }
+        ]
+      }
+    },
+    {
+      "table": "expansion_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "error",
+        "qa_result_json"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}
