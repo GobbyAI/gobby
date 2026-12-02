@@ -725,6 +725,16 @@ impl BridgeFixture {
     }
 }
 
+async fn assert_fixture_reply(public: &mut Public, context: &str, tag: &str) {
+    let actual: Value =
+        serde_json::from_str(&public.text(context).await).expect("fixture reply is JSON");
+    assert_eq!(
+        actual,
+        json!({"type": "fixture_handled", "tag": tag}),
+        "{context}"
+    );
+}
+
 #[tokio::test]
 async fn bridged_claims_follow_backend_and_verified_caller() {
     let frame = json!({"type": MESSAGE_TYPE, "user_id": "forged", "tag": "key"});
@@ -754,10 +764,7 @@ async fn bridged_claims_follow_backend_and_verified_caller() {
                 frame.clone()
             ))
         );
-        assert_eq!(
-            public.text("native handler reply").await,
-            r#"{"tag":"key","type":"fixture_handled"}"#
-        );
+        assert_fixture_reply(&mut public, "native handler reply", "key").await;
     }
 }
 
@@ -823,15 +830,9 @@ async fn off_loop_refusal_waits_behind_its_key() {
     );
     public.send(Message::text(rejected.to_string())).await;
     public.send(Message::text(other.to_string())).await;
-    assert_eq!(
-        public.text("different-key reply first").await,
-        r#"{"tag":"other","type":"fixture_handled"}"#
-    );
+    assert_fixture_reply(&mut public, "different-key reply first", "other").await;
     fixture.release.send(()).expect("release first key");
-    assert_eq!(
-        public.text("first-key allowed reply").await,
-        r#"{"tag":"held","type":"fixture_handled"}"#
-    );
+    assert_fixture_reply(&mut public, "first-key allowed reply", "held").await;
     assert_eq!(
         public.text("first-key queued refusal").await,
         confined_refusal_frame()
