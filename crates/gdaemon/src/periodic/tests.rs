@@ -26,6 +26,7 @@ struct Frame {
     segment: Option<u32>,
     at: Instant,
     deadline_ms: Option<u64>,
+    skip_scopes: Vec<String>,
     bound_natives: Vec<String>,
 }
 
@@ -91,6 +92,7 @@ impl FakeState {
             segment,
             at: Instant::now(),
             deadline_ms: None,
+            skip_scopes: Vec::new(),
             bound_natives: Vec::new(),
         });
     }
@@ -119,6 +121,7 @@ impl FakeState {
                 attempt,
                 segment,
                 iteration_deadline,
+                skip_scopes,
             } => {
                 let deadline_ms = match iteration_deadline {
                     Some(deadline) if *deadline <= now => {
@@ -131,6 +134,7 @@ impl FakeState {
                 self.frame("periodic.start", group, attempt, Some(*segment));
                 if let Some(frame) = self.frames.last_mut() {
                     frame.deadline_ms = deadline_ms;
+                    frame.skip_scopes = skip_scopes.clone();
                 }
                 if let Some(reason) = self.refuse_start.get(group) {
                     return Err(PortError::Refused(reason.clone()));
@@ -413,9 +417,14 @@ fn python(step: &str) -> SegmentSpec {
 }
 
 fn native(step: &str, skip_rest_on_error: bool) -> SegmentSpec {
+    native_in(step, skip_rest_on_error, "pass")
+}
+
+fn native_in(step: &str, skip_rest_on_error: bool, error_scope: &str) -> SegmentSpec {
     SegmentSpec::Native {
         step: step.to_owned(),
         skip_rest_on_error,
+        error_scope: error_scope.to_owned(),
     }
 }
 
@@ -818,19 +827,28 @@ async fn one_attempt_per_group_is_in_flight() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn native_failure_skips_the_rest_of_the_iteration() {
+async fn native_failure_skips_the_later_natives_of_its_error_scope() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let probe = ProbeNative {
         ok: false,
         ..ProbeNative::new("probe-step", SECOND)
     };
+    let later = ProbeNative::new("later-step", SECOND);
     let registry = Arc::new(Registry::new(vec![group(
         "alpha",
-        vec![python("a1"), native("probe-step", true), python("a3")],
+        vec![
+            python("a1"),
+            native_in("probe-step", true, "scope-a"),
+            native_in("later-step", true, "scope-a"),
+        ],
     )]));
     let _ = registry.bind_native("probe-step", Arc::new(probe.clone()));
-    let worker =
-        FakeWorker::scheduling(&[("alpha", 0, &["python", "native:probe-step", "python"])]);
+    let _ = registry.bind_native("later-step", Arc::new(later.clone()));
+    let worker = FakeWorker::scheduling(&[(
+        "alpha",
+        0,
+        &["python", "native:probe-step", "native:later-step"],
+    )]);
     worker.script(
         "alpha",
         0,
@@ -845,17 +863,16 @@ async fn native_failure_skips_the_rest_of_the_iteration() {
     sleep(20 * SECOND).await;
 
     assert_eq!(probe.run_count(), 1, "the native segment ran");
-    let segments: Vec<Option<u32>> = worker.starts("alpha").iter().map(|f| f.segment).collect();
     assert_eq!(
-        segments,
-        [Some(0)],
-        "segment 2 is skipped after the native failure"
+        later.run_count(),
+        0,
+        "the later native of the failed scope is skipped"
     );
     let result = last_result(&registry, "alpha");
     assert_eq!(
         result.map(|result| (result.ok, result.skipped_rest, result.error)),
-        Some((false, true, Some("probe-step failed".to_owned()))),
-        "the iteration failed with the rest skipped"
+        Some((false, false, Some("probe-step failed".to_owned()))),
+        "the iteration failed and ran to its end"
     );
     sleep(40 * SECOND).await;
     // The iteration finishes when the native segment, its last segment run, ends; the driver
@@ -910,15 +927,18 @@ async fn agent_monitor_reclassify_failure_still_runs_the_monitor_pass() {
     sleep(20 * SECOND).await;
 
     assert_eq!(probe.run_count(), 1, "the reclassify segment ran");
-    let segments: Vec<Option<u32>> = worker
+    let starts: Vec<(Option<u32>, Vec<String>)> = worker
         .starts("agent-monitor")
-        .iter()
-        .map(|frame| frame.segment)
+        .into_iter()
+        .map(|frame| (frame.segment, frame.skip_scopes))
         .collect();
     assert_eq!(
-        segments,
-        [Some(0), Some(2)],
-        "the monitor pass starts after the failed reclassify"
+        starts,
+        [
+            (Some(0), Vec::new()),
+            (Some(2), vec!["reconcile-callback".to_owned()])
+        ],
+        "the monitor pass starts after the failed reclassify, told to skip the rest of its scope"
     );
     let result = last_result(&registry, "agent-monitor");
     assert_eq!(

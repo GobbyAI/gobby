@@ -125,6 +125,7 @@ fn native_group() -> GroupSpec {
         segments: vec![SegmentSpec::Native {
             step: NATIVE_STEP.to_owned(),
             skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
         }],
         slots: Vec::new(),
         node_slots: None,

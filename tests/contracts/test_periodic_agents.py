@@ -60,9 +60,14 @@ def _runner(owner: SimpleNamespace) -> AttemptRunner:
     return runner
 
 
-async def _segment(runner: AttemptRunner, seq: int, segment: int) -> dict[str, object]:
+RECONCILE = "reconcile-callback"
+
+
+async def _segment(
+    runner: AttemptRunner, seq: int, segment: int, skip_scopes: tuple[str, ...] = ()
+) -> dict[str, object]:
     attempt = f"7:{GROUP}:{seq}"
-    reply = await runner.start(GROUP, attempt, segment, None)
+    reply = await runner.start(GROUP, attempt, segment, None, skip_scopes)
     assert reply["status"] == "started"
     async with asyncio.timeout(2):
         while (reply := runner.poll(GROUP, attempt, segment))["status"] == "running":
@@ -95,12 +100,12 @@ async def test_two_iterations_preserve_order_and_cadence(
 
 
 @pytest.mark.asyncio
-async def test_rotation_failure_still_runs_the_monitor_pass(
+async def test_rotation_failure_ends_only_the_reconcile_callback(
     monitor: tuple[SimpleNamespace, list[str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The legacy loop catches a reconciliation failure inside its own callback, so the
-    # monitor pass after it still runs that iteration.
+    # The legacy loop catches a reconciliation failure inside its own callback: the rest of
+    # that callback (the reclassify and the teardown) is skipped, and the monitor pass runs.
     owner, calls = monitor
     monkeypatch.setattr(
         runner_lifecycle_reconcile,
@@ -112,14 +117,36 @@ async def test_rotation_failure_still_runs_the_monitor_pass(
         reply = await _segment(runner, 1, 0)
         assert reply["error"] == "rotation failed"
         assert reply["skip_rest"] is False
+        # The worker carries the attempt's failed scope into its next segment by itself.
         assert (await _segment(runner, 1, 2))["ok"] is True
-        assert calls == ["teardown", "resume", *CALLS]
+        assert calls == ["resume", *CALLS]
     finally:
         await runner.close()
 
 
 @pytest.mark.asyncio
-async def test_python_mode_reclassify_failure_still_runs_the_monitor_pass(
+async def test_a_failed_native_reclassify_skips_teardown_and_the_pass_counter_advances(
+    monitor: tuple[SimpleNamespace, list[str]],
+) -> None:
+    # The driver passes the native's failed scope to the next segment's start.
+    owner, calls = monitor
+    instance = owner.agent_lifecycle_monitor
+    runner = _runner(owner)
+    try:
+        for seq in range(1, 12):
+            assert (await _segment(runner, seq, 0))["ok"] is True
+            reply = await _segment(runner, seq, 2, (RECONCILE,))
+            assert reply["ok"] is True
+        assert calls == ["rotate", "resume", *CALLS] * 11
+        instance.run_acknowledged_stale_sweeps.assert_awaited_once_with(
+            running_timeout_minutes=30, pending_timeout_minutes=60
+        )
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_python_mode_reclassify_failure_skips_teardown_and_runs_the_monitor_pass(
     monitor: tuple[SimpleNamespace, list[str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -135,7 +162,7 @@ async def test_python_mode_reclassify_failure_still_runs_the_monitor_pass(
         reply = await _segment(runner, 1, 0)
         assert reply["error"] == "reclassify failed"
         assert reply["skip_rest"] is False
-        assert calls == ["rotate", "teardown", "resume", *CALLS]
+        assert calls == ["rotate", "resume", *CALLS]
     finally:
         await runner.close()
 

@@ -1152,6 +1152,7 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
                         segments: vec![SegmentSpec::Native {
                             step: PARKS_ON_STOP.to_owned(),
                             skip_rest_on_error: false,
+                            error_scope: "pass".to_owned(),
                         }],
                         slots: Vec::new(),
                         node_slots: None,

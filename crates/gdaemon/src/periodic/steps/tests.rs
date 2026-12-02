@@ -23,7 +23,7 @@ fn slots(value: &Value) -> Vec<String> {
 }
 
 /// A group of the loop list in the table's shape: name, first run, next, timeout, slots, node
-/// slots, hub only, and segments as (native step and skip rule) or Python steps.
+/// slots, hub only, and segments as (native step, skip rule and error scope) or Python steps.
 type Shape = (
     String,
     Duration,
@@ -32,21 +32,8 @@ type Shape = (
     Vec<String>,
     Option<Vec<String>>,
     bool,
-    Vec<(Option<(String, bool)>, Vec<String>)>,
+    Vec<(Option<(String, bool, String)>, Vec<String>)>,
 );
-
-/// Whether a failure of `step` ends the iteration. A listed skip ends only the later steps of
-/// the step's own error scope, so it ends the iteration only when every later step shares it.
-fn ends_iteration(steps: &[&Value], step: &Value) -> bool {
-    let at = steps
-        .iter()
-        .position(|listed| *listed == step)
-        .expect("the step is in its group");
-    step["skip_rest_on_error"].as_bool().unwrap_or(false)
-        && steps[at + 1..]
-            .iter()
-            .all(|later| later["error_scope"] == step["error_scope"])
-}
 
 fn listed(group: &Value) -> Shape {
     let cadence = &group["cadence"];
@@ -56,12 +43,6 @@ fn listed(group: &Value) -> Shape {
         _ => 0,
     };
     let gates = &group["gates"];
-    let all_steps: Vec<&Value> = group["segments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|segment| segment["steps"].as_array().into_iter().flatten())
-        .collect();
     let segments = group["segments"]
         .as_array()
         .into_iter()
@@ -75,8 +56,14 @@ fn listed(group: &Value) -> Shape {
             if segment["kind"] == "native" {
                 let step = &steps[0];
                 let native = (
-                    step["step"].as_str().unwrap_or_default().to_owned(),
-                    ends_iteration(&all_steps, step),
+                    step["step"].as_str().expect("a listed step name").to_owned(),
+                    step["skip_rest_on_error"]
+                        .as_bool()
+                        .expect("a listed skip rule"),
+                    step["error_scope"]
+                        .as_str()
+                        .expect("a listed error scope")
+                        .to_owned(),
                 );
                 (Some(native), Vec::new())
             } else {
@@ -117,7 +104,11 @@ fn tabled(spec: &GroupSpec) -> Shape {
                 SegmentSpec::Native {
                     step,
                     skip_rest_on_error,
-                } => (Some((step.clone(), *skip_rest_on_error)), Vec::new()),
+                    error_scope,
+                } => (
+                    Some((step.clone(), *skip_rest_on_error, error_scope.clone())),
+                    Vec::new(),
+                ),
             })
             .collect(),
     )

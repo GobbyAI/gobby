@@ -13,29 +13,13 @@ from tests.contracts import test_periodic_families as family_cases
 PERIODIC = Path(__file__).parent / "periodic"
 
 
-def _ends_iteration(steps: list[dict[str, object]]) -> tuple[tuple[object, bool], ...]:
-    """Each step with whether its failure ends the iteration.
-
-    A listed skip ends only the later steps of the step's own error scope, so it ends the
-    iteration only when every later step shares that scope.
-    """
-    return tuple(
-        (
-            step["step"],
-            bool(step.get("skip_rest_on_error"))
-            and all(
-                later.get("error_scope") == step.get("error_scope") for later in steps[i + 1 :]
-            ),
-        )
-        for i, step in enumerate(steps)
-    )
-
-
 def test_worker_steps_match_the_loop_list() -> None:
     inventory = json.loads((PERIODIC / "loop_list.json").read_text())
     expected = {
-        row["group"]: _ends_iteration(
-            [step for segment in row["segments"] for step in segment["steps"]]
+        row["group"]: tuple(
+            (step["step"], step["skip_rest_on_error"], step["error_scope"])
+            for segment in row["segments"]
+            for step in segment["steps"]
         )
         for row in inventory["groups"]
         if any(segment["kind"] == "python" for segment in row["segments"])
@@ -52,7 +36,9 @@ def test_worker_steps_match_the_loop_list() -> None:
     groups = build_groups(owner)
     assert len(groups) == len(expected)
     assert {
-        group.name: tuple((step.name, step.skip_rest_on_error) for step in group.steps)
+        group.name: tuple(
+            (step.name, step.skip_rest_on_error, step.error_scope) for step in group.steps
+        )
         for group in groups
     } == expected
 

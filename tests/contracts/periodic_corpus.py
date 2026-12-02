@@ -153,7 +153,13 @@ async def _run_segment(wire: _Wire, group: str, attempt: str, segment: int) -> d
     """Start one Python segment and poll it to its ``finished`` result."""
     reply = await wire.invoke(
         "periodic.start",
-        {"group": group, "attempt": attempt, "segment": segment, "deadline_ms": None},
+        {
+            "group": group,
+            "attempt": attempt,
+            "segment": segment,
+            "deadline_ms": None,
+            "skip_scopes": [],
+        },
     )
     poll = {"group": group, "attempt": attempt, "segment": segment}
     async with asyncio.timeout(SEGMENT_BOUND_SECONDS):
