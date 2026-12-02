@@ -11,23 +11,29 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
-use super::content::{normalize_notification, py_str};
-use super::diagnostics::{compact_stderr, diagnostic_excerpt};
+use super::content::{normalize_notification, py_repr, py_str};
+use super::diagnostics::{compact_stderr, diagnostic_excerpt, redact};
 use super::grok::normalize_grok_notification;
 use super::session::{SessionState, extract_session_id};
 use super::terminal::TerminalManager;
 use super::transport::{LineReader, StderrDrain, Writer};
 use super::{AcpEvent, ChildEnvironment, ClientError, PreToolCallback, requests};
 
-const DEFAULT_PROMPT_TIMEOUT: f64 = 120.0;
+const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 const STDERR_SETTLE: Duration = Duration::from_millis(100);
 const WARN_EXCERPT: usize = 200;
 
-/// Explicit positive finite override, else a positive finite environment value,
-/// else 120 s (rulings §11).
+/// Explicit positive override, else a positive environment value, else 120 s
+/// (rulings §11). A value `Duration` cannot represent (NaN, infinity, or a finite
+/// value past its range) is unusable, like a nonpositive one, so precedence falls
+/// through to the next source.
 pub(crate) fn prompt_idle_timeout(explicit: Option<f64>, environment: Option<&OsStr>) -> Duration {
-    let usable = |seconds: f64| (seconds.is_finite() && seconds > 0.0).then_some(seconds);
-    let seconds = explicit
+    let usable = |seconds: f64| {
+        (seconds > 0.0)
+            .then(|| Duration::try_from_secs_f64(seconds).ok())
+            .flatten()
+    };
+    explicit
         .and_then(usable)
         .or_else(|| {
             environment
@@ -35,8 +41,7 @@ pub(crate) fn prompt_idle_timeout(explicit: Option<f64>, environment: Option<&Os
                 .and_then(|text| text.trim().parse::<f64>().ok())
                 .and_then(usable)
         })
-        .unwrap_or(DEFAULT_PROMPT_TIMEOUT);
-    Duration::from_secs_f64(seconds)
+        .unwrap_or(DEFAULT_PROMPT_TIMEOUT)
 }
 
 /// Send the provider cancellation, keeping the caller's interruption as the outcome
@@ -167,6 +172,16 @@ impl Connection {
         }
     }
 
+    /// Python `err.get("message", str(err))` with admitted credentials redacted.
+    pub(crate) fn error_message(&self, error: &Value) -> String {
+        let text = match error.get("message") {
+            Some(message) => py_str(message),
+            None if error.is_object() || error.is_array() => py_repr(error),
+            None => py_str(error),
+        };
+        redact(&text, &self.credentials)
+    }
+
     async fn eof_error(&self, method: &str) -> ClientError {
         self.stderr.wait_finished(STDERR_SETTLE).await;
         let mut message = format!("EOF while waiting for {method} response");
@@ -202,20 +217,24 @@ impl Connection {
                 continue;
             };
             if is_request(&message) {
-                requests::dispatch(self, &message, self.pre_tool.as_ref()).await;
+                // No consumer reads events here, so an authorized write runs at once.
+                let (_, write) = requests::dispatch(self, &message, self.pre_tool.as_ref()).await;
+                if let Some(write) = write {
+                    write.complete(self).await;
+                }
                 continue;
             }
             if let Some(response_id) = message.get("id") {
                 if *response_id != json!(id) {
-                    log::debug!("Ignoring stale ACP {method} response id={response_id}");
+                    log::debug!(
+                        "Ignoring stale ACP {method} response id={}",
+                        redact(&py_repr(response_id), &self.credentials)
+                    );
                     continue;
                 }
                 if let Some(error) = message.get("error") {
                     let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-                    let message = match error.get("message") {
-                        Some(text) => py_str(text),
-                        None => error.to_string(),
-                    };
+                    let message = self.error_message(error);
                     return Err(ClientError::Protocol { code, message });
                 }
                 let mut result = match message.get("result") {
@@ -239,8 +258,9 @@ impl Connection {
     }
 }
 
-/// Map a normalized (type, data) pair onto the public event.
-pub(crate) fn event_from(kind: String, data: Value) -> AcpEvent {
+/// Map a normalized (type, data) pair onto the public event. Error text is
+/// diagnostic, so admitted credentials are redacted from it.
+pub(crate) fn event_from(kind: String, data: Value, credentials: &[String]) -> AcpEvent {
     match kind.as_str() {
         "tool_call" => AcpEvent::ToolCall(data),
         "tool_result" => AcpEvent::ToolResult(data),
@@ -248,7 +268,10 @@ pub(crate) fn event_from(kind: String, data: Value) -> AcpEvent {
             stats: data.get("stats").cloned().unwrap_or(Value::Null),
         },
         "error" => AcpEvent::Error {
-            message: data.get("message").map(py_str).unwrap_or_default(),
+            message: redact(
+                &data.get("message").map(py_str).unwrap_or_default(),
+                credentials,
+            ),
             code: data.get("code").and_then(Value::as_i64),
         },
         _ => AcpEvent::Provider {
@@ -268,15 +291,21 @@ pub struct AcpPrompt {
     pub(crate) session_id: String,
     pub(crate) pre_tool: Option<PreToolCallback>,
     pub(crate) pending: VecDeque<AcpEvent>,
+    /// An authorized write that runs once its queued call event is delivered.
+    pub(crate) write: Option<requests::PendingWrite>,
 }
 
 impl AcpPrompt {
+    fn release_active(&self) {
+        let mut active = self.conn.active_prompt();
+        if active.as_deref() == Some(self.session_id.as_str()) {
+            *active = None;
+        }
+    }
+
     fn finish(&mut self) {
         if self.guard.take().is_some() {
-            let mut active = self.conn.active_prompt();
-            if active.as_deref() == Some(self.session_id.as_str()) {
-                *active = None;
-            }
+            self.release_active();
         }
     }
 
@@ -285,6 +314,9 @@ impl AcpPrompt {
         loop {
             if let Some(event) = self.pending.pop_front() {
                 return Some(Ok(event));
+            }
+            if let Some(write) = self.write.take() {
+                return Some(Ok(write.complete(&self.conn).await));
             }
             let reader = self.guard.as_mut()?;
             let line =
@@ -313,8 +345,9 @@ impl AcpPrompt {
             };
             if is_request(&message) {
                 let callback = self.pre_tool.as_ref().or(self.conn.pre_tool.as_ref());
-                let events = requests::dispatch(&self.conn, &message, callback).await;
+                let (events, write) = requests::dispatch(&self.conn, &message, callback).await;
                 self.pending.extend(events);
+                self.write = write;
                 continue;
             }
             if let Some(response_id) = message.get("id") {
@@ -324,29 +357,36 @@ impl AcpPrompt {
                 self.finish();
                 if let Some(error) = message.get("error") {
                     return Some(Ok(AcpEvent::Error {
-                        message: error.get("message").map(py_str).unwrap_or_default(),
+                        message: self.conn.error_message(error),
                         code: error.get("code").and_then(Value::as_i64),
                     }));
                 }
-                let result = message.get("result").cloned().unwrap_or_else(|| json!({}));
-                let stats = match &result {
-                    Value::Object(map) if map.contains_key("stats") => map["stats"].clone(),
-                    _ => result,
+                // Python: a non-object result is `{}`, then `result.get("stats", result)`.
+                let stats = match message.get("result") {
+                    Some(Value::Object(result)) => result
+                        .get("stats")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(result.clone())),
+                    _ => json!({}),
                 };
                 return Some(Ok(AcpEvent::Result { stats }));
             }
             let (kind, data) = self.conn.normalize(&message);
-            return Some(Ok(event_from(kind, data)));
+            return Some(Ok(event_from(kind, data, &self.conn.credentials)));
         }
     }
 }
 
 impl Drop for AcpPrompt {
+    /// Cancel an unfinished turn. The reader guard moves into the cancel task and
+    /// is released only after the cancel is written, so the session's next prompt,
+    /// which must take that guard first, cannot reach the provider ahead of it. An
+    /// undelivered write is discarded unrun, as when Python closes the generator.
     fn drop(&mut self) {
-        if self.guard.is_none() {
+        let Some(guard) = self.guard.take() else {
             return;
-        }
-        self.finish();
+        };
+        self.release_active();
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -362,7 +402,30 @@ impl Drop for AcpPrompt {
                 },
             )
             .await;
+            drop(guard);
             log::debug!("{interruption}");
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrepresentable_prompt_timeouts_fall_through_without_panicking() {
+        let huge = Duration::MAX.as_secs_f64();
+        assert_eq!(
+            prompt_idle_timeout(Some(huge), Some(OsStr::new("7"))),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            prompt_idle_timeout(Some(1e300), Some(OsStr::new("1e300"))),
+            DEFAULT_PROMPT_TIMEOUT
+        );
+        assert_eq!(
+            prompt_idle_timeout(Some(2.5), Some(OsStr::new("7"))),
+            Duration::from_secs_f64(2.5)
+        );
     }
 }

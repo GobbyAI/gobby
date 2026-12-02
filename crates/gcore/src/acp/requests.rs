@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::content::{field, py_str, truthy};
 use super::diagnostics::REDACTED;
-use super::filesystem::{normalize_roots, read_text_file, write_text_file};
+use super::filesystem::{FsError, normalize_roots, read_text_file, write_text_file};
 use super::protocol::Connection;
 use super::session::SessionState;
 use super::{AcpEvent, PreToolCallback, PreToolDecision, PreToolRequest};
@@ -58,18 +58,78 @@ fn call_id(conn: &Connection, id: &Value, kind: &str) -> String {
     }
 }
 
-/// Answer one provider request and return the consumer events it produced.
+/// Run filesystem I/O on the blocking pool, as Python uses `asyncio.to_thread`.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, FsError> + Send + 'static,
+) -> Result<T, FsError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err((-32000, format!("filesystem worker failed: {error}"))))
+}
+
+/// An authorized `fs/write_text_file` whose call event is already queued. The
+/// prompt stream runs it only after the consumer has taken that event, so the
+/// call is visible before the write (`acp_client_requests.py:177-217`).
+pub(crate) struct PendingWrite {
+    id: Value,
+    call: String,
+    path: Value,
+    content: Value,
+    roots: Vec<PathBuf>,
+    cwd: PathBuf,
+}
+
+impl PendingWrite {
+    /// Write the file, answer the provider and return the result event.
+    pub(crate) async fn complete(self, conn: &Connection) -> AcpEvent {
+        let Self {
+            id,
+            call,
+            path,
+            content,
+            roots,
+            cwd,
+        } = self;
+        let target = path.clone();
+        let written =
+            blocking(move || write_text_file(&target, &roots, Some(&cwd), &content)).await;
+        match written {
+            Ok(bytes) => {
+                conn.writer.result(&id, &Value::Null).await;
+                AcpEvent::ToolResult(json!({
+                    "call_id": call,
+                    "success": true,
+                    "result": {"path": path, "bytes": bytes},
+                    "error": null,
+                }))
+            }
+            Err((code, message)) => {
+                conn.writer.error(&id, code, &message).await;
+                AcpEvent::ToolResult(json!({
+                    "call_id": call,
+                    "success": false,
+                    "result": null,
+                    "error": message,
+                }))
+            }
+        }
+    }
+}
+
+/// Answer one provider request. Returns the consumer events it produced and an
+/// authorized write still to run after those events are delivered.
 pub(crate) async fn dispatch(
     conn: &Connection,
     request: &Map<String, Value>,
     callback: Option<&PreToolCallback>,
-) -> Vec<AcpEvent> {
+) -> (Vec<AcpEvent>, Option<PendingWrite>) {
     let id = field(request, "id").clone();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let mut events = Vec::new();
+    let mut write = None;
     match method {
         "fs/read_text_file" | "fs/write_text_file" => {
-            filesystem(conn, &id, method, request, callback, &mut events).await;
+            write = filesystem(conn, &id, method, request, callback, &mut events).await;
         }
         "terminal/create"
         | "terminal/output"
@@ -90,7 +150,7 @@ pub(crate) async fn dispatch(
                 .await;
         }
     }
-    events
+    (events, write)
 }
 
 fn params(request: &Map<String, Value>) -> Option<&Map<String, Value>> {
@@ -120,12 +180,12 @@ async fn filesystem(
     request: &Map<String, Value>,
     callback: Option<&PreToolCallback>,
     events: &mut Vec<AcpEvent>,
-) {
+) -> Option<PendingWrite> {
     let Some(params) = params(request) else {
         conn.writer
             .error(id, -32602, &format!("{method} params must be an object"))
             .await;
-        return;
+        return None;
     };
     let scope = {
         let state = conn.state();
@@ -145,29 +205,30 @@ async fn filesystem(
         Ok(scope) => scope,
         Err(refusal) => {
             conn.writer.error(id, -32602, refusal).await;
-            return;
+            return None;
         }
     };
     if method == "fs/read_text_file" {
-        match read_text_file(
-            field(params, "path"),
-            &roots,
-            Some(&cwd),
-            field(params, "line"),
-            field(params, "limit"),
-        ) {
+        let (path, line, limit) = (
+            field(params, "path").clone(),
+            field(params, "line").clone(),
+            field(params, "limit").clone(),
+        );
+        let read = blocking(move || read_text_file(&path, &roots, Some(&cwd), &line, &limit)).await;
+        match read {
             Ok(content) => conn.writer.result(id, &json!({"content": content})).await,
             Err((code, message)) => conn.writer.error(id, code, &message).await,
         }
-        return;
+        return None;
     }
     let path = field(params, "path").clone();
-    let tool_input = json!({"path": path, "content": field(params, "content")});
+    let content = field(params, "content").clone();
+    let tool_input = json!({"path": path, "content": content});
     let call = call_id(conn, id, "fs-write");
     let payload = match gate(callback, "write_text_file", &tool_input, Some(call.clone())).await {
         Gate::Deny(reason) => {
             conn.writer.error(id, -32000, &reason).await;
-            return;
+            return None;
         }
         Gate::Allow(payload) => payload,
     };
@@ -179,26 +240,14 @@ async fn filesystem(
         "pre_tool_checked": true,
         "pre_tool_response": payload,
     })));
-    match write_text_file(&path, &roots, Some(&cwd), field(params, "content")) {
-        Ok(bytes) => {
-            events.push(AcpEvent::ToolResult(json!({
-                "call_id": call,
-                "success": true,
-                "result": {"path": path, "bytes": bytes},
-                "error": null,
-            })));
-            conn.writer.result(id, &Value::Null).await;
-        }
-        Err((code, message)) => {
-            events.push(AcpEvent::ToolResult(json!({
-                "call_id": call,
-                "success": false,
-                "result": null,
-                "error": message,
-            })));
-            conn.writer.error(id, code, &message).await;
-        }
-    }
+    Some(PendingWrite {
+        id: id.clone(),
+        call,
+        path,
+        content,
+        roots,
+        cwd,
+    })
 }
 
 /// Mask terminal env values for the consumer event; names and keys stay.

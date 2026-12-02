@@ -28,10 +28,21 @@ pub(crate) fn py_str(value: &Value) -> String {
     }
 }
 
-/// Python `repr()` of a JSON scalar, for diagnostics.
+/// Python `repr()` of a JSON value, for diagnostics.
 pub(crate) fn py_repr(value: &Value) -> String {
     match value {
         Value::String(text) => format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(py_repr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(map) => {
+            let entries: Vec<String> = map
+                .iter()
+                .map(|(key, item)| format!("{}: {}", py_repr(&json!(key)), py_repr(item)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
         other => py_str(other),
     }
 }

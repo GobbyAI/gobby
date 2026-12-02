@@ -107,6 +107,29 @@ impl SessionState {
             extract_session_id(result).or_else(|| fallback_session_id.map(str::to_owned));
     }
 
+    /// Enter a session from a new/load/resume result. The filesystem scope becomes
+    /// the cwd sent with that request plus each requested directory the result's
+    /// `additionalDirectories` accepted (`acp_client.py:433-445`); nothing from an
+    /// earlier session survives.
+    pub(crate) fn enter_session(&mut self, cwd: String, requested: &[String], result: &Value) {
+        let accepted = result
+            .get("additionalDirectories")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.session_cwd = Some(cwd);
+        self.accepted_additional = requested
+            .iter()
+            .filter(|directory| {
+                !directory.is_empty()
+                    && accepted
+                        .iter()
+                        .any(|item| item.as_str() == Some(directory.as_str()))
+            })
+            .cloned()
+            .collect();
+    }
+
     pub(crate) fn clear_session(&mut self) {
         self.session_id = None;
         self.accepted_additional.clear();
@@ -117,5 +140,27 @@ impl SessionState {
         self.session_cwd = None;
         self.agent_capabilities = Map::new();
         self.session_capabilities = [false; 5];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entering_a_session_keeps_only_accepted_requested_directories() {
+        let requested = ["/accepted".to_owned(), "/omitted".to_owned()];
+        let mut state = SessionState::default();
+        state.enter_session(
+            "/first".into(),
+            &requested,
+            &json!({"additionalDirectories": ["/accepted", "/never-requested", 7, ""]}),
+        );
+        assert_eq!(state.accepted_additional, ["/accepted"]);
+        assert_eq!(state.session_cwd.as_deref(), Some("/first"));
+
+        state.enter_session("/second".into(), &requested, &json!({"sessionId": "next"}));
+        assert!(state.accepted_additional.is_empty());
+        assert_eq!(state.session_cwd.as_deref(), Some("/second"));
     }
 }

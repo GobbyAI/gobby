@@ -671,3 +671,344 @@ for line in sys.stdin:
         assert_eq!(events.expect("prompt stream completion"), expected);
     }
 }
+
+#[tokio::test]
+async fn provider_error_text_is_redacted_on_request_and_prompt_paths() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let program = r#"
+import json
+import os
+import sys
+secret = os.environ["SECRET_TOKEN"]
+failing = sys.argv[1]
+replies = {
+    "message": {"code": -32010, "message": "denied " + secret},
+    "missing": {"code": -32011, "data": secret},
+}
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    if method == failing:
+        print(json.dumps({"jsonrpc": "2.0", "id": 9001, "result": {"stale": secret}}))
+        reply = {"error": replies[sys.argv[2]]}
+    elif method == "initialize":
+        reply = {"result": {"protocolVersion": 1}}
+    elif method == "session/new":
+        reply = {"result": {"sessionId": "redacted"}}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], **reply}))
+"#;
+    let expected = [
+        ("message", -32010, "denied [REDACTED]"),
+        ("missing", -32011, "{'code': -32011, 'data': '[REDACTED]'}"),
+    ];
+    for (shape, code, text) in expected {
+        let mut options = scripted_options(&fixture, program);
+        options
+            .base_args
+            .extend(["initialize".into(), shape.into()]);
+        let Err(ClientError::Protocol {
+            code: observed,
+            message,
+        }) = AcpClient::start(options, AcpCallbacks::default()).await
+        else {
+            panic!("expected the initialize RPC error");
+        };
+        assert_eq!((observed, message.as_str()), (code, text));
+
+        let mut options = scripted_options(&fixture, program);
+        options
+            .base_args
+            .extend(["session/prompt".into(), shape.into()]);
+        let mut client = AcpClient::start(options, AcpCallbacks::default())
+            .await
+            .expect("start the redaction provider");
+        let events = prompt(&mut client).await;
+        client.stop().await;
+        assert_eq!(
+            events.expect("prompt error event"),
+            [AcpEvent::Error {
+                code: Some(code),
+                message: text.into(),
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn prompt_result_without_object_stats_follows_python_fallbacks() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    for (result, stats) in [
+        ("5", json!({})),
+        ("[1]", json!({})),
+        (r#"{"turn": 1}"#, json!({"turn": 1})),
+        (r#"{"stats": None}"#, json!(null)),
+    ] {
+        let program = format!(
+            r#"
+import json
+import sys
+for line in sys.stdin:
+    request = json.loads(line)
+    result = {{"initialize": {{"protocolVersion": 1}}, "session/new": {{"sessionId": "s"}},
+              "session/prompt": {result}}}[request["method"]]
+    print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": result}}))
+"#
+        );
+        let mut client = AcpClient::start(
+            scripted_options(&fixture, &program),
+            AcpCallbacks::default(),
+        )
+        .await
+        .expect("start the fallback provider");
+        let events = prompt(&mut client).await;
+        client.stop().await;
+        assert_eq!(
+            events.expect("prompt result"),
+            [AcpEvent::Result { stats }],
+            "result {result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn filesystem_write_call_is_delivered_before_the_write_runs() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let target = fixture.cwd.join("written.txt");
+    let mut options = scripted_options(
+        &fixture,
+        r#"
+import json
+import sys
+for line in sys.stdin:
+    request = json.loads(line)
+    match request["method"]:
+        case "initialize":
+            result = {"protocolVersion": 1}
+        case "session/new":
+            result = {"sessionId": "writer"}
+        case "session/prompt":
+            print(json.dumps({"jsonrpc": "2.0", "id": 50, "method": "fs/write_text_file",
+                              "params": {"sessionId": "writer", "path": sys.argv[1],
+                                         "content": "written"}}), flush=True)
+            reply = json.loads(sys.stdin.readline())
+            result = {"stats": {"reply": reply}}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#,
+    );
+    options.base_args.push(target.clone().into_os_string());
+    let callbacks = AcpCallbacks {
+        pre_tool: Some(allow()),
+        ..AcpCallbacks::default()
+    };
+    let mut client = AcpClient::start(options, callbacks)
+        .await
+        .expect("start the writing provider");
+    let mut stream = client
+        .send(gobby_core::acp::PromptInput::Text("write".into()), None)
+        .await
+        .expect("send the prompt");
+    let Some(Ok(AcpEvent::ToolCall(call))) = stream.next().await else {
+        panic!("expected the write call event first");
+    };
+    assert_eq!(call["call_id"], "50");
+    assert!(!target.exists(), "the write ran before its call event");
+    let Some(Ok(AcpEvent::ToolResult(result))) = stream.next().await else {
+        panic!("expected the write result after resuming");
+    };
+    assert_eq!(result["success"], true);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("written file"),
+        "written"
+    );
+    let Some(Ok(AcpEvent::Result { stats })) = stream.next().await else {
+        panic!("expected the prompt result");
+    };
+    assert_eq!(
+        stats["reply"],
+        json!({"jsonrpc": "2.0", "id": 50, "result": null})
+    );
+    drop(stream);
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn filesystem_roots_follow_accepted_directories_and_reset_on_resume() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let accepted = fixture.root.join("accepted");
+    let omitted = fixture.root.join("omitted");
+    for directory in [&accepted, &omitted] {
+        std::fs::create_dir(directory).expect("additional directory");
+        std::fs::write(directory.join("f.txt"), "x\n").expect("seed file");
+    }
+    let mut options = scripted_options(
+        &fixture,
+        r#"
+import json
+import sys
+accepted, omitted = sys.argv[1:3]
+session = None
+next_id = 100
+def readable(path):
+    global next_id
+    next_id += 1
+    print(json.dumps({"jsonrpc": "2.0", "id": next_id, "method": "fs/read_text_file",
+                      "params": {"sessionId": session, "path": path + "/f.txt"}}), flush=True)
+    reply = json.loads(sys.stdin.readline())
+    assert reply["id"] == next_id
+    return "error" not in reply
+for line in sys.stdin:
+    request = json.loads(line)
+    match request["method"]:
+        case "initialize":
+            result = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {
+                "additionalDirectories": {}, "resume": {}}}}
+        case "session/new":
+            assert request["params"]["additionalDirectories"] == [accepted, omitted]
+            session = "first"
+            result = {"sessionId": session, "additionalDirectories": [accepted, "/elsewhere"]}
+        case "session/resume":
+            session = request["params"]["sessionId"]
+            result = {"sessionId": session}
+        case "session/prompt":
+            result = {"stats": {"accepted": readable(accepted), "omitted": readable(omitted)}}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#,
+    );
+    options.base_args.extend([
+        accepted.clone().into_os_string(),
+        omitted.clone().into_os_string(),
+    ]);
+    options.additional_directories = vec![accepted.clone(), omitted.clone()];
+    let mut client = AcpClient::start(options, AcpCallbacks::default())
+        .await
+        .expect("start the scoped provider");
+    let events = prompt(&mut client).await.expect("first session prompt");
+    assert_eq!(
+        events,
+        [AcpEvent::Result {
+            stats: json!({"accepted": true, "omitted": false})
+        }]
+    );
+    client
+        .session_request(
+            "session/resume",
+            json!({"sessionId": "second", "cwd": fixture.cwd}),
+        )
+        .await
+        .expect("resume another session");
+    let events = prompt(&mut client).await.expect("resumed session prompt");
+    client.stop().await;
+    assert_eq!(
+        events,
+        [AcpEvent::Result {
+            stats: json!({"accepted": false, "omitted": false})
+        }]
+    );
+}
+
+#[tokio::test]
+async fn dropped_prompt_cancel_reaches_the_provider_before_the_next_prompt() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let mut client = AcpClient::start(
+        scripted_options(
+            &fixture,
+            r#"
+import json
+import sys
+order = []
+pending = None
+for line in sys.stdin:
+    request = json.loads(line)
+    order.append(request["method"])
+    match request["method"]:
+        case "initialize":
+            reply = {"id": request["id"], "result": {"protocolVersion": 1}}
+        case "session/new":
+            reply = {"id": request["id"], "result": {"sessionId": "ordered"}}
+        case "session/cancel":
+            reply = {"id": pending, "result": {"stopReason": "cancelled"}}
+        case "session/prompt" if pending is None:
+            pending = request["id"]
+            continue
+        case "session/prompt":
+            reply = {"id": request["id"], "result": {"stats": {"order": order[2:]}}}
+    print(json.dumps({"jsonrpc": "2.0", **reply}), flush=True)
+"#,
+        ),
+        AcpCallbacks::default(),
+    )
+    .await
+    .expect("start the ordering provider");
+    let first = client
+        .send(gobby_core::acp::PromptInput::Text("first".into()), None)
+        .await
+        .expect("send the first prompt");
+    drop(first);
+    let events = prompt(&mut client).await.expect("second prompt");
+    client.stop().await;
+    assert_eq!(
+        events,
+        [AcpEvent::Result {
+            stats: json!({"order": ["session/prompt", "session/cancel", "session/prompt"]})
+        }]
+    );
+}
+
+#[tokio::test]
+async fn sandbox_cleanup_runs_once_before_the_stop_ladder() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let exited = fixture.root.join("provider-exited");
+    let mut options = scripted_options(
+        &fixture,
+        r#"
+import json
+from pathlib import Path
+import sys
+for line in sys.stdin:
+    request = json.loads(line)
+    result = {"initialize": {"protocolVersion": 1},
+              "session/new": {"sessionId": "sandboxed"}}[request["method"]]
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+Path(sys.argv[1]).touch()
+"#,
+    );
+    options.base_args.push(exited.clone().into_os_string());
+    options.sandbox = Some(SandboxOptions {
+        policy: json!({"enabled": true}),
+        run_id: None,
+    });
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let after_exit = Arc::new(AtomicUsize::new(0));
+    let (observed, late) = (cleanups.clone(), after_exit.clone());
+    let callbacks = AcpCallbacks {
+        sandbox_prepare: Some(Arc::new(move |request| {
+            let (observed, late, exited) = (observed.clone(), late.clone(), exited.clone());
+            Box::pin(async move {
+                Ok(SandboxLaunch {
+                    argv: request.argv,
+                    environment_overlay: Default::default(),
+                    cleanup: Box::new(move || {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        if exited.exists() {
+                            late.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }),
+                })
+            })
+        })),
+        ..AcpCallbacks::default()
+    };
+    let mut client = AcpClient::start(options, callbacks)
+        .await
+        .expect("start the sandboxed provider");
+    assert_eq!(cleanups.load(Ordering::SeqCst), 0);
+    client.stop().await;
+    client.stop().await;
+    drop(client);
+    assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        after_exit.load(Ordering::SeqCst),
+        0,
+        "cleanup ran after the provider exited"
+    );
+}

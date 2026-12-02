@@ -158,7 +158,7 @@ pub struct AcpClient {
     conn: Arc<protocol::Connection>,
     #[cfg(any(unix, windows))]
     process: supervisor::Supervised,
-    sandbox_cleanup: Option<Box<dyn FnOnce() + Send>>,
+    sandbox_cleanup: launch::SandboxCleanup,
     session_id: Option<SessionId>,
     cwd: PathBuf,
     additional_directories: Vec<String>,

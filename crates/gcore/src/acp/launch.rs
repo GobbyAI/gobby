@@ -149,10 +149,29 @@ pub(crate) fn build_argv(options: &AcpLaunchOptions) -> Result<Vec<OsString>, Cl
     Ok(argv)
 }
 
+/// The sandbox cleanup handle. It runs at most once: when called, or on drop, so
+/// every early return and cancelled start between preparation and stop cleans up.
+#[derive(Default)]
+pub(crate) struct SandboxCleanup(Option<Box<dyn FnOnce() + Send>>);
+
+impl SandboxCleanup {
+    pub(crate) fn run(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
+
+impl Drop for SandboxCleanup {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
 pub(crate) struct LaunchPlan {
     pub(crate) argv: Vec<OsString>,
     pub(crate) env: ChildEnvironment,
-    pub(crate) sandbox_cleanup: Option<Box<dyn FnOnce() + Send>>,
+    pub(crate) sandbox_cleanup: SandboxCleanup,
 }
 
 /// Compose argv and environment, wrapping both through the sandbox when enabled.
@@ -163,7 +182,7 @@ pub(crate) async fn plan_launch(
 ) -> Result<LaunchPlan, ClientError> {
     let mut argv = build_argv(options)?;
     let mut env = compose_env(options);
-    let mut sandbox_cleanup = None;
+    let mut sandbox_cleanup = SandboxCleanup::default();
     if let Some(sandbox) = options
         .sandbox
         .as_ref()
@@ -196,12 +215,9 @@ pub(crate) async fn plan_launch(
             set_key(&mut env, key, value);
         }
         remove_key(&mut env, AGENT_TOKEN);
-        sandbox_cleanup = Some(launch.cleanup);
+        sandbox_cleanup = SandboxCleanup(Some(launch.cleanup));
     }
     if argv.is_empty() {
-        if let Some(cleanup) = sandbox_cleanup {
-            cleanup();
-        }
         return Err(ClientError::Launch("empty provider argv".into()));
     }
     argv[0] = resolve_executable(&argv[0], &options.cwd, env_get(&env, "PATH"));

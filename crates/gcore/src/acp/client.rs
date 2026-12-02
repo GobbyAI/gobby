@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::content::{extract_text, normalize_prompt_blocks, py_repr};
-use super::diagnostics::{credential_values, diagnostic_excerpt, initialize_diagnostic};
+use super::diagnostics::{credential_values, diagnostic_excerpt, initialize_diagnostic, redact};
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
 use super::transport::{LineReader, ShutdownStep, StderrDrain, Writer, stop_ladder};
@@ -38,23 +38,15 @@ impl AcpClient {
         #[cfg(any(unix, windows))]
         {
             let plan = plan_launch(&options, &callbacks).await?;
-            let mut sandbox_cleanup = plan.sandbox_cleanup;
-            let launched = super::supervisor::launch(
+            // Dropped on every early return or cancelled start, which runs it once.
+            let sandbox_cleanup = plan.sandbox_cleanup;
+            let mut process = super::supervisor::launch(
                 &options.supervisor,
                 &plan.argv,
                 &plan.env,
                 &provider_cwd(&options),
             )
-            .await;
-            let mut process = match launched {
-                Ok(process) => process,
-                Err(error) => {
-                    if let Some(cleanup) = sandbox_cleanup.take() {
-                        cleanup();
-                    }
-                    return Err(error);
-                }
-            };
+            .await?;
             let (Some(stdin), Some(stdout), Some(stderr)) = (
                 process.watchdog.stdin.take(),
                 process.watchdog.stdout.take(),
@@ -148,7 +140,7 @@ impl AcpClient {
         if negotiated != json!(version) {
             return Err(ClientError::Unsupported(format!(
                 "ACP protocol version mismatch: requested {version}, agent selected {}",
-                py_repr(&negotiated)
+                redact(&py_repr(&negotiated), &self.conn.credentials)
             )));
         }
         self.conn
@@ -233,12 +225,12 @@ impl AcpClient {
         {
             let mut state = self.conn.state();
             state.update_session_info(&result, load.map(|id| id.0.as_str()));
-            state.session_cwd = Some(cwd);
-            state.accepted_additional = if send_additional {
-                self.additional_directories.clone()
+            let requested: &[String] = if send_additional {
+                &self.additional_directories
             } else {
-                Vec::new()
+                &[]
             };
+            state.enter_session(cwd, requested, &result);
         }
         self.refresh_session_id();
         Ok(result)
@@ -280,11 +272,31 @@ impl AcpClient {
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // Resume scopes the filesystem to its own cwd and accepted directories.
+        let string = |value: &Value| {
+            value
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let cwd = params
+            .get("cwd")
+            .and_then(string)
+            .or_else(|| Some(lossy(&self.cwd)).filter(|cwd| !cwd.is_empty()))
+            .unwrap_or_else(|| ".".into());
+        let requested: Vec<String> = params
+            .get("additionalDirectories")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(string)
+            .collect();
         let result = self.conn.request(method, params).await?;
         if method == "session/resume" {
-            self.conn
-                .state()
-                .update_session_info(&result, fallback.as_deref());
+            let mut state = self.conn.state();
+            state.update_session_info(&result, fallback.as_deref());
+            state.enter_session(cwd, &requested, &result);
+            drop(state);
             self.refresh_session_id();
         }
         Ok(result)
@@ -352,6 +364,7 @@ impl AcpClient {
             session_id: session_id.0,
             pre_tool,
             pending: VecDeque::new(),
+            write: None,
         })
     }
 
@@ -369,12 +382,14 @@ impl AcpClient {
         Ok(())
     }
 
-    /// Release terminals, run the EOF/terminate/kill ladder, then clean up once.
+    /// Clean up the sandbox, release terminals, then run the EOF/terminate/kill
+    /// ladder. Python `stop()` cleans up first (`acp_client.py:922-932`).
     pub async fn stop(&mut self) {
         if self.stopped {
             return;
         }
         self.stopped = true;
+        self.sandbox_cleanup.run();
         self.conn.terminals.release_all().await;
         let conn = self.conn.clone();
         #[cfg(any(unix, windows))]
@@ -407,20 +422,9 @@ impl AcpClient {
                 .await;
             }
         }
-        if let Some(cleanup) = self.sandbox_cleanup.take() {
-            cleanup();
-        }
         conn.stderr.stop();
         conn.state().reset();
         *conn.active_prompt() = None;
         self.session_id = None;
-    }
-}
-
-impl Drop for AcpClient {
-    fn drop(&mut self) {
-        if let Some(cleanup) = self.sandbox_cleanup.take() {
-            cleanup();
-        }
     }
 }
