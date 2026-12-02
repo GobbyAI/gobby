@@ -2,7 +2,7 @@
   "report_path": "docs/port/map-v2.md",
   "json_path": "docs/port/map-v2.json",
   "angle": "ORACLE-FIRST, grafted, now with checkpoint cutovers: every chunk's oracle exists or is recorded before its port; every landed commit is dormant through code defaults and promoted only by the next checkpoint cut (D39); each checkpoint is a review pause with Josh followed by a live cutover with a restore-tested backup, a forward rehearsal and a bounded window, which fixes forward on a trigger (ruling 36); MCP routes per tool; families are library crates in one gdaemon.",
-  "summary": "This map applies Josh's rulings 1-24. He approved it on 2026-11-05 (ruling 23), and on 2026-11-12 it was brought up to the cut SHA, 0.5.0 at 0256724f1f, and to ruling 24. 134 chunks on 0.9.0, which is the integration branch and the port machine's main checkout (rulings 15, 18 and 24); every one of the 1,094 ledger rows is owned exactly once; every decision has a default or a resolution. TMUX-PURGE comes first (ruling 24, D129): the tmux purge that ruling 8 had on 0.5.0. GEN-ROLLBACK follows (D38): generation-retaining promotion, a window hold, an owner-bound landing freeze and gobby rollback. Phase 0 and the recording wave follow. R0-R6 land dormant, and CP-RUNNER-REVIEW and CP-RUNNER-CUT switch the daemon to the Rust runner as a one-way switchover (ruling 16); R-RETIRE then removes the Python runner launch path. CP-MCP takes the native gateway live (GW-1, GW-2). CP-TEMPLATE reviews the first route family (A1 and the tasks pilot, with the pilot calibration folded in) and activates it in two cutovers: both families to Compare, then A1 and the tasks reads, writes, close and landing Native in one cut (ruling 36). Stage 2 runs in five waves, each closed by a review and a cutover (CP-WAVE3-REVIEW runs the second calibration). Stage 3's verbs, S3-FREEZE and S3-NAME end at CP-PREDELETE, whose cutover makes the live generation Python-free; S3-DELETE follows; CP-FINAL drops the tables that are now dead (ruling 17). Stage 4 lands dormant and goes live at CP-NODE; POST-CLEAN is the last cutover. Every cutover runs nine steps, from its announcement to its recovery step (ruling 36). Chunk protocol: gport start (every depends_on task closed as done, and its commit on 0.9.0 except for a review), then claim; merge 0.9.0 into the worktree; one ultracode Workflow; local validation including the dormancy proof; the code-reviewer seat; merge 0.9.0 again; land and push, with no promotion, because only checkpoint cuts promote (D39); close. The port runs on this laptop for now and moves to Josh's Linux machine later (ruling 24, D128). The Game Goblins machine is seeded from this laptop's backup, runs 0.5.0 at the cut and makes no gobby edits; it adopts a checkpoint by its tag when Josh decides (D40).",
+  "summary": "This map applies Josh's rulings 1-24. He approved it on 2026-11-05 (ruling 23), and on 2026-11-12 it was brought up to the cut SHA, 0.5.0 at 0256724f1f, and to ruling 24. 131 chunks on 0.9.0, which is the integration branch and the port machine's main checkout (rulings 15, 18 and 24); every one of the 1,094 ledger rows is owned exactly once; every decision has a default or a resolution. TMUX-PURGE comes first (ruling 24, D129): the tmux purge that ruling 8 had on 0.5.0. GEN-ROLLBACK follows (D38): generation-retaining promotion, a window hold, an owner-bound landing freeze and gobby rollback. Phase 0 and the recording wave follow. R0-R6 land dormant, and CP-RUNNER-REVIEW and CP-RUNNER-CUT switch the daemon to the Rust runner as a one-way switchover (ruling 16); R-RETIRE then removes the Python runner launch path. CP-MCP takes the native gateway live (GW-1, GW-2). CP-TEMPLATE reviews the first route family (A1 and the tasks pilot, with the pilot calibration folded in) and activates it in two cutovers: both families to Compare, then A1 and the tasks reads, writes, close and landing Native in one cut (ruling 36). Stage 2 runs in five waves, each closed by a review and a cutover (CP-WAVE3-REVIEW runs the second calibration). Stage 3's verbs, S3-FREEZE and S3-NAME end at CP-PREDELETE, whose cutover makes the live generation Python-free; S3-DELETE follows; CP-FINAL drops the tables that are now dead (ruling 17). Stage 4 lands dormant and goes live at CP-NODE; POST-CLEAN is the last cutover. Every cutover runs nine steps, from its announcement to its recovery step (ruling 36). Chunk protocol: prepare immediately under ruling 43. For the landed build route, gport start checks depends_on before claim (each task closed as done, with its commit on 0.9.0 except for a review). For code or corpus already on an in-flight branch, use the stacked-build route. The order_after entries on build chunks preserve activation, review or landing order; they do not gate preparation or build. Then merge 0.9.0 into the worktree; one ultracode Workflow; local validation including the dormancy proof; the code-reviewer seat; merge 0.9.0 again; land and push, with no promotion, because only checkpoint cuts promote (D39); close. The port runs on this laptop for now and moves to Josh's Linux machine later (ruling 24, D128). The Game Goblins machine is seeded from this laptop's backup, runs 0.5.0 at the cut and makes no gobby edits; it adopts a checkpoint by its tag when Josh decides (D40).",
   "assumptions": [
     {
       "id": "A1-RULING14",
@@ -42,9 +42,9 @@
     },
     {
       "id": "A7-WAVES",
-      "assumption": "One checkpoint per Stage 2 wave. The template fan-out (TERM-1, TPL, SRC, AI-1A, OBS, PROJ-2, AUTH, RULE-1A and HOOK-ENV) depends on CP-TEMPLATE-CUT, so a trigger on the pilot's live Compare day holds it. CP-WAVE3-REVIEW runs the second calibration. Each wave's review gates that wave's cutover, and each review depends on the cutover before it. V5B keeps its edge to CP-WAVE5-REVIEW. Ruling 37 drops the other edges that held a later wave's first chunks on the previous wave's review, so after CP-TEMPLATE-CUT those chunks build as soon as the chunks whose code or corpus they need have landed. The landing freeze holds their landings only while a cutover runs, from its step 3 to its close; it covers neither review pauses nor the gaps between windows. When a cutover's session asks Josh after a trigger, it sends one project send_message naming the in-flight chunks that depend on its review: they stop at their next checkpoint and land nothing until Josh's reassessment is recorded on that cutover's task. This rule applies from CP-TEMPLATE on; A4-CPRUNNER covers the runner and MCP checkpoints. Waves 2 and 3 stay separate.",
+      "assumption": "One checkpoint per Stage 2 wave. The template fan-out may prepare and build before CP-TEMPLATE-CUT under ruling 43. Its order_after entries still sequence activation after the pilot and identify in-flight chunks subject to the pilot's stop message. CP-WAVE3-REVIEW runs the second calibration. Each wave's review gates that wave's cutover, and each review depends on the cutover before it. V5B's order_after entry keeps CP-WAVE5-REVIEW ahead of the Stage 3 activation. A later wave builds when its code and corpus prerequisites are available, including on an in-flight branch. The landing freeze holds their landings only while a cutover runs, from its step 3 to its close; it covers neither review pauses nor the gaps between windows. When a cutover's session asks Josh after a trigger, it sends one project send_message naming the in-flight chunks that depend on its review: they stop at their next checkpoint and land nothing until Josh's reassessment is recorded on that cutover's task. This rule applies from CP-TEMPLATE on; A4-CPRUNNER covers the runner and MCP checkpoints. Waves 2 and 3 stay separate.",
       "basis": "Ruling 14 ('later ones per wave'); the earlier map's wave groups; the manual review protocol in docs/port/facts-F4.md, whose default is that next-stage chunks depend on the cutover task, with the exception that an individual edge may point at the review task where the live flip is not an input.",
-      "if_wrong": "To build nothing during a window, point each later wave's edges at the previous wave's cutover instead; to cut one checkpoint, merge CP-WAVE2 into CP-WAVE3."
+      "if_wrong": "Changing the activation sequence or merging checkpoints needs Josh's approval."
     },
     {
       "id": "A8-D36",
@@ -78,7 +78,7 @@
     },
     {
       "id": "A13-STAGE4",
-      "assumption": "Stage 4 runs after CP-FINAL-CUT, lands dormant on 0.9.0 and goes live at CP-NODE-CUT, a checkpoint this map adds; POST-CLEAN follows it.",
+      "assumption": "Stage 4 prepares and builds under ruling 43. It lands dormant on 0.9.0 after CP-FINAL-CUT and goes live at CP-NODE-CUT. POST-CLEAN follows.",
       "basis": "Decision 26 (Stage 4 after Python retirement); ruling 15 (everything lands on 0.9.0).",
       "if_wrong": "If Josh wants node work live sooner, activate each S4 chunk at a checkpoint of its own instead of CP-NODE-CUT (D24's fallback), and point POST-CLEAN at the last of them."
     },
@@ -1583,11 +1583,13 @@
         "terminal_context"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "SEAM-WS",
         "SEAM-CALLERS",
         "REC-PLATFORM",
         "R6"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "Existing: terminal_ws_golden (44 cases) and gterm wire_golden (48), plus REC-PLATFORM's terminal gap cases, replayed differentially. Worker-op calls are asserted in the corpus as side effects, so the later host switch can replay the same cases against the native host. A fixture observer sees each admitted write once with its outcome and sequence, and each output frame in order, and a refused write reports its refusal. E1 gates 7 and 8 of .gobby/plans/daemon-side-gterm-adoption-and-terminal-ws.md (:2748-2757) run over this chunk's commits. A git diff audit: no change under crates/gterminal/; no production change under crates/gclient/src/, with crates/gclient/tests/client_loop.rs the only gclient edit; no change under tests/fixtures/terminal_ws_golden/; no protocol change; no production backend-authoring field; every terminal inventory producer emits backend. A bounded source-agnostic audit of backend selection and inventory consumers: every producer, special value, error subtype, failure boundary and display consumer the plan names has a passing test, and no separately invoked hook leaves a process, pending or live row, lease or lifecycle publication without its paired settlement. D103: a native WS operator write asserts the op call as a recorded side effect, unlatched and with origin operator, and a fixture worker answering an unavailable runtime, a stage none refusal, a partial delivery and a lost reply gets refused runtime_unavailable, refused held, indeterminate_partial_delivered:<bytes> and indeterminate_backend (src/gobby/servers/websocket/terminal_ws_write.py:174-195). The shim's Python test asserts the lease lock, the ledger's human provenance and the quarantine release. D105: a focus, blur, take, release, finalize and non-holder report sequence calls the op once per change of the terminal's focus_held value, which any live attachment's report sets, the non-holder's included (src/gobby/terminals/leases.py:448-469; tests/terminals/test_lease_authority.py:117, 138), a new worker generation re-sends the focused terminals, and a wake of any kind against the shim holds on a focused terminal and re-dispatches on release (src/gobby/events/wake.py:236-246, 814-820). Re-stamping: a terminal_event and a workspace_event published through the native publish path reach a subscribed client with the family's epoch, in sequence order with the family's own lifecycle events, asserted against gclient's pin rule in crates/gclient/tests/client_loop.rs. A workspace_event published as fragments reassembles at the client to the stamped event. The lease rules replay Python's cases natively: a take from an attachment that is not a web viewer answers not_web_viewer, an attach with no viewer label is a web viewer and takes the lease, a viewer label sent on the daemon WS types only under the lease, and an attachment that is not a web viewer writes without the lease (tests/terminals/test_lease_authority.py:96, 106; tests/servers/test_terminal_ws_input.py:526; tests/terminals/test_write_coordinator.py:603). #25201: with an Owner-mode coordinator and a node-command double, a write to a terminal on another machine sends terminal.write with Python's payload and reaches no local runtime, a refusal with a delivery stage and one with no stage map as src/gobby/hub/remote_terminal.py:23-38 maps them, and a local terminal takes its backend's runtime; with D103's runtime a node terminal's operator write calls the op like a local one. The two gates are Rust tests against these Python tests' expectations, because terminal_ws_golden runs unbound and neither gate is a ledger row. Confinement: on a confined connection terminal_input and every other claimed type off the allow-list, and a frame whose project_id or session selector at any depth differs from the claims, answer Browser message refused with no handler call and no op call, an allow-listed frame passes, and terminal_list returns only the claim's project (tests/servers/test_native_ws_bridge.py:696; tests/servers/test_terminal_ws_list.py:130). Ownership: a caller that does not own the machine gets Python's terminal_attach refusals and an empty terminal_list page (tests/servers/test_terminal_ws_input.py:457, 481; tests/servers/test_terminal_ws_list.py:343), a bound caller's send_keys to that machine is refused with no write op call (tests/hub/test_remote_terminal_write.py:210, 325), and a break-glass connection and an attachment's own write pass. Each gate outcome replays Python's code with no write op call: a refusal, a cleared result and a failed or lost gate call (tests/mcp_proxy/tools/sessions/test_terminal_send_keys_gate.py). send_wake refuses an unadmitted holder and a gate refusal with nothing typed (tests/mcp_proxy/test_sessions_terminal_tools.py:394, 431).",
       "size": "L, 3 checkpoints (WS state machine and relay; inventory and viewports; operator input, MCP descriptors and activation). Python in scope: terminals 13.6K (bridge and inventory ~8K) plus the sessions terminal tools. D103's and D105's shims, the focus flag, the re-stamp and the node write branch go with the third checkpoint. The ownership checks and the registry's take and release go with the first checkpoint. The send_keys gate op and send_wake go with the third checkpoint.",
@@ -1656,9 +1658,11 @@
         "agent-definition registry"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "REC-CATALOG",
         "R2"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "Recorded first: a sync differential (Python sync and Rust sync into two fresh test DBs from the same template tree, registry tables compared row by row) plus REC-CATALOG's registry cases; Python's generic dry-run output for every bundled YAML is the validation oracle. With the content phase on the native sync, a dirty bundled file in the checkout leaves a worker boot unrefused. A start outside the source tree on a fresh test database publishes the embedded copy, and a repeat start changes no row (D83).",
       "size": "L, 3 checkpoints (asset embedding and loader; sync differential; registry surfaces). Python in scope: workflows sync ~3K, sync_registry, prompts 0.6K, agent definitions ~4K; the 108K template lines are data.",
@@ -1730,7 +1734,9 @@
       "depends_on": [
         "R4",
         "REC-CATALOG",
-        "R6",
+        "R6"
+      ],
+      "order_after": [
         "CP-TEMPLATE-CUT"
       ],
       "oracle": "#25014's characterization (REC-CATALOG) plus R4's fake-clock corpus; dispatches are asserted as worker-op side effects. Native cases for the cursor pages and get_cron_run_output (.gobby/plans/gdaemon-cron-family.md 3.1a, 3.4), with no Python leg. R6's lease handoff on Runs::count_running refuses on a pending or running row of this machine, protected or not and whatever its owner, ignores another machine's rows, and refuses on a failed read. R6's refused stop replays on the guard. No route answers at /api/admin/cron/active-run-count. A timed-out pipeline dispatch closes the execution's child session (tests/scheduler/test_cron_executor.py:894).",
@@ -1771,10 +1777,12 @@
         "llm (status reads)"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "SEAM-CALLERS",
         "REC-CATALOG",
         "A1-SECRETS"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-CATALOG's AI cases (#25084's characterization corpus, 17 rows since the two vision routes were removed) replayed differentially. Because every claim fails closed until admission is bound (AI plan 5.1), this replay runs at the handler level, as the plan's crates/gai/tests/status.rs and embed.rs do, comparing each case's body and status, and at the route level it asserts only that a claimed route refuses (AI plan 1.1.5). The full route replay is the AI plan's 5.2.2 end-to-end run, after this chunk. With a stub lms on PATH, a stopped server is started, a model the server has not loaded is loaded, a missing CLI reads LM Studio CLI not found on PATH, and a second connection failure inside the cooldown does not run it again.",
       "size": "M, 1 checkpoint (families, configuration, capability reads and embedding generation). Python in scope: ai configuration and capability ~3K, llm status ~1K, embedding generation and status ~1K; Rust ~2.5K. The local readiness adds about 0.2K of Rust.",
@@ -1877,9 +1885,11 @@
         "merge resolution"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "REC-CATALOG",
         "AI-1B"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-CATALOG's source-control cases on temp git repos, with git state deltas asserted. A seeded pending recovery entry makes merge verification return its tool error (D63). It records in its first checkpoint, from Python, the admission matrix on its five HTTP rows (no credential, API key, local operator, ordinary and managed browser cookies, agent token), because the wave 2 corpus that records that matrix lands after this chunk, and the native rows replay it with the agent token and the missing credential refused. A status case for another machine runs over an in-process node double: connected with a reply, connected with a refusal, not connected, an unresolved checkout and a missing project_id.",
       "size": "M, 2 checkpoints (17 rows). Python in scope: source control 5.6K.",
@@ -1991,11 +2001,13 @@
         "usage ledger (session and task token pages)"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "R4",
         "REC-PLATFORM",
         "AI-1C",
         "CRON"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-PLATFORM's observability cases with timestamp and counter normalizers. Each job replays its op's case from R4's fake-clock corpus, and the status payload's endpoint and automation blocks replay REC-PLATFORM's status cases. The review route asserts the worker op's call as a recorded side effect, and the dormant service replays tests/feedback/test_feedback_service.py's behavior with a fake reviewer. A stub backend's mcp_servers block comes through GET /api/admin/status unchanged, and with the backend down the block answers from the rows. With the worker default on, the flipped health handler replays health_ok and health_backend_down unchanged with no request reaching the worker, and shows a name on the degraded set as degraded, a stale ghook stamp as hook_runtime degraded and the port's gterm_host. With it off the row answers 200 with no install_dir over a fixture copy of its waiver entry. With the flip's default off the forward still answers Python's body and the typed 503. GET /api/admin/metrics with either telemetry key off answers as Python's does, and with both on names the documented series under Python's content type. The usage ledger rows replay tests/storage/test_usage_ledger.py and tests/mcp_proxy/tools/test_usage_ledger_tool.py, and a project-scoped caller's read of another project's session or task answers 403 (tests/servers/routes/test_browser_sign_in.py:483).",
       "size": "M, 2 checkpoints (40 rows). Python in scope: telemetry 2.4K, feedback 1.9K, admin and metrics routes ~4K. The jobs add about 0.4K of Rust. The feedback reviewer launch, about 0.4K of the feedback count, is AG-WAIT's. The native health body, a 41st row, and the Prometheus rendering add about 0.3K of Rust.",
@@ -2037,10 +2049,12 @@
         "project_verification"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "PROJ-1",
         "REC-PLATFORM",
         "CRON"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "#25043's isolated corpus (REC-PLATFORM) with files_home deltas on a temp HOME and purge cases on seeded projects. 4.6's journal and witness cases (4.6.4, 4.6.5) run in the isolated harness with the journal default on; 4.6.7 is not built, and 4.6.8 covers native writers and the Python writers that take the sidecar lock, project initialization and D64's fixed policy writers, because the journal is never on while Python runs (D47). #25051's 3.5.2 and 3.5.4 run with the namespace cutover's default on and the old USER.md default off, both set explicitly, and 3.5.4 validates a fixture copy of the six waiver entries and their case citations, because the real entries land only with the commits that turn their old paths off (D48); 3.5.1 covers the native, web, skill-reference and docs consumers and 3.5.3 the native ones, because #25051's Python consumer edits are not built (D48). The row's binding replays the batch's purged, failed and protected results on seeded projects, and a purge touches only its own project's jobs (cron 2.7.1, 2.7.3). 4.6.6 compares its 422 and 503 with REC-PLATFORM's recorded Python refusals (D64). 4.5a's native cases run against PROJ-1's metadata guard, 4.5a.1 proves its flock against Python's lock (src/gobby/utils/durable_file.py:25-58), and update_recovery's startup step resolves a seeded entry on both journal defaults (D63). 3.3.4, 3.4.2, 3.4.6, 4.2.1, 4.2.4, 4.2.5, 4.3.2, 4.4.4, 6.1.1 and 6.1.4 read a fixture copy of their entries the same way (WaiverManifest::parse, crates/gdaemon/src/front_door/waivers.rs), because the real entries land only with the activation commits that flip their surfaces (D48). A fixture run of Python's gobby files migrate over a files home with the relocated attachments/ tree refuses with unrecognized before any publish, moves nothing and changes no row.",
       "size": "L, 3 checkpoints (documents and attachments; project reads, files and checkouts; init, purge, fence and activation). Python in scope: projects 0.7K, files_home helpers, files_migrate ~0.5K, project_verification 1.8K, files routes ~5K.",
@@ -2079,10 +2093,12 @@
         "ui_exposure"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "SEAM-CALLERS",
         "REC-PLATFORM",
         "R6"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-PLATFORM's auth cases and its UI-serving cases (fixture dist tree, traversal attempts, daemon-owned prefixes, a fake Vite server), plus SEAM-CALLERS' cookie vectors. R6's recorded cookie cases replay on the bound verifier, a credentialed cross-origin POST to R6's rows carries Python's CORS headers, and a preflight on those paths gets Python's answer without reaching the worker. A daemon-owned path that no other family claims reaches a stub backend with the worker default on, and gets the native 404 with it off. In dev mode with a stub spawn, a start spawns Vite with Python's arguments and records ui.pid, a stop stops it, and production mode spawns nothing. tests/servers/routes/test_auth_routes.py, tests/servers/routes/test_api_key_routes.py, tests/servers/test_auth_service.py and tests/servers/routes/test_browser_sign_in.py replay natively: the limiter's 429 and Retry-After on both routes, a Tailscale-User-Login from a non-loopback peer not trusted, a hash from Python's identity module verifying natively and a native hash verifying in Python, a wrong password and an unknown user both failing, a replayed, expired or non-loopback sign-in link refused, a cookie refused at mint (tests/servers/routes/test_browser_sign_in.py:115), and a dead or forged run's link refused (:189).",
       "size": "M, 2 checkpoints (auth routes; static serving and dev proxy). Python in scope: auth routes ~1.5K, _app_ui ~0.4K, config/ui.",
@@ -2217,7 +2233,9 @@
       ],
       "depends_on": [
         "B0-READ",
-        "REC-SESSIONS-AGENTS",
+        "REC-SESSIONS-AGENTS"
+      ],
+      "order_after": [
         "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-SESSIONS-AGENTS' read cases; query_readonly gets a negative corpus (writes, multiple statements, side-effecting functions) recorded from Python's guard. is_ancestor gets lineage cases recorded from Python's: a parent, a deeper ancestor, the session itself, an unrelated session and a parent cycle. GET /api/sessions replays REC-SESSIONS-AGENTS' list cases with each port faked, including the B3 exact-page and B10 error cases, over a fixture copy of their docs/contracts/parity-waivers.json entries and citations (D84). The admission matrix replays its browser, agent-token and operator-only cases on every route and method pair, and a session another machine owns replays Python's refusal cases.",
@@ -2259,7 +2277,9 @@
       "depends_on": [
         "SES-1",
         "REC-SESSIONS-AGENTS",
-        "R6",
+        "R6"
+      ],
+      "order_after": [
         "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-SESSIONS-AGENTS' lifecycle and handoff cases; session-registering hook envelopes replayed with Python's hooks still active. record_memory_review gets differential cases against Python's: replacement of a closure's record, trimming that keeps pending closures, the stop flag, the acknowledgement of every other queueing session, and a concurrent Python writer on one session serialized on the #25262 key. A status write in a caller's transaction commits with it and reaches the listeners once after commit, and a rolled-back caller leaves the status unchanged with no listener call or worker call (D73). Each committed native status transition reaches Python's communications handler exactly once through the status op with the transition Python would build, a rolled-back one never, and a Python-written one never through the op; a failed op call logs and leaves the committed write in place (D67). The 2.9 seam services replay the decision corpus's session side effects with Python's hooks still active. set_handoff replays REC-SESSIONS-AGENTS' gate and staging cases with the tool result's exact fields, and a row the native tool stages is claimed by Python's post-tool path as the recorded case is. Expire replays its tracked and untracked terminal cases, with the terminate op and the kill asserted as side effects. The operator-only routes refuse forged identity headers and a wrong or non-loopback break-glass. A native stage refuses with nothing staged while R6's guard or a Python CLI guard holds the key.",
@@ -2297,7 +2317,9 @@
         "adapters (transcript parsers)"
       ],
       "depends_on": [
-        "SES-2",
+        "SES-2"
+      ],
+      "order_after": [
         "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-SESSIONS-AGENTS' transcript cases and the five CLIs' recorded transcript fixtures, replayed differentially. Native code reads Python-written archives, seek indexes and sidecars, and Python's readers load the native ones, on one fixture per CLI format.",
@@ -2442,7 +2464,9 @@
         "adapters (ACP and SDK clients)"
       ],
       "depends_on": [
-        "REC-MEMORY-COMMS",
+        "REC-MEMORY-COMMS"
+      ],
+      "order_after": [
         "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-MEMORY-COMMS' recorded ACP and SDK sessions, replayed against the Rust clients with providers faked at the process edge. tests/adapters/test_acp_filesystem.py's refusal cases replay natively against the Rust callbacks, and tests/adapters/test_acp_client_requests.py's terminal cases against the terminal callback: a secret in the daemon's environment absent from the child (:38), output cut on a character boundary (:492), a relative cwd refused (:514) and no execution after a pre-tool block (:544).",
@@ -2785,7 +2809,9 @@
       ],
       "depends_on": [
         "SEAM-CALLERS",
-        "REC-MEMORY-COMMS",
+        "REC-MEMORY-COMMS"
+      ],
+      "order_after": [
         "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-MEMORY-COMMS' code-index cases on an isolated gcode index.",
@@ -3018,7 +3044,8 @@
       "engines": [
         "mcp_proxy stdio server (gobby mcp-server)"
       ],
-      "depends_on": [
+      "depends_on": [],
+      "order_after": [
         "CP-TEMPLATE-CUT"
       ],
       "oracle": "gmcp's wire contracts; the multiplexer plan's 2.2.1 cancel post against gmcp's stub daemon (crates/gmcp/tests/call_tool.rs::client_cancel_posts_daemon_cancel).",
@@ -3050,9 +3077,11 @@
         "hooks (event model)"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "TPL",
         "P0-DECISIONS"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "P0-DECISIONS' decision corpus, regex audit and known-bad registry: every rule body of the rule-pass cases parses and a body Python rejects is skipped and counted while the rest of the pass loads; every case event and expected response round-trips through the event model to the same JSON; the repository and cache cases (ordering, project scoping, revision reload and DefinitionsUnavailable) pass on the test hub; and every bundled body parses. Each rewrite's equivalence case from P0-DECISIONS' regex audit passes on Python's re and on the regex crate, and the prepared commit's pattern-compile test compiles every pattern in src/gobby/install/shared/workflows/rules/ and .gobby/workflows/rules/ (D33, D77).",
       "size": "M, 2 checkpoints (definitions, cache, event model and bundled-body parse; the regex rewrite). Python in scope: definitions.py 0.9K and events.py 0.5K, with sync_rules.py's defaults read for the bundled-body parse; 76 bundled patterns in at least 10 rule files and one in quiet-hours.yaml; Rust ~3K. One more bundled file has held such patterns since the map's commit, src/gobby/install/shared/workflows/rules/tool-hygiene/direct-database-write-authority.yaml (lookbehinds at lines 29, 57 and 76 and a lookahead at line 85), so the rewrite covers it and the pattern count is taken again when the chunk starts; the bundled rule files went from 169 to 175.",
@@ -3230,9 +3259,11 @@
         "hooks (event normalization, envelope)"
       ],
       "depends_on": [
-        "CP-TEMPLATE-CUT",
         "P0-DECISIONS",
         "R3"
+      ],
+      "order_after": [
+        "CP-TEMPLATE-CUT"
       ],
       "oracle": "P0-DECISIONS' recorded hook envelopes for all five CLIs and R3's hook-barrier contract. The node arm's existing ledger, drain and ingress tests (crates/gdaemon/tests/node_hooks.rs, the session-start epoch bump included) pass unchanged against the moved ledger; a per-machine epoch bump bounds STOP replays for that machine only while None keeps the single file Python reads; and 4.1's capability, degradation and adapter-selection cases match Python for all five sources.",
       "size": "M, 2 checkpoints (envelope and normalization; replay-journal shape). Python in scope: hook normalization ~6K; Rust ~4K. The ledger half is a verbatim module move (crates/gdaemon/src/nodes/hooks/ledger.rs, 734 lines) plus the per-machine epoch; src/gobby/hooks/envelope_dedupe.py (780 lines) is read.",
@@ -3781,9 +3812,11 @@
         "RULE-2",
         "HOOK-3",
         "AG-5",
-        "CHAT-2",
         "R6",
         "NODEHUB"
+      ],
+      "order_after": [
+        "CHAT-2"
       ],
       "oracle": "TERM-1's corpora, whose worker-op side effects were recorded for this replay, now run against the native host; gterm wire_golden; a host-restart corpus (stop the daemon, keep panes, reattach), with the same owner and with an owner change, Rust to Python and back. #24573's runtime cases (plan 2.9.1-2.9.3: one settlement per spawn that never settles a held spawn, reads that match Python's NativeTerminalRuntime contract, and terminate and resize scoped to the current host epoch) run against the native host. The attention host's capture and local write adapters reproduce S2.7 3.4.3, 3.4.4 and 3.4.7's cases over the native host, with the recorded write stages and pane fingerprints. The reprompt and wake adapters keep one action hold across the probe and the write, so a competing writer on that terminal cannot interleave. HOOK-2's terminals-group cases, whose worker-op side effects were recorded for this replay, run against the native host too (s2-11 7.5, 5.10). The liveness job's verdicts replay src/gobby/sessions/liveness_monitor.py's owned, ownerless, indeterminate and exited-terminal cases on a fake clock with faked process inspection. E1 gates 7 and 8 of .gobby/plans/daemon-side-gterm-adoption-and-terminal-ws.md (:2748-2757), the git diff audit and the bounded consumer audit that TERM-1's oracle spells out, run again here over the whole plan's implementation commits, TERM-1's and this chunk's. A terminal exit cleanup reaps the run's sandbox as AG-2's service does, and skips a parking run and another machine's run. HOOK-2's compact and clear ladders replay against the native host with one action hold across each ladder's reads and writes, so a competing wake or reprompt on that terminal writes nothing into it, and the services' dispatch recovery claims a staged handoff that Python dispatched before the activation restart exactly once (D75). A ladder wait longer than the hold's TTL keeps the hold through the renewal, and a holder that stops renewing lapses within 10 seconds. A competing wake or reprompt that does not get the terminal reports not delivered and its message stays queued, and operator input queues in order, with new input past the queue age answered by its error frame (.gobby/plans/daemon-side-gterm-adoption-and-terminal-ws.md 2.12.1). A native WS operator write to a terminal on another machine reaches the node-command double and no local host. tests/mcp_proxy/tools/sessions/test_terminal_send_keys_gate.py's cases replay against the native gate. crates/gterminals/tests/host_guard.sh exits 0 over the crate's suite with a host under a stand-in gobby home left running, and exits nonzero when the command it is given leaves a host under the run root and when that command ends the stand-in host, printing the pid and socket directory each time. tests/terminals/test_composer_ledger.py, test_native_batch_paste.py and the paste, batch and redial cases of test_native_runtime.py replay natively, and a long kickoff reaches a fixture child as one bracketed paste. A host that fails to start shows gterm_host on the degraded set. A ws: latch from an earlier daemon epoch is gone after a start, and one from the current epoch stays.",
       "size": "L, 2 checkpoints (composer ledger, settlement and the runtime operations; host ownership and worker-op removal). Python in scope: host manager ~5K. The post-plan fixes add about 0.2K of Rust.",
@@ -4152,7 +4185,9 @@
       "depends_on": [
         "REC-CLI",
         "R6",
-        "A1-SECRETS",
+        "A1-SECRETS"
+      ],
+      "order_after": [
         "CP-TEMPLATE-CUT"
       ],
       "oracle": "REC-CLI goldens (stdout, stderr, exit code, DB deltas) plus promotion goldens on a temp HOME (staged inode changes, stamp contents, refusal cases), plus GEN-ROLLBACK's retention, hold, burn, freeze-owner and restore cases, and cases in which Python writes and Rust reads: a restore of a generation Python retained, a promotion refused under a hold Python set, a version Python burned that Rust refuses, and a protected-runs answer other than 200 that refuses the stop. config get|set adds plan 1.4's cases (crates/gclient/tests/config_verb.rs) against A1-CONFIG's native routes, including the retry after a 409 revision_conflict. D1's lease verbs add native cases against gdaemon's lease routes (status on a standby too, recover's --stale-after and its refusal without --yes); with no ledger row, those tests are their readiness evidence (D86). On a temp HOME against R6's routes: stop and restart refused with 409 handoff_pending while a marker is in flight, proceeding under --wait once it clears, passing force under --force, and not blocked by a marker past the 30-minute bound; cutover and hub-backup refused before any promotion or stop through gdaemon handoff-guard; a restart with no worker ending in startup readiness on a null backend_pid; gdaemon start-proof exiting 0 when clear and nonzero with Python's message on each refusal, a named candidate proved against its expected identity, a checkout pin that differs from the installed identity refusing and no pin file passing that check, and a runner-only drift restaged before the verify. Native cases on a temp HOME cover start's refusal with each required dependency missing or invalid and with Impeccable off its pin, and a status with no daemon running reading its hub rows through gdaemon status-read. gobby service install writes to a temp LaunchAgents and user unit directory: the unit runs gdaemon serve, carries no GOBBY_BACKEND_COMMAND and names no Python, uv is never invoked, the output has no Python: or CLI: line, and each distribution prints its upgrade line. Native start adds no GOBBY_BACKEND_COMMAND to gdaemon's environment. crates/gclient/tests/install_assets.rs fails on a compose or pgsearch copy that differs from its original. hub-backup restore keeps Python's three targets: the managed production target, the exact gobby_test database under GOBBY_TEST_PROTECT and a stack that GOBBY_HUB_REHEARSAL_PROFILE names, with the accepted and refused profiles of tests/cli/test_hub_backup_rehearsal.py as cases, because every rehearsal after commit A restores through that profile (src/gobby/cli/postgres_backup.py:358-390; src/gobby/cli/hub_backup/rehearsal.py). tests/cli/test_pack.py's unsafe-member cases replay natively against gobby unpack, the symlink and special member at :627 and the hardlink at :701 among them. With a fake tailscale on PATH and tailnet UI exposure recorded, native gobby start issues the serve call, and a failing one only warns. tests/config/test_bootstrap_postgres.py:404-411 and tests/cli/test_cli_daemon.py:603-618 replay natively: a 0644 bootstrap.yaml refuses gobby start and gdaemon serve with Python's text.",
@@ -4379,7 +4414,9 @@
         "REC-CLI",
         "COMMS-2",
         "PROJ-2",
-        "MUX-2",
+        "MUX-2"
+      ],
+      "order_after": [
         "CP-WAVE5-REVIEW"
       ],
       "oracle": "REC-CLI goldens. The multiplexer plan's 5.1 and 5.2 cases (crates/gclient/tests/mcp_proxy_verbs.rs against a mock daemon, with crates/gclient/tests/fixtures/mcp_proxy_golden.json captured from Python), including add-server's prompt on a pseudo-terminal, which no off-TTY golden records.",
@@ -4700,11 +4737,13 @@
         "gdaemon nodes (agents, checkouts, workspace)"
       ],
       "depends_on": [
-        "CP-FINAL-CUT",
         "NODEHUB",
         "P0-LOWTRAFFIC"
       ],
-      "oracle": "The hub-node command corpus and P0-LOWTRAFFIC's node spec corpus, on two isolated daemons (hub and node) on one machine. The multiplexer plan's 3.1.1 and 3.1.3-3.1.5 at the landed contract version, 3.2.1-3.2.6, 3.3.1-3.3.6, and 4.1.1-4.1.5 through gmcp on the node and GW-1's gateway on the hub, on these two daemons, in a native harness in place of tests/e2e/test_hub_node_pair.py, which S3-DELETE removed; 3.1.2, the Python mirror's case, is not built. node-mode 1.1 adds native cases (crates/gdaemon/src/nodes/capabilities/tests.rs, crates/gdaemon/tests/node_capabilities.rs): a hello with no capabilities registers, an oversized, duplicate or overlong list closes 1008, and GET /api/machines returns the stored platform and capabilities.",
+      "order_after": [
+        "CP-FINAL-CUT"
+      ],
+      "oracle": "The hub-node command corpus and P0-LOWTRAFFIC's node spec corpus, on two isolated daemons (hub and node) on one machine. The multiplexer plan's 3.1.1 and 3.1.3-3.1.5 at the landed contract version, 3.2.1-3.2.6, 3.3.1-3.3.6, and 4.1.1-4.1.5 through gmcp on the node and GW-1's gateway on the hub, on these two daemons, in a native harness replacing the Python pairing test (tests/e2e/test_hub_node_pair.py); 3.1.2, the Python mirror's case, is not built. node-mode 1.1 adds native cases (crates/gdaemon/src/nodes/capabilities/tests.rs, crates/gdaemon/tests/node_capabilities.rs): a hello with no capabilities registers, an oversized, duplicate or overlong list closes 1008, and GET /api/machines returns the stored platform and capabilities.",
       "size": "L, 3 checkpoints. Python in scope: 0 (the frozen corpora and #24384's corpus from S3-FREEZE are the oracle); Rust ~9K on gdaemon nodes, reusing ~9.3K existing non-test lines. #21566's P3 and P4 add about 1.5K. node-mode 1.1 adds about 0.5K.",
       "decision_refs": [
         "D11",
@@ -4737,8 +4776,11 @@
         "node enrollment"
       ],
       "depends_on": [
-        "CP-FINAL-CUT",
-        "V1A"
+        "V1A",
+        "P0-LOWTRAFFIC"
+      ],
+      "order_after": [
+        "CP-FINAL-CUT"
       ],
       "oracle": "P0-LOWTRAFFIC's enrollment spec corpus and release-verification fixtures. The release_scripts.rs tests of .gobby/plans/node-install-enrollment.md E1 gate 1 must run rather than return early, so they run where jq, OpenSSL 3 and sha256sum are on PATH: CI's Ubuntu runner, or a Mac with Homebrew's openssl@3/bin and coreutils/libexec/gnubin first on PATH. crates/gcode/tests/release_workflows.rs gains a case that crates/gclient/Cargo.toml's gobby-terminal version equals crates/gterminal/Cargo.toml's version, and crates/gdaemon/tests/release_workflow.rs pins that release-gdaemon.yml runs no cargo publish. cargo package --locked -p gobby-core -p gobby-terminal -p gobby-client -p gobby-code -p gobby-hooks -p gobby-mcp exits 0 before any tag, because it builds each crate as crates.io receives it.",
       "size": "L, 2 checkpoints. Python in scope: 0; Rust ~3K plus release workflow YAML.",
@@ -4810,9 +4852,11 @@
         "code index over hub routes"
       ],
       "depends_on": [
-        "CP-FINAL-CUT",
         "S4-NODE",
         "CIX-2"
+      ],
+      "order_after": [
+        "CP-FINAL-CUT"
       ],
       "oracle": "gcode's own read tests run through the hub routes against a node, plus E2E preflight. #24703 and #24704 bring code-index 8.5.1-8.5.3 (crates/gcode/src/node/hub/job_prune/tests.rs, crates/gcode/src/commands/status/content_gc/tests.rs) and 8.6.1-8.6.5 (crates/gcode/src/node/invalidate_tests.rs, crates/gcodeindex/tests/node_invalidate.rs, crates/gdaemon/tests/node_workspace_release.rs); their version items (8.5.4, 8.6.6) follow D39.",
       "size": "L, 3 checkpoints. Python in scope: 0; Rust ~7K in gcode and the code-index family. #24703 and #24704 add the hub prune's node-only step, the node invalidate route and client, and gdaemon's workspace release (code-index 8.5 and 8.6).",
@@ -4842,9 +4886,11 @@
         "node hook forwarding"
       ],
       "depends_on": [
-        "CP-FINAL-CUT",
         "S4-NODE",
         "HOOK-3"
+      ],
+      "order_after": [
+        "CP-FINAL-CUT"
       ],
       "oracle": "P0-DECISIONS' decision corpus replayed with envelopes originating on a node. Plus s2-11 7.11.1's latch cases and 5.4.1-5.4.2's registration cases on the Stage 1 pair fixture. Sessions 3.8 and 3.9's cases on the Stage 1 pair fixture: each transcript command's round trip, malformed commands sending nothing, the path boundary's refusals and transcript.process refused before activation; REC-SESSIONS-AGENTS' remote-owner cases are then served by the owning node instead of refused.",
       "size": "L, 3 checkpoints (the node envelope ledger and checkout.read; node_git.rs and the close gates; the node transcript commands and the remote session owner). Python in scope: 0; Rust ~3K (node envelope ledger, checkout.read, node_git.rs). The hub-side node checkout-read adapter and node session registration add about 0.5K Rust. Sessions' node half (the seven transcript commands, the node handler and the remote owner adapter) adds about 3K Rust.",
@@ -4875,9 +4921,11 @@
         "terminal relay across machines"
       ],
       "depends_on": [
-        "CP-FINAL-CUT",
         "S4-NODE",
         "TERM-HOST"
+      ],
+      "order_after": [
+        "CP-FINAL-CUT"
       ],
       "oracle": "terminal_ws_golden and gterm wire_golden over the relay, plus the node-commands contract corpus.",
       "size": "L, 3 checkpoints. Python in scope: 0; Rust ~6K.",
@@ -4903,8 +4951,10 @@
         "hub mode"
       ],
       "depends_on": [
-        "CP-FINAL-CUT",
         "S4-NODE"
+      ],
+      "order_after": [
+        "CP-FINAL-CUT"
       ],
       "oracle": "The hub-node command corpus and gclient's workspace contracts.",
       "size": "M, 2 checkpoints. Python in scope: 0; Rust ~3K.",
