@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gobby_assets::AssetTree;
+
 #[path = "../build_support.rs"]
 mod build_support;
 
@@ -84,4 +86,116 @@ fn asset_members_follow_tracked_and_visible_untracked_files() {
             (PathBuf::from("third.txt"), b"untracked".to_vec()),
         ]
     );
+}
+
+#[test]
+fn exact_and_directory_reads_preserve_binary_and_version_bytes() {
+    const VERSIONED: &[u8] = b"---\nversion: \"2.1.0\"\n---\nA synthetic prompt\n";
+    let tree = AssetTree::new(&[
+        ("group/nested/data.bin", NESTED_BYTES),
+        ("group/versioned.md", VERSIONED),
+        ("group2/other.md", b"another group"),
+    ]);
+
+    assert_eq!(tree.get("group/nested/data.bin"), Some(NESTED_BYTES));
+    assert_eq!(tree.get("group/versioned.md"), Some(VERSIONED));
+    assert_eq!(tree.get("group/versioned"), None);
+    assert_eq!(
+        tree.under("group").collect::<Vec<_>>(),
+        [
+            ("group/nested/data.bin", NESTED_BYTES),
+            ("group/versioned.md", VERSIONED),
+        ]
+    );
+    assert!(tree.under("missing").next().is_none());
+}
+
+#[test]
+fn asset_members_equal_the_release_identity_git_selector() {
+    let root = fixture();
+    write(root.path(), "assets/shared/published.md", b"untracked");
+    write(root.path(), "assets/shared/local.ignored", b"ignored");
+    let output = Command::new("git")
+        .current_dir(root.path())
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(literal)assets/shared",
+        ])
+        .output()
+        .expect("run release identity selector");
+    assert!(output.status.success());
+    let mut expected: Vec<_> = std::str::from_utf8(&output.stdout)
+        .expect("UTF-8 fixture keys")
+        .split_terminator('\0')
+        .map(Path::new)
+        .filter(|path| root.path().join(path).is_file())
+        .map(|path| {
+            path.strip_prefix(ASSET_ROOT)
+                .expect("asset prefix")
+                .to_owned()
+        })
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+
+    assert_eq!(
+        build_support::asset_members(root.path(), Path::new(ASSET_ROOT))
+            .expect("read asset membership"),
+        expected
+    );
+}
+
+#[test]
+fn manifest_rejects_an_ignored_candidate_and_accepts_a_selected_candidate() {
+    let root = fixture();
+    write(root.path(), "assets/shared/local.ignored", b"ignored");
+    let members = build_support::asset_members(root.path(), Path::new(ASSET_ROOT))
+        .expect("read asset membership");
+
+    assert!(build_support::require_manifest_member(&members, Path::new("local.ignored")).is_err());
+    assert!(
+        build_support::require_manifest_member(&members, Path::new("group/nested/data.bin"))
+            .is_ok()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_selected_symlink_that_escapes_the_bundle() {
+    use std::os::unix::fs::symlink;
+
+    for outside_is_directory in [false, true] {
+        let root = fixture();
+        let target = if outside_is_directory {
+            fs::create_dir(root.path().join("outside-dir")).expect("create outside directory");
+            root.path().join("outside-dir")
+        } else {
+            write(root.path(), "outside.txt", b"outside");
+            root.path().join("outside.txt")
+        };
+        symlink(target, root.path().join("assets/shared/escape")).expect("make fixture link");
+        git(root.path(), &["add", "--", "assets/shared/escape"]);
+
+        assert!(build_support::asset_members(root.path(), Path::new(ASSET_ROOT)).is_err());
+    }
+}
+
+#[test]
+fn refuses_gitless_input_and_empty_asset_membership() {
+    let workspace = tempfile::tempdir().expect("create isolated workspace");
+    write(
+        workspace.path(),
+        "assets/shared/existing.ignored",
+        b"fixture",
+    );
+    assert!(build_support::asset_members(workspace.path(), Path::new(ASSET_ROOT)).is_err());
+
+    git(workspace.path(), &["init", "--quiet"]);
+    write(workspace.path(), ".gitignore", b"*.ignored\n");
+    assert!(build_support::asset_members(workspace.path(), Path::new(ASSET_ROOT)).is_err());
 }
