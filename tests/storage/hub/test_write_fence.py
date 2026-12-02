@@ -13,15 +13,21 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
+from gobby.code_index import bm25_health
 from gobby.config.postgres_pool import PostgresPoolConfig
 from gobby.deployment import deployment_token
+from gobby.mcp_proxy.oauth_keepalive import conninfo_for_store
+from gobby.memory.services.secondary_reconciliation import _run_sql_slice, memory_row_session
 from gobby.storage.agents._lifecycle import terminal_fence_key
 from gobby.storage.hub import write_fence
+from gobby.storage.hub.async_ops import run_bounded_db
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.hub.postgres_pool import is_pool_unavailable
 from gobby.storage.hub.write_fence import (
@@ -42,6 +48,8 @@ LAUNCH_EPOCH = 41
 # Bounds the wait for the pool's lock request to queue behind the test's barrier.
 QUEUE_WAIT_SECONDS = 30.0
 PRELUDE = (LOCK_SQL, EPOCH_SQL)
+# Bounds each dedicated-connection operation these tests run.
+RAW_DEADLINE_SECONDS = 10.0
 
 type Write = Callable[[PostgresHubDatabase, str], object]
 
@@ -93,7 +101,9 @@ def _runner_pool(owner: PostgresHubDatabase) -> PostgresHubDatabase:
 
 
 @pytest.fixture
-def armed(owner: PostgresHubDatabase, monkeypatch: pytest.MonkeyPatch) -> Iterator[PostgresHubDatabase]:
+def armed(
+    owner: PostgresHubDatabase, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[PostgresHubDatabase]:
     monkeypatch.setattr(write_fence, "_armed_epoch", None)
     write_fence.arm(LAUNCH_EPOCH)
     db = _runner_pool(owner)
@@ -427,3 +437,162 @@ def test_a_refused_write_is_not_classified_as_an_outage(
         armed.execute("UPDATE deployment_runtime SET fencing_epoch = fencing_epoch")
 
     assert is_pool_unavailable(refused.value) is False
+
+
+# Dedicated worker connections outside the pool.
+
+
+def _route(db: PostgresHubDatabase, purpose: str) -> write_fence.RawRoute:
+    route = write_fence.raw_route(db, purpose)
+    assert route.application_name == f"{db.application_name}-{purpose}"
+    assert route.application_name.startswith(f"gobby-hub-{deployment_token()}-")
+    return route
+
+
+async def _bounded_write(owner: PostgresHubDatabase, route: write_fence.RawRoute) -> str:
+    async def work(connection: psycopg.AsyncConnection[Any], _remaining: float) -> str:
+        await connection.execute(
+            "UPDATE deployment_runtime SET grant_signing_secret = 'bounded-write' "
+            "WHERE deployment_token = %s",
+            (deployment_token(),),
+        )
+        cursor = await connection.execute("SELECT current_setting('application_name')")
+        row = await cursor.fetchone()
+        assert row is not None
+        return str(row[0])
+
+    return await run_bounded_db(
+        work, conninfo=owner.conninfo, deadline_seconds=RAW_DEADLINE_SECONDS, route=route
+    )
+
+
+def _secret(owner: PostgresHubDatabase) -> str:
+    row = owner.fetchone(
+        "SELECT grant_signing_secret AS s FROM deployment_runtime WHERE deployment_token = %s",
+        (deployment_token(),),
+    )
+    assert row is not None
+    return str(row["s"])
+
+
+async def test_a_bounded_worker_write_is_hub_named_and_fenced(
+    armed: PostgresHubDatabase, owner: PostgresHubDatabase
+) -> None:
+    route = _route(armed, "model-metadata")
+
+    assert await _bounded_write(owner, route) == route.application_name
+    assert _secret(owner) == "bounded-write"
+
+    owner.execute(
+        "UPDATE deployment_runtime SET grant_signing_secret = 'fence-test-secret', "
+        "fencing_epoch = fencing_epoch + 1 WHERE deployment_token = %s",
+        (deployment_token(),),
+    )
+    with pytest.raises(StaleDeploymentAuthority):
+        await _bounded_write(owner, route)
+    assert _secret(owner) == "fence-test-secret"
+
+
+async def test_a_read_only_bounded_read_cannot_write(owner: PostgresHubDatabase) -> None:
+    async def work(connection: psycopg.AsyncConnection[Any], _remaining: float) -> None:
+        await connection.execute("UPDATE deployment_runtime SET fencing_epoch = fencing_epoch")
+
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        await run_bounded_db(
+            work, conninfo=owner.conninfo, deadline_seconds=RAW_DEADLINE_SECONDS, read_only=True
+        )
+
+
+async def test_a_memory_row_slice_is_hub_named_and_fenced(
+    armed: PostgresHubDatabase, owner: PostgresHubDatabase
+) -> None:
+    route = _route(armed, "memory")
+
+    async def name(connection: psycopg.AsyncConnection[Any]) -> str:
+        cursor = await connection.execute("SELECT current_setting('application_name')")
+        row = await cursor.fetchone()
+        assert row is not None
+        return str(row[0])
+
+    async with memory_row_session(
+        owner.conninfo, "fence-memory", timeout_seconds=RAW_DEADLINE_SECONDS, route=route
+    ) as connection:
+        named = await _run_sql_slice(connection, RAW_DEADLINE_SECONDS, name, route.fence)
+        assert named == route.application_name
+        _bump(owner)
+        with pytest.raises(StaleDeploymentAuthority):
+            await _run_sql_slice(connection, RAW_DEADLINE_SECONDS, name, route.fence)
+
+
+@pytest.fixture
+def probe_index(owner: PostgresHubDatabase) -> str:
+    owner.execute("CREATE TABLE fence_probe (id integer)")
+    owner.execute("CREATE INDEX fence_probe_idx ON fence_probe (id)")
+    row = owner.fetchone("SELECT current_schema() AS s")
+    assert row is not None
+    return f"{row['s']}.fence_probe_idx"
+
+
+def _bm25_repair(
+    owner: PostgresHubDatabase,
+    probe_index: str,
+    route: write_fence.RawRoute,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Repair one real index the verifier reports damaged, recording each connect."""
+    reports = iter(["damaged", "healthy"])
+    connects: list[dict[str, Any]] = []
+    connect = psycopg.connect
+
+    def verify(_conn: object) -> dict[str, Any]:
+        state = next(reports)
+        return {"healthy": state == "healthy", "indexes": [{"name": probe_index, "state": state}]}
+
+    def recording(conninfo: str, **kwargs: Any) -> psycopg.Connection[Any]:
+        connects.append(kwargs)
+        return connect(conninfo, **kwargs)
+
+    monkeypatch.setattr(bm25_health, "verify_bm25_indexes", verify)
+    monkeypatch.setattr(bm25_health, "_acquire_repair_lock", lambda *_a, **_kw: True)
+    monkeypatch.setattr(bm25_health.psycopg, "connect", recording)
+    status = bm25_health.repair_bm25_indexes(owner.conninfo, timeout_seconds=5, route=route)
+    return status, connects
+
+
+def test_a_bm25_repair_reindexes_in_a_guarded_transaction(
+    armed: PostgresHubDatabase,
+    owner: PostgresHubDatabase,
+    probe_index: str,
+    monkeypatch: pytest.MonkeyPatch,
+    statements: list[str],
+) -> None:
+    route = _route(armed, "bm25-repair")
+
+    status, connects = _bm25_repair(owner, probe_index, route, monkeypatch)
+
+    assert status["indexes"][0]["repaired"] is True
+    assert [kwargs.get("application_name") for kwargs in connects] == [route.application_name]
+    reindex_at = next(i for i, text in enumerate(statements) if "REINDEX" in text)
+    assert statements[reindex_at - 2 : reindex_at] == list(PRELUDE)
+
+
+def test_a_bm25_repair_after_a_bump_refuses(
+    armed: PostgresHubDatabase,
+    owner: PostgresHubDatabase,
+    probe_index: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _route(armed, "bm25-repair")
+    _bump(owner)
+
+    with pytest.raises(StaleDeploymentAuthority):
+        _bm25_repair(owner, probe_index, route, monkeypatch)
+
+
+def test_the_oauth_lock_connection_is_hub_named(armed: PostgresHubDatabase) -> None:
+    store = SimpleNamespace(db=armed)
+
+    conninfo = conninfo_for_store(store)
+
+    assert conninfo is not None
+    assert conninfo_to_dict(conninfo)["application_name"] == f"{armed.application_name}-oauth-lock"
