@@ -530,14 +530,25 @@ fn object_with_keys<'a>(value: &'a Value, allowed: &[&str]) -> Option<&'a Map<St
         .filter(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
 }
 
-/// Python's `repr` of a JSON scalar; a list or object prints as its JSON text.
+/// Python's `repr` of a decoded JSON value.
 fn python_repr(value: &Value) -> String {
     match value {
         Value::String(text) => python_string_repr(text),
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
         Value::Bool(false) => "False".to_owned(),
-        other => other.to_string(),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(python_repr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{}: {}", python_string_repr(key), python_repr(value)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+        Value::Number(number) => number.to_string(),
     }
 }
 

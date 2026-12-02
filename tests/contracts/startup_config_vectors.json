@@ -186,6 +186,11 @@
       "error": "startup 'vector_family': qdrant alias 'vector_alias' targets missing collection 'absent'"
     },
     {
+      "name": "qdrant_alias_structured_target",
+      "manifest": {"startup": {"vector_family": {"qdrant": {"aliases": {"vector_alias": ["absent", {"k": null, "n": true}]}}}}},
+      "error": "startup 'vector_family': qdrant alias 'vector_alias' targets missing collection ['absent', {'k': None, 'n': True}]"
+    },
+    {
       "name": "qdrant_with_a_memory_engine",
       "manifest": {"startup": {"vector_family": {"qdrant": {}, "engines": {"memory": true}}}},
       "error": "startup 'vector_family': a qdrant startup fixture cannot be combined with memory or code_index engines"

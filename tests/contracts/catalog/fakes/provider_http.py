@@ -398,7 +398,7 @@ class LoopbackProvider:
                     paced = arrived + reply.delay_ms / 1000 - time.monotonic()
                     if paced > 0:
                         time.sleep(paced)
-                payload =b"" if body is None else json.dumps(body).encode()
+                payload = b"" if body is None else json.dumps(body).encode()
                 try:
                     self.send_response(status)
                     if body is not None and "content-type" not in {k.lower() for k in headers}:
