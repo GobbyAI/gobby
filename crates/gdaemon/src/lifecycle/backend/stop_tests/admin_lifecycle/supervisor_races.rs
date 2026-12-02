@@ -219,7 +219,7 @@ async fn signal_race(signal_first: bool) {
             Err(BeginError::StopBusy)
         ));
     } else {
-        assert_eq!(lines.phases_since(since), PHASES);
+        assert_eq!(lines.phases_since(since), STOPPED_PHASES);
         // stop.rs::stop_end's committed Restart arm finishes the generation and returns
         // Respawn. The latched signal then reserves its own markerless stop between workers
         // (monitor.rs::signal_without_worker), so the reservation at exit is a fresh one.

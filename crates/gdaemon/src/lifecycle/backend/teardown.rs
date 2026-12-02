@@ -15,6 +15,11 @@ impl BackendSupervisor {
         budget.map(|budget| (Instant::now() + allocation).min(budget.teardown))
     }
 
+    /// Logs a committed stop's teardown phase at its end.
+    pub(crate) fn teardown_phase(&self, name: &str) {
+        self.stop.teardown_phase(name);
+    }
+
     /// T1: ends `scoped` beside the heartbeat, then settles the heartbeat in flight. Cut at its
     /// end, it leaves the heartbeat to the pulse's drop and the leased jobs to the loss that is
     /// published before the release.
@@ -31,17 +36,25 @@ impl BackendSupervisor {
             pulse.settle().await
         };
         report_settle(by_end(end, work).await);
+        self.teardown_phase("jobs_ended");
     }
 
     /// T1 of a lifetime that admitted nothing: settles the heartbeat in flight.
     pub(super) async fn settle_pulse(&self, pulse: &mut Pulse<'_>) {
         let end = self.teardown_end(T1_JOBS);
         report_settle(by_end(end, pulse.settle()).await);
+        self.teardown_phase("jobs_ended");
     }
 
     /// T2: releases the lease. A committed stop's release that reaches its end is logged and
     /// left: Postgres ends the session's lock with its connection.
     pub(super) async fn release_lease(&self) -> Result<()> {
+        let released = self.end_lease().await;
+        self.teardown_phase("lease_released");
+        released
+    }
+
+    async fn end_lease(&self) -> Result<()> {
         let Some(lease) = &self.lease else {
             return Ok(());
         };

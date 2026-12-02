@@ -44,6 +44,19 @@ const PHASES: [&str; 6] = [
     "stop phase marker_read",
 ];
 
+/// A stop that ends the supervisor: the worker phases, then its own teardown, T1 to T3.
+const STOPPED_PHASES: [&str; 9] = [
+    PHASES[0],
+    PHASES[1],
+    PHASES[2],
+    PHASES[3],
+    PHASES[4],
+    PHASES[5],
+    "stop phase jobs_ended",
+    "stop phase lease_released",
+    "stop phase handoff_released",
+];
+
 /// Python's active marker and its persistent source record, in each test home.
 const ACTIVE: &str = "shutdown_intent_active.json";
 const SOURCE: &str = "shutdown_source.json";
@@ -645,7 +658,7 @@ async fn stop_phases_run_w0_through_w5_in_order() {
     );
     assert_eq!(
         lines.phases(),
-        PHASES,
-        "each worker phase is logged once, in order"
+        STOPPED_PHASES,
+        "each worker phase is logged once, in order, then the supervisor's teardown phases"
     );
 }

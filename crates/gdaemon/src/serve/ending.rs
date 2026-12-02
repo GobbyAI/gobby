@@ -7,7 +7,7 @@ use anyhow::Result;
 use tokio::runtime::Runtime;
 use tokio::time::Instant;
 
-use super::TARGET;
+use super::{ServeExit, TARGET};
 use crate::lifecycle::stop::budget::by_end;
 use crate::lifecycle::stop::control::StopControl;
 
@@ -22,7 +22,10 @@ pub(crate) async fn by_teardown<T>(
         return served.await;
     };
     tokio::select! { biased;
-        result = served => result,
+        result = served => {
+            stop.teardown_phase("front_door_closed");
+            result
+        }
         () = overrun(stop) => {
             tracing::error!(target: TARGET, "stop exceeded its budget");
             anyhow::bail!("stop exceeded its budget")
@@ -50,5 +53,14 @@ pub(crate) fn end_runtime(runtime: Runtime, stop: Option<&StopControl>) {
             runtime.shutdown_timeout(budget.teardown.saturating_duration_since(Instant::now()))
         }
         None => drop(runtime),
+    }
+}
+
+/// Logs the end of a committed stop once its runtime has ended: T6.
+pub(crate) fn log_end(result: &Result<ServeExit>, stop: Option<&StopControl>) {
+    let Some(stop) = stop else { return };
+    match result {
+        Ok(ServeExit::ReExec) => stop.teardown_phase("reexec"),
+        _ => stop.teardown_phase("exited"),
     }
 }

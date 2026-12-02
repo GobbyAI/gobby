@@ -171,16 +171,16 @@ fn stalled(
 #[test]
 fn stalled_frame_past_one_second_still_sends_hold_and_session_end() {
     let Some(_url) = test_hub() else { return };
-    let (drain, mut failures, timed) = stalled("stop-entry-stalled", STALLED_FRAME, json!({}));
+    let (mut drain, mut failures, timed) = stalled("stop-entry-stalled", STALLED_FRAME, json!({}));
     if let Some([written, entered]) = timed {
         failures.extend(entry_failure(written, entered, ENTRY_BOUND + ENTRY_SLACK));
         let first = drain
             .drain_events()
             .first()
             .map(|event| event["pid"].clone());
-        let replaced = wait_until(OPEN_WAIT, || drain.boots() == 2);
-        if !replaced {
-            failures.push(format!("the restart replaces the worker{}", drain.notes()));
+        // A signal stop takes no intent from the marker: gdaemon exits (`stop_end`).
+        if let Err(failure) = drain.wait_daemon_exit() {
+            failures.push(failure);
         }
         let events: Vec<String> = drain
             .drain_events()

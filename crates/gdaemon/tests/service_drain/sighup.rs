@@ -63,6 +63,12 @@ fn rust_mode_sighup_takes_the_ordered_stop() {
             "worker_reaped",
             "handoff_released",
             "marker_read",
+            "jobs_ended",
+            "lease_released",
+            "handoff_released",
+            "services_stopped",
+            "front_door_closed",
+            "exited",
         ]
     );
     assert!(!exit.marker_exists, "a signal stop wrote no marker");

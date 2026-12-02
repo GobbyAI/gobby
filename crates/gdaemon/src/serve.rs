@@ -585,6 +585,7 @@ where
         ending::by_teardown(stop_control.as_ref(), served).await
     });
     ending::end_runtime(runtime, stop_control.as_ref());
+    ending::log_end(&result, stop_control.as_ref());
     exit_on_readiness_failure(&result);
     result
 }

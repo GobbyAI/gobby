@@ -200,9 +200,10 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
     });
     phases.push(("gobby stop returned", began.elapsed()));
     let events = drain.events_of(worker);
-    if events != ["shutdown", "exit"] {
+    if events != ["signal", "shutdown", "exit"] {
         failures.push(format!(
-            "the route stopped the worker: no signal, one shutdown, a clean exit: {events:?}"
+            "the route stopped the worker: gdaemon's SIGTERM (W2, worker_terminated), one \
+             shutdown, a clean exit: {events:?}"
         ));
     }
     failures.extend(http_stop_frame_failures(&drain.frames()));
@@ -360,9 +361,10 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
         )),
     }
     let events = drain.events_of(worker);
-    if events != ["shutdown", "exit"] {
+    if events != ["signal", "shutdown", "exit"] {
         failures.push(format!(
-            "the route retired the worker: no signal, one shutdown, a clean exit: {events:?}"
+            "the route retired the worker: gdaemon's SIGTERM (W2, worker_terminated), one \
+             shutdown, a clean exit: {events:?}"
         ));
     }
     let retired: Vec<Value> = drain

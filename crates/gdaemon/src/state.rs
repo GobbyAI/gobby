@@ -297,6 +297,7 @@ impl RuntimeState {
                 .unwrap_or_else(PoisonError::into_inner) = None;
             let end = supervisor.teardown_end(T4_SERVICES);
             services.stop(drain, end).await?;
+            supervisor.teardown_phase("services_stopped");
             match outcome? {
                 SupervisorExit::Stopped | SupervisorExit::StopTerminals => return Ok(()),
                 SupervisorExit::Refused => {

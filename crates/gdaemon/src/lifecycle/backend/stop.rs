@@ -36,6 +36,7 @@ use crate::lifecycle::stop::budget::{MARKER_IO, StopBudget, T3_GUARD};
 use crate::lifecycle::stop::control::{
     CommittedStop, MarkerSpec, StopIntent, StopRequest, StopRequests,
 };
+use crate::lifecycle::stop::phase;
 use crate::lifecycle::worker_exchange::ExchangeDriver;
 use crate::startup::progress::shared;
 
@@ -97,11 +98,6 @@ pub(super) enum RetireEnd {
 
 /// A marker writer that missed its deadline and may still be running.
 type Writer = JoinHandle<io::Result<Published>>;
-
-/// Logs one worker phase at its end.
-fn phase(name: &str) {
-    tracing::info!(target: "gobby.daemon", "stop phase {name}");
-}
 
 impl BackendSupervisor {
     /// The supervisor whose stop driver publishes each marker through `publish`.
@@ -331,6 +327,7 @@ impl BackendSupervisor {
                 .map_or(deadline, |budget| deadline.min(budget.teardown));
             release_handoff_guard(guard, deadline).await;
         }
+        self.teardown_phase("handoff_released");
     }
 
     /// W2's SIGTERM to the worker's group, or a test's injected failure.

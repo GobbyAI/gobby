@@ -201,6 +201,13 @@ impl StopControl {
         self.0.exit_intent.subscribe()
     }
 
+    /// Logs one teardown phase at its end. Without a committed stop it logs nothing.
+    pub(crate) fn teardown_phase(&self, name: &str) {
+        if self.0.exit_intent.borrow().is_some() {
+            super::phase(name);
+        }
+    }
+
     pub(crate) fn park_handoff_guard(&self, guard: HandoffGuard) {
         *lock(&self.0.handoff_guard) = Some(guard);
     }
