@@ -1,4 +1,5 @@
 use anyhow::Result;
+use gobby_tasks::query::{ListFilters, list_tasks_snapshot};
 use gobby_tasks::{
     DependencyDirection, TaskQueue, dependency_cycles, dependency_tree, list_cross_project_tasks,
     list_task_ids, queue_task_ids, search_tasks,
@@ -13,7 +14,7 @@ use support::{
 
 #[test]
 fn list_matches_python() -> Result<()> {
-    with_database(async |client| {
+    with_database(async |mut client| {
         assert_eq!(
             list_task_ids(&client, PROJECT, None, 2, 1).await?,
             [CHILD, BLOCKER],
@@ -22,6 +23,15 @@ fn list_matches_python() -> Result<()> {
             list_task_ids(&client, PROJECT, Some(BLOCKED), 50, 0).await?,
             [BLOCKED_CHILD],
         );
+        let filters = ListFilters {
+            project: Some(PROJECT),
+            title_contains: Some("blocked"),
+            ..ListFilters::default()
+        };
+        let page = list_tasks_snapshot(&mut client, &filters, 1, 1).await?;
+        assert_eq!(page.total, 2);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].1["id"], BLOCKED_CHILD);
         Ok(())
     })
 }
@@ -92,22 +102,22 @@ fn dependency_graph_matches_python() -> Result<()> {
 
 #[test]
 fn search_matches_python() -> Result<()> {
-    with_database(async |client| {
+    with_database(async |mut client| {
         assert_eq!(
-            search_tasks(&client, PROJECT, "fox", 20, 0.0).await?,
+            search_tasks(&mut client, PROJECT, "fox", 20, 0.0).await?,
             [(ROOT.to_owned(), 1.0)],
         );
         assert_eq!(
-            search_tasks(&client, PROJECT, "\"fox trail\"", 20, 1.0).await?,
+            search_tasks(&mut client, PROJECT, "\"fox trail\"", 20, 1.0).await?,
             [(ROOT.to_owned(), 1.0)],
         );
         assert!(
-            search_tasks(&client, PROJECT, "fox", 20, 1.01)
+            search_tasks(&mut client, PROJECT, "fox", 20, 1.01)
                 .await?
                 .is_empty()
         );
         assert!(
-            search_tasks(&client, PROJECT, "!?", 20, 0.0)
+            search_tasks(&mut client, PROJECT, "!?", 20, 0.0)
                 .await?
                 .is_empty()
         );
@@ -134,18 +144,23 @@ fn hub_negative_limit_matches_postgres_error() -> Result<()> {
             list_cross_project_tasks(&client, -1).await,
             json!({"success": false, "error": error}),
         );
+        let rows = list_cross_project_tasks(&client, 2).await;
+        assert_eq!(rows["success"], true);
+        assert_eq!(rows["count"], 2);
+        assert_eq!(rows["tasks"][0]["id"], BLOCKER);
+        assert_eq!(rows["tasks"][0]["state"]["name"], "open");
         Ok(())
     })
 }
 
 #[test]
 fn read_queries_leave_db_unchanged() -> Result<()> {
-    with_database(async |client| {
+    with_database(async |mut client| {
         let before = snapshot(&client).await?;
         list_task_ids(&client, PROJECT, None, 50, 0).await?;
         queue_task_ids(&client, PROJECT, TaskQueue::Ready, 50, 0).await?;
         dependency_tree(&client, BLOCKED, DependencyDirection::Both, 10).await?;
-        search_tasks(&client, PROJECT, "fox", 20, 0.0).await?;
+        search_tasks(&mut client, PROJECT, "fox", 20, 0.0).await?;
         list_cross_project_tasks(&client, 50).await;
         assert_eq!(snapshot(&client).await?, before);
         Ok(())

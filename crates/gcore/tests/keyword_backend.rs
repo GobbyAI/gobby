@@ -139,6 +139,10 @@ fn keyword_aliases_and_stats_match_python() {
     let mut fitted = FittedIndex::default();
     fitted.fit(&[("entry-one", "fox"), ("entry-two", "trail")]);
     assert_eq!(fitted.len(), 2);
+    assert_eq!(fitted.stats(&ENTRIES).document_count, 2);
+    assert!(fitted.stats(&ENTRIES).fitted);
+    fitted.clear();
+    assert!(!fitted.stats(&ENTRIES).fitted);
 }
 
 #[test]
@@ -152,4 +156,7 @@ fn keyword_fitted_scoring_matches_python() {
     assert!(!fitted.needs_refit());
     fitted.mark_update();
     assert!(fitted.needs_refit());
+    fitted.fit(&[("street", "Straße"), ("terminal", "Σίσυφος")]);
+    assert_eq!(fitted.search("STRASSE", 10), [("street".into(), 1.0)]);
+    assert!(!fitted.needs_refit());
 }

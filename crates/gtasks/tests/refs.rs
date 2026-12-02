@@ -20,7 +20,8 @@ fn row_projections_match_python() -> Result<()> {
             assert_eq!(projection["ref"], "#2");
             assert_eq!(projection["parent_task_id"], ROOT);
             assert_eq!(projection["title"], "child");
-            assert_eq!(projection["state"], "open");
+            assert_eq!(projection["state"]["name"], "open");
+            assert_eq!(projection["state"]["is_blocked"], false);
             assert_eq!(projection["priority"], 1);
             assert_eq!(projection["category"], json!(null));
             assert_eq!(projection["path_cache"], "1.2");
