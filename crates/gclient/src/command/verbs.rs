@@ -438,7 +438,9 @@ impl Action {
                                 format!(
                                     "{}  {}  {}",
                                     pane.id,
-                                    pane.label.as_deref().unwrap_or(""),
+                                    crate::ui::text::sanitize_terminal_line(
+                                        pane.label.as_deref().unwrap_or(""),
+                                    ),
                                     pane.terminal_id.as_deref().unwrap_or("")
                                 )
                             })

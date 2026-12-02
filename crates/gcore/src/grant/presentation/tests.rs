@@ -7,8 +7,8 @@ use crate::grant::{EXPECTED_API_CONTRACT, GRANT_VERSION, expected_schema_identit
 
 const SECRET: &[u8] = b"presentation-test-secret";
 /// Checksum and signature Python's `sign_grant` produces for the golden grant.
-const PYTHON_CHECKSUM: &str = "fcab48a219993277a7f6c00f34096b0b4cf90b55df63ee9e51bbbf904a4f628f";
-const PYTHON_SIGNATURE: &str = "d77716951c17e69a21f76ff71aef30cec10fc8c3ef563aca32f16fe6867051a9";
+const PYTHON_CHECKSUM: &str = "9a84ef1cb248dfb750d7bcd716d59095311a92faf1e647077c9f3799236b8b74";
+const PYTHON_SIGNATURE: &str = "5dd3fa99472ea9bc17777c80c1be76c50216fe38ddc85f1d83f310b09ac53548";
 const TOKEN: &str = "cafebabedeadbeef";
 const EPOCH: i64 = 7;
 const NOW: i64 = 1_700_000_100;

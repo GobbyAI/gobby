@@ -151,7 +151,7 @@ async fn advance_until(mut reached: impl FnMut() -> bool) -> bool {
 fn show_roster(workspace: &Workspace<LiveDaemon>, chrome: &mut Chrome) {
     for terminal_id in workspace.roster_terminal_ids() {
         if let Some(pane) = workspace.pane_for_terminal(&terminal_id) {
-            chrome.open_pane(pane, workspace.pane(pane).display_name());
+            chrome.open_pane(pane, workspace.pane(pane).display_name().as_ref());
         }
     }
 }

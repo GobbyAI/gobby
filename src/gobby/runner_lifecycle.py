@@ -155,6 +155,11 @@ async def run_daemon(
 
         main_loop = asyncio.get_running_loop()
         runner.main_loop = main_loop
+        workspace_ops = getattr(runner.websocket_server, "workspace_ops", None)
+        if workspace_ops is not None and runner.database is not None:
+            from gobby.runner_broadcasting import setup_pane_label_broadcasting
+
+            setup_pane_label_broadcasting(runner.database, workspace_ops, loop=main_loop)
         http_services = getattr(runner.http_server, "services", None)
         if http_services is not None:
             http_services.main_loop = main_loop

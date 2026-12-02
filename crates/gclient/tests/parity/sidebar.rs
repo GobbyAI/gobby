@@ -381,7 +381,7 @@ parity_tests! {
             let first = row_str(&terminal, body.y, 25);
             let second = row_str(&terminal, body.y + 1, 25);
             let third = row_str(&terminal, body.y + 2, 25);
-            assert_eq!(first, format!(" {} default", dot(RowState::Working)));
+            assert_eq!(first, format!(" {} one", dot(RowState::Working)));
             assert!(third.trim().is_empty(), "{third:?}");
             // upstream: `!contains("working")`; gclient's working glyph is the
             // whole indicator, so no line carries the word.
@@ -389,7 +389,7 @@ parity_tests! {
             assert!(!second.contains("working"));
             assert!(!third.contains("working"));
 
-            let workspace_x = find_symbol_x(&terminal, body.y, body.width, "d");
+            let workspace_x = find_symbol_x(&terminal, body.y, body.width, "o");
             let workspace_style = style_at(&terminal, workspace_x, body.y);
             assert_eq!(workspace_style.fg, Some(p.selection_ink.ink(p.text)));
             assert!(workspace_style.add_modifier.contains(Modifier::BOLD));
@@ -414,7 +414,7 @@ parity_tests! {
             let p = palette();
             let project_body = section_body(&board, &chrome, area, SidebarSection::Projects);
             let project = style_at(&terminal, find_symbol_x(&terminal, project_body.y, project_body.width, "o"), project_body.y);
-            let agent = style_at(&terminal, find_symbol_x(&terminal, body.y, body.width, "d"), body.y);
+            let agent = style_at(&terminal, find_symbol_x(&terminal, body.y, body.width, "o"), body.y);
 
             // #23280 Option B: a project name is bold accent whatever its
             // state, and an unfocused agent's definition is plain text.
@@ -526,7 +526,7 @@ parity_tests! {
             // upstream: `" pi"` / `" claude"` (agent-only rows); gclient leads
             // with the state glyph and title on every other row.
             let first = row_str(&terminal, body.y, body.width);
-            assert!(first.contains(" default"), "rendered row: {first:?}");
+            assert!(first.starts_with("   pi "), "rendered row: {first:?}");
             assert_eq!(hits.agents.len(), 1);
             assert_eq!(hits.agents[0].0, "agent:pi");
             assert_eq!(hits.agents[0].1.height, 3);

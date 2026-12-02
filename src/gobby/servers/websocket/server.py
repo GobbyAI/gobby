@@ -749,6 +749,7 @@ class WebSocketServer(
         self._terminal_shutdown_in_progress = True
         server = self._server
         try:
+            await self._stop_attention_hint()
             # Cancel idle cleanup task
             if self._cleanup_task and not self._cleanup_task.done():
                 self._cleanup_task.cancel()
