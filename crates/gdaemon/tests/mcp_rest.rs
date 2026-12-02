@@ -80,6 +80,8 @@ use crate::mcp_runtime::{ContextHandles, no_node_name};
 /// The Native fixture server and the Proxy fixture server, which has no entry.
 const NATIVE: &str = "fixture-rest-native";
 const REMOTE: &str = "fixture-rest-remote";
+/// Python's proxy namespace, which names no real server.
+const NAMESPACE: &str = "gobby";
 const KEY: &str = "fixture-rest-key";
 /// The project the op and the endpoint answer as the dispatch project.
 const DISPATCH_PROJECT: &str = "4b000000-0000-4000-8000-0000000000cc";
@@ -238,6 +240,8 @@ enum Ep {
     Echo(&'static str, Value),
     /// A dispatched MCP tool result.
     Tool(Value),
+    /// `status` and `body` as they stand.
+    Raw(u16, Value),
 }
 
 #[derive(Default)]
@@ -325,6 +329,7 @@ fn reply(
                 dispatched(&request, DISPATCH_PROJECT, "call_tool_result", result),
                 now,
             ),
+            Some(Ep::Raw(status, body)) => (status, body, now),
             None => (500, json!({"error": "unscripted"}), now),
         };
     }
@@ -1695,6 +1700,120 @@ fn failed_results_answer_pythons_rest_failure_shapes() {
                 ok(json!({"error": snippet, "result": tool_result, "success": false})),
                 ok(json!({"success": false, "error": "fixture failure", "code": 7})),
             )
+        );
+    });
+}
+
+/// The calls' moves of the three counters while `run` runs.
+async fn moved<F: std::future::Future<Output = R>, R>(run: F) -> (R, Vec<u64>) {
+    let start = counters();
+    let result = run.await;
+    let moved = counters().iter().zip(start).map(|(e, s)| e - s).collect();
+    (result, moved)
+}
+
+/// The endpoint's answer that it dispatched nothing: `result` as Python's call gave it.
+fn undispatched(server: &str, tool: &str, result: Value) -> Ep {
+    Ep::Raw(
+        200,
+        json!({
+            "compat": 1, "dispatched": false, "outcome_class": "invalid_call",
+            "server_name": server, "tool_name": tool, "arguments": {},
+            "effective_session_id": null, "project_id": DISPATCH_PROJECT,
+            "result_type": "dict", "result": result,
+        }),
+    )
+}
+
+/// Python's call route answers an unexpected error 500 "Internal server error", counting
+/// the call as failed (`execution.py:695`, `:705`): so does an endpoint failure on REST.
+#[test]
+fn an_unexpected_endpoint_failure_answers_500_internal_server_error() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.endpoint(Ep::Raw(500, json!({"error": "internal error"})));
+        fixture.endpoint(Ep::Raw(502, json!({"error": "bad gateway"})));
+        let (replies, counted) = moved(async {
+            (
+                fixture
+                    .send(&Req::call(REMOTE, "remote_tool", json!({})))
+                    .await,
+                fixture
+                    .send(&Req::per_tool(REMOTE, "remote_tool", json!({})))
+                    .await,
+            )
+        })
+        .await;
+        let internal = Reply {
+            status: 500,
+            body: json!({"detail": "Internal server error"}),
+        };
+        assert_eq!(replies, (internal.clone(), internal));
+        assert_eq!(counted, [2, 0, 2]);
+    });
+}
+
+/// A server Python does not resolve, and Python's own namespace naming a tool no server
+/// has (`SERVER_NOT_FOUND`), answer the call route's 200 "Unknown MCP server" body and move
+/// only the total (`execution.py:630-645`), on the endpoint's answer and on the op's
+/// unresolved answer alike. A dispatched result carrying the same code is the tool's own.
+#[test]
+fn an_unknown_server_answers_pythons_unknown_server_body_and_counts_only_the_total() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let missing = "fixture-rest-missing";
+        let not_found = |server: &str, error: String| {
+            json!({
+                "success": false, "error": error, "error_code": "SERVER_NOT_FOUND",
+                "server_name": server, "tool_name": "probe",
+            })
+        };
+        let scoped = not_found(
+            missing,
+            format!("Server '{missing}' not found in project scope {CALLER_PROJECT}"),
+        );
+        let namespace = not_found(
+            NAMESPACE,
+            "Tool 'probe' not found on any server (server_name='gobby' is not a real server \
+             — use list_mcp_servers() to discover server names)"
+                .into(),
+        );
+        fixture.endpoint(undispatched(missing, "probe", scoped.clone()));
+        fixture.endpoint(undispatched(NAMESPACE, "probe", namespace));
+        let mut unresolved = allow(missing, "probe", json!({}), json!({}));
+        unresolved["unresolved"] = scoped.clone();
+        fixture.decide(unresolved);
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, scoped.clone()));
+        let (replies, counted) = moved(async {
+            let mut replies = Vec::new();
+            for request in [
+                Req::call(missing, "probe", json!({})),
+                Req::per_tool(NAMESPACE, "probe", json!({})),
+                Req::call(missing, "probe", json!({})).wrapped(),
+            ] {
+                replies.push(fixture.send(&request).await);
+            }
+            replies
+        })
+        .await;
+        let unknown = |server: &str| {
+            ok(json!({"success": false, "error": format!("Unknown MCP server: '{server}'")}))
+        };
+        assert_eq!(
+            replies,
+            [unknown(missing), unknown(NAMESPACE), unknown(missing)]
+        );
+        assert_eq!(counted, [3, 0, 0]);
+        // A tool that ran and answered the same code answers as a failed result.
+        let ran = fixture
+            .send(&Req::call(REMOTE, "remote_tool", json!({})))
+            .await;
+        assert_eq!(ran, ok(scoped));
+        assert_eq!(
+            fixture.log.events(),
+            ["endpoint", "endpoint", "context", "op before", "endpoint"]
         );
     });
 }
