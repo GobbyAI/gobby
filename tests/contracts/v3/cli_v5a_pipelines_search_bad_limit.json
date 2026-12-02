@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_search_bad_limit",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby pipelines search",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "search",
+      "cli-v5a-seeded",
+      "--limit",
+      "many"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby pipelines search [OPTIONS] QUERY\nTry 'gobby pipelines search --help' for help.\n\nError: Invalid value for '--limit': 'many' is not a valid integer.\n"
+  },
+  "mask": []
+}

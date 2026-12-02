@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_webhooks_test",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby webhooks test",
+  "invocation": {
+    "argv": [
+      "webhooks",
+      "test",
+      "cli-v5a-webhook"
+    ],
+    "stdin": null
+  },
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "cli-v5a-webhook.example"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

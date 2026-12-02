@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_commit_list_none_linked",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks commit list",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "commit",
+      "list",
+      "c2000000-0000-4000-8000-000000000003"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "mask": []
+}

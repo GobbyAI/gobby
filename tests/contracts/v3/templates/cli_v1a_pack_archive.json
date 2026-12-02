@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_pack_archive",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby pack",
+  "invocation": {
+    "argv": [
+      "pack",
+      "@root:cwd@/cli-v1a-pack.tar.gz",
+      "--no-docker",
+      "--no-transcripts"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker"
+        ]
+      }
+    },
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": "*.tar.gz"
+      }
+    }
+  ],
+  "mask": []
+}

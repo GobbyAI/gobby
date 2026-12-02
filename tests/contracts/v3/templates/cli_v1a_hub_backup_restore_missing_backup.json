@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_hub_backup_restore_missing_backup",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby hub-backup restore",
+  "invocation": {
+    "argv": [
+      "hub-backup",
+      "restore",
+      "@root:cwd@/no-such-backup",
+      "--database-url",
+      "@run:database_url@",
+      "--yes"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

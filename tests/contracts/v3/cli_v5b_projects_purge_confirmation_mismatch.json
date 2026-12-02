@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_purge_confirmation_mismatch",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby projects purge",
+  "invocation": {
+    "argv": [
+      "projects",
+      "purge",
+      "cli-v5b-project",
+      "--confirm",
+      "cli-v5b-wrong"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Confirmation mismatch. Enter the exact project name: cli-v5b-project\n"
+  },
+  "mask": []
+}

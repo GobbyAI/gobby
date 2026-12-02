@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_show_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby worktrees show",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "show",
+      "a3110000-0000-4000-8000-000000000003",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"id\": \"@uuid:1@\",\n  \"project_id\": \"@uuid:2@\",\n  \"machine_id\": \"@uuid:3@\",\n  \"task_id\": null,\n  \"branch_name\": \"synthetic-worktree\",\n  \"worktree_path\": \"@root:cwd@/synthetic-worktree\",\n  \"base_branch\": \"main\",\n  \"agent_session_id\": \"@uuid:4@\",\n  \"status\": \"active\",\n  \"created_at\": \"@ts:1@\",\n  \"updated_at\": \"@ts:1@\",\n  \"last_activity_at\": null,\n  \"merged_at\": null,\n  \"merge_state\": null,\n  \"cleanup_after\": null,\n  \"workspace_role\": \"task\"\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_edit_no_changes",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby cron edit",
+  "invocation": {
+    "argv": [
+      "cron",
+      "edit",
+      "cli-v5a-user"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "No changes specified.\n"
+  },
+  "mask": []
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_stats_seeded",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks stats",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "stats"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Task Statistics:\n  Total: 6\n\n  By State:\n    Blocked: 1\n    Closed: 1\n    Deferred: 0\n    Escalated: 1\n    In Progress: 0\n    Needs Human: 0\n    Open: 3\n\n  Claimed: 0\n  Unclaimed Active: 5\n\n  Ready (no blockers): 3\n  Blocked: 1\n\n  Critical Priority: 0\n  High Priority: 1\n  Medium Priority: 3\n  Low Priority: 2\n  Backlog Priority: 0\n  Other Priority: 0\n\n  By Type:\n    task: 2\n    epic: 1\n    bug: 1\n    feature: 1\n    chore: 1\n",
+    "stderr": ""
+  },
+  "mask": []
+}

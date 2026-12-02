@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_list_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills list",
+  "invocation": {
+    "argv": [
+      "skills",
+      "list",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

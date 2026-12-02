@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_show_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby worktrees show",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "show",
+      "a3110000-0000-4000-8000-000000000003",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "mask": []
+}

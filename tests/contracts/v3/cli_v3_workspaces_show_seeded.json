@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_show_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby workspaces show",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "show",
+      "a3110000-0000-4000-8000-000000000011",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_workspace.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"workspace\": {\n    \"id\": \"@uuid:1@\",\n    \"machine_id\": \"@uuid:2@\",\n    \"ref\": 21,\n    \"name\": \"synthetic-cli-workspace\",\n    \"focused_project_id\": null,\n    \"focused_tab_id\": null,\n    \"created_at\": \"@ts:1@\",\n    \"updated_at\": \"@ts:1@\",\n    \"node_ref\": 0\n  },\n  \"tabs\": [],\n  \"panes\": []\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

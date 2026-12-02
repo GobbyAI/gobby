@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_recommend_tools_no_embedding_provider",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f",
+    "known_bad_candidate:cli-recommend-tools-hides-a-daemon-error"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy recommend-tools",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "recommend-tools",
+      "cli-v5b echo",
+      "--mode",
+      "semantic"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "No tool recommendations found.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

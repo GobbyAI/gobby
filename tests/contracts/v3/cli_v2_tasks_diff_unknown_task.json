@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_diff_unknown_task",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks diff",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "diff",
+      "c2000000-0000-4000-8000-0000000000ff"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Task '@uuid:1@' not found\n"
+  },
+  "mask": []
+}

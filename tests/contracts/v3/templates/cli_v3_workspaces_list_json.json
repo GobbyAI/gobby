@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_list_json",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby workspaces list",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "list",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [{"sql": "cli_v3_reset.sql"}, {"sql": "cli_v3_workspace.sql"}],
+  "mask": []
+}

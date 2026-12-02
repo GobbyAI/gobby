@@ -1,5 +1,5 @@
 //! Lease liveness through a supervised lifetime: the heartbeat's lock bound, the pulse that
-//! owns the heartbeat in flight, and lease-scoped work.
+//! owns the heartbeat in flight.
 //!
 //! This lives apart from `backend.rs` to keep that file under the 1,000-line ceiling.
 
@@ -19,25 +19,6 @@ use tokio::{
 /// and nothing longer is waited for. It is not `BackendConfig::lease_lock_limit`, the startup
 /// budget of a lifetime that has admitted nothing.
 pub const HEARTBEAT_LOCK_LIMIT: Duration = RECOVERY_TIMEOUT.saturating_add(Duration::from_secs(1));
-
-/// Work that runs only inside a verified lease lifetime.
-pub trait LeaseScoped {
-    /// Starts the work. Called once, under the lease lock, right after the lifetime's entry
-    /// heartbeat verified the lease.
-    fn admit(&mut self) -> Result<()>;
-    /// Ends the work while the lease is still held (`exit` is None for an error).
-    fn end(&mut self, exit: Option<SupervisorExit>) -> impl Future<Output = ()> + Send;
-}
-
-impl LeaseScoped for () {
-    fn admit(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    fn end(&mut self, _: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
-    }
-}
 
 impl BackendSupervisor {
     /// Holds the intent marker's read after each backend exit while `hold.held` is true.

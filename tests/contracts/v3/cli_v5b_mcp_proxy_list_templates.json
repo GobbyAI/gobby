@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_list_templates",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy list-templates",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "list-templates"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "cli-v5b-template  project  user\n",
+    "stderr": ""
+  },
+  "mask": []
+}

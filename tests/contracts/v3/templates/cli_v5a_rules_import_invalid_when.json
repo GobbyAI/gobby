@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_import_invalid_when",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rules import",
+  "invocation": {
+    "argv": [
+      "rules",
+      "import",
+      "@root:cwd@/cli-v5a-mixed.yaml"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "checkout"
+  },
+  "seed": [
+    {
+      "file": {
+        "path": "cli-v5a-mixed.yaml",
+        "mtime": "2026-01-01T00:00:00Z",
+        "text": "group: cli-v5a-mixed\nrules:\n  cli-v5a-mixed-valid:\n    event: stop\n    when: \"False\"\n    effects:\n      - type: block\n        reason: cli-v5a-mixed-valid\n  cli-v5a-mixed-invalid:\n    event: stop\n    when: \"((\"\n    effects:\n      - type: block\n        reason: cli-v5a-mixed-invalid\n"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "rule_definitions",
+      "key": [
+        "name",
+        "project_id"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "enabled",
+        "source",
+        "definition_json"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

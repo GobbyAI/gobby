@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_hold_help",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby rollback hold",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "hold",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby rollback hold [OPTIONS] COMMAND [ARGS]...\n\n  Keep the retained generations of a window from pruning, so a rollback can\n  reach them.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  clear   Clear the stored hold and any task-bound landing freeze of the...\n  extend  Move the expiry of the stored hold for the holder of its token.\n  set     Hold the generations until a time; prints the token that...\n  status  Show the stored hold.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

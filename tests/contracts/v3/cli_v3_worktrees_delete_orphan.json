@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_delete_orphan",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby worktrees delete",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "delete",
+      "a3110000-0000-4000-8000-000000000003",
+      "--yes"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_daemon_owner.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_unassigned.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_foreign_owner.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: {\"current_machine_id\": \"@uuid:1@\", \"error\": \"Worktree @uuid:2@ belongs to machine @uuid:3@, not current machine @uuid:1@\", \"error_code\": \"machine_ownership_mismatch\", \"owner_machine_id\": \"@uuid:3@\", \"resource_id\": \"@uuid:2@\", \"resource_kind\": \"worktree\", \"success\": false}\n"
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "branch_name"
+      ],
+      "columns": [
+        "branch_name",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

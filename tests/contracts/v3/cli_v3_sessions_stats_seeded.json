@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_stats_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby sessions stats",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "stats",
+      "--project",
+      "00000000-0000-0000-0000-000000000e2e"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Session Statistics:\n  Total Sessions: 1\n\n  By Status:\n    completed: 1\n\n  By Source:\n    codex: 1\n",
+    "stderr": ""
+  },
+  "mask": []
+}

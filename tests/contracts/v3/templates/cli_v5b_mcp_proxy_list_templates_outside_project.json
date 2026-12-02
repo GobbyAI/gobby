@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_list_templates_outside_project",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby mcp-proxy list-templates",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "list-templates"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

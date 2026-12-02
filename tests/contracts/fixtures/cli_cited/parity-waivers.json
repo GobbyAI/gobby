@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "probe.cli-schema.native-help",
+      "surface": "CLI gobby schema",
+      "behaviour": "Synthetic fixture entry: the native help lists one more subcommand than the Python help.",
+      "decision": "#25947",
+      "replacement": "The native_response the fixture case asserts."
+    }
+  ]
+}

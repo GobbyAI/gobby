@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_clones_merge_unsupported_route",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a",
+    "known_bad_candidate:cli-clones-legacy-mcp-route"
+  ],
+  "ledger_key": "CLI gobby clones merge",
+  "invocation": {
+    "argv": [
+      "clones",
+      "merge",
+      "a3110000-0000-4000-8000-000000000004",
+      "--target",
+      "main",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "HTTP Error 404: {\"detail\":\"Not Found\"}\n"
+  },
+  "mask": []
+}

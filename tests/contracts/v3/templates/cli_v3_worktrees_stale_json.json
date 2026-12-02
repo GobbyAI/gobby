@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_stale_json",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby worktrees stale",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "stale",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    }
+  ],
+  "mask": []
+}

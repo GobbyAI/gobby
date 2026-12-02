@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_send_unknown_channel",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms send",
+  "invocation": {
+    "argv": [
+      "comms",
+      "send",
+      "cli-v5b-absent-channel",
+      "cli-v5b message"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

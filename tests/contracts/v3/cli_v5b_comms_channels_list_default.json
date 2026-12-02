@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_list_default",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby comms channels list-default",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "list-default"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "ID                                   | Name                    | Type       | Enabled\n-------------------------------------------------------------------------------------\n@uuid:1@ | cli-v5b-slack           | slack      | Yes    \n@uuid:2@ | cli-v5b-retired-channel | gobby_chat | Yes    \n",
+    "stderr": ""
+  },
+  "mask": []
+}

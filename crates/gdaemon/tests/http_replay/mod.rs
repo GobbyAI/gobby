@@ -6,15 +6,30 @@
 //!
 //! Proxy self-replay is the fixture-validity gate. The observation is the recording itself, with
 //! each normalized token re-expanded to a raw value that the case's normalizers map back to the
-//! same token; `@pattern@` inside a response string becomes its rule's sample. The transport
-//! (the front door, the WS route, the CLI process) is real; the database and `pg_notify` are not
-//! observed in-process, so their observed values come from the recording (the full-daemon leg
-//! owns those observers, a found line).
+//! same token; `@pattern@` inside a response string becomes its rule's sample. The transport (the
+//! front door, the WS route) is real; a CLI case runs its process only against a daemon its replay
+//! names (`cli_observe`), so its self-replay is the recording. The database and `pg_notify` are
+//! not observed in-process, so their observed values come from the
+//! recording (the full-daemon leg owns those observers, a found line).
 
 mod adapters;
 mod b64_json;
 mod backend;
 pub(crate) mod body_placeholders;
+#[cfg(test)]
+mod catalog_format_tests;
+mod cited_fixture;
+#[cfg(test)]
+mod cited_fixture_tests;
+#[cfg(test)]
+mod cli_files_tests;
+#[cfg(test)]
+mod cli_key_tests;
+mod cli_observe;
+#[cfg(test)]
+mod cli_replay_tests;
+mod cli_sandbox;
+mod cli_send_policy;
 mod compare;
 pub(crate) mod corpus;
 mod corpus_pilot;
@@ -24,10 +39,14 @@ mod differential;
 mod driver_tests;
 #[cfg(test)]
 mod edge_capture_tests;
+#[cfg(test)]
+mod external_argv_tests;
 mod large_body;
 pub(crate) mod mcp_session;
 #[cfg(test)]
 mod mcp_session_tests;
+#[cfg(test)]
+mod native_answer_tests;
 pub(crate) mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
@@ -44,10 +63,12 @@ mod signed_headers;
 mod skill_reference_tests;
 mod soak;
 mod summary;
+mod text_alias;
+#[cfg(test)]
+mod text_alias_tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub(crate) use backend::{AgentBearer, Backends, Door, Presents, start_door_task};
@@ -146,6 +167,11 @@ impl std::fmt::Debug for DriverError {
 pub struct Transports {
     /// The `gobby` entry point a CLI case runs.
     pub gobby: PathBuf,
+    /// The daemon a CLI case runs against. With none, a self-replay answers it from its recording.
+    pub cli_daemon_url: Option<String>,
+    /// The replay target's run database, which a CLI case's sealed bootstrap names. With none, a
+    /// CLI case run against a named daemon is refused before its child starts.
+    pub cli_database_url: Option<String>,
     /// The text frames the WS stub sends in place of the recording's reply, when set.
     pub ws_reply: Option<Vec<String>>,
     /// A relay between the front door and the WS stub, when set.
@@ -165,6 +191,8 @@ impl Transports {
     pub fn recorded() -> Self {
         Self {
             gobby: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.venv/bin/gobby"),
+            cli_daemon_url: None,
+            cli_database_url: None,
             ws_reply: None,
             ws_hop: None,
             ws_after_reply: Vec::new(),
@@ -221,7 +249,7 @@ pub async fn observe_on(
             }
         },
         Kind::Ws => observe_ws(case, window, transports).await,
-        Kind::Cli => observe_cli(case, home, &transports.gobby),
+        Kind::Cli => cli_observe::observe_cli(case, window, transports),
     }
 }
 
@@ -579,75 +607,6 @@ fn decode_text_frames(mut bytes: &[u8]) -> Result<Vec<String>, DriverError> {
     Ok(payloads)
 }
 
-/// A CLI observation: the sealed environment of `composer_proof.py` (no database URL, a temporary
-/// home), the repo's `gobby` entry point run with test protection set, and the recorded exit,
-/// stdout and stderr. An absent entry point, or an absent interpreter its `#!` line names, is a
-/// [`DriverError::MissingCli`] naming the case and the absent path.
-fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, DriverError> {
-    let invocation = case
-        .invocation
-        .as_ref()
-        .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
-    let argv = text_list(&invocation["argv"], &case.name)?;
-    let stdin = invocation["stdin"].as_str().map(str::to_owned);
-    let mut command = Command::new(binary);
-    command
-        .args(&argv)
-        .env_clear()
-        .env("HOME", home)
-        .env("GOBBY_HOME", home)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("GOBBY_TEST_PROTECT", "1")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            DriverError::MissingCli {
-                case: case.name.clone(),
-                path: missing_entry_point(binary).unwrap_or_else(|| binary.to_path_buf()),
-            }
-        } else {
-            DriverError::Io(error)
-        }
-    })?;
-    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        std::io::Write::write_all(&mut pipe, text.as_bytes()).map_err(DriverError::Io)?;
-    }
-    let output = child.wait_with_output().map_err(DriverError::Io)?;
-    Ok(Observation {
-        response: json!({
-            "exit": output.status.code().unwrap_or(-1),
-            "stdout": String::from_utf8_lossy(&output.stdout),
-            "stderr": String::from_utf8_lossy(&output.stderr),
-        }),
-        db_delta: Vec::new(),
-        side_effects: Vec::new(),
-    })
-}
-
-/// The absent path that keeps `binary` from running: `binary` itself, or the interpreter its `#!`
-/// line names (a venv entry point whose interpreter is gone). A bare-name interpreter is checked
-/// against the working directory, where the kernel resolves it. `None` when neither is found
-/// absent; a not-found spawn then names `binary`.
-fn missing_entry_point(binary: &Path) -> Option<PathBuf> {
-    if !binary.exists() {
-        return Some(binary.to_path_buf());
-    }
-    let text = std::fs::read(binary).ok()?;
-    let line = text
-        .split(|byte| *byte == b'\n')
-        .next()?
-        .strip_prefix(b"#!")?;
-    let interpreter = String::from_utf8_lossy(line);
-    let interpreter = Path::new(interpreter.split_whitespace().next()?);
-    (!interpreter.exists()).then(|| interpreter.to_path_buf())
-}
-
 /// The observed `db_delta` of a self-replay: each entry's recorded rows, rebuilt as the before and
 /// after snapshots, run through `table_delta` with the entry's own normalizers.
 fn self_db_delta(case: &Case, window: &Window) -> Result<Vec<Value>, DriverError> {
@@ -805,6 +764,12 @@ fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
         None => text.to_owned(),
     }
 }
+
+/// A per-run harness database on the isolated test hub that a probe's sealed run names. The hub
+/// holds no such database: only a probe whose case declares a `db_delta` dials it, and that
+/// probe's live snapshot fails loudly.
+const PROBE_RUN_DATABASE_URL: &str =
+    "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_harness_4242_0123456789ab";
 
 fn contracts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts")

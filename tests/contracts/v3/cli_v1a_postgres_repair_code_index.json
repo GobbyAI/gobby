@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_repair_code_index",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby postgres repair-code-index",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "repair-code-index",
+      "--json"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"healthy\": true,\n  \"indexes\": [\n    {\n      \"checks\": [\n        {\n          \"details\": \"Index schema loaded successfully\",\n          \"name\": \"code_symbols_search_bm25: schema_valid\",\n          \"passed\": true\n        },\n        {\n          \"details\": \"Index reader opened successfully\",\n          \"name\": \"code_symbols_search_bm25: index_readable\",\n          \"passed\": true\n        },\n        {\n          \"details\": \"All segment checksums validated successfully\",\n          \"name\": \"code_symbols_search_bm25: checksums_valid\",\n          \"passed\": true\n        },\n        {\n          \"details\": \"0 segments validated successfully\",\n          \"name\": \"code_symbols_search_bm25: segment_metadata_valid\",\n          \"passed\": true\n        }\n      ],\n      \"error\": null,\n      \"name\": \"public.code_symbols_search_bm25\",\n      \"repaired\": false,\n      \"state\": \"healthy\"\n    },\n    {\n      \"checks\": [\n        {\n          \"details\": \"Index schema loaded successfully\",\n          \"name\": \"code_content_search_bm25: schema_valid\",\n          \"passed\": true\n        },\n        {\n          \"details\": \"Index reader opened successfully\",\n          \"name\": \"code_content_search_bm25: index_readable\",\n          \"passed\": true\n        },\n        {\n          \"details\": \"All segment checksums validated successfully\",\n          \"name\": \"code_content_search_bm25: checksums_valid\",\n          \"passed\": true\n        },\n        {\n          \"details\": \"0 segments validated successfully\",\n          \"name\": \"code_content_search_bm25: segment_metadata_valid\",\n          \"passed\": true\n        }\n      ],\n      \"error\": null,\n      \"name\": \"public.code_content_search_bm25\",\n      \"repaired\": false,\n      \"state\": \"healthy\"\n    }\n  ],\n  \"repair_command\": \"gobby postgres repair-code-index\"\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

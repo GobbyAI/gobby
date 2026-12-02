@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_validate_missing_file",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills validate",
+  "invocation": {
+    "argv": [
+      "skills",
+      "validate",
+      "@root:cwd@/synthetic-missing/SKILL.md"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "live"
+  },
+  "mask": []
+}

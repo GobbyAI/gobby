@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_import_not_yaml",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rules import",
+  "invocation": {
+    "argv": [
+      "rules",
+      "import",
+      "README.md"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "git"
+  },
+  "mask": []
+}

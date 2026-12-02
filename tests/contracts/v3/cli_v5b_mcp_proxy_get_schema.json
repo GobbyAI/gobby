@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_get_schema",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy get-schema",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "get-schema",
+      "cli-v5b-fixture",
+      "echo"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"success\": true,\n  \"name\": \"echo\",\n  \"inputSchema\": {\n    \"type\": \"object\",\n    \"properties\": {\n      \"text\": {\n        \"title\": \"Text\",\n        \"type\": \"string\"\n      }\n    },\n    \"required\": [\n      \"text\"\n    ],\n    \"title\": \"echoArguments\"\n  },\n  \"server\": \"cli-v5b-fixture\",\n  \"description\": \"Return the text.\"\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

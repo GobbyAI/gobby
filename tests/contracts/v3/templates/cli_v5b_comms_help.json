@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_help",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms",
+  "invocation": {
+    "argv": [
+      "comms",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "mask": []
+}

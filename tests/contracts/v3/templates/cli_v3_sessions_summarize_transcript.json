@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_summarize_transcript",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby sessions summarize",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "summarize",
+      "--session-id",
+      "a3110000-0000-4000-8000-000000000001",
+      "--output",
+      "db",
+      "--notes",
+      "Synthetic archival note."
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "file": {
+        "path": "synthetic-session.jsonl",
+        "text": "{\"type\":\"response_item\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Inspect the synthetic checkout.\"}]}}\n",
+        "mtime": "2025-01-01T00:00:00Z"
+      }
+    },
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_session_summary.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "summary_markdown"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

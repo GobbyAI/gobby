@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_enable",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby service enable",
+  "invocation": {
+    "argv": [
+      "service",
+      "enable"
+    ],
+    "stdin": null,
+    "sandbox": "stub",
+    "reset_service_start": true
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "launchctl",
+          "systemctl"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

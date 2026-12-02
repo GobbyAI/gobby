@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_search_unknown_hub",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": ["known_bad_candidate:cli-skills-search-hides-unknown-hub"],
+  "ledger_key": "CLI gobby skills search",
+  "invocation": {
+    "argv": [
+      "skills",
+      "search",
+      "synthetic-orchard",
+      "--hub",
+      "synthetic-missing"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

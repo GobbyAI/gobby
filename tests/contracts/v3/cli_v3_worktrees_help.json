@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby worktrees",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby worktrees [OPTIONS] COMMAND [ARGS]...\n\n  Manage git worktrees for parallel development.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  claim    Claim a worktree for a session (UUID or prefix).\n  cleanup  Clean up stale worktrees.\n  create   Create a new worktree for parallel development.\n  delete   Delete a worktree (UUID or prefix).\n  list     List worktrees.\n  release  Release a worktree (UUID or prefix).\n  show     Show details for a worktree (UUID or prefix).\n  stale    Detect stale worktrees.\n  stats    Show worktree statistics.\n  sync     Sync worktree with its base branch (UUID or prefix).\n",
+    "stderr": ""
+  },
+  "mask": []
+}

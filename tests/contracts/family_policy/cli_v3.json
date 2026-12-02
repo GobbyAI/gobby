@@ -1,0 +1,91 @@
+{
+  "family": "cli_v3",
+  "cannot_record": [
+    {
+      "item": "CLI gobby agents kill success path",
+      "reason": "A successful kill signals an agent process. This family records terminal refusals only.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby agents spawn success path",
+      "reason": "A successful spawn launches an agent process. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby agents stop success path",
+      "reason": "An active run would stop an agent process. This family records the unknown-run refusal.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones create success path",
+      "reason": "Python sends the legacy clone URL, which the daemon does not serve.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones delete success path",
+      "reason": "Python sends the legacy clone URL, which the daemon does not serve.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones merge success path",
+      "reason": "Python sends the legacy clone URL, which the daemon does not serve.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones spawn success path",
+      "reason": "A successful spawn launches an agent process. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones sync success path",
+      "reason": "Python sends the legacy clone URL, which the daemon does not serve.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes close success path",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes move success path",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes read success path",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes rename success path",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes send success path",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes split success path",
+      "reason": "A successful pane split can spawn a shell. This family records its refusal and error paths only.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes swap success path",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes wait success path",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby sessions terminate-terminal success path",
+      "reason": "A successful termination stops the target process. This family records the unknown-terminal refusal.",
+      "owner": "V3 native CLI"
+    }
+  ],
+  "admits": []
+}

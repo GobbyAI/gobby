@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_datastores_expose_no_tailscale_address",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby datastores expose",
+  "invocation": {
+    "argv": [
+      "datastores",
+      "expose",
+      "--bind",
+      "100.64.0.1",
+      "--host",
+      "cli-v1a.example.invalid"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "tailscale",
+          "docker"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

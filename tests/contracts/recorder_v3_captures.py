@@ -47,13 +47,20 @@ _SEGMENT_MASK = "@uuid@"
 
 
 def home_files_root(home: Path, match: Mapping[str, Any]) -> Path:
-    """The directory a ``files_home_write`` capture snapshots; it must lie under the run home."""
+    """The directory a ``files_home_write`` capture snapshots; it must lie under the run home.
+
+    A missing root is allowed and snapshots as empty, since the daemon creates it on its first
+    write. A root that is a symbolic link or not a directory is refused, never followed.
+    """
     root: str = match.get("root", FILES_ROOT)
     if root not in HOME_ROOTS:
         raise RecorderError(f"a files_home_write capture names an unknown root {root!r}")
-    target = (home / root).resolve()
+    named = home / root
+    target = named.resolve()
     if not target.is_relative_to(home.resolve()):
         raise RecorderError(f"the {root} capture root lies outside the run home")
+    if named.is_symlink() or (named.exists() and not named.is_dir()):
+        raise RecorderError(f"the {root} capture root is not a directory of its own")
     return target
 
 

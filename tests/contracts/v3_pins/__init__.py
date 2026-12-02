@@ -16,6 +16,13 @@ from tests.contracts.v3_pins.catalog_src import CATALOG_SRC as CATALOG_SRC
 from tests.contracts.v3_pins.catalog_tpl import CATALOG_TPL as CATALOG_TPL
 from tests.contracts.v3_pins.chat_history import CHAT_HISTORY as CHAT_HISTORY
 from tests.contracts.v3_pins.chat_ws import CHAT_WS as CHAT_WS
+from tests.contracts.v3_pins.cli_v1a import CLI_V1A as CLI_V1A
+from tests.contracts.v3_pins.cli_v1b import CLI_V1B as CLI_V1B
+from tests.contracts.v3_pins.cli_v2 import CLI_V2 as CLI_V2
+from tests.contracts.v3_pins.cli_v3 import CLI_V3 as CLI_V3
+from tests.contracts.v3_pins.cli_v4 import CLI_V4 as CLI_V4
+from tests.contracts.v3_pins.cli_v5a import CLI_V5A as CLI_V5A
+from tests.contracts.v3_pins.cli_v5b import CLI_V5B as CLI_V5B
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
 from tests.contracts.v3_pins.code_index import CODE_INDEX as CODE_INDEX
 from tests.contracts.v3_pins.comms_ext import COMMS_EXT as COMMS_EXT
@@ -62,6 +69,13 @@ ALL: tuple[str, ...] = (
     *FILES_HUB,
     *TERMINAL_GAP,
     *WORKSPACE_GAP,
+    *CLI_V2,
+    *CLI_V3,
+    *CLI_V4,
+    *CLI_V1A,
+    *CLI_V1B,
+    *CLI_V5A,
+    *CLI_V5B,
     *CATALOG_TPL,
     *CATALOG_CRON,
     *CATALOG_SRC,

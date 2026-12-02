@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_commit_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks commit",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "commit",
+      "synthetic-absent"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tasks commit [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks commit --help' for help.\n\nError: No such command 'synthetic-absent'.\n"
+  },
+  "mask": []
+}

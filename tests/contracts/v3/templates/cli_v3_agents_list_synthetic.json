@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_list_synthetic",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby agents list",
+  "invocation": {
+    "argv": [
+      "agents",
+      "list",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

@@ -30,6 +30,8 @@ import psycopg
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 
+# A startup key that leaves the family project holding no bundled definition copy.
+SYNTHETIC_ONLY_KEY = "synthetic_only"
 PILOT_STARTUP_KEYS = frozenset(
     {
         "definitions",
@@ -40,6 +42,7 @@ PILOT_STARTUP_KEYS = frozenset(
         "engines",
         "code_index_project",
         "files_home_files",
+        SYNTHETIC_ONLY_KEY,
     }
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
@@ -234,7 +237,9 @@ def apply_pilot_startup(
     name, after the rows and the files listed before it are written. Startup ``sql`` names files
     under ``seed_dir``, the corpus seed directory when omitted. ``families`` are the loaded
     family policy files (read from the family policy directory when None); their daemon-side
-    entries join the pilot's for the daemon-side call check.
+    entries join the pilot's for the daemon-side call check. A ``synthetic_only`` entry also
+    removes the harness's bundled definition copies from the project, so the daemon starts with
+    only the entry's synthetic definitions.
     """
     from gobby.storage.definitions.agents import AgentDefinitionManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
@@ -282,6 +287,10 @@ def apply_pilot_startup(
             apply_git_histories(entry["git_histories"] or {}, run_root=project_root)
         except GitHistoryError as error:
             raise StartupError(str(error)) from error
+    if entry.get(SYNTHETIC_ONLY_KEY) is True:
+        from tests.contracts.recorder_v3_cli_fixtures import strip_bundled_definitions
+
+        strip_bundled_definitions(project_root)
     for kind in DEFINITION_KINDS:
         for item in definitions.get(kind, []) or []:
             validate_definition(kind, item["definition"])

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_repair",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby projects repair",
+  "invocation": {
+    "argv": [
+      "projects",
+      "repair"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "plan"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Missing local checkout for cli-v5b-plan-project at @root:home@/plan/cli_v5b_projects_repair.\nRun with --fix to register this checkout.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

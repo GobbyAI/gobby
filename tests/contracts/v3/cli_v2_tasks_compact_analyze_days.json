@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_compact_analyze_days",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks compact analyze",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "compact",
+      "analyze",
+      "--days",
+      "30"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Found 1 candidates closed > 30 days:\n  @uuid:1@: Synthetic closed task (Updated: @ts:1@)\n",
+    "stderr": ""
+  },
+  "mask": []
+}

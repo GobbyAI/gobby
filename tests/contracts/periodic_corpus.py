@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 from unittest import mock
+from urllib.parse import urlsplit
 
 from gobby.worker.facade import WorkerFacade
 from gobby.worker.gate import phase_scope
@@ -29,6 +30,14 @@ from gobby.worker.phase_ids import InitPhase
 from gobby.worker.protocol import WORKER_PROTOCOL_VERSION
 from tests.contracts.normalizers_v3 import Window
 from tests.contracts.recorder_v3 import RecorderError, RunDatabase, snapshot_table, table_delta
+from tests.fixtures.postgres import isolated_migrated_database
+
+
+@contextmanager
+def isolated_periodic_database(base_url: str) -> Iterator[RunDatabase]:
+    with isolated_migrated_database(base_url) as url:
+        yield RunDatabase(name=urlsplit(url).path.removeprefix("/"), url=url, base_url=base_url)
+
 
 IsShutdownRequested = Callable[[], bool]
 Sleep = Callable[[float], Awaitable[None]]
@@ -153,7 +162,13 @@ async def _run_segment(wire: _Wire, group: str, attempt: str, segment: int) -> d
     """Start one Python segment and poll it to its ``finished`` result."""
     reply = await wire.invoke(
         "periodic.start",
-        {"group": group, "attempt": attempt, "segment": segment, "deadline_ms": None},
+        {
+            "group": group,
+            "attempt": attempt,
+            "segment": segment,
+            "deadline_ms": None,
+            "skip_scopes": [],
+        },
     )
     poll = {"group": group, "attempt": attempt, "segment": segment}
     async with asyncio.timeout(SEGMENT_BOUND_SECONDS):

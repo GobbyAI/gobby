@@ -18,7 +18,7 @@ use super::differential::parse_response_for_case;
 use super::normalize::{Window, parse_pattern, run_vector};
 
 /// A minimal valid HTTP case; `extra` keys go right after `credential`.
-fn case(name: &str, credential: &str, extra: &[(&str, Value)]) -> Value {
+pub(super) fn case(name: &str, credential: &str, extra: &[(&str, Value)]) -> Value {
     let mut object = Map::new();
     object.insert("schema_version".into(), json!(3));
     object.insert("name".into(), json!(name));
@@ -734,7 +734,7 @@ fn a_later_seed_step_cannot_capture_into_a_bound_placeholder() {
 }
 
 /// Put `seed` after `request`, where the key order holds it.
-fn reorder_seed(object: Map<String, Value>) -> Value {
+pub(super) fn reorder_seed(object: Map<String, Value>) -> Value {
     let mut ordered = Map::new();
     for (key, value) in &object {
         if key == "seed" {

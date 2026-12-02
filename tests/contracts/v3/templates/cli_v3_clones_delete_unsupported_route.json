@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_clones_delete_unsupported_route",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby clones delete",
+  "invocation": {
+    "argv": [
+      "clones",
+      "delete",
+      "a3110000-0000-4000-8000-000000000004",
+      "--yes",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "mask": [],
+  "tags": ["known_bad_candidate:cli-clones-legacy-mcp-route"]
+}

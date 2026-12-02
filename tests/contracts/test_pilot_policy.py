@@ -90,66 +90,6 @@ PROOF_SHAPE_PINS = {
         "tests/contracts/v3/templates/catalog_ai_decisions_box_dimensions.json",
         "/seed/1/file/content_base64",
     ): "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
-    (
-        "tests/contracts/v3/catalog_ai_vision_local_upload.json",
-        "/seed/1/file/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/catalog_ai_vision_local_upload.json",
-        "/request/multipart/0/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/catalog_ai_vision_local_upload.json",
-        "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
-    ): "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
-    (
-        "tests/contracts/v3/templates/catalog_ai_vision_local_upload.json",
-        "/seed/1/file/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/templates/catalog_ai_vision_local_upload.json",
-        "/request/multipart/0/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
-        "/seed/1/file/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
-        "/request/multipart/0/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
-        "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
-    ): "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
-    (
-        "tests/contracts/v3/templates/catalog_ai_vision_error_mapping.json",
-        "/seed/1/file/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/templates/catalog_ai_vision_error_mapping.json",
-        "/request/multipart/0/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
-        "/seed/1/file/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
-        "/request/multipart/0/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
-        "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
-    ): "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
-    (
-        "tests/contracts/v3/templates/catalog_ai_vision_invalid_description.json",
-        "/seed/1/file/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
-    (
-        "tests/contracts/v3/templates/catalog_ai_vision_invalid_description.json",
-        "/request/multipart/0/content_base64",
-    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
 }
 # The content_base64 archive seed of each skills ZIP and scanner-companion install, in its
 # template and its recording (tests/contracts/catalog/catalog_skills/zip_seeds.py).

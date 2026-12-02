@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_call_tool",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy call-tool",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "call-tool",
+      "cli-v5b-fixture",
+      "echo",
+      "-a",
+      "text=cli-v5b"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"_meta\": {\n    \"io.modelcontextprotocol/serverInfo\": {\n      \"name\": \"corpus-stdio\",\n      \"version\": \"1.0.0\"\n    }\n  },\n  \"content\": [\n    {\n      \"type\": \"text\",\n      \"text\": \"cli-v5b\",\n      \"annotations\": null,\n      \"_meta\": null\n    }\n  ],\n  \"structuredContent\": {\n    \"result\": \"cli-v5b\"\n  },\n  \"isError\": false,\n  \"resultType\": \"complete\"\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

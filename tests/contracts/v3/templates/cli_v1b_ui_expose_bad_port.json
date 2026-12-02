@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_expose_bad_port",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui expose",
+  "invocation": {
+    "argv": [
+      "ui",
+      "expose",
+      "--port",
+      "0"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

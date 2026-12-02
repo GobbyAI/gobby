@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_list_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby sessions list",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "list",
+      "--project",
+      "00000000-0000-0000-0000-000000000e2e",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "[\n  {\n    \"ref\": \"E2E Test Project#31\",\n    \"external_id\": \"synthetic-cli-session\",\n    \"machine_id\": \"@uuid:1@\",\n    \"source\": \"codex\",\n    \"project_id\": \"@uuid:2@\",\n    \"reasoning_effort\": null,\n    \"status\": \"completed\",\n    \"transcript_path\": null,\n    \"summary_path\": null,\n    \"summary_markdown\": null,\n    \"handoff_markdown\": null,\n    \"summary_source_context_hash\": null,\n    \"summary_generation_mode\": null,\n    \"summary_generated_at\": null,\n    \"git_branch\": null,\n    \"parent_session_id\": null,\n    \"agent_depth\": 0,\n    \"spawned_by_agent_id\": null,\n    \"workflow_name\": null,\n    \"agent_run_id\": null,\n    \"context_injected\": false,\n    \"original_prompt\": null,\n    \"usage_input_tokens\": 0,\n    \"usage_output_tokens\": 0,\n    \"usage_cache_creation_tokens\": 0,\n    \"usage_cache_read_tokens\": 0,\n    \"context_window\": null,\n    \"context_used_tokens\": null,\n    \"context_usage_ratio\": null,\n    \"context_usage_source\": null,\n    \"context_usage_confidence\": null,\n    \"context_usage_updated_at\": null,\n    \"last_prompt_input_tokens\": null,\n    \"last_prompt_uncached_input_tokens\": null,\n    \"last_prompt_cache_read_tokens\": null,\n    \"last_prompt_cache_creation_tokens\": null,\n    \"last_completion_output_tokens\": null,\n    \"model\": \"synthetic-cli-model\",\n    \"is_local\": false,\n    \"terminal_context\": null,\n    \"had_edits\": false,\n    \"chat_mode\": \"plan\",\n    \"message_count\": 0,\n    \"turn_count\": 0,\n    \"tool_call_count\": 0,\n    \"last_assistant_content\": null,\n    \"approved_tools_json\": null,\n    \"session_type\": \"terminal\",\n    \"sandbox_enabled\": false,\n    \"sandbox_policy_hash\": null,\n    \"workspace_path\": null,\n    \"workspace_generation\": 0,\n    \"startup_claim_generation\": 0,\n    \"startup_claim_owner\": null,\n    \"startup_claim_state\": \"idle\",\n    \"can_proxy_attach\": false,\n    \"created_at\": \"@ts:1@\",\n    \"updated_at\": \"@ts:1@\",\n    \"last_activity\": \"@ts:2@\",\n    \"seq_num\": 31,\n    \"claimed_task_refs\": [],\n    \"created_task_refs\": [],\n    \"closed_task_refs\": [],\n    \"id\": \"@uuid:3@\"\n  }\n]\n",
+    "stderr": ""
+  },
+  "mask": []
+}

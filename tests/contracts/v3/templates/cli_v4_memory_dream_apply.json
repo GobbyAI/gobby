@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_dream_apply",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "CLI gobby memory dream",
+  "invocation": {
+    "argv": [
+      "memory",
+      "dream",
+      "--full",
+      "--timeout",
+      "15"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    },
+    {
+      "sql": "cli_v4_dream_prompt.sql"
+    },
+    {
+      "sql": "cli_v4_dream_journal.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "memory_dream_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "dry_run"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "cli_v4_dream_journal",
+      "key": [
+        "run_id",
+        "memory_id"
+      ],
+      "columns": [
+        "run_id",
+        "memory_id",
+        "action",
+        "applied",
+        "status",
+        "dry_run"
+      ],
+      "order": "set",
+      "normalizers": {
+        "run_id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "memories",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "last_dreamed_at"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic_dream"
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/2/recorded/changed/0/after"
+  ]
+}

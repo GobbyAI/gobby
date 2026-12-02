@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_dream_help",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory dream",
+  "invocation": {
+    "argv": [
+      "memory",
+      "dream",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "mask": []
+}

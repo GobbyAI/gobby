@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_help",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby rules",
+  "invocation": {
+    "argv": [
+      "rules",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby rules [OPTIONS] COMMAND [ARGS]...\n\n  Manage Gobby rules.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  audit    Show rule evaluation audit log.\n  disable  Disable a rule.\n  enable   Enable a rule.\n  export   Export rules as YAML.\n  import   Import rules from a YAML file.\n  list     List rules with optional filters.\n  show     Show details of a specific rule.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

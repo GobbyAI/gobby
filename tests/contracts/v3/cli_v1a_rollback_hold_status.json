@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_hold_status",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby rollback hold status",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "hold",
+      "status",
+      "--json"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "{\"task_id\": \"#1\", \"session_id\": \"cli-v1a-session\", \"set_at\": \"@ts:1@\", \"expires_at\": \"@ts:2@\", \"first_seq\": 1, \"expired\": false}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

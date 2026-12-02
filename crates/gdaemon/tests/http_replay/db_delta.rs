@@ -625,6 +625,7 @@ mod tests {
             ledger_key: Some("HTTP GET /probe/native".to_owned()),
             request: None,
             invocation: None,
+            cli_seed: Vec::new(),
             response: None,
             db_delta: vec![entry],
             side_effects: Vec::new(),

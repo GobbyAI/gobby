@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_import_server",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "daemon": "own",
+  "ledger_key": "CLI gobby mcp-proxy import-server",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "import-server",
+      "--from-project",
+      "cli-v5b-source"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "mcp_servers",
+      "key": [
+        "name",
+        "project_id"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "transport",
+        "command",
+        "enabled",
+        "description"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_help",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby rollback",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby rollback [OPTIONS] COMMAND [ARGS]...\n\n  List, pin and hold retained binary generations, and restore one as the\n  installed set.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  burn     Forbid promoting the version GENERATION records for a binary...\n  hold     Keep the retained generations of a window from pruning, so a...\n  list     List the retained generations, oldest first.\n  pin      Pin a generation until a time; `pin extend` moves the expiry...\n  restore  Put a retained generation back as the installed binaries and...\n  unpin    Remove GENERATION's pin, if it has one.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

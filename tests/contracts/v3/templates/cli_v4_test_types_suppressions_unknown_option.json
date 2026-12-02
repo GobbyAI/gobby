@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_test_types_suppressions_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby test-types suppressions",
+  "invocation": {
+    "argv": [
+      "test-types",
+      "suppressions",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

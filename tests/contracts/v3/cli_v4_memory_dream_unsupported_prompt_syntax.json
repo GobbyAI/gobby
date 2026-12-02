@@ -1,0 +1,117 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_dream_unsupported_prompt_syntax",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory dream",
+  "invocation": {
+    "argv": [
+      "memory",
+      "dream",
+      "--dry-run",
+      "--full",
+      "--timeout",
+      "15"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    },
+    {
+      "sql": "cli_v4_dream_prompt.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Started dream run: @uuid:1@\nDream run @uuid:1@ completed\nSwept 1/1 project(s): 0 mutation(s) total\n  - @uuid:2@: 0 mutation(s) (run @uuid:3@)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "memory_dream_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "dry_run"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "status": "completed",
+            "dry_run": true
+          },
+          {
+            "id": "@uuid:2@",
+            "status": "completed",
+            "dry_run": true
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic_dream"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "synthetic_dream",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "synthetic_dream",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant. Respond with valid JSON."
+              },
+              {
+                "role": "user",
+                "content": "Review the synthetic orchard memory."
+              }
+            ],
+            "model": "synthetic-dream",
+            "max_tokens": 8192,
+            "response_format": {
+              "type": "json_object"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,38 @@
+{
+  "script": [
+    "set -eu",
+    "mkdir -p .gobby/skills populated/nested \"$HOME/empty\"",
+    "printf 'fixture\\n' > populated/nested/note.txt",
+    "printf 'fixture\\n' > cli-v2-backup.jsonl",
+    "printf 'fixture\\n' > cli-v2-coverage.yaml",
+    "rmdir .git/refs/tags",
+    "ln -s README.md file-link",
+    "ln -s \"$HOME\" home-link"
+  ],
+  "effects": [
+    {
+      "match": {"root": "cwd", "glob": "**/*"},
+      "recorded": [
+        {"change": "created", "path": ".gobby/"},
+        {"change": "created", "path": ".gobby/skills/"},
+        {"change": "created", "path": "cli-v2-backup.jsonl"},
+        {"change": "created", "path": "cli-v2-coverage.yaml"},
+        {"change": "created", "path": "populated/nested/note.txt"},
+        {"change": "removed", "path": ".git/refs/tags/"}
+      ]
+    },
+    {
+      "match": {"root": "cwd", "glob": ".gobby/skills"},
+      "recorded": [{"change": "created", "path": ".gobby/skills/"}]
+    },
+    {
+      "match": {"root": "cwd", "glob": "home-link/empty"},
+      "recorded": []
+    },
+    {
+      "match": {"root": "home", "glob": "empty/"},
+      "recorded": [{"change": "created", "path": "empty/"}]
+    }
+  ],
+  "existing_cases": ["cli_v2_tasks_backup_output.json", "cli_v2_plan_coverage_db_tree.json"]
+}

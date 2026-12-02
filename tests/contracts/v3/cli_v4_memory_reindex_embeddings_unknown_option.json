@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_reindex_embeddings_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory reindex-embeddings",
+  "invocation": {
+    "argv": [
+      "memory",
+      "reindex-embeddings",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby memory reindex-embeddings [OPTIONS]\nTry 'gobby memory reindex-embeddings --help' for help.\n\nError: No such option '--synthetic-no-such-option'.\n"
+  },
+  "mask": []
+}

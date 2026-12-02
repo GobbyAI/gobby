@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_list",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby cron list",
+  "invocation": {
+    "argv": [
+      "cron",
+      "list",
+      "-p",
+      "c5a00000-0000-4000-8000-000000000001"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Found 1 cron job(s):\n\n  ● @uuid:1@  cli-v5a-system                 every 86400s                     last: never\n",
+    "stderr": ""
+  },
+  "mask": []
+}

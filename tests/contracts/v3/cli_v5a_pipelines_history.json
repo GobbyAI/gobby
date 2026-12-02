@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_history",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby pipelines history",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "history",
+      "cli-v5a-seeded"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Execution history for 'cli-v5a-seeded' (1 executions):\n\n  ✓ @uuid:1@ (completed) - @ts:1@\n\nShowing 1–1 of 1.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

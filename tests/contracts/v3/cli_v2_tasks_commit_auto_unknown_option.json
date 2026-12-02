@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_commit_auto_unknown_option",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks commit auto",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "commit",
+      "auto",
+      "--synthetic-absent"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tasks commit auto [OPTIONS]\nTry 'gobby tasks commit auto --help' for help.\n\nError: No such option '--synthetic-absent'.\n"
+  },
+  "mask": []
+}

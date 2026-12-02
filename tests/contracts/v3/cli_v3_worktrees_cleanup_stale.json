@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_cleanup_stale",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby worktrees cleanup",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "cleanup",
+      "--yes"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_daemon_owner.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_unassigned.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_stale.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Cleaned up 1 stale worktree(s)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "branch_name"
+      ],
+      "columns": [
+        "branch_name",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "branch_name": "synthetic-worktree"
+            },
+            "column": "status",
+            "before": "active",
+            "after": "abandoned"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

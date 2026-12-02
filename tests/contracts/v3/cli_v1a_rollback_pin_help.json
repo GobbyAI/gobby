@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_pin_help",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby rollback pin",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "pin",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby rollback pin [OPTIONS] COMMAND [ARGS]...\n\n  Pin a generation until a time; `pin extend` moves the expiry of an existing\n  pin.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  extend  Move the expiry of GENERATION's pin to a time.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

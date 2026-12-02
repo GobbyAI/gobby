@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_list_tools_unknown_option_case",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby mcp-proxy list-tools",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "list-tools",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_create_stored",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory create",
+  "invocation": {
+    "argv": [
+      "memory",
+      "create",
+      "Inspect the synthetic pear tree.",
+      "--rationale",
+      "When verifying synthetic fruit counts."
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Created memory: @uuid:1@ - Inspect the synthetic pear tree.\n",
+    "stderr": "Background related-memory mark-due failed for @uuid:1@: channel=vector attempts=0 detail=no vector store configured\n"
+  },
+  "db_delta": [
+    {
+      "table": "memories",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "content",
+        "source_type",
+        "tags",
+        "rationale"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "00000000-0000-0000-0000-000000000e2e",
+            "content": "Inspect the synthetic pear tree.",
+            "source_type": "user",
+            "tags": null,
+            "rationale": "When verifying synthetic fruit counts."
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

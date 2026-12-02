@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_validate_plan_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks expand validate-plan",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "validate-plan",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby tasks expand validate-plan [OPTIONS] PLAN_FILE\n\n  Validate a Plan-Coverage Contract plan file.\n\nOptions:\n  --help  Show this message and exit.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

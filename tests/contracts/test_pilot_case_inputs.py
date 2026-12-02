@@ -1365,6 +1365,7 @@ def test_a_replay_group_start_that_loses_its_port_starts_again_in_its_own_run_ro
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     roots: list[Path] = []
+    case_scratches: list[object] = []
     left_behind: list[list[str]] = []
     built: list[object] = []
 
@@ -1379,6 +1380,7 @@ def test_a_replay_group_start_that_loses_its_port_starts_again_in_its_own_run_ro
         ) -> None:
             left_behind.append(sorted(entry.name for entry in run_root.glob("**/*")))
             roots.append(run_root)
+            case_scratches.append(options.get("scratch"))
             if len(roots) == 1:
                 run_root.mkdir(parents=True)
                 (run_root / "synthetic-leftover").write_text("left by the failed start\n")
@@ -1397,13 +1399,20 @@ def test_a_replay_group_start_that_loses_its_port_starts_again_in_its_own_run_ro
     failure: e2e.DaemonHealthTimeoutError | None = None
     try:
         daemon = groups.daemon_for(_probe_templates()[0])
+        groups.daemon_for(_probe_templates()[1])
     except e2e.DaemonHealthTimeoutError as error:
         failure = error
     finally:
         groups.close()
     assert failure is None, "the address-in-use exit failed the replay group start"
-    own_roots = roots == [scratch / "group-0", scratch / "group-1"]
-    assert own_roots, f"the replay group start ran in {roots}, not group-0 and then group-1"
+    # The family project is the run root, and a CLI answer names its directory (a worktree
+    # path does), so a start made again keeps the group's name and only its parent is fresh.
+    expected = [scratch / "start-0" / "group-0", scratch / "start-1" / "group-0"]
+    expected.append(scratch / "start-2" / "group-1")
+    assert roots == expected, f"the replay group starts ran in {roots}, not {expected}"
+    # Every group's cases share the replay's scratch, as the family recorder gives them one.
+    one_scratch = case_scratches == [scratch] * len(expected)
+    assert one_scratch, f"the replay group starts gave their cases {case_scratches}"
     assert left_behind[1] == [], "the second start's run root holds the failed start's files"
     assert built and daemon is built[0], "the replay groups did not keep the second start"
 
@@ -1455,8 +1464,10 @@ def test_a_family_group_start_that_loses_its_port_records_in_a_fresh_run_root(
         real_home=tmp_path / "home",
         edge=_Edge(tmp_path / "edge"),
     )
-    own_roots = roots == [scratch / f"group-{index}" for index in range(3)]
-    assert own_roots, f"the family recording started its group daemons in {roots}"
+    # The retried first group keeps its name in a fresh parent, as the replay names it.
+    expected = [scratch / "start-0" / "group-0", scratch / "start-1" / "group-0"]
+    expected.append(scratch / "start-2" / "group-1")
+    assert roots == expected, f"the family recording started its group daemons in {roots}"
     fresh_runs = len(databases) == 3
     assert fresh_runs, f"the family recording opened {len(databases)} run databases, not 3"
     assert recorded == [FIRST, SECOND], f"the family recording recorded {recorded}"
@@ -1592,6 +1603,32 @@ def test_isolated_daemon_forwards_path_bin_entries(
             pytest.fail("the environment probe should stop before launch")
     assert len(received) == 1
     assert received[0] is entries
+
+
+def test_isolated_daemon_builds_its_project_on_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _launch_below_the_pick(monkeypatch, tmp_path)
+    received: list[dict[str, Any]] = []
+
+    def capture_project(project_dir: Path, **options: Any) -> None:
+        received.append(options)
+        raise RuntimeError("synthetic project probe finished")
+
+    monkeypatch.setattr("tests.e2e.conftest.build_e2e_project", capture_project)
+    edge: Any = _Edge(tmp_path / "edge")
+    with pytest.raises(RuntimeError, match="synthetic project probe finished"):
+        with recorder_daemon_v3.isolated_daemon(
+            "postgresql://synthetic/run",
+            "postgresql://synthetic",
+            None,
+            edge,
+            run_root=tmp_path / "run",
+        ):
+            pytest.fail("the project probe should stop before launch")
+    assert received == [{"initial_branch": "main"}], (
+        f"the isolated daemon project does not pin its initial branch: {received}"
+    )
 
 
 def test_an_own_run_start_that_loses_its_port_starts_again_on_a_freshly_picked_pair(

@@ -211,16 +211,23 @@ class TestMCPServerConfig:
 class TestMCPConnectionHealth:
     """Tests for MCPConnectionHealth tracking."""
 
-    def test_initial_state(self) -> None:
-        """Test initial health state."""
-        health = MCPConnectionHealth(
-            name="test-server",
-            state=ConnectionState.CONNECTED,
-        )
+    def test_a_record_nothing_has_observed_reports_unknown_health(self) -> None:
+        health = MCPConnectionHealth(name="test-server", state=ConnectionState.PENDING)
 
-        assert health.health == HealthState.HEALTHY
+        assert health.health.value == "unknown", "an unobserved server reported a health"
+        assert health.last_health_check is None
         assert health.consecutive_failures == 0
         assert health.last_error is None
+
+    def test_an_unobserved_record_degrades_and_fails_at_the_usual_failure_counts(self) -> None:
+        health = MCPConnectionHealth(name="test-server", state=ConnectionState.CONNECTED)
+        after_each_failure = []
+        for _ in range(5):
+            health.record_failure("timed out")
+            after_each_failure.append(health.health.value)
+
+        assert after_each_failure[2:] == ["degraded", "degraded", "unhealthy"]
+        assert "unhealthy" not in after_each_failure[:4], "a failure below five failed the server"
 
     def test_record_success(self) -> None:
         """Test recording successful operation."""

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_rebuild_crossrefs_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory rebuild-crossrefs",
+  "invocation": {
+    "argv": [
+      "memory",
+      "rebuild-crossrefs"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Rebuilding cross-references (this may take a while)...\nDone: 1 memories processed, 0 crossrefs created\n",
+    "stderr": ""
+  },
+  "mask": []
+}
