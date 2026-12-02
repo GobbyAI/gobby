@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+#[path = "daemon/tests.rs"]
+mod tests;
+
 type Headers = BTreeMap<String, String>;
 
 const RESTART_RETRY_PAUSE: Duration = Duration::from_millis(500);

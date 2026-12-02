@@ -1,11 +1,12 @@
-use crate::stub_daemon::{Response, StubDaemon};
-use gobby_mcp::daemon::{Dialer, RequestOptions};
-use serde_json::json;
+use crate::stub_daemon::{Response, StubDaemon, TransportFault};
+use gobby_mcp::daemon::{CallDispatch, Dialer, RequestOptions};
+use serde_json::{Value, json};
 use std::fs;
+use std::path::Path;
 
 /// Run `test` as a managed run: these tests cover the machine-key wire contract, which
 /// an unspawned client never uses. Unspawned behavior is covered in `session_binding`.
-fn isolated(test: impl FnOnce(&std::path::Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
+fn isolated<T>(test: impl FnOnce(&Path) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let home = tempfile::tempdir()?;
     fs::write(home.path().join("bootstrap.yaml"), "api_key: first\n")?;
     temp_env::with_vars(
@@ -237,6 +238,311 @@ fn unauthorized_rereads_credential_and_retries_once() -> anyhow::Result<()> {
             },
         )
     })
+}
+
+const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+
+fn with_expiry_responses(
+    responses: Vec<Response>,
+    test: impl FnOnce(&Path, &StubDaemon, &Dialer) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_expiry_stub(|| StubDaemon::start(responses), test)
+}
+
+fn with_expiry_stub<T>(
+    start: impl FnOnce() -> anyhow::Result<StubDaemon>,
+    test: impl FnOnce(&Path, &StubDaemon, &Dialer) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    isolated(|root| {
+        let server = start()?;
+        temp_env::with_var("GOBBY_DAEMON_URL", Some(server.url()), || {
+            let dialer = Dialer::with_context(root, Default::default())?;
+            fs::write(root.join("bootstrap.yaml"), "api_key: renewed\n")?;
+            test(root, &server, &dialer)
+        })
+    })
+}
+
+fn expired() -> Response {
+    Response::json(401, json!({"error_code": "capability_expired"}))
+}
+
+fn capability_expiry_blocker(detail: &str) -> Value {
+    json!({
+        "success": false,
+        "error_code": "capability_expired",
+        "error": format!("managed capability expired; {detail}; this seat cannot refresh its Gobby access"),
+    })
+}
+
+#[test]
+fn managed_expiry_rehandshakes_and_resends_the_original_call() -> anyhow::Result<()> {
+    with_expiry_responses(
+        vec![
+            Response::json(401, json!({})),
+            expired(),
+            Response::json(200, json!({})),
+            Response::json(200, json!({"success": true, "result": "recovered"})),
+        ],
+        |root, server, dialer| {
+            fs::write(root.join("machine_id"), "managed-machine\n")?;
+            fs::create_dir(root.join(".gobby"))?;
+            fs::write(
+                root.join(".gobby/project.json"),
+                r#"{"id":"caller-project"}"#,
+            )?;
+            temp_env::with_vars(
+                [
+                    ("GOBBY_SESSION_ID", Some("managed-session")),
+                    ("GOBBY_PROJECT_ID", Some("managed-project")),
+                ],
+                || {
+                    let dispatch = CallDispatch::new();
+                    let call = json!({"arguments": {"item": 42}});
+                    assert_eq!(
+                        dialer.request(
+                            "POST",
+                            "/call",
+                            Some(&call),
+                            RequestOptions {
+                                project_id: Some("routed-project"),
+                                session_id: Some("caller-session"),
+                                params: &[("trace", "on")],
+                                call_id: Some(dispatch.call_id()),
+                                dispatch: Some(&dispatch),
+                                ..RequestOptions::default()
+                            },
+                        ),
+                        json!({"success": true, "result": "recovered"})
+                    );
+                    let requests = server.requests();
+                    assert_eq!(requests.len(), 4);
+                    assert_eq!(requests[0].headers["authorization"], "Bearer first");
+                    for request in &requests[1..] {
+                        assert_eq!(request.headers["authorization"], "Bearer renewed");
+                    }
+                    let handshake = &requests[2];
+                    assert_eq!(handshake.method, "POST");
+                    assert_eq!(handshake.path, HANDSHAKE_PATH);
+                    assert!(!handshake.headers.contains_key("x-gobby-call-id"));
+                    assert_eq!(
+                        handshake.body,
+                        json!({
+                            "machine_id": "managed-machine",
+                            "project_id": "managed-project",
+                            "session_id": "managed-session",
+                        })
+                    );
+                    for request in [&requests[0], &requests[1], &requests[3]] {
+                        assert_eq!(request.method, "POST");
+                        assert_eq!(request.path, "/call?trace=on");
+                        assert_eq!(request.body, call);
+                        assert_eq!(request.headers["x-gobby-call-id"], dispatch.call_id());
+                        assert_eq!(request.headers["x-gobby-project-id"], "routed-project");
+                        assert_eq!(
+                            request.headers["x-gobby-caller-project-id"],
+                            "caller-project"
+                        );
+                        assert_eq!(request.headers["x-gobby-session-id"], "caller-session");
+                        assert_eq!(request.headers["x-gobby-agent-run-id"], "run");
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )
+}
+
+#[test]
+fn failed_managed_expiry_handshake_returns_the_typed_blocker() -> anyhow::Result<()> {
+    for (reply, detail) in [
+        (
+            json!({"error_code": "handshake_denied", "code": "ignore_this"}),
+            "re-handshake failed (handshake_denied)",
+        ),
+        (
+            json!({"code": "machine_unknown"}),
+            "re-handshake failed (machine_unknown)",
+        ),
+        (json!({}), "re-handshake failed (HTTP 403)"),
+    ] {
+        with_expiry_responses(
+            vec![
+                Response::json(401, json!({})),
+                Response::json(401, json!({"code": "capability_expired"})),
+                Response::json(403, reply),
+            ],
+            |_, server, dialer| {
+                assert_eq!(
+                    dialer.request("GET", "/call", None, Default::default()),
+                    capability_expiry_blocker(detail)
+                );
+                let requests = server.requests();
+                assert_eq!(requests.len(), 3);
+                assert_eq!(requests[2].path, HANDSHAKE_PATH);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn expiry_transport_result(fault: TransportFault) -> anyhow::Result<(Value, Vec<String>)> {
+    with_expiry_stub(
+        || {
+            StubDaemon::bind_with_transport_fault(
+                "127.0.0.1:0".parse()?,
+                vec![Response::json(401, json!({})), expired()],
+                Some(fault),
+            )
+        },
+        |_, server, dialer| {
+            let answer = dialer.request("GET", "/call", None, Default::default());
+            let paths = server
+                .requests()
+                .into_iter()
+                .map(|request| request.path)
+                .collect();
+            Ok((answer, paths))
+        },
+    )
+}
+
+#[test]
+fn managed_expiry_handshake_connection_refused_reports_connect_error() -> anyhow::Result<()> {
+    let (answer, paths) = expiry_transport_result(TransportFault {
+        refuse_connection: true,
+        raw_reply: None,
+    })?;
+    assert_eq!(
+        answer,
+        capability_expiry_blocker("re-handshake failed (ConnectError)")
+    );
+    assert_eq!(paths, ["/call", "/call"]);
+    Ok(())
+}
+
+#[test]
+fn managed_expiry_handshake_without_a_reply_reports_read_timeout() -> anyhow::Result<()> {
+    let (answer, paths) = expiry_transport_result(TransportFault {
+        refuse_connection: false,
+        raw_reply: None,
+    })?;
+    assert_eq!(
+        answer,
+        capability_expiry_blocker("re-handshake failed (ReadTimeout)")
+    );
+    assert_eq!(paths, ["/call", "/call", HANDSHAKE_PATH]);
+    Ok(())
+}
+
+#[test]
+fn managed_expiry_handshake_with_malformed_http_reports_transport_error() -> anyhow::Result<()> {
+    let (answer, paths) = expiry_transport_result(TransportFault {
+        refuse_connection: false,
+        raw_reply: Some(b"not HTTP\r\n\r\n"),
+    })?;
+    assert_eq!(
+        answer,
+        capability_expiry_blocker("re-handshake failed (TransportError)")
+    );
+    assert_eq!(paths, ["/call", "/call", HANDSHAKE_PATH]);
+    Ok(())
+}
+
+#[test]
+fn persistent_managed_expiry_returns_the_typed_blocker_without_more_attempts() -> anyhow::Result<()>
+{
+    with_expiry_responses(
+        vec![
+            Response::json(401, json!({})),
+            expired(),
+            Response::json(200, json!({})),
+            expired(),
+        ],
+        |root, server, dialer| {
+            assert_eq!(
+                dialer.request("GET", "/call", None, Default::default()),
+                capability_expiry_blocker("handshake succeeded but still expired")
+            );
+            let requests = server.requests();
+            assert_eq!(requests.len(), 4);
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| request.path.as_str())
+                    .collect::<Vec<_>>(),
+                ["/call", "/call", HANDSHAKE_PATH, "/call"]
+            );
+            assert_eq!(
+                requests[2].body,
+                json!({"machine_id": "", "project_id": "", "session_id": null})
+            );
+            assert!(!root.join("machine_id").exists());
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn concurrent_managed_expiries_serialize_handshakes() -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    let first_handshake_delay = Duration::from_millis(600);
+    let success = || Response::json(200, json!({"success": true}));
+    with_expiry_responses(
+        vec![
+            Response::json(401, json!({})),
+            expired(),
+            Response {
+                delay: first_handshake_delay,
+                ..success()
+            },
+            Response::json(401, json!({})),
+            expired(),
+            success(),
+            success(),
+            success(),
+        ],
+        |_, server, dialer| {
+            let (first, second) = std::thread::scope(|scope| {
+                let first =
+                    scope.spawn(|| dialer.request("GET", "/first", None, Default::default()));
+                // Start the second call once the first recovery holds the handshake lock.
+                server.wait_for_requests(3);
+                assert_eq!(server.requests()[2].path, HANDSHAKE_PATH);
+                let second = dialer.request("GET", "/second", None, Default::default());
+                (first.join().unwrap(), second)
+            });
+            assert_eq!(first, json!({"success": true}));
+            assert_eq!(second, json!({"success": true}));
+            let requests = server.requests();
+            assert_eq!(requests.len(), 8);
+            let handshakes: Vec<_> = requests
+                .iter()
+                .filter(|request| request.path == HANDSHAKE_PATH)
+                .collect();
+            assert_eq!(handshakes.len(), 2);
+            assert!(
+                requests[4].received_at < handshakes[0].received_at + first_handshake_delay,
+                "second expiry did not enter the concurrency window"
+            );
+            assert!(
+                handshakes[1].received_at >= handshakes[0].received_at + first_handshake_delay,
+                "second handshake arrived while the first response was held"
+            );
+            for path in ["/first", "/second"] {
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(|request| request.path == path)
+                        .count(),
+                    3
+                );
+            }
+            Ok(())
+        },
+    )
 }
 
 #[test]

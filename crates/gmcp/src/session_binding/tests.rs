@@ -209,7 +209,7 @@ fn an_unspawned_request_without_a_record_is_refused_before_any_connection() {
 }
 
 #[test]
-fn a_rejected_cli_token_is_never_retried_with_the_machine_key() {
+fn a_rejected_cli_token_is_never_retried_even_with_managed_expiry() {
     let home = machine_key_home();
     store_for_this_cli(home.path());
     let cwd = tempdir().unwrap();
@@ -220,8 +220,15 @@ fn a_rejected_cli_token_is_never_retried_with_the_machine_key() {
     let server = thread::spawn(move || {
         let (mut stream, _) = served.accept().unwrap();
         let head = read_head(&mut stream);
+        let body = r#"{"error_code":"capability_expired"}"#;
         stream
-            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}")
+            .write_all(
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
             .unwrap();
         head
     });
@@ -235,7 +242,10 @@ fn a_rejected_cli_token_is_never_retried_with_the_machine_key() {
         || {
             let dialer = Dialer::with_context(cwd.path(), Map::new()).unwrap();
             let answer = dialer.request("GET", "/api/probe", None, RequestOptions::default());
-            assert_eq!(answer["success"], json!(false));
+            assert_eq!(
+                answer,
+                json!({"success": false, "error": "HTTP 401: {\"error_code\":\"capability_expired\"}"})
+            );
         },
     );
 
@@ -247,7 +257,7 @@ fn a_rejected_cli_token_is_never_retried_with_the_machine_key() {
     listener.set_nonblocking(true).unwrap();
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
-        "no second connection carries the machine key"
+        "no second connection retries the request or starts a handshake"
     );
 }
 
