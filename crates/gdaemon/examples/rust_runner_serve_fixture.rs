@@ -1,6 +1,7 @@
 //! Isolated Rust-mode `gdaemon serve` for the recovery serve and crash-point tests; never a
-//! production entry point. Its readiness probes contact nothing and always pass. It ignores its
-//! arguments, so the harness's `serve` argument is harmless.
+//! production entry point. Its readiness probes contact nothing and always pass. It dispatches
+//! `schema sweep-test-schemas --age-hours <n>` to the real sweep CLI. The harness's `serve`
+//! argument takes the fixture's normal serve path.
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use gobby_daemon::{

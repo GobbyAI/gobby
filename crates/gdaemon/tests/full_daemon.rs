@@ -1,6 +1,7 @@
 //! Full-daemon harness tests: this checkout's gdaemon
-//! and Python worker on a per-run database of the isolated test hub. Database-backed tests print
-//! the skip line and return when `DATABASE_URL` is unset.
+//! and Python worker on a per-run database of the isolated test hub. When `DATABASE_URL` is
+//! unset, older database-backed cases print a skip line and return. The `rust_runner_periodic`
+//! cases panic because they require the hub.
 
 use std::fs;
 #[cfg(unix)]
