@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_delete_api_key",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:2ca2649e4bf885fa96318c28d3daeb44d205bead"
+  ],
+  "ledger_key": "HTTP DELETE /api/skills/{skill_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/skills/84ce4166-0dde-5bf8-80d1-6949ff85714e",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "13096efc-b3ce-585c-9de9-3835bef02fd7"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_delete_api_key.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": true,
+      "purged": false,
+      "id": "84ce4166-0dde-5bf8-80d1-6949ff85714e"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "skill_event",
+          "event": "skill_deleted",
+          "skill_id": "84ce4166-0dde-5bf8-80d1-6949ff85714e",
+          "timestamp": "@ts:1@"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

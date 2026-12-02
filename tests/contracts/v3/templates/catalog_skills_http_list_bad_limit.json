@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_list_bad_limit",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/skills",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills",
+    "query": {
+      "limit": "many"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "4b8fe95f-6e98-598e-a8cc-d7bb2063c520"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_move_skill_to_project_soft_deleted_destination_slot",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "group": "consumer_replay",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:move_skill_to_project",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "move_skill_to_project",
+    "arguments": {
+      "skill_id": "0e2d8dd9-7289-51b7-a711-000000000131",
+      "target_project_id": "56e28b53-b02e-5ede-a038-b62818fb0b00"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_move_skill_to_project_soft_deleted_destination_slot.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "source_type",
+        "project_id",
+        "source",
+        "enabled"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

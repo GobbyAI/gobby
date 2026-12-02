@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_create_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-pl-created",
+      "source": "custom",
+      "definition_json": "{\"name\": \"synthetic-tpl-pl-created\", \"type\": \"pipeline\", \"steps\": [{\"id\": \"step-1\", \"exec\": \"true\"}]}"
+    }
+  },
+  "mask": [
+    "/response/body/definition/created_at",
+    "/response/body/definition/updated_at"
+  ],
+  "normalizers": {
+    "/response/body/definition/id": "uuid_ordinal"
+  }
+}

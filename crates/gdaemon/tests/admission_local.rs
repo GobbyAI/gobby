@@ -1016,7 +1016,7 @@ async fn the_selector_refusal_follows_class_b_and_precedes_the_grant_check_and_c
     assert_eq!(observed, expected);
 }
 
-/// The paths of Python's thirteen grant routes.
+/// The paths of Python's eleven grant routes.
 const GRANT_PATHS: &[&str] = &[
     "/api/embeddings",
     "/api/embeddings/status",
@@ -1024,8 +1024,6 @@ const GRANT_PATHS: &[&str] = &[
     "/api/llm/status",
     "/api/llm/generate",
     "/api/llm/chat/completions",
-    "/api/llm/vision/status",
-    "/api/llm/vision/extract",
     "/api/voice/status",
     "/api/voice/transcribe",
     "/api/code-index/graph/clear",

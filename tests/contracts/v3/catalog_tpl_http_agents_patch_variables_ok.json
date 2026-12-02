@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_patch_variables_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PATCH /api/agents/definitions/{definition_id}/variables",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/agents/definitions/c255b2d2-580f-547b-9737-e3fc0f15902d/variables",
+    "query": {},
+    "headers": {},
+    "body": {
+      "set": {
+        "synthetic_flag": true
+      }
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_agents_patch_variables_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "variables": {
+        "synthetic_flag": true
+      }
+    }
+  },
+  "mask": []
+}

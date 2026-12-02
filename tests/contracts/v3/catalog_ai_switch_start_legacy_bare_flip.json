@@ -1,0 +1,134 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_legacy_bare_flip",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_legacy_bare",
+  "tags": [
+    "head:5ac7ed7b93fe442d6a56531bb5781745231aeaf8"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/start",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/start",
+    "query": {},
+    "headers": {},
+    "body": {
+      "catalog_key": "qwen3-0.6b-q8",
+      "provider": "vllm"
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_empty_projects.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "run_id": "1024-@pattern@",
+      "status": "started",
+      "message": "Embedding switch started"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "key": "ai.embeddings.catalog_key",
+            "value": "@denied@"
+          },
+          {
+            "key": "ai.embeddings.completed_switch",
+            "value": "@denied@"
+          },
+          {
+            "key": "ai.embeddings.query_prefix",
+            "value": "@denied@"
+          }
+        ],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "key": "ai.embeddings.dim"
+            },
+            "column": "value",
+            "change": "changed"
+          },
+          {
+            "key": {
+              "key": "ai.embeddings.model"
+            },
+            "column": "value",
+            "change": "changed"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "qdrant_state",
+      "match": {
+        "wait_for_absent": {
+          "collection": "gobby_github_issues@retired",
+          "deadline_seconds": 30
+        }
+      },
+      "normalizers": {
+        "/aliases/0/collection_name": "alias",
+        "/aliases/1/collection_name": "alias",
+        "/collections/0/name": "alias",
+        "/collections/1/name": "alias"
+      },
+      "recorded": [
+        {
+          "aliases": [
+            {
+              "alias_name": "memories",
+              "collection_name": "@alias:1@"
+            },
+            {
+              "alias_name": "tool_embeddings",
+              "collection_name": "@alias:2@"
+            }
+          ],
+          "collections": [
+            {
+              "name": "@alias:1@",
+              "points_count": 0
+            },
+            {
+              "name": "@alias:2@",
+              "points_count": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/run_id": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}$",
+      "sample": "00000000"
+    }
+  },
+  "mask": []
+}

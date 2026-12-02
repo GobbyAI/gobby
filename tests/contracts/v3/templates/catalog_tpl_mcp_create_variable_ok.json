@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_create_variable_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:create_variable",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "create_variable",
+    "arguments": {
+      "name": "synthetic_tpl_mv_created",
+      "value": "7",
+      "description": "Synthetic."
+    }
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/result/variable/id": "uuid_ordinal"
+  }
+}

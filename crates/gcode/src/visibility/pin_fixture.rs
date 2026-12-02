@@ -15,6 +15,16 @@ pub struct PinFixture {
 
 impl PinFixture {
     pub fn new() -> anyhow::Result<Self> {
+        Self::build(None)
+    }
+
+    /// A fixture whose overlay has the given id, for a test that needs a path-derived overlay
+    /// identity (one a managed binding can claim) rather than a generated one.
+    pub fn with_overlay_id(overlay_id: String) -> anyhow::Result<Self> {
+        Self::build(Some(overlay_id))
+    }
+
+    fn build(overlay_id: Option<String>) -> anyhow::Result<Self> {
         let database_url = crate::test_env::postgres_test_database_url("pinned visibility");
         let mut conn = db::connect_readwrite(&database_url)?;
         let workspace = tempfile::tempdir()?;
@@ -30,7 +40,7 @@ impl PinFixture {
             .to_string()
         };
         let source = id("source");
-        let overlay = id("overlay");
+        let overlay = overlay_id.unwrap_or_else(|| id("overlay"));
         let parent = id("parent");
         for project in [&source, &overlay, &parent] {
             api::upsert_project_seed(

@@ -49,8 +49,11 @@ from tests.contracts import (
     pilot_writer,
     platform_http,
     recorder_v3_pins,
+    recorder_v3_seeds,
 )
-from tests.contracts.catalog import daemon_cases
+from tests.contracts.catalog import daemon_cases, post_answer_wait
+from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
+from tests.contracts.catalog.fakes.qdrant import HoldableProxy
 from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
@@ -191,9 +194,14 @@ def apply_seed(
     *,
     seed_dir: Path = SEED_DIR,
     send_http: Callable[[Mapping[str, Any]], None] | None = None,
+    loopback_fakes: Mapping[str, LoopbackProvider] | None = None,
+    qdrant_proxy: HoldableProxy | None = None,
+    dispatch_step: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> None:
     """Apply one case's seed steps in order; a failing step fails the run."""
     for index, step in enumerate(steps):
+        if dispatch_step is not None and dispatch_step(step):
+            continue
         if "sql" in step:
             text = seed_sql_path(step["sql"], seed_dir=seed_dir).read_text()
             try:
@@ -208,6 +216,12 @@ def apply_seed(
             send_http(step["http"])
             if "settle" in step["http"]:
                 settle(run.url, step["http"]["settle"], seed_dir=seed_dir)
+        elif recorder_v3_seeds.WAIT_HELD_SEED in step:
+            recorder_v3_seeds.wait_held(
+                step[recorder_v3_seeds.WAIT_HELD_SEED], loopback_fakes or {}
+            )
+        elif recorder_v3_seeds.HOLD_QDRANT_SEED in step:
+            daemon_cases.arm_qdrant_hold(step[recorder_v3_seeds.HOLD_QDRANT_SEED], qdrant_proxy)
         elif "git" in step or next(iter(step), "") in PER_CASE_SEED_KINDS:
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
@@ -589,6 +603,8 @@ def _run_case(
     A pilot case's per-case seeds run first, inside the window, so the rows they write carry
     timestamps the window ranks; its request then resolves against what they produced.
     """
+    from tests.contracts.catalog.daemon_restart import CaseBinding, case_seed_step
+    from tests.contracts.recorder_daemon_v3 import default_vectors_as_token
     from tests.contracts.recorder_v3_case import prepare_case, resolve_step
     from tests.contracts.recorder_v3_minted import attachment_ids_as_placeholders as minted_as
     from tests.contracts.recorder_v3_minted import minted_attachment_ids
@@ -596,27 +612,40 @@ def _run_case(
 
     kind = corpus_v3.case_kind(case)
     seed = case.get("seed", [])
-    # The send policy pins the numeric loopback origin, so the daemon's port is addressed there.
-    # A backend case skips the front door and goes to the backend listener, 100 ports above it.
-    port = int(httpx.URL(daemon.http_url).port or 0)
-    if case.get("target") == "backend":
-        port += BACKEND_PORT_OFFSET
-    origin = f"http://127.0.0.1:{port}"
     run_registry = registry if registry is not None else SecretRegistry()
-    pool = pilot_send.run_pool(daemon, origin, run_registry)
     window_start = datetime.now(UTC)
     # The attachment ids an upload minted, which its answer and its captures write as placeholders.
     minted: list[str] = []
-    with closing(pool):
-        client = pool.client(case)
+    with ExitStack() as clients, daemon_cases.case_scope(daemon) as cleanup:
+
+        def open_pool(current: Any) -> pilot_send.ClientPool:
+            # The send policy pins the numeric loopback origin, so the daemon's port is addressed
+            # there. A backend case skips the front door and goes to the backend listener, 100
+            # ports above it. The pool signs with the current daemon's run keys.
+            port = int(httpx.URL(current.http_url).port or 0)
+            if case.get("target") == "backend":
+                port += BACKEND_PORT_OFFSET
+            origin = f"http://127.0.0.1:{port}"
+            return clients.enter_context(
+                closing(pilot_send.run_pool(current, origin, run_registry))
+            )
+
+        pool = open_pool(daemon)
+
+        def client_for(current: Any) -> httpx.Client:
+            nonlocal pool
+            pool = open_pool(current)
+            return pool.client(case)
+
+        binding = CaseBinding(daemon, pool.client(case), case)
         prepared = prepare_case(
-            run, daemon, case, client=client, registry=run_registry, operator=operator
+            run, daemon, case, client=binding.client, registry=run_registry, operator=operator
         )
         context = prepared.context
         captured: dict[str, str] = {}
 
         def seed_http(step: Mapping[str, Any]) -> None:
-            step, target = fill_captured(step, captured), client
+            step, target = fill_captured(step, captured), binding.client
             if context is not None:
                 step = resolve_step(step, prepared, str(case.get("name")))
                 target = pool.client({**case, "credential": step["credential"]})
@@ -632,7 +661,15 @@ def _run_case(
             )
 
         llm_edge = prime_llm_edge(case.get("side_effects", []))
-        apply_seed(run, seed, send_http=seed_http)
+        apply_seed(
+            run,
+            seed,
+            send_http=seed_http,
+            loopback_fakes=daemon_cases._fakes_of(daemon),
+            qdrant_proxy=daemon_cases.qdrant_proxy_of(daemon),
+            dispatch_step=lambda step: case_seed_step(step, binding, cleanup, client_for),
+        )
+        daemon, client = binding.daemon, binding.client
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
         before = [snapshot_table(run, entry) for entry in entries]
@@ -672,15 +709,23 @@ def _run_case(
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
                     )
+                elif channel == "provider_loopback":
+                    captures[index] = stack.enter_context(
+                        daemon_cases.loopback_capture(daemon, effect)
+                    )
+                elif channel == "qdrant_state":
+                    captures[index] = daemon_cases.qdrant_state_capture(
+                        daemon, effect["match"], case_name=str(case["name"]), run_url=run.url
+                    )
+                elif channel == "stub_calls":
+                    captures[index] = daemon_cases.stub_calls_capture(
+                        daemon, effect["match"], seeded=prepared.seeded
+                    )
                 elif channel == LLM_EDGE_CHANNEL and llm_edge is not None:
                     captures[index] = stack.enter_context(
                         LlmEdgeCapture(
                             llm_edge, effect["match"], run_url=run.url, seed_dir=SEED_DIR
                         )
-                    )
-                elif channel == "provider_loopback":
-                    captures[index] = stack.enter_context(
-                        daemon_cases.loopback_capture(daemon, effect)
                     )
                 elif channel == "external_argv":
                     from tests.contracts import recorder_v3_cli
@@ -726,7 +771,15 @@ def _run_case(
                     answer, seeded=prepared.seeded, run_root=daemon.home.parent
                 )
 
-            sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
+            def deliver_masked(sent: Mapping[str, Any]) -> Any:
+                # The default vectors fake's port differs per run, so record and replay alike
+                # read its base URL as one token.
+                url = getattr(daemon, "default_vectors_url", "")
+                return default_vectors_as_token(deliver(sent), url)
+
+            sender = _CaseSender(
+                run_home=daemon.home, registry=run_registry, deliver=deliver_masked
+            )
             collected = pilot_replay.collect_redact_normalize(
                 case,
                 daemon=sender,
@@ -734,6 +787,11 @@ def _run_case(
                 response_secret_fields=response_secret_fields,
                 window_start=window_start if context is not None else None,
             )
+            # A declared wait polls its condition after the answer, before captures drain.
+            if post_answer_wait.WAIT_KEY in case:
+                post_answer_wait.settle_case(
+                    case, run_url=run.url, run_root=daemon.home.parent, seeded=prepared.seeded
+                )
             drained = {index: capture.drain() for index, capture in captures.items()}
         finished = datetime.now(UTC)
         assert collected.window is not None
@@ -754,7 +812,9 @@ def _run_case(
             items: list[Any] = minted_as(home_captures(delta, effect["match"]), minted=minted)
             check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
         elif effect["channel"] == "git_delta":
-            items = daemon_cases.git_delta_items(daemon, effect, git_before[index], checkout)
+            items = daemon_cases.git_delta_items(
+                daemon, effect, git_before[index], checkout, response=collected.response
+            )
         else:
             items = drained[index]
         observed_effects.append(
@@ -800,14 +860,15 @@ def _send(
     With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
     case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
     and arms its ``cli_files`` captures just before its child starts. A cli case's child goes
-    through ``edge``, the run's provider edge, as the run's daemon does.
-    Each base64url-JSON placeholder, large-body placeholder and fixture URL token is expanded
+    through ``edge``, the run's provider edge, as the run's daemon does. Each loopback fake URL,
+    base64url-JSON and large-body placeholder and fixture URL token is expanded
     here, just before the request leaves.
     """
     from tests.contracts.recorder_v3_case import LANDED_CREDENTIALS as LANDED
     from tests.contracts.recorder_v3_case import case_headers
     from tests.contracts.recorder_v3_mcp_fixtures import bound_cli_session, caller_project, expand
 
+    case = daemon_cases.expand_request_loopbacks(case, daemon)
     case = expand(pilot_large_body.expand(b64json_placeholder.expand(case)), daemon=daemon)
 
     def credential() -> dict[str, str]:

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "embeddings_ollama_not_found_reload",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.embedding_targets:ollama_not_found_reload",
+      "kwargs": {
+        "model": "synthetic-embed",
+        "api_base": "http://127.0.0.1:11434/v1"
+      },
+      "expect": {
+        "result": {
+          "embeddings": [
+            [
+              0.25,
+              0.5
+            ]
+          ],
+          "calls": [
+            {
+              "method": "POST",
+              "path": "/v1/embeddings",
+              "body": {
+                "input": [
+                  "synthetic missing model"
+                ],
+                "model": "synthetic-embed",
+                "encoding_format": "base64"
+              }
+            },
+            {
+              "argv": [
+                "ollama",
+                "pull",
+                "synthetic-embed"
+              ]
+            },
+            {
+              "method": "POST",
+              "path": "/v1/embeddings",
+              "body": {
+                "input": [
+                  "synthetic missing model"
+                ],
+                "model": "synthetic-embed",
+                "encoding_format": "base64"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

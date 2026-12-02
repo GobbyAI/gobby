@@ -8,27 +8,42 @@ cluster-wide. Templates name principals by label and the send path resolves the 
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import secrets
+import sys
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts.recorder_v3_files_seed import FILES_SEED_KIND, FilesSeedError, apply_files_seed
 from tests.contracts.recorder_v3_redact import RUN_PLACEHOLDER
 from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 
+if TYPE_CHECKING:
+    from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
+
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
-SEED_KINDS = frozenset(
-    {"http", "sql", "project", "principal", "git", "team", "file", "symlink", FILES_SEED_KIND}
-)
+WAIT_HELD_SEED = "wait_held"
+HOLD_QDRANT_SEED = "hold_qdrant"
+RUNTIME_SEED_KINDS = frozenset({"http", "sql", WAIT_HELD_SEED, HOLD_QDRANT_SEED})
+SEED_KINDS = RUNTIME_SEED_KINDS | {
+    "project",
+    "principal",
+    "git",
+    "team",
+    "file",
+    "symlink",
+    FILES_SEED_KIND,
+}
 PRINCIPAL_KINDS = frozenset({"session", "agent_run", "tool", "maintenance"})
 # Principal kinds whose seed also issues a login-capable managed execution through the product.
 MANAGED_PRINCIPAL_KINDS = frozenset({"tool", "maintenance"})
@@ -44,6 +59,7 @@ RUN_COMPLETED_STATUS = "success"
 USER_KIND = "user"
 _LABEL = re.compile(r"[a-z][a-z0-9_]*")
 HOME_NAME = ".gobby-home"
+MAX_FILE_SEED_BYTES = 65_536
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -78,6 +94,34 @@ def _bound_machine(machine: str) -> Iterator[None]:
 
 class SeedError(ValueError):
     """A seed step is unknown or cannot be applied."""
+
+
+def wait_held(body: object, fakes: Mapping[str, LoopbackProvider]) -> None:
+    """Wait for the named fake to hold at least the requested number of replies."""
+    if not isinstance(body, Mapping) or set(body) != {"fake", "count", "timeout_seconds"}:
+        raise SeedError("wait_held needs fake, count and timeout_seconds")
+    name, count, timeout = body["fake"], body["count"], body["timeout_seconds"]
+    if not isinstance(name, str) or not name:
+        raise SeedError("wait_held fake must be a nonempty name")
+    if name not in fakes:
+        known = ", ".join(sorted(fakes)) or "(none)"
+        raise SeedError(f"wait_held: unknown loopback fake {name!r}; known fakes: {known}")
+    if type(count) is not int or count < 1:
+        raise SeedError("wait_held count must be a positive integer")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int | float)
+        or not 0 < timeout <= sys.float_info.max
+    ):
+        raise SeedError("wait_held timeout_seconds must be a positive finite number")
+
+    fake = fakes[name]
+    deadline = time.monotonic() + timeout
+    while (held := len(fake.pending())) < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SeedError(f"wait_held timed out: loopback fake {name!r} held {held} of {count}")
+        time.sleep(min(0.02, remaining))
 
 
 @dataclass(frozen=True)
@@ -188,7 +232,7 @@ def _apply_case_seeds(
         kind, body = ("git", step) if "git" in step else next(iter(step.items()))
         if kind not in SEED_KINDS:
             raise SeedError(f"{name}: unknown seed kind {kind!r}")
-        if kind in ("http", "sql"):
+        if kind in RUNTIME_SEED_KINDS:
             continue
         if kind == FILES_SEED_KIND:
             file_steps.append(body)
@@ -619,11 +663,11 @@ FILE_SEED_KINDS = frozenset({"file", "symlink"})
 def apply_file_seed(kind: str, body: Mapping[str, Any], *, checkout: Path) -> Path:
     """Write one ``file`` or ``symlink`` seed into ``checkout`` and return the path it wrote.
 
-    A ``file`` body is ``{path, text, mtime}``; a ``symlink`` body is ``{path, target, mtime}``,
-    whose ``target`` is written as given and must resolve inside the checkout. ``mtime`` is an
-    aware ISO 8601 instant set on the written path itself (a symlink's own mtime, not its
-    target's). A path outside the checkout, an absolute path, a target that escapes it, and a
-    missing or naive mtime are refused with ``SeedError``.
+    A ``file`` body has ``path``, ``mtime``, and exactly one of ``text`` or ``content_base64``.
+    A ``symlink`` body has ``path``, ``target``, and ``mtime``. Its ``target`` is written
+    as given and must resolve inside the checkout. Set the aware ISO 8601 ``mtime`` on the
+    written path itself. Refuse absolute or escaping paths, escaping targets, and missing
+    or naive mtimes with ``SeedError``.
     """
     if kind not in FILE_SEED_KINDS:
         raise SeedError(f"unknown file seed kind {kind!r}; known: {sorted(FILE_SEED_KINDS)}")
@@ -633,24 +677,44 @@ def apply_file_seed(kind: str, body: Mapping[str, Any], *, checkout: Path) -> Pa
     root = checkout.resolve()
     if not relative or Path(relative).is_absolute():
         raise SeedError(f"a {kind} seed path {relative!r} lies outside the checkout")
-    target = checkout / relative
-    if not _inside(root / relative, root):
+    path = root / relative
+    if not _inside(path, root):
+        raise SeedError(f"a {kind} seed path {relative!r} lies outside the checkout")
+    # A symlink seed creates the link itself, so resolve only its parent.
+    target = path.parent.resolve() / path.name if kind == "symlink" else path.resolve()
+    if target == root or not target.is_relative_to(root):
         raise SeedError(f"a {kind} seed path {relative!r} lies outside the checkout")
     instant = _seed_mtime(kind, body.get("mtime"))
     if kind == "symlink":
         link_target = str(body.get("target", ""))
-        if not link_target or not _inside((root / relative).parent / link_target, root):
+        if not link_target or not (target.parent / link_target).resolve().is_relative_to(root):
             raise SeedError(f"a symlink seed target {link_target!r} lies outside the checkout")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(link_target)
     else:
+        if ("text" in body) == ("content_base64" in body):
+            raise SeedError(f"file seed {relative!r} needs exactly one of text or content_base64")
+        if "text" in body:
+            data = str(body["text"]).encode("utf-8")
+        else:
+            encoded = body["content_base64"]
+            if not isinstance(encoded, str):
+                raise SeedError(f"file seed {relative!r} content_base64 must be a string")
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except ValueError as exc:
+                raise SeedError(f"file seed {relative!r} has invalid content_base64") from exc
+            if len(data) > MAX_FILE_SEED_BYTES:
+                raise SeedError(
+                    f"file seed {relative!r} exceeds {MAX_FILE_SEED_BYTES} decoded bytes"
+                )
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(body.get("text", "")), encoding="utf-8")
+        target.write_bytes(data)
     # Exact integer nanoseconds from the epoch; float timestamp() truncation is wrong before 1970.
     since = instant - _EPOCH
     nanos = (since.days * 86_400 + since.seconds) * 1_000_000_000 + since.microseconds * 1_000
     os.utime(target, ns=(nanos, nanos), follow_symlinks=False)
-    return target
+    return checkout / relative
 
 
 def _inside(path: Path, root: Path) -> bool:

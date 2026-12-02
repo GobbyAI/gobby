@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_http_prompt_override_save_synthetic_template",
+  "kind": "http",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP PUT /api/config/prompts/{path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/prompts/synthetic/expansion",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "---\ndescription: Synthetic template\nversion: \"1.0\"\n---\nSynthetic expansion template for {{ synthetic_missing_variable }}."
+    }
+  },
+  "seed": [],
+  "db_delta": [
+    {
+      "table": "prompts",
+      "key": ["name", "scope"],
+      "columns": ["name", "description", "content", "version", "variables", "scope", "enabled"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [],
+  "normalizers": {},
+  "mask": []
+}

@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_scan_api_key",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:2ca2649e4bf885fa96318c28d3daeb44d205bead"
+  ],
+  "ledger_key": "HTTP POST /api/skills/scan",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/scan",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "a28dc06e-0e09-54b1-ad8d-69df6944fada"
+    },
+    "body": {
+      "content": "# Synthetic\n\nRead the notes.\n"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "is_safe": true,
+      "max_severity": "INFO",
+      "scan_duration_seconds": "@mask@",
+      "findings": [],
+      "findings_count": 0
+    }
+  },
+  "mask": [
+    "/response/body/scan_duration_seconds"
+  ]
+}

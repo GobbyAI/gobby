@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_create_handler_action_refused",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP POST /api/cron/jobs",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "catalog-cron-http_create_handler_action_refused.job",
+      "project_id": "de304c9d-57f4-5709-b5fa-8b8b6f2b7c1e",
+      "timezone": "UTC",
+      "cron_expr": "0 2 * * *",
+      "action_type": "handler",
+      "action_config": {
+        "handler": "synthetic-handler"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "literal_error",
+          "loc": [
+            "body",
+            "action_type"
+          ],
+          "msg": "Input should be 'agent_spawn', 'pipeline' or 'shell'",
+          "input": "handler",
+          "ctx": {
+            "expected": "'agent_spawn', 'pipeline' or 'shell'"
+          }
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

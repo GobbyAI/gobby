@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_write_cookie",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP PUT /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/skills/b68c8f8e-1bae-583b-bffb-25d4c60bf1d4/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "b1c65ea5-dd90-5cb1-ab1d-432a692cf52b"
+    },
+    "body": {
+      "content": "# Guide\n\nRewritten.\n"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_write_cookie.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skill_files",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "skill_id",
+        "path",
+        "file_type",
+        "content_hash",
+        "size_bytes"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": []
+}

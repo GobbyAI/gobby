@@ -1,0 +1,113 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_cherry_pick_into_worktree_applies_commit",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:cherry_pick_into_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "cherry_pick_into_worktree",
+    "arguments": {
+      "worktree_id": "d1000260-4000-4f00-8a01-000000000001",
+      "commits": [
+        "2424c9cc291207cd2b896d08a21ec91f1ecb0559"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_cherry_pick_into_worktree_applies_commit.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "applied": [
+        "2424c9cc291207cd2b896d08a21ec91f1ecb0559"
+      ],
+      "stdout": "[trunk <new-commit-1>] synthetic-side\n Date: Thu Jan 1 00:00:02 2026 +0000\n 1 file changed, 1 insertion(+)\n create mode 100644 synthetic/change.txt"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ],
+        "new_commits": "ordinal",
+        "ordinal_response_paths": [
+          "/response/result/stdout"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {
+            "files": {
+              "before": {
+                "README.md": "fadf2c197596fb83ea665ace2fa6e791066ccffccd4ceb1cfa7606ee08623560",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": "f0afd8744262088a8beb4761c74289284104cb051f9b08de8495e2c2b78cd996",
+                "synthetic/post-commit.txt": null
+              },
+              "after": {
+                "README.md": "fadf2c197596fb83ea665ace2fa6e791066ccffccd4ceb1cfa7606ee08623560",
+                "synthetic/change.txt": "626993cedea0b0c0088511b544bf3ea3a76f5a036422e0fc7979550da173212f",
+                "notes/trunk.txt": "f0afd8744262088a8beb4761c74289284104cb051f9b08de8495e2c2b78cd996",
+                "synthetic/post-commit.txt": null
+              }
+            },
+            "head": {
+              "before": {
+                "ref": "refs/heads/trunk",
+                "sha": "7444ddc54a7fcc659a17383fde6156dc6e227ec4"
+              },
+              "after": {
+                "ref": "refs/heads/trunk",
+                "sha": "<new-commit-1>"
+              }
+            },
+            "refs": {
+              "changed": {
+                "refs/heads/trunk": {
+                  "before": "7444ddc54a7fcc659a17383fde6156dc6e227ec4",
+                  "after": "<new-commit-1>"
+                }
+              }
+            },
+            "commits": {
+              "<new-commit-1>": {
+                "tree": "f4587b65f99e1ae5f6888f59e49146c1b71c9c40",
+                "parents": [
+                  "7444ddc54a7fcc659a17383fde6156dc6e227ec4"
+                ],
+                "message": "synthetic-side"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_move_skill_to_installed_soft_deleted_destination_slot",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "consumer_replay",
+  "tags": [
+    "head:408e2b10df936a36dab12bd6ef7c551703bf55b8"
+  ],
+  "ledger_key": "MCP gobby-skills:move_skill_to_installed",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "move_skill_to_installed",
+    "arguments": {
+      "skill_id": "0e2d8dd9-7289-51b7-a711-000000000141"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_move_skill_to_installed_soft_deleted_destination_slot.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "skill_id": "0e2d8dd9-7289-51b7-a711-000000000141",
+      "skill_name": "synthetic-move-installed",
+      "source": "installed"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "source_type",
+        "project_id",
+        "source",
+        "enabled"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "0e2d8dd9-7289-51b7-a711-000000000141"
+            },
+            "column": "project_id",
+            "before": "3d2efbf6-7f14-50cc-b9dc-7caf3472c7be",
+            "after": null
+          },
+          {
+            "key": {
+              "id": "0e2d8dd9-7289-51b7-a711-000000000141"
+            },
+            "column": "source",
+            "before": "project",
+            "after": "installed"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

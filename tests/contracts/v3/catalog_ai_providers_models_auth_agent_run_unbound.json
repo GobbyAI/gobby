@@ -1,0 +1,157 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_models_auth_agent_run_unbound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "agent_run_unbound:runner",
+  "group": "models_matrix",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers/models",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/models",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-ai-caller"
+      }
+    },
+    {
+      "sql": "catalog_ai_providers_models_auth_agent_run_unbound.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "providers": [
+        {
+          "provider": "claude",
+          "available": false,
+          "startup_error": "claude CLI not found in PATH",
+          "display_name": "Claude Code",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "codex",
+          "available": false,
+          "startup_error": "codex CLI not found in PATH",
+          "display_name": "Codex",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          },
+          "execution_provider": "codex"
+        },
+        {
+          "provider": "droid",
+          "available": false,
+          "startup_error": "droid CLI not found in PATH",
+          "display_name": "Droid",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "grok",
+          "available": false,
+          "startup_error": null,
+          "display_name": "Grok",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "agy",
+          "available": false,
+          "startup_error": "Installed Antigravity version none does not meet required version 1.1.18.",
+          "display_name": "Antigravity",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": "Installed Antigravity version none does not meet required version 1.1.18.",
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

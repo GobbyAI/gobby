@@ -614,13 +614,14 @@ def record_family(
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
     worktree places under it, is not counted.
     """
-    from tests.contracts import pilot_policy, recorder_v3, recorder_v3_isolation
+    from tests.contracts import corpus_v3, pilot_policy, recorder_v3, recorder_v3_isolation
     from tests.contracts.recorder_daemon_v3 import started_on_fresh_ports
 
     recorder_v3_isolation.require_provider_edge(edge, "a family recording")
     hooks = hooks or RecordHooks()
     policy = pilot_policy.load_policy()
-    manifest = json.loads((corpus_dir / "manifest.json").read_text())
+    # The replay's own loader, so a recording never takes a manifest the replay refuses.
+    manifest = corpus_v3.load_manifest(corpus_dir)
     every = _templates(corpus_dir, manifest)
     plan = select_plan(every, manifest, family=family, cases=cases, reverse=reverse)
     templates = {str(t["name"]): t for t in every if t.get("family") == family}

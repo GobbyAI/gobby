@@ -1,7 +1,7 @@
 """The app lifespan's reads of the worker start list.
 
 ``services.worker_start_list`` names the lifespan starts a marked worker's ``http_serve``
-switched on. ``None`` (an unmarked start) runs all four, as today. A list that omits an
+switched on. ``None`` (an unmarked start) runs all three, as today. A list that omits an
 entry skips only that start, and the lifespan's stop side still completes. Each test runs
 the real lifespan against a fake server; the hub test reads and writes real rows.
 """
@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI
 
+import gobby.servers._app_lifecycle as app_lifecycle
 from gobby.servers._app_lifecycle import create_lifespan
 from gobby.servers.pending_interactions import PendingInteractionManager
 from gobby.storage.hub.protocol import HubDatabase
@@ -26,7 +27,6 @@ pytestmark = pytest.mark.unit
 
 LIFESPAN_ENTRIES = (
     "pending_interaction_expire",
-    "vision_temp_sweep",
     "interactive_attention_monitor",
     "session_liveness_monitor",
 )
@@ -39,23 +39,21 @@ MACHINE_ID = f"{TEST_MACHINE_ID_PREFIX}{1:012d}"
 
 @dataclass
 class LifespanStarts:
-    """Spies on the four gated lifespan starts and their stops."""
+    """Spies on the three gated lifespan starts and their stops."""
 
     pending: MagicMock
-    vision_start: MagicMock
     attention: MagicMock
     liveness: MagicMock
 
     def started(self) -> dict[str, bool]:
         return {
             "pending_interaction_expire": self.pending.expire_all_pending.await_count > 0,
-            "vision_temp_sweep": self.vision_start.call_count > 0,
             "interactive_attention_monitor": self.attention.start.await_count > 0,
             "session_liveness_monitor": self.liveness.start.await_count > 0,
         }
 
     def reset(self) -> None:
-        for spy in (self.pending, self.vision_start, self.attention, self.liveness):
+        for spy in (self.pending, self.attention, self.liveness):
             spy.reset_mock()
 
 
@@ -71,16 +69,12 @@ def starts() -> Iterator[LifespanStarts]:
     pending = MagicMock()
     pending.expire_all_pending = AsyncMock()
     pending.cleanup = AsyncMock()
-    spies = LifespanStarts(
-        pending=pending, vision_start=MagicMock(), attention=_monitor(), liveness=_monitor()
-    )
+    spies = LifespanStarts(pending=pending, attention=_monitor(), liveness=_monitor())
     with (
         patch(
             "gobby.servers.pending_interactions.PendingInteractionManager",
             return_value=spies.pending,
         ),
-        patch("gobby.servers.routes.llm.start_vision_temp_cleanup_task", spies.vision_start),
-        patch("gobby.servers.routes.llm.stop_vision_temp_cleanup_task", AsyncMock()),
         patch(
             "gobby.agents.interactive_attention_monitor.InteractiveAttentionMonitor",
             return_value=spies.attention,
@@ -164,6 +158,21 @@ async def test_a_start_list_without_an_entry_skips_only_that_start(
         starts.pending.cleanup.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_the_lifespan_consults_exactly_the_gated_entries(starts: LifespanStarts) -> None:
+    consulted: list[str] = []
+    real_entry_on = app_lifecycle._entry_on
+
+    def record(server: Any, name: str) -> bool:
+        consulted.append(name)
+        return real_entry_on(server, name)
+
+    with patch.object(app_lifecycle, "_entry_on", record):
+        await _run_lifespan(_server(MagicMock(), None))
+
+    assert sorted(set(consulted)) == sorted(LIFESPAN_ENTRIES)
+
+
 async def _seed_pending(db: HubDatabase) -> str:
     with db.transaction() as conn:
         conn.execute(
@@ -193,7 +202,6 @@ async def test_a_start_list_without_the_expire_entry_leaves_a_seeded_row_pending
     held = await _seed_pending(hub_db)
     without_expire = frozenset(LIFESPAN_ENTRIES) - {"pending_interaction_expire"}
     with (
-        patch("gobby.servers.routes.llm.start_vision_temp_cleanup_task"),
         patch(
             "gobby.agents.interactive_attention_monitor.InteractiveAttentionMonitor",
             return_value=_monitor(),

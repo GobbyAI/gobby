@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_get_plan_review_snapshot_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:alpha",
+  "ledger_key": "MCP gobby-plans:get_plan_review_snapshot",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "get_plan_review_snapshot",
+    "arguments": {
+      "evidence_id": "58692c90-9145-530f-b565-5c65caf50162"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_get_plan_review_snapshot_ok.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/prepare_plan_review_round",
+        "credential": "session:alpha",
+        "body": {
+          "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+          "round_number": 2,
+          "project": "13eba7b8-7ba3-5243-9512-a2cdd2da1d4c",
+          "session_id": "@session_id:alpha@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_get_plan_review_snapshot_ok_rename.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

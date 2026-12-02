@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_patch_rule_selectors_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PATCH /api/agents/definitions/{definition_id}/rule-selectors",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/agents/definitions/fba7986c-6f62-5add-892a-b6df4bda1875/rule-selectors",
+    "query": {},
+    "headers": {},
+    "body": {
+      "add_include": [
+        "tag:synthetic"
+      ]
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Agent definition fba7986c-6f62-5add-892a-b6df4bda1875 not found"
+    }
+  },
+  "mask": []
+}

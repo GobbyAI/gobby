@@ -97,6 +97,14 @@ configuration before assuming either is running. Repair can trigger full
 indexing on an indexer-version change. The index/projection operation holds
 the relevant index locks; busy daemon-triggered updates are requeued.
 
+Maintenance also retires stale graph namespaces. It lists the project ids that
+have nodes in the code graph, gives each id the hub does not know an orphan
+row, clears its graph and vector projections, and then purges the row. One
+graph store serves one hub; pointing two hubs at the same graph store is not a
+supported topology, because each hub would retire the other's namespaces. A hub
+whose registry holds only its seeded system projects, such as one whose
+database was just recreated, adopts nothing.
+
 A separate sync worker polls pending files and delegates to `gcode vector
 sync-file` and `gcode graph sync-file`. Rust owns both projections; the daemon
 coordinates their queues, timeouts, and retry/backoff.

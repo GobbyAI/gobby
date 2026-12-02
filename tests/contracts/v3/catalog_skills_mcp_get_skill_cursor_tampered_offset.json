@@ -1,0 +1,122 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_cursor_tampered_offset",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c92d1fd38e3464e54b0fe87a5f9723f1cbbdc84a"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill",
+    "arguments": {
+      "cursor": {
+        "@b64json": {
+          "version": 1,
+          "kind": "skill",
+          "view": "full",
+          "skill_id": "1ef0342b-c4a2-5c1e-8409-1cfc4ccd0025",
+          "path": null,
+          "level": null,
+          "content_hash": "43f481bb7682c8bc40f377c398f7142f94da9e6b942d932d569a439accc2596b",
+          "offset": 5
+        }
+      },
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_cursor_tampered_offset.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "view": "full",
+      "skill": {
+        "id": "1ef0342b-c4a2-5c1e-8409-1cfc4ccd0025",
+        "name": "syn-cursor-37",
+        "description": "Synthetic skill for cursor replay.",
+        "content": "thetic cursor\n\nA synthetic step.\n",
+        "version": "1.0.0",
+        "license": null,
+        "compatibility": null,
+        "allowed_tools": [],
+        "metadata": {},
+        "enabled": true,
+        "source": {
+          "scope": "installed",
+          "type": "local",
+          "path": null,
+          "ref": null
+        }
+      },
+      "page": {
+        "start_byte": 5,
+        "end_byte": 38,
+        "total_bytes": 38,
+        "complete": true,
+        "next_cursor": null,
+        "content_hash": "43f481bb7682c8bc40f377c398f7142f94da9e6b942d932d569a439accc2596b"
+      },
+      "files": {
+        "entries": [],
+        "total_files": 0,
+        "remaining_file_count": 0,
+        "scripts": {
+          "total_files": 0,
+          "total_bytes": 0,
+          "per_top_level_dir": {},
+          "remaining_directory_count": 0,
+          "remaining_file_count": 0,
+          "note": "Use materialize_skill_scripts for execution and get_skill_file for individual reads."
+        },
+        "omitted_oversized_path_count": 0,
+        "overflow_note": "Use get_skill_files(skill_id='1ef0342b-c4a2-5c1e-8409-1cfc4ccd0025') with path_prefix and after_path to discover omitted entries."
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "@uuid:1@",
+            "skill_name": "syn-cursor-37"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

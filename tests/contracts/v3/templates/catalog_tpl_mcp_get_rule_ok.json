@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_get_rule_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "MCP gobby-workflows:get_rule",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "get_rule",
+    "arguments": {
+      "name": "synthetic-tpl-alpha"
+    }
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/result/rule/id": "uuid_ordinal"
+  }
+}

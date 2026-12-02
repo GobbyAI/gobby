@@ -8,6 +8,12 @@ from tests.contracts.v3_pins.agents_http import AGENTS_HTTP as AGENTS_HTTP
 from tests.contracts.v3_pins.agents_mcp import AGENTS_MCP as AGENTS_MCP
 from tests.contracts.v3_pins.auth import AUTH as AUTH
 from tests.contracts.v3_pins.callers import CALLERS as CALLERS
+from tests.contracts.v3_pins.catalog_ai import CATALOG_AI as CATALOG_AI
+from tests.contracts.v3_pins.catalog_cron import CATALOG_CRON as CATALOG_CRON
+from tests.contracts.v3_pins.catalog_plans import CATALOG_PLANS as CATALOG_PLANS
+from tests.contracts.v3_pins.catalog_skills import CATALOG_SKILLS as CATALOG_SKILLS
+from tests.contracts.v3_pins.catalog_src import CATALOG_SRC as CATALOG_SRC
+from tests.contracts.v3_pins.catalog_tpl import CATALOG_TPL as CATALOG_TPL
 from tests.contracts.v3_pins.chat_history import CHAT_HISTORY as CHAT_HISTORY
 from tests.contracts.v3_pins.chat_ws import CHAT_WS as CHAT_WS
 from tests.contracts.v3_pins.cli_v1a import CLI_V1A as CLI_V1A
@@ -47,6 +53,9 @@ ALL: tuple[str, ...] = (
     *CLOSURE,
     *GATEWAY,
     *CALLERS,
+    *CATALOG_SKILLS,
+    *CATALOG_PLANS,
+    *CATALOG_AI,
     *SESSIONS_HTTP,
     *SESSIONS_MCP,
     *AGENTS_HTTP,
@@ -67,6 +76,9 @@ ALL: tuple[str, ...] = (
     *CLI_V1B,
     *CLI_V5A,
     *CLI_V5B,
+    *CATALOG_TPL,
+    *CATALOG_CRON,
+    *CATALOG_SRC,
     *MEMORY,
     *MEMORY_ENGINES,
     *CHAT_WS,

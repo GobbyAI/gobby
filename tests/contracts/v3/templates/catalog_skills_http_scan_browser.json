@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_scan_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP POST /api/skills/scan",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/scan",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "9630a8c3-01af-55a5-82ad-3a6caffb36f5"
+    },
+    "body": {
+      "content": "# Synthetic\n\nRead the notes.\n"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "mask": []
+}

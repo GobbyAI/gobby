@@ -1,0 +1,69 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_http_prompt_override_save_synthetic_template",
+  "kind": "http",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:0fb9cd700517d89a715252073920dc69f37ff9f9"
+  ],
+  "ledger_key": "HTTP PUT /api/config/prompts/{path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/prompts/synthetic/expansion",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "---\ndescription: Synthetic template\nversion: \"1.0\"\n---\nSynthetic expansion template for {{ synthetic_missing_variable }}."
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ok": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "prompts",
+      "key": [
+        "name",
+        "scope"
+      ],
+      "columns": [
+        "name",
+        "description",
+        "content",
+        "version",
+        "variables",
+        "scope",
+        "enabled"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "name": "synthetic/expansion",
+            "description": "Synthetic template",
+            "content": "Synthetic expansion template for {{ synthetic_missing_variable }}.",
+            "version": "1.0",
+            "variables": null,
+            "scope": "project",
+            "enabled": true
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "normalizers": {},
+  "mask": []
+}

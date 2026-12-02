@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_update_display_name_empty_resets",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP PATCH /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/cron/jobs/08142032-4347-5980-a997-a5b0d3d45fd8",
+    "query": {},
+    "headers": {},
+    "body": {
+      "display_name": ""
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_update_display_name_empty_resets.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "job": {
+        "id": "08142032-4347-5980-a997-a5b0d3d45fd8",
+        "project_id": "aad2b494-ab00-5a1b-91ba-805515d3134b",
+        "name": "catalog-cron-http_update_display_name_empty_resets.job",
+        "display_name": "catalog-cron-http_update_display_name_empty_resets.job",
+        "description": null,
+        "schedule_type": "cron",
+        "cron_expr": "0 2 * * *",
+        "interval_seconds": null,
+        "run_at": null,
+        "timezone": "UTC",
+        "action_type": "shell",
+        "action_config": {
+          "args": [
+            "ok"
+          ],
+          "command": "printf"
+        },
+        "enabled": true,
+        "is_system": false,
+        "next_run_at": "2027-01-01T02:00:00+00:00",
+        "last_run_at": null,
+        "last_status": null,
+        "consecutive_failures": 0,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "display_name",
+            "before": "Old label",
+            "after": null
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/job/updated_at": "timestamp"
+  },
+  "mask": []
+}

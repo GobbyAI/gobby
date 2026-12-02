@@ -1,0 +1,112 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_local_source",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:install_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "install_skill",
+    "arguments": {
+      "source": "@checkout@/skills/syn-a-0dadcd57a7"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "file": {
+        "path": "skills/syn-a-0dadcd57a7/SKILL.md",
+        "text": "---\nname: syn-a-0dadcd57a7\ndescription: Synthetic installed skill.\n---\n\n# Installed\n\nOne.\n",
+        "mtime": "2026-01-01T00:00:00+00:00"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "installed": true,
+      "skill_id": "194035c9-bb10-504f-8fdb-a3c2a90f6def",
+      "skill_name": "syn-a-0dadcd57a7",
+      "source_type": "local"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "194035c9-bb10-504f-8fdb-a3c2a90f6def",
+            "name": "syn-a-0dadcd57a7",
+            "description": "Synthetic installed skill.",
+            "content": "# Installed\n\nOne.",
+            "version": null,
+            "license": null,
+            "compatibility": null,
+            "allowed_tools": null,
+            "metadata": null,
+            "source_type": "local",
+            "enabled": true,
+            "always_apply": false,
+            "injection_format": "summary",
+            "project_id": null,
+            "source": "installed"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

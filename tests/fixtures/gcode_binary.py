@@ -84,7 +84,6 @@ def interactive_grant(
             embed=AIUnavailableCapability(),
             text_generate=AIUnavailableCapability(),
             tool_chat=AIUnavailableCapability(),
-            vision_extract=AIUnavailableCapability(),
             audio_transcribe=AIUnavailableCapability(),
             broker_operations=(),
         ),

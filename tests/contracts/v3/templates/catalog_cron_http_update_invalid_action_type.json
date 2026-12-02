@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_update_invalid_action_type",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/cron/jobs/a053b12b-f659-5f3f-9b14-8323a2252ad1",
+    "query": {},
+    "headers": {},
+    "body": {
+      "action_type": "handler"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_update_invalid_action_type.sql"
+    }
+  ],
+  "mask": []
+}

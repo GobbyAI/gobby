@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_grant_forged_identity",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "forged-project"
+    },
+    "body": {
+      "prompt": "Describe the synthetic fixture."
+    }
+  },
+  "mask": []
+}

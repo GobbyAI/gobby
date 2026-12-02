@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_move_to_project_ok",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/skills/{skill_id}/move-to-project",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/984abce8-9fb6-5466-819d-12d9a8516ad0/move-to-project",
+    "query": {
+      "project_id": "bc44cd8d-4a87-55a8-98a8-d988eeaf504d"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "bc44cd8d-4a87-55a8-98a8-d988eeaf504d"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_move_to_project_ok.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": [],
+  "normalizers": {
+    "/response/body/skill/updated_at": "ts_rank"
+  }
+}

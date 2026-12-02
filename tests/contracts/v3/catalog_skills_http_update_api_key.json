@@ -1,0 +1,135 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_update_api_key",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:2ca2649e4bf885fa96318c28d3daeb44d205bead"
+  ],
+  "ledger_key": "HTTP PUT /api/skills/{skill_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/skills/32f7daf1-09a8-58a4-bb96-b328cedf0868",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "1a729644-2d78-5c32-9019-4ae6dd198db1"
+    },
+    "body": {
+      "description": "Synthetic skill, updated."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_update_api_key.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "32f7daf1-09a8-58a4-bb96-b328cedf0868",
+      "name": "syn-a-440c5deaf7",
+      "description": "Synthetic skill, updated.",
+      "content": "# Synthetic a\n\nStep one.\n",
+      "version": null,
+      "license": null,
+      "compatibility": null,
+      "allowed_tools": null,
+      "metadata": null,
+      "source_path": null,
+      "source_type": "local",
+      "source_ref": null,
+      "hub_name": null,
+      "hub_slug": null,
+      "hub_version": null,
+      "enabled": true,
+      "always_apply": false,
+      "injection_format": "summary",
+      "project_id": null,
+      "source": "installed",
+      "deleted_at": null,
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "@ts:1@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "32f7daf1-09a8-58a4-bb96-b328cedf0868"
+            },
+            "column": "description",
+            "before": "Synthetic skill a for a corpus case.",
+            "after": "Synthetic skill, updated."
+          },
+          {
+            "key": {
+              "id": "32f7daf1-09a8-58a4-bb96-b328cedf0868"
+            },
+            "column": "version",
+            "before": "1.0.0",
+            "after": null
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "skill_event",
+          "event": "skill_updated",
+          "skill_id": "32f7daf1-09a8-58a4-bb96-b328cedf0868",
+          "timestamp": "@ts:1@"
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

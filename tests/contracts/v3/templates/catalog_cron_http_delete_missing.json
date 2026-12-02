@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_delete_missing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/cron/jobs/5fba74ef-0bdc-5909-aff9-df1734c9b845",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_status_endpoint_capabilities",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_wire",
+  "ledger_key": "HTTP GET /api/llm/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "normalizers": {
+    "/response/body/capabilities/text_generate/bindings/0/metadata/api_base": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    },
+    "/response/body/capabilities/text_generate/bindings/1/metadata/api_base": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    },
+    "/response/body/capabilities/text_generate/bindings/2/metadata/api_base": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    },
+    "/response/body/capabilities/text_generate/bindings/3/metadata/api_base": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    },
+    "/response/body/capabilities/tool_chat/bindings/0/metadata/api_base": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    },
+    "/response/body/capabilities/vision_extract/bindings/0/metadata/api_base": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    }
+  },
+  "mask": []
+}

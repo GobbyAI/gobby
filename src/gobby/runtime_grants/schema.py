@@ -129,7 +129,6 @@ class GrantCapabilities(BaseModel):
     embed: AICapability
     text_generate: AICapability
     tool_chat: AICapability
-    vision_extract: AICapability
     audio_transcribe: AICapability
     broker_operations: tuple[BrokerOperation, ...]
 

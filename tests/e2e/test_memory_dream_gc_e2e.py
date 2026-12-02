@@ -19,18 +19,17 @@ dream service code — only the LLM planner is faked (the matrix mandates no
 live LLM), so the real validator, apply, ``mark_dreamed``, snapshot, and purge
 paths all execute.
 
-Before daemon startup, the fixture reads FalkorDB credentials from the explicit
-``GOBBY_FALKORDB_HOST``/``_PORT``/``_PASSWORD`` test environment, verifies
-authentication, and binds an isolated graph with teardown cleanup. Without that
-environment the test skips: the live-hub connect guard refuses the managed
-install's config store under test. Daemon health must report the graph
+Before daemon startup, the fixture takes the isolated FalkorDB test store from
+``tests/fixtures/falkor_store.py`` (``GOBBY_TEST_FALKOR_HOST``/``_PORT``/``_PASSWORD``,
+live store ports refused), verifies authentication, and binds an isolated graph
+with teardown cleanup. Without ``GOBBY_TEST_FALKOR_PASSWORD`` the test skips: the
+live-hub connect guard refuses the managed install's config store under test. Daemon health must report the graph
 subsystem as healthy before the memory and dream/GC assertions run.
 """
 
 import asyncio
 import hashlib
 import json
-import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -46,6 +45,7 @@ from gobby.memory.dream.service import run_memory_dream
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.memories import LocalMemoryManager
 from gobby.storage.projects import PERSONAL_PROJECT_ID
+from tests.fixtures.falkor_store import isolated_falkor_or_skip
 
 pytestmark = pytest.mark.e2e
 
@@ -65,32 +65,14 @@ def e2e_pre_daemon_setup(
     postgres_schema: str,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Require explicit FalkorDB test env and configure an isolated graph."""
+    """Require the isolated FalkorDB test store and configure an isolated graph."""
     config_path, _http_port, _ws_port = e2e_config
-    environment = {
-        name: os.environ.get(name)
-        for name in (
-            "GOBBY_FALKORDB_HOST",
-            "GOBBY_FALKORDB_PORT",
-            "GOBBY_FALKORDB_PASSWORD",
-        )
-    }
-    # The managed install's config store lives on the live hub, which the
-    # connect guard (tests/fixtures/postgres.py) refuses in every test run.
-    if not any(environment.values()):
-        pytest.skip(
-            "Memory dream/GC E2E needs an authenticated FalkorDB through "
-            "GOBBY_FALKORDB_HOST, GOBBY_FALKORDB_PORT and GOBBY_FALKORDB_PASSWORD"
-        )
+    # The isolated-store helper skips without GOBBY_TEST_FALKOR_PASSWORD and refuses the
+    # live store's address; the managed install's config store lives on the live hub,
+    # which the connect guard (tests/fixtures/postgres.py) refuses in every test run.
+    falkor = isolated_falkor_or_skip()
+    host, port, password = falkor.host, falkor.port, falkor.password
     try:
-        missing = [name for name, value in environment.items() if not value]
-        if missing:
-            raise ValueError(
-                f"incomplete FalkorDB environment; missing {', '.join(sorted(missing))}"
-            )
-        host = str(environment["GOBBY_FALKORDB_HOST"])
-        password = str(environment["GOBBY_FALKORDB_PASSWORD"])
-        port = int(str(environment["GOBBY_FALKORDB_PORT"]))
         asyncio.run(_verify_falkordb_prerequisite(host, port, password))
     except Exception as exc:
         pytest.fail(f"Memory dream/GC E2E requires an authenticated FalkorDB: {exc}")

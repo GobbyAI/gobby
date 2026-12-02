@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_list_agent_run",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/hubs",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/hubs",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "dd6b8104-0712-5fcf-883a-927275fb0894"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "mask": []
+}

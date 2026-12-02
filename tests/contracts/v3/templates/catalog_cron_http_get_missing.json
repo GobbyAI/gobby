@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_get_missing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs/2ff638ca-5bf9-5c96-b129-9dda0c8b2d24",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

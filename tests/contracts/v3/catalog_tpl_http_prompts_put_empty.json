@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_prompts_put_empty",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompts",
+  "tags": [
+    "head:770b07e536b8ee196048350ad4e0d29223e4ad34"
+  ],
+  "ledger_key": "HTTP PUT /api/config/prompts/{path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/prompts/synthetic/area/put-empty",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "---\ndescription: Synthetic\n---\n   "
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Prompt content must not be empty"
+    }
+  },
+  "mask": []
+}

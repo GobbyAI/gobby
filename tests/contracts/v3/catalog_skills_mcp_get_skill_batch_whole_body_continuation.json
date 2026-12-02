@@ -1,0 +1,100 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_batch_whole_body_continuation",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "consumer_replay",
+  "tags": [
+    "head:408e2b10df936a36dab12bd6ef7c551703bf55b8"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill",
+    "arguments": {
+      "cursor": {
+        "@b64json": {
+          "version": 1,
+          "names": [
+            "synthetic-batch-alpha",
+            "synthetic-batch-beta"
+          ],
+          "levels": {},
+          "index": 1,
+          "offset": 0,
+          "content_hash": "efa9da533a8e5dc6ce6b10c79f884b54cf2e4a0d711b7353d7175146d66f8c10"
+        },
+        "prefix": "b."
+      },
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_batch_whole_body_continuation.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "view": "brief",
+      "instructions": [
+        {
+          "identity": "synthetic-batch-beta",
+          "content": "bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \nbravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row bravo row \n<!-- end: synthetic-batch-beta -->\n"
+        }
+      ],
+      "page": {
+        "completed": [
+          "synthetic-batch-beta"
+        ],
+        "complete": true,
+        "next_cursor": null
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "@uuid:1@",
+            "skill_name": "synthetic-batch-beta"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "b64json_answers": [
+    "/response/result/page/next_cursor"
+  ],
+  "mask": []
+}

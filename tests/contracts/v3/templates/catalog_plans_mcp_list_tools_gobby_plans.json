@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_list_tools_gobby_plans",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "gobby-plans"
+    }
+  },
+  "mask": []
+}

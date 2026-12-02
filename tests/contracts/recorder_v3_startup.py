@@ -245,6 +245,7 @@ def apply_pilot_startup(
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
     from gobby.storage.definitions.rules import RuleDefinitionManager
     from tests.contracts import pilot_policy
+    from tests.contracts.recorder_v3_stores import refuse_engine_owned_keys
 
     unknown = sorted(set(entry) - PILOT_STARTUP_KEYS)
     if unknown:
@@ -271,6 +272,7 @@ def apply_pilot_startup(
 
         seed_dir = V3_DIR / "seeds"
     sql_files = _startup_sql_paths(entry.get("sql", []) or [], seed_dir)
+    refuse_engine_owned_keys(entry, seed_dir=seed_dir)
     if "files_home_files" in entry:
         from tests.contracts.recorder_v3_files_home import FilesHomeStartupError, checked_files
 
@@ -364,7 +366,7 @@ def apply_family_startup(
     harness = sorted(HARNESS_STARTUP_KEYS & set(entry))
     if harness:
         raise StartupError(f"the {harness[0]} startup key is applied by the recorder daemon")
-    refuse_engine_owned_keys(entry)
+    refuse_engine_owned_keys(entry, seed_dir=seed_dir)
     landed = {
         key: value
         for key, value in entry.items()

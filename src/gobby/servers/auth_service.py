@@ -139,8 +139,6 @@ _AGENT_CAPABILITY_MATRIX: tuple[_AgentRoute, ...] = (
     _AgentRoute("GET", "/api/llm/status", True),
     _AgentRoute("POST", "/api/llm/generate", True),
     _AgentRoute("POST", "/api/llm/chat/completions", True),
-    _AgentRoute("GET", "/api/llm/vision/status", True),
-    _AgentRoute("POST", "/api/llm/vision/extract", True),
     _AgentRoute("GET", "/api/voice/status", True),
     _AgentRoute("POST", "/api/voice/transcribe", True),
     _AgentRoute("GET", "/api/providers/models", False),

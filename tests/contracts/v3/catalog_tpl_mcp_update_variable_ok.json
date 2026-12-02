@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_update_variable_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:update_variable",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "update_variable",
+    "arguments": {
+      "name": "synthetic_tpl_mv_update",
+      "value": "9"
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_update_variable_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "variable": {
+        "id": "714c2d1d-6d4d-58d5-97d5-400057731e88",
+        "name": "synthetic_tpl_mv_update",
+        "variable": "synthetic_tpl_mv_update",
+        "value": "9",
+        "description": "Synthetic seeded row.",
+        "enabled": true,
+        "source": "custom",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null
+      }
+    }
+  },
+  "mask": []
+}

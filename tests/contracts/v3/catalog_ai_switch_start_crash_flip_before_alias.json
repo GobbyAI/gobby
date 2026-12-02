@@ -1,0 +1,121 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_crash_flip_before_alias",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:ca6ee74f996c5350de8a04d1e489b0b1c959177a"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/resume",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/resume",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_resumed_flip.sql"
+    },
+    {
+      "hold_qdrant": {
+        "method": "GET",
+        "path_prefix": "/aliases",
+        "nth": 1
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/embeddings/switch/resume",
+        "credential": "operator",
+        "body": null
+      }
+    },
+    {
+      "restart_daemon": {
+        "qdrant": true,
+        "timeout_seconds": 30
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "run_id": "1024-cafe4080",
+      "status": "resumed",
+      "message": "Embedding switch resumed"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "key": "ai.embeddings.completed_switch",
+            "value": "@denied@"
+          }
+        ],
+        "removed": [
+          {
+            "key": "ai.embeddings.switch_run",
+            "value": "@denied@"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "qdrant_state",
+      "match": {
+        "wait_for_absent": {
+          "collection": "gobby_github_issues@retired",
+          "deadline_seconds": 30
+        }
+      },
+      "recorded": [
+        {
+          "aliases": [
+            {
+              "alias_name": "memories",
+              "collection_name": "memories@1024-cafe4080"
+            },
+            {
+              "alias_name": "tool_embeddings",
+              "collection_name": "tool_embeddings@1024-cafe4080"
+            }
+          ],
+          "collections": [
+            {
+              "name": "memories@1024-cafe4080",
+              "points_count": 0
+            },
+            {
+              "name": "tool_embeddings@1024-cafe4080",
+              "points_count": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

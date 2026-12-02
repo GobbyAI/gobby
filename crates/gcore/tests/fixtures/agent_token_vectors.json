@@ -123,16 +123,6 @@
   {
    "bind_identity": true,
    "method": "GET",
-   "route": "/api/llm/vision/status"
-  },
-  {
-   "bind_identity": true,
-   "method": "POST",
-   "route": "/api/llm/vision/extract"
-  },
-  {
-   "bind_identity": true,
-   "method": "GET",
    "route": "/api/voice/status"
   },
   {

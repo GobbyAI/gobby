@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_run_job_token_caller",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:run_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "run_cron_job",
+    "arguments": {
+      "job_id": "e24a953e-f1cc-5a86-a6d6-6e5f60583462"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-cron-caller"
+      }
+    },
+    {
+      "sql": "catalog_cron_mcp_run_job_token_caller.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error_code": "forbidden",
+    "error": "Agent credentials cannot manage shell cron jobs or run, toggle, or delete jobs"
+  },
+  "db_delta": [
+    {
+      "table": "cron_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "cron_job_id",
+        "machine_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

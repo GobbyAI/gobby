@@ -1,0 +1,5 @@
+[
+  {"name": "foreign_selection", "selected": true, "registered": false, "orphaned": false},
+  {"name": "adopted_then_registered", "selected": false, "registered": true, "orphaned": false},
+  {"name": "still_orphaned", "selected": false, "registered": false, "orphaned": true}
+]

@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_crash_staging_journal",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP POST /api/embeddings/switch/resume",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/resume",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_empty_projects.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/embeddings/switch/start",
+        "credential": "operator",
+        "body": {
+          "catalog_key": "qwen3-0.6b-q8",
+          "provider": "vllm"
+        }
+      }
+    },
+    {
+      "restart_daemon": {
+        "fake": "switch",
+        "count": 1,
+        "timeout_seconds": 30
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "qdrant_state",
+      "match": {
+        "wait_for_absent": {
+          "collection": "gobby_github_issues@retired",
+          "deadline_seconds": 30
+        }
+      },
+      "normalizers": {
+        "/aliases/0/collection_name": "alias",
+        "/aliases/1/collection_name": "alias",
+        "/collections/0/name": "alias",
+        "/collections/1/name": "alias"
+      }
+    },
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "switch"
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/run_id": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}$",
+      "sample": "00000000"
+    }
+  },
+  "mask": []
+}

@@ -167,13 +167,6 @@ def _ai_capability(enabled: bool) -> AIDaemonCapability | AIUnavailableCapabilit
     return AIDaemonCapability() if enabled else AIUnavailableCapability()
 
 
-def _vision_extract_enabled(snapshot: ConfigSnapshot) -> bool:
-    return any(
-        endpoint.input_modalities is not None and "image" in endpoint.input_modalities
-        for endpoint in snapshot.active.ai.generation.endpoints.values()
-    )
-
-
 def _audio_transcribe_enabled(snapshot: ConfigSnapshot) -> bool:
     voice = snapshot.active.voice
     if voice.enabled and voice.stt_enabled:
@@ -208,7 +201,6 @@ def capabilities_from_snapshot(
         embed=embed,
         text_generate=AIDaemonCapability(),
         tool_chat=AIDaemonCapability(),
-        vision_extract=_ai_capability(_vision_extract_enabled(snapshot)),
         audio_transcribe=_ai_capability(_audio_transcribe_enabled(snapshot)),
         broker_operations=tuple(operations),
     )

@@ -63,6 +63,12 @@ def test_inventory_contains_all_four_protocols_and_terminal_flip(surfaces: set[s
     } <= surfaces
 
 
+def test_inventory_has_no_image_extraction_rows(surfaces: set[str]) -> None:
+    assert sorted(surface for surface in surfaces if "/api/llm/vision/" in surface) == []
+    rows = LEDGER_PATH.read_text(encoding="utf-8")
+    assert "/api/llm/vision/" not in rows
+
+
 def test_route_inventory_detects_new_methods_and_mounts() -> None:
     def endpoint() -> dict[str, bool]:
         return {"ok": True}

@@ -101,15 +101,6 @@ class GenerationEndpointConfig(BaseModel):
         ),
     )
 
-    @model_validator(mode="before")
-    @classmethod
-    def strip_removed_vision_extract(cls, value: Any) -> Any:
-        if isinstance(value, dict) and "vision_extract" in value:
-            stripped = dict(value)
-            stripped.pop("vision_extract")
-            return stripped
-        return value
-
     @model_validator(mode="after")
     def validate_endpoint(self) -> GenerationEndpointConfig:
         """Require endpoint URL and model names to be non-empty."""

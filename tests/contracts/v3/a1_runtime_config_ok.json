@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "grant",
   "tags": [
-    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
   ],
   "ledger_key": "HTTP GET /api/runtime/config",
   "request": {
@@ -31,6 +31,7 @@
         "ai.embeddings.routing": "daemon",
         "databases.falkordb.host": "127.0.0.1",
         "databases.falkordb.port": "16379",
+        "databases.qdrant.url": "@default_vectors_url@",
         "indexing.respect_gitignore": "true"
       }
     }

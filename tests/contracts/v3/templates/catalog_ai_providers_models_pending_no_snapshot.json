@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_models_pending_no_snapshot",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "models_pending",
+  "ledger_key": "HTTP GET /api/providers/models",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/models",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_providers_models_pending_no_snapshot.sql"
+    }
+  ],
+  "mask": []
+}

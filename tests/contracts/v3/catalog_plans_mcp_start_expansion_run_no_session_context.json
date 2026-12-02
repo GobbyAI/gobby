@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_start_expansion_run_no_session_context",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "start_expansion_run",
+    "arguments": {
+      "task_id": "#1",
+      "project": "ee00ca43-af25-5141-9c46-a35ea4583654"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_start_expansion_run_no_session_context.sql"
+    }
+  ],
+  "response": {
+    "error": "No session context available. Ensure session_id is set.",
+    "success": false
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": []
+}

@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_delete_pipeline_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:delete_pipeline",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "delete_pipeline",
+    "arguments": {
+      "name": "synthetic-tpl-mp-delete"
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_delete_pipeline_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "deleted": {
+        "id": "0a35a79e-ed23-5da2-8e1c-5fbc3d53ecfa",
+        "name": "synthetic-tpl-mp-delete"
+      }
+    }
+  },
+  "mask": []
+}

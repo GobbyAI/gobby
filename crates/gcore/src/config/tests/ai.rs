@@ -16,7 +16,7 @@ fn ai_routing_per_capability_precedence() {
 
     let mut source = TestSource::with_values([(ai_keys::ROUTING, "off")]);
     assert_eq!(
-        resolve_capability_routing(&mut source, AiCapability::VisionExtract),
+        resolve_capability_routing(&mut source, AiCapability::AudioTranslate),
         AiRouting::Off
     );
 
@@ -37,6 +37,27 @@ fn ai_routing_per_capability_precedence() {
 
     assert_eq!("daemon".parse::<AiRouting>().ok(), Some(AiRouting::Daemon));
     assert!("unknown".parse::<AiRouting>().is_err());
+}
+
+#[test]
+fn image_extraction_is_not_an_ai_capability_or_config_key() {
+    assert_eq!(
+        "audio_transcribe".parse::<AiCapability>().ok(),
+        Some(AiCapability::AudioTranscribe)
+    );
+    assert!(
+        "vision_extract".parse::<AiCapability>().is_err(),
+        "vision_extract must not parse as an AI capability"
+    );
+    let image_keys: Vec<&str> = ai_keys::all()
+        .iter()
+        .copied()
+        .filter(|key| key.starts_with("ai.vision_extract"))
+        .collect();
+    assert!(
+        image_keys.is_empty(),
+        "no ai.vision_extract key may remain: {image_keys:?}"
+    );
 }
 
 #[test]

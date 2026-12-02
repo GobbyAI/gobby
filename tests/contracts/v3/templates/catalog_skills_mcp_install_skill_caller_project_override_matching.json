@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_caller_project_override_matching",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "group": "consumer_replay",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "install_skill",
+      "arguments": {
+        "source": "@checkout@/skills/synthetic-override-matching",
+        "project_scoped": true
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "689d9cab-5411-5ee4-90ec-2da848c09697"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "file": {
+        "path": "skills/synthetic-override-matching/SKILL.md",
+        "text": "---\nname: synthetic-override-matching\ndescription: Synthetic caller override.\n---\n\nSynthetic override body.\n",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "content",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

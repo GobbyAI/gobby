@@ -1,0 +1,1392 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_list_fifty_five_jobs_unpaged",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {
+      "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_list_fifty_five_jobs_unpaged.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "jobs": [
+        {
+          "id": "4057d9a6-5e7e-5f93-bda5-d446c8860388",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j54",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j54",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:54+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "5279d16d-198a-56b8-b9cc-7ac95f9ca21c",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j53",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j53",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:53+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "ae63740d-48ab-5958-875d-6414eece0dc6",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j52",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j52",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:52+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "617ce43d-ac0f-57c1-96c3-ab44322c03e4",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j51",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j51",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:51+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "9968ce36-1609-50c5-b1d9-79fedb276007",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j50",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j50",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:50+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "45ace22b-f34f-5f0f-96a7-facadc71d112",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j49",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j49",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:49+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "40ca9f4e-1cf0-50d4-aae5-07275b662249",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j48",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j48",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:48+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "42ba09b6-79e8-5da3-999a-bc8eca412eaa",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j47",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j47",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:47+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "b95c7a51-f568-5016-8f01-c121212248ea",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j46",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j46",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:46+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "f24d4f33-073d-5fb6-b506-35d8fd0f0358",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j45",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j45",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:45+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "0d2c80bd-f036-5ba4-98ae-86d16b9dd4b8",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j44",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j44",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:44+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "bce35d78-cd83-5a1e-a71c-e3b4876cb6d5",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j43",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j43",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:43+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "94178e8f-57e8-58af-a8f0-45ab3e4df960",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j42",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j42",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:42+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "5a137798-2950-50fc-9d1b-0c31375ff060",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j41",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j41",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:41+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "aba77f36-f61d-5bec-9507-2251e198dc14",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j40",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j40",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:40+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "47e09bc5-22b8-52e7-91cb-31f457bd0747",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j39",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j39",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:39+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "4c061a70-6dab-5f58-891f-3d776994cc0a",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j38",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j38",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:38+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "6eb736c5-2948-5aa3-bb97-8c23a77d169f",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j37",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j37",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:37+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "25c59f3f-639b-53c4-a742-2560414c92a6",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j36",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j36",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:36+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "462a68e0-ff39-5b5d-9f15-397bcdcf3533",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j35",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j35",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:35+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "fbceb433-6a69-5aaf-9782-68e620173173",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j34",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j34",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:34+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "2e94fd67-84f8-5752-97c0-3ffed0d12c06",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j33",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j33",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:33+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "2a21d241-393e-5e4c-bb3d-78ebd51fa868",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j32",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j32",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:32+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "9fe521ae-d89f-560a-a373-8286d92be339",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j31",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j31",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:31+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "b524a798-1caa-5fb2-8ba7-5d22434b1e08",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j30",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j30",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:30+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "70577eb9-d47a-59ad-a7bb-a75f587c7f99",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j29",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j29",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:29+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "08e08d1d-3d70-542a-b065-10e64535a319",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j28",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j28",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:28+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "f6dd7965-a1f5-506f-8142-ea046616fe0d",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j27",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j27",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:27+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "95e0f08e-c6c6-5b82-8d37-356a34eb4e3e",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j26",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j26",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:26+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "a57c02c1-8ff7-5b49-88da-f59e21f0264c",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j25",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j25",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:25+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "d2652ac8-0baf-58a6-9135-cd4c65fab04c",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j24",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j24",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:24+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "b1c27aab-b0b8-58bc-8b61-d750c308b7de",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j23",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j23",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:23+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "4cc8a28f-e807-5014-ae2b-41584714724e",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j22",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j22",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:22+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "44e921ee-fe50-5609-ad1c-476d650b3962",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j21",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j21",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:21+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "1063faa7-d862-5a81-a05b-f574d3dab65e",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j20",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j20",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:20+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "fa77c4a6-4594-5b62-b7c6-fd348e845f3d",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j19",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j19",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:19+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "112da781-6d61-55a8-9fb9-a7e7cc08fa09",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j18",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j18",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:18+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "f9c3267e-f9d5-5d62-a134-abf556aaa788",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j17",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j17",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:17+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "c626eec4-6db2-5934-bfb0-0e1fe875ad33",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j16",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j16",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:16+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "66d0a6da-1186-505c-b6eb-3a33efc54612",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j15",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j15",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:15+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "718c682c-8a24-5655-946f-8fee62d8ec66",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j14",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j14",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:14+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "05f27325-7420-5eb8-845a-faf2c71a0b1b",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j13",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j13",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:13+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "693baa18-4270-57fb-adc5-59cf9bb35c43",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j12",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j12",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:12+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "9737f97b-d86a-572e-884b-32bd403d824c",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j11",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j11",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:11+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "fe3e9930-b6de-50c5-bf10-c12f629a4085",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j10",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j10",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:10+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "acaabb81-708c-5128-982d-0ba8d84e22c3",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j09",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j09",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:09+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "64e664d8-defc-51ba-8e10-4fa348b2d2e1",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j08",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j08",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:08+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "be6b4d09-85b4-5a8e-b03d-6577fde22c1d",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j07",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j07",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:07+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "c4e2bd53-5872-5642-9664-087eed84797d",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j06",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j06",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:06+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "7d501862-62b9-5909-8261-a8e4a8443181",
+          "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b",
+          "name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j05",
+          "display_name": "catalog-cron-http_list_fifty_five_jobs_unpaged.j05",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": true,
+          "is_system": false,
+          "next_run_at": "2027-01-01T02:00:00+00:00",
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:05+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ],
+      "count": 50
+    }
+  },
+  "mask": []
+}

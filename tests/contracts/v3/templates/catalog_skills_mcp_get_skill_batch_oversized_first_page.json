@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_batch_oversized_first_page",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "group": "consumer_replay",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:get_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill",
+    "arguments": {
+      "names": [
+        "synthetic-batch-alpha"
+      ],
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_batch_oversized_first_page.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set"
+    },
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "b64json_answers": [
+    "/response/result/page/next_cursor"
+  ],
+  "mask": [
+    "/db_delta/1/recorded/changed/0/after/project/path",
+    "/db_delta/1/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/1/recorded/changed/0/after/_active_rule_names"
+  ]
+}

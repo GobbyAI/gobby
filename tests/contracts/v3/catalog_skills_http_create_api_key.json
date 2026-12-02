@@ -1,0 +1,137 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_create_api_key",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:2ca2649e4bf885fa96318c28d3daeb44d205bead"
+  ],
+  "ledger_key": "HTTP POST /api/skills",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "efbe41cc-9330-550a-b27a-b00b5c1ca19f"
+    },
+    "body": {
+      "name": "syn-a-5edf2116d3",
+      "description": "Synthetic skill created by a corpus case.",
+      "content": "# Synthetic\n\nCreated.\n",
+      "project_id": "efbe41cc-9330-550a-b27a-b00b5c1ca19f"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "91adb4ad-dfa0-5c61-8f8d-44a96d3bf198",
+      "name": "syn-a-5edf2116d3",
+      "description": "Synthetic skill created by a corpus case.",
+      "content": "# Synthetic\n\nCreated.\n",
+      "version": null,
+      "license": null,
+      "compatibility": null,
+      "allowed_tools": null,
+      "metadata": null,
+      "source_path": null,
+      "source_type": "local",
+      "source_ref": null,
+      "hub_name": null,
+      "hub_slug": null,
+      "hub_version": null,
+      "enabled": true,
+      "always_apply": false,
+      "injection_format": "summary",
+      "project_id": "efbe41cc-9330-550a-b27a-b00b5c1ca19f",
+      "source": "project",
+      "deleted_at": null,
+      "created_at": "@ts:1@",
+      "updated_at": "@ts:1@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "91adb4ad-dfa0-5c61-8f8d-44a96d3bf198",
+            "name": "syn-a-5edf2116d3",
+            "description": "Synthetic skill created by a corpus case.",
+            "content": "# Synthetic\n\nCreated.\n",
+            "version": null,
+            "license": null,
+            "compatibility": null,
+            "allowed_tools": null,
+            "metadata": null,
+            "source_type": "local",
+            "enabled": true,
+            "always_apply": false,
+            "injection_format": "summary",
+            "project_id": "efbe41cc-9330-550a-b27a-b00b5c1ca19f",
+            "source": "project"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "skill_event",
+          "event": "skill_created",
+          "skill_id": "91adb4ad-dfa0-5c61-8f8d-44a96d3bf198",
+          "timestamp": "@ts:1@"
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

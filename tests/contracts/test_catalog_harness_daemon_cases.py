@@ -5,23 +5,30 @@ replayed through ``pilot_replay`` on a fresh one, as a committed replay target d
 cover a ``git_delta`` capture over a seeded git checkout, ``provider_loopback`` requests to a
 loopback fake the daemon's config points at, a run-local stub executable on the daemon's PATH,
 and file and symlink seeds. They also cover a ``git_delta`` that hashes the tracked files a case
-names, a group whose daemon writes to a disposable docker Qdrant, and a group whose model call
-the fake holds until the case boundary. Each daemon group records
+names, a group whose daemon writes to a disposable docker Qdrant, a group whose model call the
+fake holds until the case boundary, and an http seed step that uploads a multipart body through
+the send policy before the case's request. Each daemon group records
 in one daemon and replays in another, and each case's outcome is kept apart, so one case's
 failure names that case alone.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
+import socket
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+import httpx
+import psycopg
 import pytest
 
 from gobby.config.embedding_keys import MCP_SCOPED_PAYLOAD_VERSION_KEY
@@ -73,7 +80,23 @@ TRACKED = "README.md"
 SEEDED_TEXT = "Synthetic edit one.\n"
 WRITTEN_TEXT = "Synthetic edit two.\n"
 OTHER_TEXT = "Synthetic edit 2nd.\n"
-MAIN_GROUP_CASES = (*MAIN_CASES, GIT_PATHS_CASE)
+# An http seed step uploads a multipart file before the case's own request. Its file part is a
+# text part, so the send policy checks its name, file name and content as strings.
+UPLOAD_CASE = f"{FAMILY}_multipart_seed"
+UPLOAD_DRAFT = "synthetic-draft"
+UPLOAD_FILENAME = "probe-upload.txt"
+UPLOAD_TEXT = b"synthetic upload\n"
+UPLOAD_PARTS = [
+    {
+        "name": "file",
+        "filename": UPLOAD_FILENAME,
+        "content_type": "text/plain",
+        "content_base64": base64.b64encode(UPLOAD_TEXT).decode(),
+    },
+    {"name": "draft_id", "value": UPLOAD_DRAFT},
+]
+# The upload case comes last, so its failure leaves the group's other cases recorded.
+MAIN_GROUP_CASES = (*MAIN_CASES, GIT_PATHS_CASE, UPLOAD_CASE)
 QDRANT_GROUP = "qdrant"
 QDRANT_CASE = f"{FAMILY}_qdrant_memory"
 QDRANT_CASES = (QDRANT_CASE,)
@@ -96,6 +119,9 @@ PROBE_ROUTES = (
     "GET /api/providers",
     "POST /api/files/write",
     "POST /api/memories",
+    "PUT /api/memories/{memory_id}",
+    "POST /api/chat/attachments",
+    "GET /api/chat/attachments/limits",
 )
 # A route the pilot holds as refusal-only: the probe family admits its success.
 PROBE_ADMITS = ("POST /api/embeddings", "POST /api/llm/generate")
@@ -233,7 +259,9 @@ HOLD_STARTUP: dict[str, Any] = {
     },
     "loopback_fakes": {
         VECTORS: VECTOR_STORE_START,
-        HELD_FAKE: {"replies": [{**HELD_REPLY, "hold": True}]},
+        # The seed's unheld call sets up the daemon's model client before the case; clear() at
+        # the boundary skips that reply, so the case's own call is held.
+        HELD_FAKE: {"replies": [{**HELD_REPLY, "before_case": True}, {**HELD_REPLY, "hold": True}]},
     },
 }
 
@@ -346,23 +374,53 @@ def _templates() -> list[dict[str, Any]]:
         seed=[{"project": {}}],
         mask=["/response/body/id", "/response/body/created_at", "/response/body/updated_at"],
     )
+    held_prompt = {
+        "prompt": "Synthetic held prompt.",
+        "provider": f"endpoint:{HELD_ENDPOINT}",
+        "model": "probe-llm",
+    }
     held = _http(
         HELD_CASE,
         "POST",
         "/api/llm/generate",
-        body={
-            "prompt": "Synthetic held prompt.",
-            "provider": f"endpoint:{HELD_ENDPOINT}",
-            "model": "probe-llm",
-            "total_timeout_seconds": 2,
-        },
+        body={**held_prompt, "total_timeout_seconds": 2},
         group=HOLD_GROUP,
         # The route takes a runtime grant; the bearer alone is refused with missing_grant.
         credential="grant",
+        # The model client's first-call setup runs in this unheld seed call, at the configured
+        # budget, so the case's 2 s budget covers only the held call itself.
+        seed=[
+            {
+                "http": {
+                    "method": "POST",
+                    "path": "/api/llm/generate",
+                    "credential": "grant",
+                    "query": {},
+                    "body": held_prompt,
+                }
+            }
+        ],
         side_effects=[{"channel": "provider_loopback", "match": {"fakes": [HELD_FAKE]}}],
         mask=[],
     )
-    return [git, files, stub, *loopback, git_paths, vector, held]
+    upload = _http(
+        UPLOAD_CASE,
+        "GET",
+        "/api/chat/attachments/limits",
+        seed=[
+            {
+                "http": {
+                    "method": "POST",
+                    "path": "/api/chat/attachments",
+                    "credential": "operator",
+                    "query": {},
+                    "multipart": UPLOAD_PARTS,
+                }
+            }
+        ],
+        mask=[],
+    )
+    return [git, files, stub, *loopback, git_paths, vector, held, upload]
 
 
 ALL_CASES = (*MAIN_GROUP_CASES, *LOOPBACK_CASES, *QDRANT_CASES)
@@ -400,6 +458,16 @@ def _described(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _uploaded_rows(run: Any, daemon: Any) -> list[list[Any]]:
+    """The attachment rows the multipart seed left in the run database, by draft."""
+    with psycopg.connect(run.url) as connection:
+        rows = connection.execute(
+            "SELECT filename, size_bytes FROM chat_attachments WHERE draft_id = %s",
+            (UPLOAD_DRAFT,),
+        ).fetchall()
+    return [list(row) for row in rows]
+
+
 def _qdrant_traffic(run: Any, daemon: Any) -> dict[str, Any]:
     """The disposable container's name and every request its proxy forwarded so far."""
     container = getattr(daemon, "qdrant_container", None)
@@ -425,6 +493,7 @@ def _held_traffic(run: Any, daemon: Any) -> HeldTraffic:
 
 # Each watched case's watch runs in the open run right after the case is recorded.
 WATCHES: dict[str, Callable[[Any, Any], Any]] = {
+    UPLOAD_CASE: _uploaded_rows,
     QDRANT_CASE: _qdrant_traffic,
     HELD_CASE: _held_traffic,
 }
@@ -726,9 +795,9 @@ def test_manifest_accepts_the_stub_and_loopback_startup_keys(tmp_path: Path) -> 
 
 # Each misshapen qdrant entry, with the words its refusal must carry.
 BAD_QDRANT_ENTRIES = {
-    "a list": ({"qdrant": []}, "qdrant must be an empty object"),
-    "null": ({"qdrant": None}, "qdrant must be an empty object"),
-    "an option": ({"qdrant": {"port": 1}}, "qdrant must be an empty object"),
+    "a list": ({"qdrant": []}, "qdrant must be an object"),
+    "null": ({"qdrant": None}, "qdrant must be an object"),
+    "an option": ({"qdrant": {"port": 1}}, "qdrant has unknown options"),
     "its own url": (
         {"qdrant": {}, "config": {"databases.qdrant.url": "http://127.0.0.1:1"}},
         "config names no databases.qdrant.url",
@@ -800,6 +869,120 @@ def test_loopback_case_replays_on_a_fresh_daemon(
     assert outcome.error is None, f"{name} does not replay: {outcome.error}"
 
 
+@pytest.mark.parametrize("wake", [True, False], ids=["stub-called", "stub-skipped"])
+def test_down_loopback_stub_changes_the_recorded_and_replayed_answer(
+    tmp_path: Path, probe_policy: Path, monkeypatch: pytest.MonkeyPatch, wake: bool
+) -> None:
+    name = f"{FAMILY}_stub_wake"
+    group = "stub-wake"
+    stub_name = "probe-revive"
+    memory_id = "b45d126a-4c6f-4c97-9db3-794f5107596f"
+    seed_path = f"/api/memories/{memory_id}"
+    seed_file = "probe-memory.sql"
+    (tmp_path / seed_file).write_text(
+        "INSERT INTO memories (id, project_id, content) VALUES "
+        f"('{memory_id}', '{case_project_id(name)}', 'original probe memory');"
+    )
+    monkeypatch.setattr(
+        recorder_v3, "apply_seed", partial(recorder_v3.apply_seed, seed_dir=tmp_path)
+    )
+    # The replay's group key reads each SQL seed through the module's seed directory.
+    monkeypatch.setattr(recorder_v3, "SEED_DIR", tmp_path)
+    template = _http(
+        name,
+        "POST",
+        "/api/embeddings",
+        body={"input": ["synthetic embedding after stub"]},
+        group=group,
+        credential="grant",
+        seed=[
+            {"project": {}},
+            {"sql": seed_file},
+            *(
+                {
+                    "http": {
+                        "method": "PUT",
+                        "path": seed_path,
+                        "credential": "operator",
+                        "body": {"content": f"probe update {index}"},
+                    }
+                }
+                for index in range(1 if wake else 2)
+            ),
+        ],
+        side_effects=[{"channel": "provider_loopback", "match": {"fakes": [FAKE]}}],
+        mask=[],
+    )
+    monkeypatch.setattr(__name__ + "._templates", lambda: [template])
+
+    def manifest(names: Sequence[str]) -> dict[str, Any]:
+        base = _manifest(names)
+        base["groups"][FAMILY][group] = {
+            **LOOPBACK_STARTUP,
+            "stubs": [{"name": stub_name, "replies": [{"argv": ["wake"]}]}],
+            "loopback_fakes": {
+                **LOOPBACK_STARTUP["loopback_fakes"],
+                FAKE: {
+                    "down_until_stub": {"name": stub_name, "argv": ["wake"]},
+                    "replies": [_embedding_reply(FIRST_VECTOR)],
+                },
+            },
+        }
+        return base
+
+    start = daemon_cases.harness_startup
+    send = recorder_v3.send_seed_http
+    statuses: list[int] = []
+    active: tuple[LoopbackProvider, Path] | None = None
+
+    @contextmanager
+    def observe_start(
+        startup: Mapping[str, Any] | None, run_root: Path
+    ) -> Iterator[tuple[Mapping[str, Any] | None, daemon_cases.StartedHarness]]:
+        nonlocal active
+        with start(startup, run_root) as (rest, started):
+            active = started.fakes[FAKE], run_root / "path-bin" / stub_name
+            yield rest, started
+
+    def observe_seed(
+        client: httpx.Client, step: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, str]:
+        assert step["path"] == seed_path
+        assert active is not None
+        fake, stub = active
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((fake.host, fake.port), timeout=1).close()
+        hooks = client.event_hooks["response"]
+        hooks.append(seed_status)
+        try:
+            headers = send(client, step, **kwargs)
+        finally:
+            hooks.remove(seed_status)
+        assert fake.requests() == []
+        # The test process runs the stub, standing in for a daemon that runs a recovery stub.
+        if wake:
+            subprocess.run([stub, "wake"], check=True, timeout=10)
+        return headers
+
+    def seed_status(response: httpx.Response) -> None:
+        statuses.append(response.status_code)
+
+    monkeypatch.setattr(daemon_cases, "harness_startup", observe_start)
+    monkeypatch.setattr(recorder_v3, "send_seed_http", observe_seed)
+    group_key = f"{FAMILY}/{group}"
+    outcome = _record_group(group_key, [name], tmp_path, build=manifest)[name]
+    assert outcome.error is None, outcome.error
+    assert outcome.case is not None
+    assert outcome.case["response"]["status"] == (200 if wake else 400)
+    # Skipping the wake leaves the recorded answer degraded and the fake with zero HTTP hits.
+    assert len(_effect(outcome.case, "provider_loopback")) == int(wake)
+    replayed = _replay_group(group_key, [name], tmp_path)[name]
+    assert replayed.error is None, replayed.error
+    # With the fake down, the second consumer fails after two seeds. Nothing here asserts a
+    # daemon recovery cooldown.
+    assert statuses == [200] * (2 if wake else 4)
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -836,6 +1019,23 @@ def test_a_git_delta_replay_fails_when_the_replayed_content_differs(
     assert "/delta/files" in refusal, f"the replay names no file hash: {refusal}"
     replayed = replayed_main[GIT_PATHS_CASE]
     assert replayed.error is None, f"{GIT_PATHS_CASE} does not replay: {replayed.error}"
+
+
+def test_a_multipart_seed_step_uploads_its_file_before_the_case(recorded_main: GroupRun) -> None:
+    outcome = recorded_main.outcomes[UPLOAD_CASE]
+    assert outcome.error is None, f"{UPLOAD_CASE} was not recorded: {outcome.error}"
+    assert outcome.observed == [[UPLOAD_FILENAME, len(UPLOAD_TEXT)]], (
+        f"the seeded upload left {outcome.observed}"
+    )
+
+
+def test_a_multipart_seed_case_replays_on_a_fresh_daemon(
+    recorded_main: GroupRun, replayed_main: Mapping[str, Outcome]
+) -> None:
+    recorded = recorded_main.outcomes[UPLOAD_CASE]
+    assert recorded.error is None, f"{UPLOAD_CASE} was not recorded: {recorded.error}"
+    outcome = replayed_main[UPLOAD_CASE]
+    assert outcome.error is None, f"{UPLOAD_CASE} does not replay: {outcome.error}"
 
 
 def _points_writes(observed: Any) -> list[dict[str, Any]]:

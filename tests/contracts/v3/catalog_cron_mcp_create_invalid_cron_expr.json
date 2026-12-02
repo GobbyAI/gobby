@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_invalid_cron_expr",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_invalid_cron_expr.job",
+      "action_type": "shell",
+      "action_config": {
+        "command": "printf",
+        "args": [
+          "ok"
+        ]
+      },
+      "project_id": "92f9dc04-44ab-50bb-bcc4-bde835f7a5b1",
+      "cron_expr": "61 * * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid cron expression: '61 * * * *'"
+  },
+  "mask": []
+}

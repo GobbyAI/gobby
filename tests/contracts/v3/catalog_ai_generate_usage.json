@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_usage",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_wire",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Explain exactly what the synthetic fixture contains.",
+      "provider": "endpoint:synthetic-answer",
+      "model": "synthetic-answer-model"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "text": "The synthetic fixture is ready.",
+      "capability": "text_generate",
+      "provider": "endpoint:synthetic-answer",
+      "model": "synthetic-answer-model",
+      "usage": {
+        "completion_tokens": 6,
+        "prompt_tokens": 7,
+        "total_tokens": 13
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "answer"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "answer",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "answer",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "Explain exactly what the synthetic fixture contains."
+              }
+            ],
+            "model": "synthetic-answer-model",
+            "max_tokens": 8000
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

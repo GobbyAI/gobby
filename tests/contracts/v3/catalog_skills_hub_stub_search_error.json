@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_hub_stub_search_error",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "hub_stubs",
+  "tags": [
+    "head:4cb1eab5e1d225858117bc59be2f54737cf4fe3e"
+  ],
+  "ledger_key": "MCP gobby-skills:search_hub",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "search_hub",
+    "arguments": {
+      "query": "synthetic-failure",
+      "hub_name": "clawdhub",
+      "limit": 5
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "count": 0,
+      "results": [],
+      "hub_errors": {
+        "clawdhub": "ClawHub CLI command failed: Synthetic hub unavailable"
+      }
+    }
+  },
+  "mask": []
+}

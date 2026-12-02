@@ -139,24 +139,6 @@ interface GenerationEndpoint {
   tool_chat?: boolean;
 }
 
-function omitVisionExtract(
-  endpoint: GenerationEndpoint & { vision_extract?: boolean },
-): GenerationEndpoint {
-  const { vision_extract: _unused, ...rest } = endpoint;
-  return rest;
-}
-
-function sanitizeEndpointMap(
-  endpoints: Record<string, GenerationEndpoint>,
-): Record<string, GenerationEndpoint> {
-  return Object.fromEntries(
-    Object.entries(endpoints).map(([slug, endpoint]) => [
-      slug,
-      omitVisionExtract(endpoint),
-    ]),
-  );
-}
-
 function endpointEnumOptions(
   schema: Record<string, unknown> | null,
   slug: string,
@@ -377,7 +359,7 @@ function GenerationEndpointEditor({
   const name = slug || "new endpoint";
   const protocol = value.protocol ?? OPENAI_COMPATIBLE_PROTOCOL;
   const patch = (partial: Partial<GenerationEndpoint>) =>
-    onChange(omitVisionExtract({ ...value, ...partial }));
+    onChange({ ...value, ...partial });
   const wireApiVisible = !protocolForcesChatCompletions(protocol);
   const chips = inputModalityChips(
     inputModalitiesForEndpoint(catalog, slug, value.model),
@@ -477,8 +459,8 @@ function GenerationGroup({ fields }: { fields: SettingsSectionFields }) {
       <KeyValueMapField<GenerationEndpoint>
         label="Generation endpoints"
         ariaLabel="Generation endpoint"
-        value={sanitizeEndpointMap(
-          asMap<GenerationEndpoint>(fields.getValue(GENERATION_ENDPOINTS_PATH)),
+        value={asMap<GenerationEndpoint>(
+          fields.getValue(GENERATION_ENDPOINTS_PATH),
         )}
         keyPlaceholder="endpoint slug"
         addLabel="Add endpoint"
@@ -488,9 +470,7 @@ function GenerationGroup({ fields }: { fields: SettingsSectionFields }) {
           api_base: "",
           model: "",
         })}
-        onChange={(next) =>
-          fields.setValue(GENERATION_ENDPOINTS_PATH, sanitizeEndpointMap(next))
-        }
+        onChange={(next) => fields.setValue(GENERATION_ENDPOINTS_PATH, next)}
         renderValue={(endpoint, onValueChange, key) => (
           <GenerationEndpointEditor
             slug={key}

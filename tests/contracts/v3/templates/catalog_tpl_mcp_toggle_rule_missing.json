@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_toggle_rule_missing",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:toggle_rule",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "toggle_rule",
+    "arguments": {
+      "name": "synthetic-tpl-absent",
+      "enabled": false
+    }
+  },
+  "mask": []
+}

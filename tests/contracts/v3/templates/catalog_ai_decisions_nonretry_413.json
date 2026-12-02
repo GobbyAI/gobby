@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_nonretry_413",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_dec_nonretry_413",
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {
+        "selection": {
+          "type": "choice",
+          "instructions": "Choose the supported value.",
+          "criteria": {
+            "accept": "Matches the fixture.",
+            "reject": "Differs from the fixture."
+          }
+        }
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "decision"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

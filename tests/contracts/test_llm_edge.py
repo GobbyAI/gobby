@@ -19,6 +19,7 @@ import socket
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -38,7 +39,7 @@ from gobby.llm.local_provider_adapters import OpenAICompatibleLocalProviderAdapt
 from gobby.storage.config_repository import ConfigReadSnapshot, ConfigRepository
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
-from tests.contracts import llm_edge, recorder_v3_engines, recorder_v3_stores
+from tests.contracts import llm_edge, recorder_v3_engines, recorder_v3_startup, recorder_v3_stores
 from tests.contracts.llm_edge import (
     COMPLETIONS_PATH,
     EMBEDDINGS_PATH,
@@ -321,6 +322,60 @@ def test_engine_startup_entry_maps_each_switch_on_its_own() -> None:
         )
 
 
+def test_graph_only_engine_preserves_catalog_vector_config() -> None:
+    stores = recorder_v3_stores.run_stores("run_d5")
+    vector_config = {
+        "ai.embeddings.model": "catalog-embedding",
+        "databases.qdrant.url": "http://127.0.0.1:47013",
+    }
+    entry = recorder_v3_stores.engine_startup_entry(
+        {"engines": {"graph": True}, "config": vector_config},
+        stores=stores,
+        edge_base_url="http://127.0.0.1:47012/v1",
+        embedding_dim=DIM,
+    )
+    for key, value in vector_config.items():
+        assert entry["config"][key] == value
+    assert entry["config"]["databases.falkordb.graph_name"] == stores.graph_name
+
+
+def test_graph_only_engine_refuses_family_falkor_config() -> None:
+    block = {"engines": {"graph": True}, "config": {"databases.falkordb.host": "fixture.invalid"}}
+    with pytest.raises(recorder_v3_stores.EngineStartupError, match="the engines own"):
+        recorder_v3_stores.refuse_engine_owned_keys(block)
+
+
+def test_graph_only_engine_refuses_its_canonical_secret_name() -> None:
+    block = {"engines": {"graph": True}, "secrets": ["falkordb_password"]}
+    with pytest.raises(
+        recorder_v3_stores.EngineStartupError, match="family secrets names 'falkordb_password'"
+    ):
+        recorder_v3_stores.refuse_engine_owned_keys(block)
+
+
+@pytest.mark.parametrize("key", ["memory.enabled", "databases.qdrant.url"])
+def test_engine_startup_refuses_owned_keys_in_sql_before_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    startup = Mock()
+    pilot = Mock()
+    monkeypatch.setattr("tests.contracts.recorder_v3_support.apply_startup", startup)
+    monkeypatch.setattr(recorder_v3_startup, "apply_pilot_startup", pilot)
+    (tmp_path / "engine.sql").write_text(f"SELECT '{key}';\n", encoding="utf-8")
+
+    with pytest.raises(recorder_v3_stores.EngineStartupError, match="engine.sql.*the engines own"):
+        recorder_v3_startup.apply_family_startup(
+            {"engines": {"memory": True}, "sql": ["engine.sql"]},
+            database=Mock(spec=PostgresHubDatabase),
+            home=tmp_path,
+            project_root=tmp_path,
+            machine_id="test-machine",
+            seed_dir=tmp_path,
+        )
+    startup.assert_not_called()
+    pilot.assert_not_called()
+
+
 def test_completions_switch_routes_the_memory_features_to_one_edge_endpoint() -> None:
     stores = recorder_v3_stores.run_stores("run_c5")
     base = "http://127.0.0.1:47012/v1"
@@ -406,6 +461,36 @@ def _logged_failures(caplog: pytest.LogCaptureFixture) -> list[str]:
         for record in caplog.records
         if record.name == recorder_v3_engines.__name__ and record.exc_info is not None
     ]
+
+
+def test_graph_only_engine_cleanup_removes_only_the_owned_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(recorder_v3_engines, "_stores", [])
+    monkeypatch.setattr(recorder_v3_engines, "_register_cleanup", Mock())
+    monkeypatch.setattr(
+        recorder_v3_engines, "shared_edge", Mock(return_value=Mock(base_url="http://127.0.0.1:1"))
+    )
+    monkeypatch.setattr(recorder_v3_engines, "apply_engine_startup", Mock())
+    qdrant_cleanup = Mock()
+    monkeypatch.setattr(recorder_v3_engines, "remove_collections", qdrant_cleanup)
+    stores = recorder_v3_engines.apply_engines(
+        {"graph": True},
+        database=Mock(spec=PostgresHubDatabase),
+        home=tmp_path,
+        project_root=tmp_path,
+        machine_id="test-machine",
+    )
+    assert stores.graph_name == f"corpus_kg_{stores.token}"
+    graphs = _FakeGraphs([stores.graph_name, "sibling_graph"])
+    connect = Mock(side_effect=graphs.connect)
+    monkeypatch.setattr(recorder_v3_engines, "FalkorDB", connect)
+
+    assert recorder_v3_engines.remove_issued_stores(recorder_v3_engines.issued_stores()) == []
+    qdrant_cleanup.assert_not_called()
+    assert graphs.deleted == [stores.graph_name]
+    assert connect.call_args.kwargs["host"] == "127.0.0.1"
+    assert connect.call_args.kwargs["port"] == 26379
 
 
 def test_store_cleanup_failures_are_logged_per_run_and_the_rest_still_run(

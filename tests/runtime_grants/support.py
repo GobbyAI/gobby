@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Protocol
+from typing import Any, Protocol
 
 from gobby.config.app import DaemonConfig
 from gobby.config.runtime import RuntimeActiveBundle
@@ -194,3 +198,31 @@ def revision_snapshot(
         },
         failed_live_keys=failures,
     )
+
+
+def _canonical_json(payload: Mapping[str, Any]) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode()
+
+
+def signed_wire_with_capability(
+    wire: Mapping[str, Any], name: str, value: Mapping[str, Any], secret: str
+) -> bytes:
+    """Sign a wire grant dict that also carries `capabilities[name]`.
+
+    Signing covers the raw dict the way the daemon's signer covers the canonical
+    payload, so the result stays correctly signed even when the grant model refuses
+    the extra capability key.
+    """
+    payload: dict[str, Any] = json.loads(json.dumps(wire))
+    payload["capabilities"][name] = dict(value)
+    payload.pop("payload_checksum", None)
+    payload.pop("signature", None)
+    signed_bytes = _canonical_json(payload)
+    payload["payload_checksum"] = hashlib.sha256(signed_bytes).hexdigest()
+    payload["signature"] = hmac.new(secret.encode(), signed_bytes, hashlib.sha256).hexdigest()
+    return _canonical_json(payload)
+
+
+def grant_header_for_wire(raw: bytes) -> str:
+    """Return the unpadded base64url header value for raw wire grant JSON."""
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")

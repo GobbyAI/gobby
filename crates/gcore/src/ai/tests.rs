@@ -102,7 +102,6 @@ fn grant_capabilities(embed: GrantAiCapability) -> GrantCapabilities {
         embed,
         text_generate: GrantAiCapability::Daemon {},
         tool_chat: GrantAiCapability::Daemon {},
-        vision_extract: GrantAiCapability::Daemon {},
         audio_transcribe: GrantAiCapability::Daemon {},
         broker_operations: Vec::new(),
     }

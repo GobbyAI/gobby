@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_run_job_max_concurrent_jobs",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:run_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "run_cron_job",
+    "arguments": {
+      "job_id": "1197a89e-5f9e-5947-b932-f0d52108b4ca"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_run_job_max_concurrent_jobs.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error_code": "cron_max_concurrent_jobs",
+    "error": "Cron scheduler is at max concurrency (5/5)"
+  },
+  "mask": []
+}

@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_all_installed",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "cli_all",
+  "ledger_key": "HTTP GET /api/providers",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "side_effects": [
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "claude",
+          "codex",
+          "droid",
+          "grok",
+          "agy"
+        ],
+        "order": "argv"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/providers/0/path",
+    "/response/body/providers/1/path",
+    "/response/body/providers/2/path",
+    "/response/body/providers/3/path",
+    "/response/body/providers/4/path"
+  ]
+}

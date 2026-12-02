@@ -329,6 +329,51 @@ async def test_gateway_builds_clear_and_rebuild_args(
     ]
 
 
+async def test_graph_projects_reads_the_project_ids_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The listing runs through the given root and returns the namespaces gcode printed."""
+    processes = [
+        FakeProcess(stdout=GCODE_PIN_STDOUT),
+        FakeProcess(stdout=b'{"project_ids": ["11111111-1111-4111-8111-111111111111"]}'),
+    ]
+    calls = _patch_subprocess(monkeypatch, processes)
+    gateway = GcodeGateway(binary="/tmp/gcode")
+
+    project_ids = await gateway.graph_projects(tmp_path)
+
+    assert project_ids == ["11111111-1111-4111-8111-111111111111"]
+    assert calls[1] == (
+        "/tmp/gcode",
+        "graph",
+        "projects",
+        "--project",
+        str(tmp_path),
+        "--format",
+        "json",
+    )
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [b'{"success": true}', b'{"project_ids": "one-id"}', b'{"project_ids": [1]}'],
+)
+async def test_graph_projects_refuses_output_without_a_string_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stdout: bytes,
+) -> None:
+    """A malformed answer is an error, never an empty listing that adopts nothing silently."""
+    _patch_subprocess(
+        monkeypatch, [FakeProcess(stdout=GCODE_PIN_STDOUT), FakeProcess(stdout=stdout)]
+    )
+    gateway = GcodeGateway(binary="/tmp/gcode")
+
+    with pytest.raises(GcodeJsonError, match="project_ids"):
+        await gateway.graph_projects(tmp_path)
+
+
 async def test_gateway_passes_option_like_project_id_as_a_value_on_clear(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

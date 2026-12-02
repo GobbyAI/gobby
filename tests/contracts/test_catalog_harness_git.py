@@ -195,6 +195,16 @@ def test_a_bare_origin_holds_the_pushed_revs_and_sets_each_upstream(tmp_path: Pa
     assert refusal is not None and "outside the run root" in refusal, f"outside: {refusal}"
 
 
+@pytest.mark.parametrize("directory", [".", "origin-alias"])
+def test_git_origin_refuses_the_run_root(tmp_path: Path, directory: str) -> None:
+    checkout, _ = _built(tmp_path, HISTORY)
+    (tmp_path / "origin-alias").symlink_to(tmp_path, target_is_directory=True)
+    step = {"origin": {"dir": directory}}
+    with pytest.raises(GitHistoryError, match="a git origin must be below the run root"):
+        apply_git_steps(step, checkout=checkout, run_root=tmp_path)
+    assert not (tmp_path / "HEAD").exists()
+
+
 def test_an_origin_hook_is_installed_after_the_pushes_and_guards_later_ones(
     tmp_path: Path,
 ) -> None:

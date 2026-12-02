@@ -15,6 +15,7 @@
 mod adapters;
 mod b64_json;
 mod backend;
+pub(crate) mod body_placeholders;
 #[cfg(test)]
 mod catalog_format_tests;
 mod cited_fixture;
@@ -50,11 +51,16 @@ pub(crate) mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
 mod platform_http;
+mod post_answer_wait;
+#[cfg(test)]
+mod post_answer_wait_tests;
 mod secret_places;
 #[cfg(test)]
 mod secret_places_tests;
 mod side_effects;
 mod signed_headers;
+#[cfg(test)]
+mod skill_reference_tests;
 mod soak;
 mod summary;
 mod text_alias;
@@ -67,6 +73,7 @@ use std::time::Duration;
 
 pub(crate) use backend::{AgentBearer, Backends, Door, Presents, start_door_task};
 use backend::{Leg, WsHop, start_ws_hop};
+use body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use compare::{first_difference, normalized_document, recorded_document};
 use corpus::{
     Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects, under_response,
@@ -379,9 +386,8 @@ async fn observe_request(
     backend: Option<std::net::SocketAddr>,
     door: &Door,
 ) -> Result<Observation, DriverError> {
-    let (request, recording) = b64_json::expanded_exchange(request, recording)
+    let (mut request, recording, lengths) = expand_body_placeholders(request, recording)
         .map_err(|error| shape(format!("{}: {}", case.name, error.0)))?;
-    let (mut request, recording, lengths) = large_body::expanded_exchange(&request, recording);
     if case.target != "backend"
         && let Some(bearer) = door.bearer()
     {
@@ -417,10 +423,7 @@ async fn observe_request(
         _ => answer,
     };
     Ok(Observation {
-        response: b64_json::contracted_response(
-            large_body::contract(response, &lengths),
-            &case.b64json_answers,
-        ),
+        response: contract_body_placeholders(response, &lengths, &case.b64json_answers),
         db_delta: self_db_delta(case, window)?,
         side_effects: self_side_effects(case, window)?,
     })

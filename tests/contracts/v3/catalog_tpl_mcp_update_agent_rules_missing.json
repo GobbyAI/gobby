@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_update_agent_rules_missing",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:update_agent_rules",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "update_agent_rules",
+    "arguments": {
+      "name": "synthetic-tpl-absent",
+      "add": [
+        "synthetic-tpl-alpha"
+      ]
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Agent definition 'synthetic-tpl-absent' not found"
+  },
+  "mask": []
+}

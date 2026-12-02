@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
   ],
   "ledger_key": "HTTP POST /api/config/import",
   "request": {
@@ -32,6 +32,7 @@
       "changed_keys": [
         "bin_freshness.enabled",
         "code_index.enabled",
+        "databases.qdrant.url",
         "gobby-tasks.expansion.enabled",
         "gobby-tasks.validation.enabled",
         "memory.dream.enabled",
@@ -43,6 +44,7 @@
       ],
       "apply_status": "pending_restart",
       "pending_restart_keys": [
+        "databases.qdrant.url",
         "provider_capabilities.refresh_enabled",
         "test_mode"
       ],

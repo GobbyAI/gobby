@@ -15,7 +15,10 @@ from gobby.communications.telegram_callbacks import (
     TelegramCallbackRegistry,
     telegram_callback_message,
 )
-from gobby.communications.telegram_stickers import telegram_sticker_attachments
+from gobby.communications.telegram_stickers import (
+    telegram_sticker_attachments,
+    telegram_sticker_text,
+)
 from gobby.prompts.rendering import log_invisible_counts, strip_invisible_unicode
 
 logger = logging.getLogger(__name__)
@@ -400,6 +403,9 @@ def parse_telegram_update(
         metadata["voice_note"] = False
 
     content = text if text else caption
+    if sticker is not None:
+        sticker_text = telegram_sticker_text(sticker[1])
+        content = f"{content.strip()}\n\n{sticker_text}" if content.strip() else sticker_text
     content_type = "attachment" if attachment is not None or sticker is not None else "text"
     if unsupported:
         # Recorded rather than dropped: the row goes through admission like any inbound message.

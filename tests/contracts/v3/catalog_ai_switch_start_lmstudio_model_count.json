@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_lmstudio_model_count",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_lms_empty",
+  "tags": [
+    "head:34460b111428038e3dd810069f18b5d6ce5ade67"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/start",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/start",
+    "query": {},
+    "headers": {},
+    "body": {
+      "catalog_key": "qwen3-0.6b-q8",
+      "provider": "lmstudio",
+      "api_base": "@loopback:switch@/v1"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "lmstudio embedding switch needs exactly one loaded embedding model (found 0: none); load one in LM Studio or pass --model"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "switch"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "switch",
+          "method": "GET",
+          "path": "/api/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

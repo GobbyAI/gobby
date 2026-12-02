@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_start_expansion_run_reuses_active_run",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "start_expansion_run",
+    "arguments": {
+      "task_id": "#1",
+      "project": "834efba9-27cb-5ff7-aea9-dfe59d5dd20e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_start_expansion_run_reuses_active_run.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run_id": "ee639960-3600-50da-9be7-43fc34c2e756",
+      "status": "running",
+      "reused": true,
+      "run": {
+        "run_id": "ee639960-3600-50da-9be7-43fc34c2e756",
+        "id": "ee639960-3600-50da-9be7-43fc34c2e756",
+        "parent_task_id": "970b71fa-b862-50fb-8113-f418f3ae989c",
+        "project_id": "834efba9-27cb-5ff7-aea9-dfe59d5dd20e",
+        "triggering_session_id": null,
+        "status": "running",
+        "input_source": "plan",
+        "plan_file": ".gobby/plans/task-1-synthetic.md",
+        "provider": null,
+        "model": null,
+        "options": {
+          "auto_apply": true
+        },
+        "compiled_spec": null,
+        "qa_result": null,
+        "task_id_map": null,
+        "created_task_ids": null,
+        "error": null,
+        "logs": null,
+        "checkpoints": null,
+        "started_at": "@mask@",
+        "completed_at": "@mask@",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "compiled_summary": {
+          "phase_count": 0,
+          "task_count": 0,
+          "dependency_count": 0
+        }
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

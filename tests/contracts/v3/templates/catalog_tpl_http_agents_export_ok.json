@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_export_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/agents/definitions/{name}/export",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/definitions/synthetic-tpl-agent/export",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

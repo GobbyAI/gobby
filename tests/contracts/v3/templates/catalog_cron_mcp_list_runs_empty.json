@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_list_runs_empty",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:list_cron_runs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "list_cron_runs",
+    "arguments": {
+      "job_id": "fa25d442-ecdb-5351-8021-58aaa9a293c0"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_list_runs_empty.sql"
+    }
+  ],
+  "mask": []
+}

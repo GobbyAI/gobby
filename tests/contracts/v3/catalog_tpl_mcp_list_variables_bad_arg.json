@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_variables_bad_arg",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:list_variables",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_variables",
+    "arguments": {
+      "enabled": "synthetic-not-bool"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid type for parameter 'enabled': expected boolean, got string\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid type for parameter 'enabled': expected boolean, got string"
+    ],
+    "server_name": "gobby-workflows",
+    "tool_name": "list_variables",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

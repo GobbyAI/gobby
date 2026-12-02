@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from gobby.ai import endpoint_activation
 from gobby.ai._text_generation_service import image_candidate_eligible
@@ -29,7 +30,6 @@ from gobby.config.secret_mask import MASKED_SECRET
 from gobby.config.values import ConfigValuesError, ConfigValuesService
 from gobby.llm.base import LLMTextResult
 from gobby.llm.local_provider_adapters import create_local_provider_adapter
-from gobby.runtime_grants.service import _vision_extract_enabled
 from gobby.storage.config_mutations import ConfigMutationResult, ConfigPatch
 from gobby.storage.config_repository import ConfigRepository
 from gobby.storage.secrets import SecretStore
@@ -100,7 +100,6 @@ async def test_vision_only_failure_activates_text_only(
 
     result = await probe_responses_endpoint("openrouter", _endpoint(), DaemonConfig())
 
-    assert result.vision_enabled is False
     assert result.endpoint.input_modalities == ["text"]
     assert result.endpoint.probed_json is True
     assert result.endpoint.tool_chat is True
@@ -462,7 +461,6 @@ async def test_vision_probe_degrades_to_text(monkeypatch: pytest.MonkeyPatch) ->
 
     result = await probe_chat_completions_endpoint("local", _chat_endpoint(), DaemonConfig())
 
-    assert result.vision_enabled is False
     assert result.endpoint.input_modalities == ["text"]
     assert result.endpoint.probed_model == "vision-vlm"
     assert "image" not in (result.endpoint.input_modalities or [])
@@ -1112,7 +1110,6 @@ async def test_vision_probe_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
     image_capable = await probe_chat_completions_endpoint("local", unknown, DaemonConfig())
     assert any(call.get("images") for call in image_adapter.generate_calls)
     assert image_capable.endpoint.input_modalities == ["text", "image"]
-    assert image_capable.vision_enabled is True
 
     text_adapter = _FakeChatAdapter()
     text_adapter.vision_error = RuntimeError("no vision")
@@ -1129,7 +1126,6 @@ async def test_vision_probe_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
         DaemonConfig(),
     )
     assert text_only.endpoint.input_modalities == ["text"]
-    assert text_only.vision_enabled is False
 
 
 @pytest.mark.asyncio
@@ -1164,7 +1160,6 @@ async def test_vision_probe_requires_the_shown_color(
 
     result = await probe_chat_completions_endpoint("local", _chat_endpoint(), DaemonConfig())
 
-    assert result.vision_enabled is expect_image
     assert ("image" in (result.endpoint.input_modalities or [])) is expect_image
     vision_call = next(call for call in adapter.generate_calls if call.get("images"))
     assert "red, green, or blue" in str(vision_call["prompt"])
@@ -1208,64 +1203,85 @@ async def test_responses_path_evidence_migration(monkeypatch: pytest.MonkeyPatch
     assert result.endpoint.probed_tools is True
     assert not hasattr(result.endpoint, "vision_extract")
 
-    unknown = GenerationEndpointConfig(
-        wire_api="responses",
-        api_base="https://openrouter.ai/api/v1",
-        api_key="super-secret-key",
-        model="moonshotai/kimi-k3",
-        tool_chat=True,
-    )
-    registry = build_daemon_ai_capability_registry(
-        DaemonConfig(ai={"generation": {"endpoints": {"openrouter": unknown}}}),
-        provider_installed=lambda _entry: True,
-    )
-    assert registry.binding(AICapability.VISION_EXTRACT, "endpoint:openrouter") is None
-    snapshot = ConfigSnapshot(
-        revision=1,
-        desired=DaemonConfig(ai={"generation": {"endpoints": {"openrouter": unknown}}}),
-        active=DaemonConfig(ai={"generation": {"endpoints": {"openrouter": unknown}}}),
-        row_revisions={},
-        pending_restart_keys=frozenset(),
-        failed_live_keys={},
-        desired_values={},
-        active_values={},
-        desired_bindings={},
-        active_bindings={},
-    )
-    assert _vision_extract_enabled(snapshot) is False
+
+def test_endpoint_image_extraction_flag_is_rejected_on_load() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        GenerationEndpointConfig.model_validate(
+            {
+                "api_base": "http://127.0.0.1:1234/v1",
+                "model": "llava",
+                "vision_extract": True,
+            }
+        )
+
+    assert [(error["type"], error["loc"]) for error in exc_info.value.errors()] == [
+        ("extra_forbidden", ("vision_extract",))
+    ]
 
 
-def test_vision_extract_field_stripped_on_load() -> None:
-    endpoint = GenerationEndpointConfig.model_validate(
-        {
-            "api_base": "http://127.0.0.1:1234/v1",
-            "model": "llava",
-            "vision_extract": True,
-        }
+@pytest.mark.asyncio
+async def test_responses_image_probe_builds_no_extraction_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The image probe still sets the image modality, using only the Responses turn."""
+
+    async def pass_probe(*_args: object) -> None:
+        return None
+
+    class _FakeCodexClient:
+        async def start(self) -> None:
+            return None
+
+        async def start_thread(self, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(id="probe-thread")
+
+        async def stop(self) -> None:
+            return None
+
+    turns: list[list[str] | None] = []
+
+    async def collect_turn(
+        _client: object,
+        _thread_id: str,
+        _prompt: str,
+        *,
+        images: list[str] | None = None,
+    ) -> tuple[str, bool, bool]:
+        turns.append(images)
+        return "Red.", False, False
+
+    built_adapters: list[tuple[object, ...]] = []
+
+    class _RecordingExtractionAdapter:
+        def __init__(self, *args: object) -> None:
+            built_adapters.append(args)
+
+        async def extract(self, _request: object) -> str:
+            return "red"
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(endpoint_activation, "_probe_text", pass_probe)
+    monkeypatch.setattr(endpoint_activation, "_probe_json", pass_probe)
+    monkeypatch.setattr(endpoint_activation, "_probe_tool_context_and_resume", pass_probe)
+    monkeypatch.setattr(endpoint_activation, "_client", lambda *_args: _FakeCodexClient())
+    monkeypatch.setattr(endpoint_activation, "_collect_turn", collect_turn)
+    # Absent once the extraction leg is gone; the recorder then stays unused.
+    monkeypatch.setattr(
+        endpoint_activation,
+        "CodexEndpointVisionExtractAdapter",
+        _RecordingExtractionAdapter,
+        raising=False,
     )
-    assert not hasattr(endpoint, "vision_extract")
-    assert endpoint.probed_model is None
-    assert endpoint.input_modalities is None
-    assert endpoint.probed_json is None
-    assert endpoint.probed_tools is None
-    registry = build_daemon_ai_capability_registry(
-        DaemonConfig(ai={"generation": {"endpoints": {"legacy": endpoint}}}),
-        provider_installed=lambda _entry: True,
-    )
-    assert registry.binding(AICapability.VISION_EXTRACT, "endpoint:legacy") is None
-    snapshot = ConfigSnapshot(
-        revision=1,
-        desired=DaemonConfig(ai={"generation": {"endpoints": {"legacy": endpoint}}}),
-        active=DaemonConfig(ai={"generation": {"endpoints": {"legacy": endpoint}}}),
-        row_revisions={},
-        pending_restart_keys=frozenset(),
-        failed_live_keys={},
-        desired_values={},
-        active_values={},
-        desired_bindings={},
-        active_bindings={},
-    )
-    assert _vision_extract_enabled(snapshot) is False
+
+    result = await probe_responses_endpoint("openrouter", _endpoint(), DaemonConfig())
+
+    assert result.endpoint.input_modalities == ["text", "image"]
+    assert "vision" not in result.diagnostics
+    assert len(turns) == 1
+    assert turns[0] is not None and len(turns[0]) == 1
+    assert built_adapters == []
 
 
 def test_activate_request_accepts_chat_completions_protocols() -> None:

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_abort_already_flipping",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_abort_flipping",
+  "ledger_key": "HTTP POST /api/embeddings/switch/abort",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/abort",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"sql": "catalog_ai_switch_idle_flipping.sql"},
+    {"hold_qdrant": {"method": "GET", "path_prefix": "/aliases", "nth": 1}},
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/embeddings/switch/resume",
+        "credential": "operator",
+        "body": null
+      }
+    }
+  ],
+  "mask": []
+}

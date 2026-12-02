@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_usage_no_reporter_persisted",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "usage_agy",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers/{provider}/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/codex/usage",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_providers_usage_no_reporter_persisted.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "provider": "codex",
+      "supported": true,
+      "state": "stale",
+      "observed_at": "@mask@",
+      "windows": [],
+      "reason": "quota observation is stale",
+      "source_version": "catalog-ai-seed",
+      "details": {
+        "components": {
+          "codex:synthetic-daily": {
+            "limit_id": "synthetic-daily",
+            "scope": "account",
+            "state": "available",
+            "fresh": false,
+            "stale_reason": "source_older_than_900s",
+            "source_observed_at": "@mask@",
+            "resets_at": null
+          }
+        }
+      }
+    }
+  },
+  "mask": [
+    "/response/body/observed_at",
+    "/response/body/details/components/codex:synthetic-daily/source_observed_at"
+  ]
+}

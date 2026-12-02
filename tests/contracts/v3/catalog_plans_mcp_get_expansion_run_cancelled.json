@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_get_expansion_run_cancelled",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:get_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "get_expansion_run",
+    "arguments": {
+      "run_id": "082fd534-527b-56a9-898c-f1651ff37f4c"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_get_expansion_run_cancelled.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run": {
+        "run_id": "082fd534-527b-56a9-898c-f1651ff37f4c",
+        "id": "082fd534-527b-56a9-898c-f1651ff37f4c",
+        "parent_task_id": "0307764e-e0ef-5322-a0e9-ace8fef7e70f",
+        "project_id": "30c001c9-7597-5bd4-a15b-22b1a2b586d5",
+        "triggering_session_id": null,
+        "status": "cancelled",
+        "input_source": "plan",
+        "plan_file": ".gobby/plans/task-1-synthetic.md",
+        "provider": null,
+        "model": null,
+        "options": {
+          "auto_apply": true
+        },
+        "compiled_spec": null,
+        "qa_result": null,
+        "task_id_map": null,
+        "created_task_ids": null,
+        "error": "Expansion run cancelled by user",
+        "logs": null,
+        "checkpoints": null,
+        "started_at": "@mask@",
+        "completed_at": "@mask@",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "compiled_summary": {
+          "phase_count": 0,
+          "task_count": 0,
+          "dependency_count": 0
+        }
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

@@ -1,0 +1,187 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_type_routing",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_dec_split",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {
+        "selection": {
+          "type": "choice",
+          "instructions": "Choose the supported value.",
+          "criteria": {
+            "accept": "Matches the fixture.",
+            "reject": "Differs from the fixture."
+          }
+        },
+        "binary": {
+          "type": "noul",
+          "instructions": "Determine whether the fixture is present."
+        },
+        "ranking": {
+          "type": "score",
+          "instructions": "Score the fixture.",
+          "levels": [
+            "Low",
+            "High"
+          ]
+        }
+      }
+    }
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "answers": {
+        "selection": {
+          "type": "choice",
+          "success": true,
+          "answer": {
+            "choice": "accept",
+            "probabilities": {
+              "accept": 0.9,
+              "reject": 0.1
+            },
+            "confidence": 0.9
+          },
+          "response_model": "synthetic-decision-response",
+          "backend_identity": null
+        },
+        "binary": {
+          "type": "noul",
+          "success": true,
+          "answer": {
+            "probability": 0.75
+          },
+          "response_model": "synthetic-decision-response",
+          "backend_identity": null
+        },
+        "ranking": {
+          "type": "score",
+          "success": true,
+          "answer": {
+            "score": 0.75,
+            "probabilities": {
+              "0": 0.25,
+              "1": 0.75
+            },
+            "confidence": 0.9
+          },
+          "response_model": "synthetic-decision-response",
+          "backend_identity": null
+        }
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "decision"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "decision",
+          "method": "POST",
+          "path": "/v1/systemone",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-decision-model",
+            "state": {
+              "fixture": "synthetic decision"
+            },
+            "questions": {
+              "selection": {
+                "type": "choice",
+                "instructions": "Choose the supported value.",
+                "criteria": {
+                  "accept": "Matches the fixture.",
+                  "reject": "Differs from the fixture."
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "noul"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "noul",
+          "method": "POST",
+          "path": "/v1/systemone",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-noul-model",
+            "state": {
+              "fixture": "synthetic decision"
+            },
+            "questions": {
+              "binary": {
+                "type": "noul",
+                "instructions": "Determine whether the fixture is present."
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "score"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "score",
+          "method": "POST",
+          "path": "/v1/systemone",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-score-model",
+            "state": {
+              "fixture": "synthetic decision"
+            },
+            "questions": {
+              "ranking": {
+                "type": "score",
+                "instructions": "Score the fixture.",
+                "criteria": [
+                  "Low",
+                  "High"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

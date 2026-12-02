@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_restore_defaults_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP POST /api/skills/restore-defaults",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/restore-defaults",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "ea19c836-a985-53a0-8e25-5665c934a2d0"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "daemon": "own",
+  "mask": []
+}

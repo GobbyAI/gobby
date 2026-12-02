@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_bulk_toggle_bad_source",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/rules/bulk-toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/rules/bulk-toggle",
+    "query": {},
+    "headers": {},
+    "body": {
+      "source": "synthetic",
+      "enabled": false
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "source must be 'installed' or 'project'"
+    }
+  },
+  "mask": []
+}

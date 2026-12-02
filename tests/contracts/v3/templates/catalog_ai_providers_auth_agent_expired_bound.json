@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_auth_agent_expired_bound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:agent_expired",
+  "ledger_key": "HTTP GET /api/providers",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "3327d0bb-8a02-5dcc-9641-03db80e64f11"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

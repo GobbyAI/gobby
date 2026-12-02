@@ -53,19 +53,30 @@ def test_a_memory_engines_startup_embeds_at_the_shared_llm_edge(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("engine", "owned_key", "owned_value"),
+    [
+        ("graph", "databases.falkordb.host", "fixture.invalid"),
+        ("memory", "databases.qdrant.url", "http://fixture.invalid:6333"),
+        ("code_index", "databases.qdrant.url", "http://fixture.invalid:6333"),
+    ],
+)
 def test_an_engines_startup_refuses_an_engine_owned_family_config_key_before_any_write(
-    tmp_path: Path, postgres_db: PostgresHubDatabase
+    tmp_path: Path,
+    postgres_db: PostgresHubDatabase,
+    engine: str,
+    owned_key: str,
+    owned_value: str,
 ) -> None:
     home = tmp_path / "home"
-    owned_key = "databases.qdrant.url"
     config = ConfigMutations(postgres_db, secret_store=SecretStore(postgres_db, gobby_home=home))
     config_before = dict(config.repository.read().values)
     before = recorder_v3_engines.issued_stores()
     with pytest.raises(EngineStartupError, match=owned_key):
         apply_run_startup(
             {
-                ENGINES_KEY: {"graph": True},
-                "config": {owned_key: "http://fixture.invalid:6333"},
+                ENGINES_KEY: {engine: True},
+                "config": {owned_key: owned_value},
                 FAKE_AGENTS_KEY: {"claude": "agents/chat_ws_claude.json"},
             },
             database=postgres_db,

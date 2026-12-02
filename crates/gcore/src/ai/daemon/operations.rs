@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use crate::ai_context::AiContext;
-use crate::ai_types::{AiError, TextResult, TranscriptionResult, VisionResult};
+use crate::ai_types::{AiError, TextResult, TranscriptionResult};
 use crate::config::{AiCapability, FeatureCandidate};
 
 use super::request::{
@@ -14,7 +14,6 @@ use super::types::{DaemonEmbeddingResult, DaemonTranscriptionOptions};
 use crate::grant::{AcquireRequest, GrantBundle, GrantError, unix_now};
 
 const VOICE_TRANSCRIBE_PATH: &str = "/api/voice/transcribe";
-const VISION_EXTRACT_PATH: &str = "/api/llm/vision/extract";
 pub(super) const TEXT_GENERATE_PATH: &str = "/api/llm/generate";
 const FAST_CANDIDATE_TIMEOUT_SECONDS: u64 = 30;
 const SPAWN_COLD_CANDIDATE_TIMEOUT_SECONDS: u64 = 60;
@@ -185,52 +184,6 @@ pub fn transcribe_via_daemon(
     })?;
 
     parse_daemon_transcription(value)
-}
-
-pub fn describe_image_via_daemon(
-    cfg: &AiContext,
-    bytes: Vec<u8>,
-    file_name: &str,
-    mime: &str,
-) -> Result<VisionResult, AiError> {
-    let capability = AiCapability::VisionExtract;
-    cfg.require_granted(capability)?;
-    let binding = cfg.binding(capability);
-    let client = daemon_client()?;
-    let token = read_api_key()?;
-    let url = daemon_url(VISION_EXTRACT_PATH)?;
-    let file_name = file_name.to_string();
-    let mime = mime.to_string();
-    let provider = binding.provider.clone();
-    let model = binding.model.clone();
-    let project_id = cfg.project_id.clone();
-    let bytes = Bytes::from(bytes);
-    let _permit = cfg.limiter.acquire();
-
-    let value = present_via_daemon(cfg, capability, |grant| {
-        super::super::retry_with_backoff(
-            || {
-                let form = multipart_form_with_file(bytes.clone(), &file_name, &mime, capability)?;
-                let form = add_optional_text(form, "provider", provider.as_deref());
-                let form = add_optional_text(form, "model", model.as_deref());
-                let form = add_optional_text(form, "project_id", project_id.as_deref());
-                let request = with_grant_presentation(
-                    client
-                        .post(&url)
-                        .timeout(super::super::timeout_for(capability))
-                        .multipart(form),
-                    &token,
-                    grant,
-                )?;
-                super::super::parse_json_response(
-                    request.send().map_err(super::super::reqwest_error)?,
-                )
-            },
-            std::thread::sleep,
-        )
-    })?;
-
-    VisionResult::from_wire_json(value)
 }
 
 pub fn generate_via_daemon(

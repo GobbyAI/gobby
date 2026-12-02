@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_update_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/agents/definitions/{definition_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/agents/definitions/b4b8b94f-ac7b-5ee2-b0ea-7732edd8bd8f",
+    "query": {},
+    "headers": {},
+    "body": {
+      "description": "Synthetic updated."
+    }
+  },
+  "mask": [
+    "/response/body/definition/updated_at"
+  ],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_agents_update_ok.sql"
+    }
+  ]
+}

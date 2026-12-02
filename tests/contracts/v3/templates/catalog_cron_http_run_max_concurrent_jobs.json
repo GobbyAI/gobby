@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_run_max_concurrent_jobs",
+  "kind": "http",
+  "family": "catalog_cron",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/cron/jobs/{job_id}/run",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs/a02d8307-82cd-58a5-8556-d76a9ba95d92/run",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_run_max_concurrent_jobs.sql"
+    }
+  ],
+  "mask": []
+}

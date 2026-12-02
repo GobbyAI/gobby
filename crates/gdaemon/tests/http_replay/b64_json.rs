@@ -36,7 +36,7 @@ const ANSWER_ROOT: &str = "/response";
 
 /// A placeholder that cannot be encoded byte-exact in both replays.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PlaceholderError(pub(super) String);
+pub(crate) struct PlaceholderError(pub(super) String);
 
 fn refused(detail: impl Into<String>) -> PlaceholderError {
     PlaceholderError(detail.into())
@@ -162,6 +162,15 @@ fn is_placeholder(map: &Map<String, Value>) -> bool {
         .keys()
         .any(|key| key != CLEAR_KEY && key != RAW_KEY && key != PREFIX_KEY);
     marker && !extra
+}
+
+/// Whether `value` holds a placeholder object anywhere.
+pub(super) fn holds(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => is_placeholder(map) || map.values().any(holds),
+        Value::Array(items) => items.iter().any(holds),
+        _ => false,
+    }
 }
 
 /// `value` with every placeholder replaced by its encoded text.
@@ -324,9 +333,13 @@ mod tests {
     use serde_json::{Map, Value, json};
     use tokio::net::TcpListener;
 
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_daemon::front_door::routes::FAMILIES;
+
     use super::{ANSWERS_KEY, PREFIX_KEY, PlaceholderError, contract, expand};
     use crate::http_replay::corpus::{Case, parse_case};
     use crate::http_replay::corpus_pilot::V3_KEY_ORDER;
+    use crate::http_replay::differential::{Extras, run_leg};
     use crate::http_replay::{
         Replay, Transports, classify, expanded, no_waivers, observe, open_window, v3_case,
     };
@@ -605,6 +618,49 @@ mod tests {
         assert!(
             matches!(replay, Ok(Replay::Match)),
             "the case self-replays: {replay:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_b64json_case_differential_leg_sends_the_encoded_value_and_observes_its_clear_form() {
+        // A differential leg sends the request the case holds, so the backend reads the encoded
+        // title only if the leg expands the placeholder, and the leg observes the clear form only
+        // if it contracts the declared answer as `observe` does.
+        let round_trip = vector("RT_PREFIX");
+        let placeholder = round_trip["placeholder"].clone();
+        let case = echo_case(&placeholder, &json!("synthetic description"));
+        let window = open_window();
+        let mut answer = case.response.clone().expect("a response");
+        answer["body"]["title"] = round_trip["encoded"].clone();
+        let (backend, received) = keeping_backend(&expanded(answer, &window)).await;
+        let home = tempfile::tempdir().expect("home");
+
+        let leg = run_leg(
+            &case,
+            FAMILIES,
+            RouteBackend::Proxy,
+            backend,
+            home.path(),
+            Extras::default(),
+        )
+        .await;
+        let read = received
+            .lock()
+            .expect("received")
+            .clone()
+            .unwrap_or_default();
+        let sent: Value = serde_json::from_slice(&read).unwrap_or(Value::Null);
+
+        assert_eq!(
+            sent["title"],
+            round_trip["encoded"],
+            "the leg's wire carried {}",
+            shown(&sent["title"])
+        );
+        let leg = leg.expect("the proxy leg");
+        assert_eq!(
+            leg.response["body"]["title"], placeholder,
+            "the leg's observed title is not its clear form"
         );
     }
 }

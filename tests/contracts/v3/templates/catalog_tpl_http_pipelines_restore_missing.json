@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_restore_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/40364b73-fd43-55be-9963-dac51ace58e8/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_list_jobs_hides_retired_rows",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:list_cron_jobs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "list_cron_jobs",
+    "arguments": {
+      "project_id": "ff4f465f-df0a-5fe0-bea9-6595529a7acf"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_list_jobs_hides_retired_rows.sql"
+    }
+  ],
+  "mask": []
+}

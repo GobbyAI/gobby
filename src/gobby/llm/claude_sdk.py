@@ -51,7 +51,7 @@ _TEXTGEN_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 
 
 class ClaudeSDKClient:
-    """Owns Claude Agent SDK text, agentic, JSON, and vision flows."""
+    """Owns Claude Agent SDK text (with optional image input), agentic, and JSON flows."""
 
     def __init__(
         self,

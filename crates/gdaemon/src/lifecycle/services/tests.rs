@@ -71,16 +71,14 @@ const ENTRY_IDS: [&str; 16] = [
 ];
 
 /// Every lifespan start, in the order the tests pass it.
-const LIFESPAN: [LifespanEntry; 4] = [
+const LIFESPAN: [LifespanEntry; 3] = [
     LifespanEntry::PendingInteractionExpire,
-    LifespanEntry::VisionTempSweep,
     LifespanEntry::InteractiveAttentionMonitor,
     LifespanEntry::SessionLivenessMonitor,
 ];
 
-const LIFESPAN_IDS: [&str; 4] = [
+const LIFESPAN_IDS: [&str; 3] = [
     "pending_interaction_expire",
-    "vision_temp_sweep",
     "interactive_attention_monitor",
     "session_liveness_monitor",
 ];

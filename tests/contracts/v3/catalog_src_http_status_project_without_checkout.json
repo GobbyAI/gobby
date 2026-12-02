@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_project_without_checkout",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "b2756012-b6ec-5876-99e3-93c9e702a4a7"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_http_status_project_without_checkout.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "error": "CheckoutNotFoundError",
+        "message": "no checkout for machine 21000000-0000-4000-8000-000000000002 project b2756012-b6ec-5876-99e3-93c9e702a4a7"
+      }
+    }
+  },
+  "mask": []
+}

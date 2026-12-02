@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_duplicate_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/duplicate",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/be923318-890d-52a6-be44-ce00b6174733/duplicate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "new_name": "synthetic-tpl-pl-copy"
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_duplicate_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "definition": {
+        "id": "@uuid:1@",
+        "name": "synthetic-tpl-pl-copy",
+        "kind": "pipeline",
+        "description": "Synthetic seeded row.",
+        "version": "1.0",
+        "enabled": true,
+        "source": "custom",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null,
+        "definition_json": "{\"name\": \"synthetic-tpl-pl-copy\", \"steps\": [{\"exec\": \"true\", \"id\": \"step-1\"}], \"type\": \"pipeline\"}",
+        "canvas_json": null,
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "deleted_at": null
+      }
+    }
+  },
+  "normalizers": {
+    "/response/body/definition/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/definition/created_at",
+    "/response/body/definition/updated_at"
+  ]
+}

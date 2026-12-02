@@ -1,0 +1,2356 @@
+{
+  "schema_version": 1,
+  "family": "catalog_skills",
+  "cases": [
+    {
+      "id": "catalog_skills_inproc_http_delete_companion_failure",
+      "row": "HTTP DELETE /api/skills/{skill_id}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_delete_companion_failure",
+        "method": "DELETE",
+        "path": "/api/skills/@skill:a@",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "gobby.storage.skills._files:utc_now",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": true,
+                "touched": true
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "gobby.storage.skills._files:utc_now",
+            "args": [],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_list_fault",
+      "row": "HTTP GET /api/skills",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_list_fault",
+        "method": "GET",
+        "path": "/api/skills"
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_create_fault",
+      "row": "HTTP POST /api/skills",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_create_fault",
+        "method": "POST",
+        "path": "/api/skills",
+        "body": {
+          "name": "syn-inproc-created",
+          "description": "Synthetic created skill.",
+          "content": "# Created\n"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_search_fault",
+      "row": "HTTP GET /api/skills/search",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_search_fault",
+        "method": "GET",
+        "path": "/api/skills/search",
+        "query": {
+          "q": "lantern"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_stats_fault",
+      "row": "HTTP GET /api/skills/stats",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_stats_fault",
+        "method": "GET",
+        "path": "/api/skills/stats"
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_restore_defaults_fault",
+      "row": "HTTP POST /api/skills/restore-defaults",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_restore_defaults_fault",
+        "method": "POST",
+        "path": "/api/skills/restore-defaults"
+      },
+      "capture": [
+        {
+          "target": "gobby.skills.sync:sync_bundled_skills",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "gobby.skills.sync:sync_bundled_skills",
+            "args": [
+              {
+                "name": "in-process skills database"
+              }
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_scan_fault",
+      "row": "HTTP POST /api/skills/scan",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_scan_fault",
+        "method": "POST",
+        "path": "/api/skills/scan",
+        "body": {
+          "content": "# Synthetic\n\nRead the notes.\n"
+        }
+      },
+      "capture": [
+        {
+          "target": "gobby.skills.scanner:scan_skill_content",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "gobby.skills.scanner:scan_skill_content",
+            "args": [],
+            "kwargs": {
+              "content": "# Synthetic\n\nRead the notes.\n",
+              "name": "untitled"
+            },
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_hubs_list_fault",
+      "row": "HTTP GET /api/skills/hubs",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_hubs_list_fault",
+        "method": "GET",
+        "path": "/api/skills/hubs"
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+            "args": [
+              "list_hubs"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_hubs_search_fault",
+      "row": "HTTP GET /api/skills/hubs/search",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_hubs_search_fault",
+        "method": "GET",
+        "path": "/api/skills/hubs/search",
+        "query": {
+          "q": "synthetic"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+            "args": [
+              "search_all"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_hubs_install_fault",
+      "row": "HTTP POST /api/skills/hubs/install",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_hubs_install_fault",
+        "method": "POST",
+        "path": "/api/skills/hubs/install",
+        "body": {
+          "hub_name": "synthetic-hub",
+          "slug": "synthetic-slug"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+            "args": [
+              "get_provider"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_get_fault",
+      "row": "HTTP GET /api/skills/{skill_id}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_get_fault",
+        "method": "GET",
+        "path": "/api/skills/@skill:a@",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_update_fault",
+      "row": "HTTP PUT /api/skills/{skill_id}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_update_fault",
+        "method": "PUT",
+        "path": "/api/skills/@skill:a@",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ],
+        "body": {
+          "description": "Synthetic, updated."
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_delete_fault",
+      "row": "HTTP DELETE /api/skills/{skill_id}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_delete_fault",
+        "method": "DELETE",
+        "path": "/api/skills/@skill:a@",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_move_to_project_fault",
+      "row": "HTTP POST /api/skills/{skill_id}/move-to-project",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_move_to_project_fault",
+        "method": "POST",
+        "path": "/api/skills/@skill:a@/move-to-project",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ],
+        "query": {
+          "project_id": "0c3f7a52-9e14-4b6d-8a21-5f3e2d1c0b9a"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_move_to_installed_fault",
+      "row": "HTTP POST /api/skills/{skill_id}/move-to-installed",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_move_to_installed_fault",
+        "method": "POST",
+        "path": "/api/skills/@skill:a@/move-to-installed",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_restore_fault",
+      "row": "HTTP POST /api/skills/{skill_id}/restore",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_restore_fault",
+        "method": "POST",
+        "path": "/api/skills/@skill:a@/restore",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_export_fault",
+      "row": "HTTP GET /api/skills/{skill_id}/export",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_export_fault",
+        "method": "GET",
+        "path": "/api/skills/@skill:a@/export",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_files_list_fault_case",
+      "row": "HTTP GET /api/skills/{skill_id}/files",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_files_list_fault_case",
+        "method": "GET",
+        "path": "/api/skills/@skill:a@/files",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_file_read_fault",
+      "row": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_file_read_fault",
+        "method": "GET",
+        "path": "/api/skills/@skill:a@/files/references/guide.md",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "fetchone"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_file_write_fault_case",
+      "row": "HTTP PUT /api/skills/{skill_id}/files/{file_path:path}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_file_write_fault_case",
+        "method": "PUT",
+        "path": "/api/skills/@skill:a@/files/references/guide.md",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ],
+        "body": {
+          "content": "# Guide\n\nRewritten.\n"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 500,
+          "body": {
+            "detail": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_create_slow_work_case",
+      "row": "HTTP POST /api/skills",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_create_slow_work_case",
+        "method": "POST",
+        "path": "/api/skills",
+        "body": {
+          "name": "syn-inproc-created",
+          "description": "Synthetic created skill.",
+          "content": "# Created\n"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 201,
+          "body": {
+            "id": "00e234f5-fd64-5c2c-95d2-290064637c22",
+            "name": "syn-inproc-created",
+            "description": "Synthetic created skill.",
+            "content": "# Created\n",
+            "version": null,
+            "license": null,
+            "compatibility": null,
+            "allowed_tools": null,
+            "metadata": null,
+            "source_path": null,
+            "source_type": "local",
+            "source_ref": null,
+            "hub_name": null,
+            "hub_slug": null,
+            "hub_version": null,
+            "enabled": true,
+            "always_apply": false,
+            "injection_format": "summary",
+            "project_id": null,
+            "source": "installed",
+            "deleted_at": null,
+            "created_at": "<set at runtime>",
+            "updated_at": "<set at runtime>"
+          },
+          "state": []
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_search_slow_work_case",
+      "row": "HTTP GET /api/skills/search",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_search_slow_work_case",
+        "method": "GET",
+        "path": "/api/skills/search",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ],
+            "description": "Synthetic lantern skill."
+          }
+        ],
+        "query": {
+          "q": "lantern"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 200,
+          "body": {
+            "query": "lantern",
+            "results": [
+              {
+                "id": "skill:a",
+                "name": "syn-inproc-a",
+                "description": "Synthetic lantern skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "license": null,
+                "compatibility": null,
+                "allowed_tools": null,
+                "metadata": null,
+                "source_path": null,
+                "source_type": "local",
+                "source_ref": null,
+                "hub_name": null,
+                "hub_slug": null,
+                "hub_version": null,
+                "enabled": true,
+                "always_apply": false,
+                "injection_format": "summary",
+                "project_id": null,
+                "source": "installed",
+                "deleted_at": null,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00"
+              }
+            ],
+            "count": 1
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic lantern skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_update_slow_work_case",
+      "row": "HTTP PUT /api/skills/{skill_id}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_update_slow_work_case",
+        "method": "PUT",
+        "path": "/api/skills/@skill:a@",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ],
+        "body": {
+          "description": "Synthetic, updated."
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 200,
+          "body": {
+            "id": "skill:a",
+            "name": "syn-inproc-a",
+            "description": "Synthetic, updated.",
+            "content": "# Synthetic\n\nStep one.\n",
+            "version": null,
+            "license": null,
+            "compatibility": null,
+            "allowed_tools": null,
+            "metadata": null,
+            "source_path": null,
+            "source_type": "local",
+            "source_ref": null,
+            "hub_name": null,
+            "hub_slug": null,
+            "hub_version": null,
+            "enabled": true,
+            "always_apply": false,
+            "injection_format": "summary",
+            "project_id": null,
+            "source": "installed",
+            "deleted_at": null,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "<set at runtime>"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic, updated.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": null,
+                "deleted": false,
+                "touched": true
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_file_read_traversal",
+      "row": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_file_read_traversal",
+        "method": "GET",
+        "path": "/api/skills/@skill:a@/files/references/%2E%2E/secret.md",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md",
+              "secret.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 404,
+          "body": {
+            "detail": "Skill file not found: references/../secret.md"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md",
+                "secret.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "fetchone"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_http_file_write_traversal",
+      "row": "HTTP PUT /api/skills/{skill_id}/files/{file_path:path}",
+      "kind": "call_log",
+      "target": "http_route",
+      "kwargs": {
+        "case": "catalog_skills_inproc_http_file_write_traversal",
+        "method": "PUT",
+        "path": "/api/skills/@skill:a@/files/references/%2E%2E/secret.md",
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md",
+              "secret.md"
+            ]
+          }
+        ],
+        "body": {
+          "content": "# Guide\n\nRewritten.\n"
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call"
+        }
+      ],
+      "expect": {
+        "result": {
+          "status": 404,
+          "body": {
+            "detail": "Skill file not found: references/../secret.md"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md",
+                "secret.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_remove_skill_companion_failure",
+      "row": "MCP gobby-skills:remove_skill",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_remove_skill_companion_failure",
+        "tool": "remove_skill",
+        "arguments": {
+          "skill_id": "@skill:a@"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "gobby.storage.skills._files:utc_now",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": true,
+                "touched": true
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "gobby.storage.skills._files:utc_now",
+            "args": [],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_update_skill_source_fetch_failure",
+      "row": "MCP gobby-skills:update_skill",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_update_skill_source_fetch_failure",
+        "tool": "update_skill",
+        "arguments": {
+          "skill_id": "@skill:a@"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ],
+            "source_type": "github",
+            "source_path": "github:synthetic-owner/synthetic-repo"
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "gobby.skills.updater:clone_skill_repo_async",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "gobby.skills.updater:clone_skill_repo_async",
+            "args": [
+              {
+                "owner": "synthetic-owner",
+                "repo": "synthetic-repo",
+                "branch": null,
+                "path": null
+              }
+            ],
+            "kwargs": {
+              "cache_dir": null
+            },
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_get_skill_fault",
+      "row": "MCP gobby-skills:get_skill",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_get_skill_fault",
+        "tool": "get_skill",
+        "arguments": {
+          "name": "syn-inproc-a"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error_code": "internal_error",
+            "message": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "fetchone"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_get_skill_file_fault",
+      "row": "MCP gobby-skills:get_skill_file",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_get_skill_file_fault",
+        "tool": "get_skill_file",
+        "arguments": {
+          "name": "syn-inproc-a",
+          "path": "references/guide.md"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error_code": "internal_error",
+            "message": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_get_skill_files_fault",
+      "row": "MCP gobby-skills:get_skill_files",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_get_skill_files_fault",
+        "tool": "get_skill_files",
+        "arguments": {
+          "name": "syn-inproc-a"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error_code": "internal_error",
+            "message": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "fetchone"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_install_skill_fault",
+      "row": "MCP gobby-skills:install_skill",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_install_skill_fault",
+        "tool": "install_skill",
+        "arguments": {
+          "source": "synthetic-hub:synthetic-slug"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+            "args": [
+              "has_hub"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_list_hubs_fault",
+      "row": "MCP gobby-skills:list_hubs",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_list_hubs_fault",
+        "tool": "list_hubs",
+        "arguments": {},
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+            "args": [
+              "list_hubs"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_list_skills_fault_case",
+      "row": "MCP gobby-skills:list_skills",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_list_skills_fault_case",
+        "tool": "list_skills",
+        "arguments": {},
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_materialize_skill_scripts_fault",
+      "row": "MCP gobby-skills:materialize_skill_scripts",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_materialize_skill_scripts_fault",
+        "tool": "materialize_skill_scripts",
+        "arguments": {
+          "name": "syn-inproc-a"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "raises": {
+          "type": "CapturedFailure",
+          "message": "synthetic unexpected fault"
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "fetchone"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_move_skill_to_installed_fault",
+      "row": "MCP gobby-skills:move_skill_to_installed",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_move_skill_to_installed_fault",
+        "tool": "move_skill_to_installed",
+        "arguments": {
+          "skill_id": "@skill:a@"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_move_skill_to_project_fault",
+      "row": "MCP gobby-skills:move_skill_to_project",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_move_skill_to_project_fault",
+        "tool": "move_skill_to_project",
+        "arguments": {
+          "skill_id": "@skill:a@",
+          "target_project_id": "0c3f7a52-9e14-4b6d-8a21-5f3e2d1c0b9a"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_remove_skill_fault",
+      "row": "MCP gobby-skills:remove_skill",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_remove_skill_fault",
+        "tool": "remove_skill",
+        "arguments": {
+          "skill_id": "@skill:a@"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_restore_skill_fault",
+      "row": "MCP gobby-skills:restore_skill",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_restore_skill_fault",
+        "tool": "restore_skill",
+        "arguments": {
+          "skill_id": "@skill:a@"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_search_hub_fault",
+      "row": "MCP gobby-skills:search_hub",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_search_hub_fault",
+        "tool": "search_hub",
+        "arguments": {
+          "query": "synthetic"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:hub_call",
+            "args": [
+              "search_all"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_search_skills_fault",
+      "row": "MCP gobby-skills:search_skills",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_search_skills_fault",
+        "tool": "search_skills",
+        "arguments": {
+          "query": "lantern"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_mcp_update_skill_fault",
+      "row": "MCP gobby-skills:update_skill",
+      "kind": "call_log",
+      "target": "mcp_tool",
+      "kwargs": {
+        "case": "catalog_skills_inproc_mcp_update_skill_fault",
+        "tool": "update_skill",
+        "arguments": {
+          "skill_id": "@skill:a@"
+        },
+        "skills": [
+          {
+            "label": "a",
+            "name": "syn-inproc-a",
+            "files": [
+              "references/guide.md"
+            ]
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+          "error": "synthetic unexpected fault"
+        }
+      ],
+      "expect": {
+        "result": {
+          "result": {
+            "success": false,
+            "error": "synthetic unexpected fault"
+          },
+          "state": [
+            {
+              "skill": "skill:a",
+              "row": {
+                "description": "Synthetic in-process skill.",
+                "content": "# Synthetic\n\nStep one.\n",
+                "version": "1.0.0",
+                "deleted": false,
+                "touched": false
+              },
+              "live_files": [
+                "references/guide.md"
+              ]
+            }
+          ]
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_skills.targets:db_call",
+            "args": [
+              "transaction"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          }
+        ]
+      }
+    }
+  ]
+}

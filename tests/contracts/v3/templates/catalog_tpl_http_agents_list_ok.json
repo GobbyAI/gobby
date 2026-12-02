@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_list_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/agents/definitions",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/definitions",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/body/definitions/0/db_id": "uuid_ordinal",
+    "/response/body/definitions/1/db_id": "uuid_ordinal",
+    "/response/body/definitions/2/db_id": "uuid_ordinal"
+  }
+}

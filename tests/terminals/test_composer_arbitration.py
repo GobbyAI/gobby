@@ -482,7 +482,7 @@ async def test_compaction_holds_the_lock_across_its_whole_ladder(
     assert lock_held and all(lock_held), lock_held
 
 
-async def test_grok_compacted_seat_refuses_keys_fail_closed_and_consumes_handoff(
+async def test_grok_compacted_seat_refuses_the_wake_line_fail_closed_and_consumes_handoff(
     temp_db: HubDatabase,
     session_manager: SessionManager,
     sample_project: dict[str, Any],
@@ -575,18 +575,16 @@ async def test_grok_compacted_seat_refuses_keys_fail_closed_and_consumes_handoff
             )
             assert clear_handoff_turn_end_pending(temp_db, session_id, attempt_id=attempt_id)
 
-            resume = f"Resume compact cycle {cycle}"
+            # send_wake keeps the idle-composer gate in its handler; send_keys checks only
+            # target integrity there, and its composer refusals are rules.
             with session_context_for_test(sender.id):
-                keys = await registry.call(
-                    "send_keys",
-                    {"session_id": session_id, "keys": resume + "\n"},
-                )
+                woken = await registry.call("send_wake", {"session_id": session_id})
             # The acknowledged /compact left the ledger clean, so the gate reaches its probe
             # check. Grok ships no composer rules, so no frame proves an idle composer.
             assert composer_ledger.read(pane.target).state == "empty"
-            assert keys["success"] is False, keys
-            assert keys["error_code"] == "send_keys_target_unconfirmed"
-            assert "no composer probe" in keys["error"]
+            assert woken["success"] is False, woken
+            assert woken["error_code"] == "send_keys_target_unconfirmed"
+            assert "no composer probe" in woken["error"]
             assert runtime.submitted[-1] == "/compact"
             with session_context_for_test(session_id):
                 delivered = await registry.call("get_handoff", {})

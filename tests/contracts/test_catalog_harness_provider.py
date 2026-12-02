@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -102,6 +104,98 @@ def test_a_busy_fixed_port_is_refused_and_a_free_one_is_bound() -> None:
         free = probe.getsockname()[1]
     with LoopbackProvider("synthetic_free", REPLIES, port=free) as fake:
         assert fake.port == free, f"the fake took {fake.port}, not the free fixed port {free}"
+
+
+# GETs argv[1] and writes "<status> <body>" to argv[2], once its parent is no longer argv[3].
+GET_SCRIPT = """
+import os, pathlib, sys, time, urllib.error, urllib.request
+url, answer, parent = sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3])
+while os.getppid() == parent:
+    time.sleep(0.01)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    reply = opener.open(url, timeout=10)
+except urllib.error.HTTPError as error:
+    reply = error
+staged = answer.with_suffix(".staged")
+staged.write_text(f"{reply.status} {reply.read().decode()}")
+staged.replace(answer)
+"""
+
+
+# Sends argv[3] as the content-length of a POST to argv[1]:argv[2] with a 3-byte body, then
+# writes the answer's status, or "none", to argv[4], once its parent is no longer argv[5].
+RAW_POST_SCRIPT = """
+import os, pathlib, socket, sys, time
+host, port, length = sys.argv[1:4]
+answer, parent = pathlib.Path(sys.argv[4]), int(sys.argv[5])
+while os.getppid() == parent:
+    time.sleep(0.01)
+head = f"POST /v1/models HTTP/1.1\\r\\nHost: {host}\\r\\nContent-Length: {length}\\r\\n\\r\\n"
+with socket.create_connection((host, int(port)), timeout=5) as conn:
+    conn.sendall(head.encode() + b"abc")
+    try:
+        status = conn.recv(64).split(b" ")[1].decode()
+    except (TimeoutError, IndexError):
+        status = "none"
+staged = answer.with_suffix(".staged")
+staged.write_text(status)
+staged.replace(answer)
+"""
+
+
+def _run_detached(script: str, answer: Path, *args: object) -> str:
+    """Run ``script`` in a process whose parent has exited, so it is no descendant of this one."""
+    shell = '"$0" -c "$@" "$$" &'
+    argv = ["/bin/sh", "-c", shell, sys.executable, script, *map(str, args)]
+    subprocess.run(argv, check=True)
+    deadline = time.monotonic() + 20.0
+    while not answer.exists():
+        assert time.monotonic() < deadline, "the detached process wrote no answer"
+        time.sleep(0.02)
+    return answer.read_text()
+
+
+def _get_detached(url: str, answer: Path) -> tuple[int, Any]:
+    """GET ``url`` from a process outside this one's tree."""
+    status, body = _run_detached(GET_SCRIPT, answer, url, answer).split(" ", 1)
+    return int(status), json.loads(body)
+
+
+@pytest.mark.parametrize("length", ["100000", "synthetic"], ids=["incomplete", "malformed"])
+def test_a_fixed_port_fake_refuses_an_outside_body_without_reading_it(
+    tmp_path: Path, length: str
+) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((LOOPBACK_HOST, 0))
+        free = probe.getsockname()[1]
+    reply = ScriptedReply("POST", "/v1/models", body={"turn": 1})
+    with LoopbackProvider("synthetic_fixed", (reply,), port=free) as fake:
+        answer = tmp_path / "outside"
+        status = _run_detached(RAW_POST_SCRIPT, answer, LOOPBACK_HOST, free, length, answer)
+        logged = fake.requests()
+    assert status == "404", f"a process outside the tree got {status} for content-length {length}"
+    assert logged == [], f"its request is logged: {logged}"
+
+
+def test_a_fixed_port_fake_serves_only_its_own_process_tree(tmp_path: Path) -> None:
+    replies = [ScriptedReply("GET", "/v1/models", body={"turn": turn}) for turn in (1, 2)]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((LOOPBACK_HOST, 0))
+        free = probe.getsockname()[1]
+    with LoopbackProvider("synthetic_fixed", replies, port=free) as fake, _client() as client:
+        url = f"{fake.base_url}/v1/models"
+        outside = _get_detached(url, tmp_path / "outside")
+        logged_after_outside = fake.requests()
+        child_answer = tmp_path / "child"
+        subprocess.run([sys.executable, "-c", GET_SCRIPT, url, child_answer, "0"], check=True)
+        own = client.get(url).json()
+        entries = fake.requests()
+    assert outside == (404, UNSCRIPTED_BODY), f"a process outside the tree got {outside}"
+    assert logged_after_outside == [], f"its request is logged: {logged_after_outside}"
+    assert child_answer.read_text() == '200 {"turn": 1}', "the child got another reply"
+    assert own == {"turn": 2}, f"this process got {own}"
+    assert len(entries) == 2, f"the log holds {entries}"
 
 
 def test_the_capture_is_the_listed_fakes_requests_of_the_case_in_arrival_order() -> None:
@@ -346,6 +440,43 @@ def _daemon(home: Path, fakes: dict[str, LoopbackProvider]) -> CatalogRecorderDa
     )
 
 
+def test_loopback_refuses_until_the_matching_stub_and_resets_per_case(tmp_path: Path) -> None:
+    name = "probe-revive"
+    startup = {
+        "stubs": [{"name": name, "replies": [{"argv": None}]}],
+        "loopback_fakes": {
+            "probe": {
+                "down_until_stub": {"name": name, "argv": ["wake"]},
+                "replies": [{"method": "GET", "path": "/ready", "body": {"ready": True}}],
+            },
+        },
+    }
+    assert harness_startup_problem(startup) is None
+    with daemon_cases.harness_startup(startup, tmp_path) as (_, started), _client() as client:
+        daemon = _daemon(tmp_path, dict(started.fakes))
+        fake = started.fakes["probe"]
+        url = f"{fake.base_url}/ready"
+        stub = str(tmp_path / "path-bin" / name)
+        with daemon_cases.case_scope(daemon):
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection((fake.host, fake.port), timeout=1).close()
+            subprocess.run([stub, "skip"], check=True, timeout=10)
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection((fake.host, fake.port), timeout=1).close()
+            subprocess.run([stub, "wake"], check=True, timeout=10)
+            assert client.get(url).json() == {"ready": True}
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((fake.host, fake.port), timeout=1).close()
+
+        subprocess.run([stub, "wake"], check=True, timeout=10)
+        effect = {"channel": "provider_loopback", "match": {"fakes": ["probe"]}}
+        daemon_cases.case_boundary(daemon, [effect], None)
+        with daemon_cases.loopback_capture(daemon, effect):
+            assert client.get(url).json() == {"ready": True}
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((fake.host, fake.port), timeout=1).close()
+
+
 def test_a_held_reply_is_released_when_its_case_scope_ends(tmp_path: Path) -> None:
     # The case lists no capture here: the scope's end alone releases the hold.
     with LoopbackProvider(HELD_FAKE, HELD) as fake, ThreadPoolExecutor(1) as pool:
@@ -411,9 +542,60 @@ def test_the_boundary_opens_a_case_that_lists_its_held_fake(tmp_path: Path) -> N
     assert refusal is None, f"a case listing its held fake is refused: {refusal}"
 
 
-def _fake_entry(hold: Any) -> dict[str, Any]:
-    reply = {"method": "POST", "path": CHAT, "hold": hold}
+def _statuses_around_clear(replies: tuple[ScriptedReply, ...]) -> tuple[list[int], list[int]]:
+    with LoopbackProvider("synthetic_boundary", replies) as fake, _client() as client:
+        before = [client.post(f"{fake.base_url}{CHAT}", json={}).status_code for _ in range(2)]
+        fake.clear()
+        after = [client.post(f"{fake.base_url}{CHAT}", json={}).status_code for _ in range(2)]
+    return before, after
+
+
+def test_a_before_case_reply_is_served_until_the_boundary_and_skipped_after_it() -> None:
+    replies = (
+        ScriptedReply("POST", CHAT, status=201, before_case=True),
+        ScriptedReply("POST", CHAT, status=200),
+    )
+    before, after = _statuses_around_clear(replies)
+    assert before == [201, 200], f"the sequence before the boundary: {before}"
+    assert after == [200, 200], f"clear() replayed the before-case reply: {after}"
+
+
+def test_an_unflagged_sequence_restarts_at_the_boundary() -> None:
+    replies = (
+        ScriptedReply("POST", CHAT, status=201),
+        ScriptedReply("POST", CHAT, status=200),
+    )
+    before, after = _statuses_around_clear(replies)
+    assert before == [201, 200], f"the sequence before the boundary: {before}"
+    assert after == [201, 200], f"the sequence after the boundary: {after}"
+
+
+def _fake_entry(hold: Any, key: str = "hold") -> dict[str, Any]:
+    reply = {"method": "POST", "path": CHAT, key: hold}
     return {"loopback_fakes": {"synthetic_llm": {"replies": [reply]}}}
+
+
+@pytest.mark.parametrize("port", [6333, 6334, 11434, 26333, 26379, 60891, 60892])
+def test_the_startup_shape_refuses_a_reserved_loopback_port(port: int) -> None:
+    entry = _fake_entry(False)
+    entry["loopback_fakes"]["synthetic_llm"]["port"] = port
+    assert harness_startup_problem(entry) == (
+        f"loopback fake synthetic_llm port {port} is reserved for a service"
+    )
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_the_startup_shape_accepts_a_boolean_before_case(flag: bool) -> None:
+    problem = harness_startup_problem(_fake_entry(flag, "before_case"))
+    assert problem is None, f"a before_case of {flag} is refused: {problem}"
+
+
+@pytest.mark.parametrize("flag", ["yes", 1, None], ids=["text", "integer", "null"])
+def test_the_startup_shape_refuses_a_non_boolean_before_case(flag: Any) -> None:
+    problem = harness_startup_problem(_fake_entry(flag, "before_case"))
+    assert problem is not None and "before_case is a boolean" in problem, (
+        f"a before_case of {flag!r} is not refused as a non-boolean: {problem}"
+    )
 
 
 @pytest.mark.parametrize("hold", [True, False])
@@ -427,4 +609,55 @@ def test_the_startup_shape_refuses_a_non_boolean_hold(hold: Any) -> None:
     problem = harness_startup_problem(_fake_entry(hold))
     assert problem is not None and "hold is a boolean" in problem, (
         f"a hold of {hold!r} is not refused as a non-boolean: {problem}"
+    )
+
+
+def test_the_loader_accepts_a_provider_loopback_effect_in_request_order(tmp_path: Path) -> None:
+    match = {"fakes": ["synthetic_llm"], "order": "request"}
+    ordered = {"channel": "provider_loopback", "match": match}
+    accepted = _load_refusal(_corpus(tmp_path / "ordered", ordered))
+    assert accepted is None, f"the loader refused a request-ordered capture: {accepted}"
+
+
+@pytest.mark.parametrize("order", ["requests", "arrival", "", 1, None], ids=repr)
+def test_the_loader_refuses_an_unknown_provider_loopback_order(tmp_path: Path, order: Any) -> None:
+    match = {"fakes": ["synthetic_llm"], "order": order}
+    effect = {"channel": "provider_loopback", "match": match}
+    refusal = _load_refusal(_corpus(tmp_path / "unknown-order", effect))
+    assert refusal is not None and "order" in refusal and "synthetic_loopback" in refusal, (
+        f"an order of {order!r} loads or is refused without naming the case: {refusal}"
+    )
+
+
+ORDER_FAKE = "synthetic_concurrent"
+ORDER_REPLIES = (
+    ScriptedReply("POST", "/v1/choice", body={"choice": "synthetic"}),
+    ScriptedReply("GET", "/v1/models", body={"data": []}),
+)
+
+
+def _captured_order(tmp_path: Path, match: dict[str, Any]) -> list[tuple[str, str]]:
+    # The POST arrives first, as the concurrent model call can when the host is loaded.
+    with LoopbackProvider(ORDER_FAKE, ORDER_REPLIES) as fake, _client() as client:
+        daemon = _daemon(tmp_path, {ORDER_FAKE: fake})
+        effect = {"channel": "provider_loopback", "match": {"fakes": [ORDER_FAKE], **match}}
+        daemon_cases.case_boundary(daemon, [effect], None)
+        with daemon_cases.loopback_capture(daemon, effect) as capture:
+            client.post(f"{fake.base_url}/v1/choice", json={"question": "synthetic"})
+            client.get(f"{fake.base_url}/v1/models")
+            drained = capture.drain()
+    return [(item["method"], item["path"]) for item in drained]
+
+
+def test_a_provider_loopback_capture_keeps_arrival_order_by_default(tmp_path: Path) -> None:
+    captured = _captured_order(tmp_path, {})
+    assert captured == [("POST", "/v1/choice"), ("GET", "/v1/models")], (
+        f"the default capture is not in arrival order: {captured}"
+    )
+
+
+def test_a_request_ordered_capture_sorts_by_request_not_arrival(tmp_path: Path) -> None:
+    captured = _captured_order(tmp_path, {"order": "request"})
+    assert captured == [("GET", "/v1/models"), ("POST", "/v1/choice")], (
+        f"the request-ordered capture follows arrival: {captured}"
     )

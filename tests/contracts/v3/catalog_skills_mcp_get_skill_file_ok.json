@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_file_ok",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill_file",
+    "arguments": {
+      "name": "syn-a-8ebbf7b450",
+      "path": "references/guide.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_file_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "view": "brief",
+      "file": {
+        "skill_name": "syn-a-8ebbf7b450",
+        "path": "references/guide.md",
+        "content": "# Guide\n\nRead me.\n"
+      },
+      "page": {
+        "complete": true,
+        "next_cursor": null
+      }
+    }
+  },
+  "mask": []
+}

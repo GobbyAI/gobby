@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_runs_limit_max",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/jobs/{job_id}/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs/fb7347e8-5aab-5506-a201-9c2b17f80ec4/runs",
+    "query": {
+      "limit": "100"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_runs_limit_max.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "runs": [
+        {
+          "id": "bc89b761-6122-546f-b18c-c003573862eb",
+          "cron_job_id": "fb7347e8-5aab-5506-a201-9c2b17f80ec4",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "triggered_at": "2026-01-02T00:00:00+00:00",
+          "started_at": "2026-01-02T00:00:00+00:00",
+          "completed_at": "2026-01-02T00:00:03+00:00",
+          "status": "failed",
+          "output": null,
+          "error": "exit status 1",
+          "agent_run_id": null,
+          "pipeline_execution_id": null,
+          "scheduler_owner": "catalog-cron-other-daemon",
+          "child": null,
+          "created_at": "2026-01-02T00:00:00+00:00"
+        },
+        {
+          "id": "87ed34ac-2b3b-5754-a365-0a83093373a7",
+          "cron_job_id": "fb7347e8-5aab-5506-a201-9c2b17f80ec4",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "triggered_at": "2026-01-01T00:00:00+00:00",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "completed_at": "2026-01-01T00:00:05+00:00",
+          "status": "completed",
+          "output": "ok",
+          "error": null,
+          "agent_run_id": null,
+          "pipeline_execution_id": null,
+          "scheduler_owner": "catalog-cron-other-daemon",
+          "child": null,
+          "created_at": "2026-01-01T00:00:00+00:00"
+        }
+      ],
+      "count": 2
+    }
+  },
+  "mask": []
+}

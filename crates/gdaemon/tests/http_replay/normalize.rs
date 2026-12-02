@@ -7,8 +7,10 @@
 //! numbers UUIDs by first appearance in document order. `monotonic` masks integers and decimal text
 //! (`-?[0-9]+`, as `pg_notify` payloads arrive) and is allowed only in a sequence unit (captures, or
 //! a table ordered `as_recorded`); each sequence must strictly increase. `timestamp` masks RFC 3339
-//! values inside the run window and fails any value outside it. `bytes` and `none` leave the value
-//! unchanged. A document may also declare the collection rule `{"name": "unordered", "key":
+//! values inside the run window and fails any value outside it. `skill_reference_pointer` replaces
+//! every skill reference path token inside a string by `@skill_reference@` and keeps the rest of
+//! the string; a string without a token is unchanged and a non-string fails. `bytes` and `none`
+//! leave the value unchanged. A document may also declare the collection rule `{"name": "unordered", "key":
 //! <field>}` on the pointer of a list, which sorts that list by the JSON text of each item's key
 //! field before the field rules and masks apply. The masks of a comparison run after the rules
 //! (`http_corpus._comparison`).
@@ -41,6 +43,9 @@ pub enum Normalizer {
     Alias,
     /// A replay home prefix inside a string, replaced by `@run@`.
     RunHome,
+    /// Every skill reference path token inside a string becomes `@skill_reference@`; the rest is
+    /// kept (`skill_reference_pointer`).
+    SkillReference,
     /// A string whose decimal seconds figures each become `@secs@`, keeping its words.
     SecondsText,
 }
@@ -112,6 +117,8 @@ pub enum NormalizeError {
     /// A pattern's regex does not compile, matches the empty string, or lacks a sample it matches
     /// in full.
     BadPattern { pattern: String, detail: String },
+    /// A skill_reference_pointer value is not a string at this pointer.
+    SkillReferenceNotString { pointer: String },
 }
 
 impl fmt::Display for NormalizeError {
@@ -189,6 +196,9 @@ impl fmt::Display for NormalizeError {
             NormalizeError::BadPattern { pattern, detail } => {
                 write!(f, "normalizer pattern {pattern:?} {detail}")
             }
+            NormalizeError::SkillReferenceNotString { pointer } => {
+                write!(f, "{SKILL_REFERENCE} needs a string at {pointer}")
+            }
         }
     }
 }
@@ -207,6 +217,7 @@ pub fn parse_name(name: &str) -> Result<Normalizer, NormalizeError> {
         "seq_rank" => Ok(Normalizer::SeqRank),
         "alias" => Ok(Normalizer::Alias),
         "run_home" => Ok(Normalizer::RunHome),
+        SKILL_REFERENCE => Ok(Normalizer::SkillReference),
         "seconds_text" => Ok(Normalizer::SecondsText),
         "set" => Err(NormalizeError::PerTableSet),
         other => Err(NormalizeError::UnknownName(other.to_owned())),
@@ -427,6 +438,12 @@ fn apply_rules(
                 }
                 _ => return Err(NormalizeError::AliasNotString { pointer: where_ }),
             },
+            Normalizer::SkillReference => {
+                let Value::String(text) = value else {
+                    return Err(NormalizeError::SkillReferenceNotString { pointer: where_ });
+                };
+                writes.push((pointer.clone(), json!(replace_skill_references(text))));
+            }
             Normalizer::SecondsText => {
                 let Value::String(text) = value else {
                     return Err(NormalizeError::SecondsNotString { pointer: where_ });
@@ -838,6 +855,31 @@ fn replace_pattern(
     }
     out.push_str(&text[last..]);
     Ok(matched.then_some(out))
+}
+
+/// The named in-string normalizer (Python `normalizers_v3.SKILL_REFERENCE`) and the placeholder
+/// each skill reference path token becomes.
+pub const SKILL_REFERENCE: &str = "skill_reference_pointer";
+pub const SKILL_REFERENCE_TOKEN: &str = "@skill_reference@";
+
+/// One skill reference path token, the same text as Python `SKILL_REFERENCE_REGEX`: a lowercase
+/// skill name not glued to a word character or hyphen on its left, `:references/`, one or more
+/// non-empty segments without dots joined by single slashes, and `.md` not followed by a word
+/// character. Every class is spelled in ASCII so both engines read it alike.
+const SKILL_REFERENCE_REGEX: &str = concat!(
+    r"(?<![A-Za-z0-9_-])[a-z0-9-]+:references/",
+    r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md(?![A-Za-z0-9_])"
+);
+
+/// `text` with every skill reference path token replaced by the placeholder; a text without one
+/// comes back unchanged.
+fn replace_skill_references(text: &str) -> String {
+    static COMPILED: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(SKILL_REFERENCE_REGEX).expect("the skill reference regex compiles")
+    });
+    COMPILED
+        .replace_all(text, fancy_regex::NoExpand(SKILL_REFERENCE_TOKEN))
+        .into_owned()
 }
 
 /// Normalize one db_delta table's images (Python `normalize_images`): one unit, in the order

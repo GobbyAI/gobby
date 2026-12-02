@@ -20,7 +20,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,11 +28,12 @@ from io import BufferedIOBase
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
 from tests.contracts.catalog.fakes.provider_http import LOOPBACK_HOST
+from tests.contracts.catalog.post_answer_wait import POLL_SECONDS, PostAnswerWaitTimeout
 
 DOCKER = Path("/usr/local/bin/docker")
 QDRANT_IMAGE = (
@@ -40,8 +41,8 @@ QDRANT_IMAGE = (
 )
 QDRANT_HTTP_PORT = 6333
 CONTAINER_PREFIX = "gobby-corpus-qdrant-"
-# Qdrant's default ports, the operator's alternate Qdrant port and the test hub's port.
-FORBIDDEN_PORTS = frozenset({6333, 6334, 26333, 60891})
+# Qdrant's default and alternate ports, and the live and isolated hub ports.
+FORBIDDEN_PORTS = frozenset({6333, 6334, 26333, 60891, 60892})
 DOCKER_TIMEOUT_SECONDS = 60.0
 READY_TIMEOUT_SECONDS = 60.0
 PORT_ATTEMPTS = 5
@@ -149,6 +150,21 @@ class QdrantContainer:
         """The container's HTTP origin on loopback."""
         return f"http://{LOOPBACK_HOST}:{self.port}"
 
+    def seed(self, collections: Mapping[str, int], aliases: Mapping[str, str]) -> None:
+        """Populate the disposable container before the daemon connects."""
+        with httpx.Client(base_url=self.url, trust_env=False, timeout=10.0) as client:
+            for name, dimension in collections.items():
+                client.put(
+                    f"/collections/{quote(name, safe='')}",
+                    json={"vectors": {"size": dimension, "distance": "Cosine"}},
+                ).raise_for_status()
+            if aliases:
+                actions = [
+                    {"create_alias": {"alias_name": alias, "collection_name": target}}
+                    for alias, target in aliases.items()
+                ]
+                client.post("/collections/aliases", json={"actions": actions}).raise_for_status()
+
     def _docker(self, *args: str) -> subprocess.CompletedProcess[str]:
         return _run_docker([str(self.docker), *args])
 
@@ -231,6 +247,72 @@ class QdrantContainer:
         self._remove()
 
 
+@dataclass(frozen=True)
+class QdrantStateCapture:
+    """Read the disposable container directly, outside the held-request proxy."""
+
+    upstream: str
+    wait_for_absent: str | None = None
+    deadline_seconds: float = 0.0
+    case_name: str = ""
+    read_graph_state: Callable[[], dict[str, Any]] | None = None
+
+    @staticmethod
+    def _result(response: httpx.Response) -> Any:
+        return response.raise_for_status().json()["result"]
+
+    def _wait_for_collection_absence(self, client: httpx.Client, name: str) -> None:
+        deadline = time.monotonic() + self.deadline_seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                response = client.get("/collections", timeout=remaining)
+            except httpx.TimeoutException:
+                break
+            collections = self._result(response)["collections"]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if all(item["name"] != name for item in collections):
+                return
+            time.sleep(min(POLL_SECONDS, remaining))
+        raise PostAnswerWaitTimeout(
+            f"{self.case_name}: qdrant_state collection {name!r} did not disappear "
+            f"within {self.deadline_seconds:g}s"
+        )
+
+    def drain(self) -> list[dict[str, Any]]:
+        """Snapshot names, aliases and exact point counts after the case answers."""
+        with httpx.Client(base_url=self.upstream, trust_env=False, timeout=10.0) as client:
+            if self.wait_for_absent is not None:
+                self._wait_for_collection_absence(client, self.wait_for_absent)
+            aliases = self._result(client.get("/aliases"))["aliases"]
+            collections = self._result(client.get("/collections"))["collections"]
+            state: dict[str, Any] = {
+                "aliases": [
+                    {
+                        "alias_name": alias["alias_name"],
+                        "collection_name": alias["collection_name"],
+                    }
+                    for alias in sorted(aliases, key=lambda item: item["alias_name"])
+                ],
+                "collections": [
+                    {
+                        "name": name,
+                        "points_count": self._result(
+                            client.post(
+                                f"/collections/{quote(name, safe='')}/points/count",
+                                json={"exact": True},
+                            )
+                        )["count"],
+                    }
+                    for name in sorted(item["name"] for item in collections)
+                ],
+            }
+        if self.read_graph_state is not None:
+            state["graph"] = self.read_graph_state()
+        return [state]
+
+
 class Hold:
     """One pinned request at a holdable proxy."""
 
@@ -259,6 +341,11 @@ class Hold:
     def drop(self) -> None:
         """Close the held request's connection without forwarding it."""
         self._decided.set()
+
+    @property
+    def dropped(self) -> bool:
+        """Whether the owner explicitly dropped the request."""
+        return self._decided.is_set() and not self._forward
 
     def pin(self) -> bool:
         """Park the arrived request until it is decided; whether it is forwarded."""
@@ -303,6 +390,21 @@ class HoldableProxy:
         with self._lock:
             self._holds.append(hold)
         return hold
+
+    def wait_held(self, timeout: float) -> bool:
+        """Wait for the case's one armed hold to reach its configured request ordinal."""
+        with self._lock:
+            holds = tuple(self._holds)
+        if len(holds) != 1:
+            raise RuntimeError("a Qdrant restart needs exactly one armed hold")
+        return holds[0].wait_arrived(timeout)
+
+    def drop_holds(self) -> None:
+        """Drop pending requests and discard all rules armed by the completed case."""
+        with self._lock:
+            holds, self._holds = self._holds, []
+        for hold in holds:
+            hold.drop()
 
     def forwarded(self) -> list[dict[str, Any]]:
         """Each forwarded request as ``{method, path, status}``, in forwarding order."""
@@ -372,8 +474,14 @@ class HoldableProxy:
         return Handler
 
     def __enter__(self) -> Self:
+        for _ in range(PORT_ATTEMPTS):
+            server = _ProxyServer((LOOPBACK_HOST, 0), self._handler())
+            if server.server_address[1] not in FORBIDDEN_PORTS:
+                break
+            server.server_close()
+        else:
+            raise RuntimeError("the holdable proxy could not bind an allowed ephemeral port")
         self._client = httpx.Client(trust_env=False, timeout=30.0)
-        server = _ProxyServer((LOOPBACK_HOST, 0), self._handler())
         self._server = server
         self.port = server.server_address[1]
         self._thread = threading.Thread(
@@ -388,10 +496,7 @@ class HoldableProxy:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
-        with self._lock:
-            holds = list(self._holds)
-        for hold in holds:
-            hold.drop()
+        self.drop_holds()
         server, thread, client = self._server, self._thread, self._client
         self._server = self._thread = self._client = None
         if server is not None:
