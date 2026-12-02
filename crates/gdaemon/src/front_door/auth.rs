@@ -16,6 +16,7 @@ use gobby_core::postgres_pool::Pool;
 
 use super::admission::browser::class_b_candidate;
 use super::admission::cookie::bearer_token;
+use super::admission::is_signed_restart;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -147,6 +148,11 @@ impl AuthState {
     /// it looks at Authorization, so only the stamped headers are stripped, and
     /// Authorization reaches Python, or the native class B decision, unchanged.
     ///
+    /// A signed restart skips it too, for a request that is not a class B candidate: Python
+    /// hands any request on the signed restart route with any signed header to its signed
+    /// verifier in place of `authenticate`, so no ordinary credential, and no resolver
+    /// outage, answers it before the signed decision.
+    ///
     /// On a public path a plain request is never refused for its credential: one that does
     /// not resolve goes on with no identity and its `Authorization` unchanged, as Python's
     /// middleware passes public paths before it examines a credential.
@@ -168,10 +174,12 @@ impl AuthState {
         &self,
         request: &mut Request<B>,
     ) -> Result<(), Box<Response<Body>>> {
-        let candidate = class_b_candidate(request.headers(), &super::request_path::of(request));
+        let path = super::request_path::of(request);
+        let candidate = class_b_candidate(request.headers(), &path);
+        let signed = is_signed_restart(request.method(), &path, request.headers());
         let headers = request.headers_mut();
         strip_authenticated(headers);
-        if candidate {
+        if candidate || signed {
             return Ok(());
         }
         let Some(authorization) = headers.get("authorization") else {

@@ -51,9 +51,20 @@ pub async fn admit(
     let browser_cookie = cookie
         .as_deref()
         .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
-    let break_glass = matching_break_glass(state, headers, peer);
     let authorizations = headers.get_all(AUTHORIZATION);
     let bearer = authorizations.iter().find_map(agent_bearer);
+    // Signed first, as Python's middleware selects it: without a browser-testing cookie, any
+    // signed header on the signed restart route hands the whole credential decision to the
+    // signed verifier. No bearer-presence, selector or ordinary credential rule answers first.
+    if !browser_cookie && has_signed_restart_headers(parts) {
+        let caller = if bearer.is_some() {
+            Caller::Managed
+        } else {
+            Caller::Signed
+        };
+        return admit_managed(state, ports, parts, body, bearer, caller).await;
+    }
+    let break_glass = matching_break_glass(state, headers, peer);
     if bearer.is_some() {
         let restart_intent = path == RESTART_PATH
             || (path == SHUTDOWN_PATH
@@ -84,14 +95,6 @@ pub async fn admit(
             "Request rejected",
             "browser_authority_refused",
         ));
-    }
-    if has_signed_restart_headers(parts) {
-        let caller = if bearer.is_some() {
-            Caller::Managed
-        } else {
-            Caller::Signed
-        };
-        return admit_managed(state, ports, parts, body, bearer, caller).await;
     }
     if let Some(bearer) = bearer {
         if let Some(credential) = break_glass {

@@ -21,6 +21,7 @@ mod marker_oracle;
 mod restart;
 pub(crate) mod seat;
 mod shutdown;
+mod signed_ingress;
 mod start_proof;
 pub(crate) mod support;
 use support::{Failure, Script, context, key, peer, ports, request, state};
