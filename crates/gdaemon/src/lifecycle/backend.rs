@@ -483,7 +483,7 @@ impl BackendSupervisor {
                 | SupervisorExit::LeaseLost
                 | SupervisorExit::RestartTerminals)
         ) {
-            self.pid_claim.take();
+            self.release_machine_claim();
             self.state.send_replace(BackendStatus::Stopped);
         }
         let release = match result {

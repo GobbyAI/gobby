@@ -29,8 +29,8 @@ use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExi
 use crate::admin_lifecycle::handlers::RestartTicket;
 use crate::admin_lifecycle::ports::HandoffGuard;
 use crate::lifecycle::shutdown_intent::{
-    Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, open_slot,
-    publish_intent,
+    Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, drop_after_publication,
+    open_slot, publish_intent,
 };
 use crate::lifecycle::stop::budget::{MARKER_IO, StopBudget, T3_GUARD};
 use crate::lifecycle::stop::control::{
@@ -506,6 +506,20 @@ impl BackendSupervisor {
     /// it under its own bound before a pending writer suppresses a respawn.
     fn close_marker_slot(&self, stop_id: u64) -> bool {
         close_slot(self.stop.marker_slot(), stop_id)
+    }
+
+    /// Releases the machine claim at the end of a lifetime. A marker writer still inside its
+    /// renames keeps it until the writer finishes or the process exits, so no replacement on this
+    /// home starts under a late rename. Its slot is already closed, so no other writer renames.
+    pub(super) fn release_machine_claim(&mut self) {
+        if let Some(claim) = self.pid_claim.take()
+            && drop_after_publication(self.stop.marker_slot(), claim)
+        {
+            tracing::warn!(
+                target: "gobby.daemon",
+                "stop marker still pending; keeping the machine claim until it finishes"
+            );
+        }
     }
 }
 
