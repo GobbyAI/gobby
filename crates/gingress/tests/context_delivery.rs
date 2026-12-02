@@ -16,14 +16,6 @@ fn piece(value: &Value) -> ContextPiece {
     }
 }
 
-fn row(piece: ContextPiece) -> Value {
-    if piece.number == 0 {
-        json!([piece.part, piece.body])
-    } else {
-        json!([piece.part, piece.body, piece.number, piece.total])
-    }
-}
-
 #[test]
 fn context_delivery_matches_python() {
     let fixture = support::fixture();
@@ -44,9 +36,7 @@ fn context_delivery_matches_python() {
                 }
                 effects.push(match effect {
                     ContextEffect::Report(report) => json!({"report": report}),
-                    ContextEffect::Stage(pieces) => {
-                        json!({"stage": pieces.into_iter().map(row).collect::<Vec<_>>() })
-                    }
+                    ContextEffect::Stage(pieces) => json!({"stage": pieces}),
                 });
                 Ok(())
             },
@@ -58,7 +48,7 @@ fn context_delivery_matches_python() {
             Err(ContextError::InsufficientPageRoom(message)) => {
                 json!({"insufficient_room": message})
             }
-            Err(ContextError::Stage(message)) => json!({"stage_error": message}),
+            Err(ContextError::Effect(message)) => json!({"stage_error": message}),
         };
         let expected = json!([case["expect"], case["effects"]]);
         let actual = json!([actual, effects]);
@@ -73,16 +63,21 @@ fn context_delivery_matches_python() {
 fn carried_context_matches_python() {
     let fixture = support::fixture();
     for case in fixture["carried"].as_array().expect("carry vectors") {
-        let actual = carried_context(case["db"].as_str(), |db| {
-            assert_eq!(db, "db");
-            if let Some(error) = case["read"]["error"].as_str() {
-                Err(error)
-            } else {
-                Ok(case["read"]["value"].clone())
-            }
-        });
-        let actual = actual.map(|pieces| pieces.into_iter().map(row).collect::<Vec<_>>());
+        let mut failure = None;
+        let actual = carried_context(
+            case["db"].as_str(),
+            |db| {
+                assert_eq!(db, "db");
+                if let Some(error) = case["read"]["error"].as_str() {
+                    Err(error)
+                } else {
+                    Ok(case["read"]["value"].clone())
+                }
+            },
+            |error| failure = Some(error),
+        );
         assert_eq!(json!(actual), case["expect"], "{}", case["id"]);
+        assert_eq!(failure, case["read"]["error"].as_str(), "{}", case["id"]);
     }
 }
 

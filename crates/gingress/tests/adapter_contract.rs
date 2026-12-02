@@ -8,7 +8,7 @@ use gobby_ingress::adapters::{
         HookManagerDatabases, persist_kwargs_from_hook_response, persist_kwargs_from_mapping,
     },
     first_hook_metadata_lines, hook_event_timestamp,
-    hook_types::project_payload,
+    hook_types::{HookType, project_payload},
     response_reason, select,
 };
 use gobby_ingress::envelope::Envelope;
@@ -67,6 +67,12 @@ fn capabilities_match_python() {
 #[test]
 fn typed_payload_families_match_python() {
     assert_payload_variant("required");
+    let payload = json!({"additionalContext": "wire", "additional_context": "extra"});
+    assert_eq!(
+        project_payload("output", HookType::SessionStart.as_str(), &payload),
+        Some(json!({"status": "success", "message": null, "context": {},
+            "additionalContext": "wire", "additional_context": "extra"}))
+    );
 }
 
 #[test]
@@ -143,14 +149,26 @@ fn enqueue_timestamp_matches_python() {
     let actual: Vec<_> = cases
         .iter()
         .map(|case| {
-            json!(hook_event_timestamp(
-                &case["native"],
-                case["now"].as_str().unwrap(),
-            ))
+            json!(
+                hook_event_timestamp(
+                    &case["native"],
+                    chrono::DateTime::parse_from_rfc3339(case["now"].as_str().unwrap()).unwrap(),
+                )
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
+            )
         })
         .collect();
     let expected: Vec<_> = cases.iter().map(|case| case["timestamp"].clone()).collect();
     assert_eq!(actual, expected);
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T01:02:03+00:00").unwrap();
+    for (source, expected) in [
+        ("20261202T010205", "2026-12-02T01:02:05+00:00"),
+        ("2026-12-02X01:02:05", "2026-12-02T01:02:05+00:00"),
+        ("2026-12-02T01:02:05+03", "2026-12-02T01:02:05+03:00"),
+    ] {
+        let native = json!({"_enqueued_at": source});
+        assert_eq!(hook_event_timestamp(&native, now).to_rfc3339(), expected);
+    }
 }
 
 #[test]

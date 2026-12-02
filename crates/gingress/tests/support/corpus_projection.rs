@@ -36,6 +36,10 @@ pub fn cases(layer: &str) -> Vec<Case> {
                     refused: Some(row["refusal"].as_str().expect("refusal kind").into()),
                 });
             } else {
+                // Direct pipeline events already contain a normalized HookEvent.
+                if layer == "pipeline" && row.get("source").is_none() && row["event"].is_object() {
+                    continue;
+                }
                 assert!(sources.contains(&row["source"]), "{id}: unknown source");
                 if let Some(hook_type) = row["hook_type"].as_str()
                     && row["payload"].is_object()

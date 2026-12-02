@@ -67,7 +67,9 @@ fn keyed_operations_use_only_admitted_header() {
         enqueued_at: None,
         response_capability: Value::Null,
     };
-    let keyed_calls = |delivery: &gobby_ingress::envelope::AdapterDelivery| {
+    let keyed_calls = |delivery: &gobby_ingress::envelope::AdapterDelivery<'_>| {
+        assert_eq!(delivery.hook_type, "Stop");
+        assert_eq!(delivery.source, "grok");
         delivery.key.as_ref().map_or_else(Vec::new, |key| {
             ["claim", "renew", "replay", "finalize"]
                 .into_iter()

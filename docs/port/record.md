@@ -6870,6 +6870,8 @@ The exception covers the deletions and the rewrites they required, with no other
 ### HOOK-ENV
 
 <!-- gport:kept found:HOOK-ENV -->
+- To Fix in Rust, hook markers and diagnostics use the admitted `X-Gobby-Envelope-Id` alone. Python's `hooks.py:355–372` mutates the inner `source_event_id` only with `setdefault` on keyed requests. The Rust projection replaces it with the admitted key on keyed requests and removes it on unkeyed requests. A nested value no longer supplies an envelope ID to the abandoned-worker diagnostic (`src/gobby/hooks/adapter_execution.py:237,447`) or the ambiguous managed-terminal hook log (`src/gobby/hooks/hook_manager.py:471`). Grok pending-context delivery records and terminal marker lookups use the admitted key and skip keyed operations when it is absent (`src/gobby/hooks/grok_pending_context.py:90–92,180,296,425,541–542`). HOOK-ADAPT-2 re-pins the consumers when it adopts the projection.
+- The Rust context-limit resolver falls through to the next valid value when called directly with a provider or global override below the paging floor. The Python config rejects these values before its resolver runs (`src/gobby/config/hooks.py:12–23,61–80`, `src/gobby/hooks/context_limits.py:34–42`). A1-CONFIG owns that load-time refusal and calls the shared Rust minimum.
 <!-- gport:end found:HOOK-ENV -->
 
 ### HOOK-ADAPT-1
