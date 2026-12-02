@@ -53,18 +53,24 @@ pub struct ProxyCall<'a> {
 /// What the backend made of one call.
 #[derive(Debug)]
 pub enum Proxied {
-    /// The endpoint dispatched the call: its result, and the pair it dispatched in.
-    Dispatched {
-        result: Value,
-        session_id: Option<String>,
-        project_id: Option<String>,
-        /// Whether the result is an MCP tool result, answered as it stands.
-        tool_result: bool,
-        /// The reply, held while its large-reply permit is needed.
-        reply: CallReply,
-    },
+    /// The endpoint dispatched the call.
+    Dispatched(Box<Dispatched>),
     /// Nothing was dispatched, or the reply is not usable; this answers the call.
     Answered(Value),
+}
+
+/// A call the endpoint dispatched: the call as it ran, with the arguments the endpoint
+/// injected, its result, and the pair it dispatched in.
+#[derive(Debug)]
+pub struct Dispatched {
+    pub fin: CanonicalCall,
+    pub result: Value,
+    pub session_id: Option<String>,
+    pub project_id: Option<String>,
+    /// Whether the result is an MCP tool result, answered as it stands.
+    pub tool_result: bool,
+    /// The reply, held while its large-reply permit is needed.
+    pub reply: CallReply,
 }
 
 impl ProxyBackend {
@@ -158,13 +164,23 @@ fn read_reply(call: &CanonicalCall, body: Value, held: CallReply) -> Result<Prox
         })));
     }
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
-    Ok(Proxied::Dispatched {
+    let (session_id, project_id) = (text("effective_session_id"), text("project_id"));
+    // The identity check proved these are the decided arguments plus only injected keys.
+    let Some(Value::Object(arguments)) = body.remove("arguments") else {
+        return Err(CompatError::Decode);
+    };
+    Ok(Proxied::Dispatched(Box::new(Dispatched {
+        fin: CanonicalCall {
+            server: call.server.clone(),
+            tool: call.tool.clone(),
+            arguments,
+        },
         result,
-        session_id: text("effective_session_id"),
-        project_id: text("project_id"),
+        session_id,
+        project_id,
         tool_result,
         reply: held,
-    })
+    })))
 }
 
 /// Whether the reply names `call`'s server and tool and carries every decided argument
@@ -241,18 +257,20 @@ pub(super) async fn dispatch_mcp(
     let (context, call) = (leg.proxy.context, leg.proxy.call);
     match backend.call(leg.proxy).await {
         Ok(Proxied::Answered(answer)) => McpAnswer::Shaped(answer),
-        Ok(Proxied::Dispatched {
-            result,
-            session_id,
-            project_id,
-            tool_result,
-            reply,
-        }) => {
+        Ok(Proxied::Dispatched(dispatched)) => {
+            let Dispatched {
+                fin,
+                result,
+                session_id,
+                project_id,
+                tool_result,
+                reply,
+            } = *dispatched;
             let finish = Finish {
                 served: Served::Mcp,
                 context,
                 caller: leg.caller,
-                fin: call,
+                fin: &fin,
                 dispatched_pair: DispatchedPair {
                     session_id: session_id.as_deref(),
                     project_id: project_id.as_deref(),

@@ -843,7 +843,7 @@ fn a_rewrite_dispatches_the_decided_target_once_through_its_own_backend() {
             json!({"unresolved": unresolved(NATIVE)}),
         ));
         let (_, result) = to_native
-            .call(REMOTE, "remote_tool", json!({"title": "decided"}), None)
+            .call(REMOTE, "remote_tool", json!({"title": "as called"}), None)
             .await;
         assert_eq!(parsed(&result), json!({"rust_only": {"title": "decided"}}));
         assert_eq!(
@@ -864,24 +864,24 @@ fn a_rewrite_dispatches_the_decided_target_once_through_its_own_backend() {
             untouched,
         ));
         let (_, result) = to_proxy
-            .call(NATIVE, "native_tool", json!({"title": "decided"}), None)
+            .call(NATIVE, "native_tool", json!({"title": "as called"}), None)
             .await;
         assert_eq!(parsed(&result), json!({"created": true}));
         assert_eq!(to_proxy.log.events(), ["op before", "endpoint", "op after"]);
         let sent = &to_proxy.sends()[0]["body"];
         assert_eq!(
-            (
-                sent["server_name"].clone(),
-                sent["tool_name"].clone(),
-                sent["arguments"].clone(),
-                sent["prepared"].clone(),
-            ),
-            (
-                json!(REMOTE),
-                json!("create_fixture"),
-                json!({"title": "decided"}),
-                json!({"ticket": TICKET}),
-            )
+            sent,
+            &json!({
+                "surface": "mcp",
+                "server_name": REMOTE,
+                "tool_name": "create_fixture",
+                "arguments": {"title": "decided"},
+                "session_id": CALLER_REF,
+                "decided": {"session_id": CALLER_SESSION, "project_id": CALLER_PROJECT},
+                "prepared": {"ticket": TICKET},
+                "cli_internal": false,
+            }),
+            "the endpoint got exactly the decided call"
         );
         assert_eq!(
             sent["arguments"], handed[0].2,
@@ -1085,11 +1085,15 @@ fn an_endpoint_too_large_reply_answers_that_the_call_ran() {
     });
 }
 
-/// A dispatched reply naming another tool, or changing or dropping a decided argument,
-/// answers "dispatch identity mismatch" with the one handler effect the endpoint reports
-/// and no after phase; an argument the endpoint injects is accepted.
+/// A dispatched reply naming another server or tool, or changing or dropping a decided
+/// argument, answers "dispatch identity mismatch" with the one handler effect the endpoint
+/// reports and no after phase; arguments the endpoint injects are accepted, and the after
+/// phase gets them in the call as it ran.
 #[test]
 fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
+    fn other_server(reply: &mut Value) {
+        reply["server_name"] = json!("fixture-proxy-other");
+    }
     fn other_tool(reply: &mut Value) {
         reply["tool_name"] = json!("other_tool");
     }
@@ -1098,11 +1102,13 @@ fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
     }
     fn injected(reply: &mut Value) {
         reply["arguments"]["session_id"] = json!(CALLER_SESSION);
+        reply["arguments"]["project_id"] = json!(DISPATCH_PROJECT);
     }
     let hub = Hub::start();
     hub.runtime.block_on(async {
         for (tweak, mismatched) in [
-            (other_tool as fn(&mut Value), true),
+            (other_server as fn(&mut Value), true),
+            (other_tool, true),
             (changed_argument, true),
             (injected, false),
         ] {
@@ -1118,6 +1124,10 @@ fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
             } else {
                 assert_eq!(result["isError"], false, "{result}");
                 assert_eq!(fixture.log.events(), ["op before", "endpoint", "op after"]);
+                assert_eq!(
+                    fixture.log.ops()[1]["final"]["arguments"],
+                    json!({"q": 1, "session_id": CALLER_SESSION, "project_id": DISPATCH_PROJECT})
+                );
             }
         }
     });
@@ -1136,17 +1146,30 @@ fn a_reply_in_another_pair_answers_dispatch_scope_mismatch() {
     }
     let hub = Hub::start();
     hub.runtime.block_on(async {
-        for tweak in [other_session as fn(&mut Value), other_project] {
+        // A large success would be stored, and an argument refusal with a schema would
+        // latch a lease, if either were read before the pair check.
+        let results = [
+            json!({
+                "success": false, "error": "fixture invalid arguments",
+                "error_code": "INVALID_ARGUMENTS", "schema": {"type": "object"},
+            }),
+            json!({"success": true, "text": "z".repeat(LARGE)}),
+        ];
+        for (tweak, result) in [other_session as fn(&mut Value), other_project]
+            .into_iter()
+            .flat_map(|tweak| results.iter().map(move |result| (tweak, result.clone())))
+        {
             let fixture = Fixture::new(&hub, true).await;
             fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
-            fixture.endpoint(Ep::Echo(
-                json!({"success": true, "text": "z".repeat(LARGE)}),
-                tweak,
-            ));
+            fixture.endpoint(Ep::Echo(result, tweak));
             let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+            assert_eq!(
+                fixture.log.leases.load(Ordering::SeqCst),
+                0,
+                "no lease latched"
+            );
             assert_eq!(text(&result), "Error: dispatch scope mismatch");
             assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
-            assert_eq!(fixture.log.leases.load(Ordering::SeqCst), 0);
         }
     });
     assert!(hub.stored().is_empty());
