@@ -889,6 +889,9 @@ mod detach {
             )
             .without_child();
             supervisor.config.heartbeat_interval = Duration::from_millis(100);
+            // A heartbeat that waits one interval on the held lock publishes the wait.
+            supervisor.config.report_interval = supervisor.config.heartbeat_interval;
+            let mut waits = supervisor.subscribe_wait();
             let control = supervisor.stop_control();
             let life = Lifetime::new();
             let (exit, t0) = life
@@ -898,8 +901,14 @@ mod detach {
                         "the native step runs at the lease's start"
                     );
                     let hold = lease.lock_as("an admin request").await;
-                    // test-quality: allow SLEEP_IN_TEST -- Let a heartbeat queue on the held lock.
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let queued = waits.wait_for(|wait| {
+                        wait.as_deref()
+                            .is_some_and(|line| line.ends_with("held by an admin request"))
+                    });
+                    assert!(
+                        matches!(tokio::time::timeout(ADMIT_WAIT, queued).await, Ok(Ok(_))),
+                        "a heartbeat queues on the held lock"
+                    );
                     let t0 = Instant::now()
                         .checked_sub(Duration::from_millis(29_100))
                         .expect("the clock reaches 29.1 s back");
@@ -940,12 +949,18 @@ mod detach {
                 1,
                 "the held heartbeat was cut at T1's end: {settled:?}"
             );
-            let past = settled[0].saturating_duration_since(t1[0]);
-            assert!(
-                settled[0] >= t1[0] && past < budget::T1_JOBS,
-                "the settle shares the join's T1 end, so T2 to T4 keep their time: it ran {past:?} \
-                 past the join's end"
-            );
+            // Both ends land at the cut's T1 end, within the scheduling slack of a wake at a
+            // deadline. A settle given its own T1_JOBS from the join's end lands a whole T1_JOBS
+            // later, past that slack.
+            let end = std_at(capped);
+            for (what, at) in [("join", t1[0]), ("settle", settled[0])] {
+                let past = at.saturating_duration_since(end);
+                assert!(
+                    at >= end && past < HANDLER_SLACK,
+                    "the {what} ends at the cut's T1 end, so T2 to T4 keep their time: it ended \
+                     {past:?} past it"
+                );
+            }
             Ok(())
         })
         .await
