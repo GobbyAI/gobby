@@ -50,14 +50,15 @@
             "definitions": {},
             "mcp_servers": [],
             "break_glass": true,
-            "git_histories": {},
+            "git_histories": {"vector-history": {"commits": [], "expected_shas": []}},
             "sql": [],
             "keep_cors_origins": true,
             "synthetic_only": true,
-            "stubs": [{"name": "vector-tool", "replies": [{"argv": ["ping"], "stdout": "pong", "stderr": "", "exit_code": 0}]}],
-            "qdrant": {},
-            "loopback_fakes": {"vector-fake": {"port": 0, "replies": [{"method": "GET", "path": "/ping", "status": 200, "body": {"ok": true}, "headers": {"X-Vector": "yes"}, "hold": false}]}},
-            "engines": {"memory": true},
+            "stubs": [{"name": "vector-tool", "replies": [{"argv": ["ping"], "stdout": "pong", "stderr": "", "exit_code": 0, "stdio": [{"match": {"method": "ping"}, "id": "id", "write": [{"id": "@stdio_id@"}]}]}]}],
+            "qdrant": {"collections": {"vector_collection": 4}, "aliases": {"vector_alias": "vector_collection"}},
+            "startup_git": {"history": "vector-history", "detach": false, "staged": {"README.md": "vector\n"}},
+            "loopback_fakes": {"vector-fake": {"port": 0, "down_until_stub": {"name": "vector-tool", "argv": ["ping"]}, "replies": [{"method": "GET", "path": "/ping", "status": 200, "body": {"ok": true}, "headers": {"X-Vector": "yes"}, "hold": false, "before_case": false}]}},
+            "engines": {"memory": false},
             "fake_agents": {},
             "mcp_fixtures": [],
             "code_index_project": {"files": {"main.py": "print('vector')\n"}},
@@ -152,7 +153,7 @@
     {
       "name": "stub_reply_extra_key",
       "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [{"extra": null}]}]}}},
-      "error": "startup 'vector_family': stub vector-tool: a stub reply names only ['argv', 'exit_code', 'stderr', 'stdout']"
+      "error": "startup 'vector_family': stub vector-tool: a stub reply names only ['argv', 'exit_code', 'stderr', 'stdio', 'stdout']"
     },
     {
       "name": "stub_reply_argv_element",
@@ -172,7 +173,47 @@
     {
       "name": "qdrant_not_empty",
       "manifest": {"startup": {"vector_family": {"qdrant": {"extra": 0}}}},
-      "error": "startup 'vector_family': qdrant must be an empty object"
+      "error": "startup 'vector_family': qdrant has unknown options"
+    },
+    {
+      "name": "qdrant_bad_dimension",
+      "manifest": {"startup": {"vector_family": {"qdrant": {"collections": {"vector_collection": 0}}}}},
+      "error": "startup 'vector_family': qdrant collection 'vector_collection' needs a positive integer dimension"
+    },
+    {
+      "name": "qdrant_alias_missing_collection",
+      "manifest": {"startup": {"vector_family": {"qdrant": {"aliases": {"vector_alias": "absent"}}}}},
+      "error": "startup 'vector_family': qdrant alias 'vector_alias' targets missing collection 'absent'"
+    },
+    {
+      "name": "qdrant_with_a_memory_engine",
+      "manifest": {"startup": {"vector_family": {"qdrant": {}, "engines": {"memory": true}}}},
+      "error": "startup 'vector_family': a qdrant startup fixture cannot be combined with memory or code_index engines"
+    },
+    {
+      "name": "startup_git_undeclared_history",
+      "manifest": {"startup": {"vector_family": {"git_histories": {}, "startup_git": {"history": "absent"}}}},
+      "error": "startup 'vector_family': startup_git history must name a declared git_histories entry"
+    },
+    {
+      "name": "startup_git_staged_not_text",
+      "manifest": {"startup": {"vector_family": {"startup_git": {"history": "vector-history", "staged": {"README.md": 1}}}}},
+      "error": "startup 'vector_family': startup_git staged files must map paths to text"
+    },
+    {
+      "name": "stub_reply_empty_stdio",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [{"stdio": []}]}]}}},
+      "error": "startup 'vector_family': stub vector-tool: stdio is a non-empty list of steps"
+    },
+    {
+      "name": "stub_reply_stdio_unknown_keys",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [{"stdio": [{"match": {"a": "b"}, "write": [], "zeta": 0, "alpha": 0}]}]}]}}},
+      "error": "startup 'vector_family': stub vector-tool: stdio step 1 has unknown keys ['alpha', 'zeta']"
+    },
+    {
+      "name": "stub_reply_stdio_writes_an_unnamed_id",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [{"stdio": [{"match": {"a": "b"}, "write": [{"x": ["@stdio_id@"]}]}]}]}]}}},
+      "error": "startup 'vector_family': stub vector-tool: stdio step 1 writes the id but names none"
     },
     {
       "name": "qdrant_config_conflict",
@@ -192,7 +233,22 @@
     {
       "name": "loopback_fake_missing_replies",
       "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {}}}}},
-      "error": "startup 'vector_family': loopback fake vector-fake names replies and an optional port only"
+      "error": "startup 'vector_family': loopback fake vector-fake names replies and optionally port and down_until_stub"
+    },
+    {
+      "name": "loopback_fake_reserved_port",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"port": 11434, "replies": []}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake port 11434 is reserved for a service"
+    },
+    {
+      "name": "loopback_fake_trigger_without_argv",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"down_until_stub": {"name": "vector-tool"}, "replies": []}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: down_until_stub names exactly name and argv"
+    },
+    {
+      "name": "loopback_reply_integer_before_case",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/", "before_case": 1}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply before_case is a boolean"
     },
     {
       "name": "loopback_fake_invalid_group_port",
@@ -207,7 +263,7 @@
     {
       "name": "loopback_reply_extra_key",
       "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"extra": 0}]}}}}},
-      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply names only ['body', 'delay_ms', 'headers', 'hold', 'method', 'path', 'status']"
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply names only ['before_case', 'body', 'delay_ms', 'headers', 'hold', 'method', 'path', 'status']"
     },
     {
       "name": "loopback_reply_missing_method",

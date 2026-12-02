@@ -26,7 +26,7 @@ type ListFields = BTreeMap<String, Map<String, Value>>;
 
 /// The keys a group or startup entry may carry (Python `STARTUP_KEYS`). The shared vectors pin
 /// one admitted entry with every key, and the Python test checks that entry against its own set.
-const STARTUP_KEYS: [&str; 18] = [
+const STARTUP_KEYS: [&str; 19] = [
     "config",
     "channels",
     "secrets",
@@ -39,6 +39,7 @@ const STARTUP_KEYS: [&str; 18] = [
     "synthetic_only",
     "stubs",
     "qdrant",
+    "startup_git",
     "loopback_fakes",
     "engines",
     "fake_agents",
@@ -135,14 +136,14 @@ fn check_entry(entry: &Value, family: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks the harness keys in the order Python `harness_startup_problem`
+/// (`tests/contracts/catalog/harness_startup.py`) checks them.
 fn check_harness(entry: &Map<String, Value>) -> Result<(), String> {
     if let Some(stubs) = entry.get("stubs") {
         check_stubs(stubs)?;
     }
     if let Some(qdrant) = entry.get("qdrant") {
-        if !qdrant.as_object().is_some_and(Map::is_empty) {
-            return Err("qdrant must be an empty object".into());
-        }
+        check_qdrant(qdrant)?;
         if entry
             .get("config")
             .and_then(Value::as_object)
@@ -152,9 +153,131 @@ fn check_harness(entry: &Map<String, Value>) -> Result<(), String> {
                 "a qdrant entry's config names no databases.qdrant.url: the harness sets it".into(),
             );
         }
+        let engines = entry.get("engines").and_then(Value::as_object);
+        if engines.is_some_and(|engines| {
+            ["memory", "code_index"]
+                .iter()
+                .any(|switch| engines.get(*switch) == Some(&Value::Bool(true)))
+        }) {
+            return Err(
+                "a qdrant startup fixture cannot be combined with memory or code_index engines"
+                    .into(),
+            );
+        }
+    }
+    if entry.contains_key("startup_git") {
+        check_startup_git(entry)?;
     }
     if let Some(fakes) = entry.get("loopback_fakes") {
         check_fakes(fakes)?;
+    }
+    Ok(())
+}
+
+/// A qdrant fixture: `{collections?, aliases?}`, collections mapping names to positive
+/// dimensions and aliases mapping names to declared collections.
+fn check_qdrant(fixture: &Value) -> Result<(), String> {
+    let fixture = fixture.as_object().ok_or("qdrant must be an object")?;
+    if fixture
+        .keys()
+        .any(|key| !matches!(key.as_str(), "collections" | "aliases"))
+    {
+        return Err("qdrant has unknown options".into());
+    }
+    let empty = Map::new();
+    let collections = match fixture.get("collections") {
+        None => &empty,
+        Some(collections) => collections
+            .as_object()
+            .ok_or("qdrant collections must map names to dimensions")?,
+    };
+    for (name, dimension) in collections {
+        if !qdrant_name(name) {
+            return Err(format!(
+                "invalid qdrant collection name {}",
+                python_string_repr(name)
+            ));
+        }
+        if !dimension.as_u64().is_some_and(|dimension| dimension > 0) {
+            return Err(format!(
+                "qdrant collection {} needs a positive integer dimension",
+                python_string_repr(name)
+            ));
+        }
+    }
+    let aliases = match fixture.get("aliases") {
+        None => &empty,
+        Some(aliases) => aliases
+            .as_object()
+            .ok_or("qdrant aliases must map names to declared collections")?,
+    };
+    for (alias, target) in aliases {
+        let quoted = python_string_repr(alias);
+        if !qdrant_name(alias) {
+            return Err(format!("invalid qdrant alias name {quoted}"));
+        }
+        if collections.contains_key(alias) {
+            return Err(format!("qdrant alias {quoted} conflicts with a collection"));
+        }
+        if !target
+            .as_str()
+            .is_some_and(|target| collections.contains_key(target))
+        {
+            return Err(format!(
+                "qdrant alias {quoted} targets missing collection {}",
+                python_repr(target)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A Qdrant collection or alias name: a plain name, optionally `@` and a second plain name.
+fn qdrant_name(name: &str) -> bool {
+    let mut parts = name.splitn(2, '@');
+    parts.next().is_some_and(plain_name) && parts.next().is_none_or(plain_name)
+}
+
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// A startup checkout: `{history, detach?, staged?}`, its history a declared `git_histories`
+/// entry when the entry declares any.
+fn check_startup_git(entry: &Map<String, Value>) -> Result<(), String> {
+    const UNDECLARED: &str = "startup_git history must name a declared git_histories entry";
+    let seed = entry
+        .get("startup_git")
+        .and_then(Value::as_object)
+        .filter(|seed| {
+            seed.keys()
+                .all(|key| matches!(key.as_str(), "history" | "detach" | "staged"))
+        })
+        .ok_or("startup_git needs a history and can specify detach and staged files")?;
+    let name = seed
+        .get("history")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or(UNDECLARED)?;
+    if let Some(histories) = entry.get("git_histories")
+        && !histories
+            .as_object()
+            .is_some_and(|histories| histories.contains_key(name))
+    {
+        return Err(UNDECLARED.into());
+    }
+    if !seed.get("detach").is_none_or(Value::is_boolean) {
+        return Err("startup_git detach must be a boolean".into());
+    }
+    if !seed.get("staged").is_none_or(|staged| {
+        staged
+            .as_object()
+            .is_some_and(|staged| staged.values().all(Value::is_string))
+    }) {
+        return Err("startup_git staged files must map paths to text".into());
     }
     Ok(())
 }
@@ -182,55 +305,156 @@ fn check_stubs(stubs: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn check_stub_reply(reply: &Value) -> Result<(), &'static str> {
-    let reply = object_with_keys(reply, &["argv", "exit_code", "stderr", "stdout"])
-        .ok_or("a stub reply names only ['argv', 'exit_code', 'stderr', 'stdout']")?;
+fn check_stub_reply(reply: &Value) -> Result<(), String> {
+    let reply = object_with_keys(reply, &["argv", "exit_code", "stderr", "stdio", "stdout"])
+        .ok_or("a stub reply names only ['argv', 'exit_code', 'stderr', 'stdio', 'stdout']")?;
     if let Some(argv) = reply.get("argv")
         && !argv.is_null()
         && !argv
             .as_array()
             .is_some_and(|args| args.iter().all(Value::is_string))
     {
-        return Err("a stub reply argv is a list of strings or null");
+        return Err("a stub reply argv is a list of strings or null".into());
     }
     if !["stdout", "stderr"]
         .iter()
         .all(|key| reply.get(*key).is_none_or(Value::is_string))
     {
-        return Err("a stub reply stdout and stderr are strings");
+        return Err("a stub reply stdout and stderr are strings".into());
     }
     if !reply.get("exit_code").is_none_or(json_integer) {
-        return Err("a stub reply exit_code is an integer");
+        return Err("a stub reply exit_code is an integer".into());
+    }
+    if let Some(stdio) = reply.get("stdio") {
+        check_stdio(stdio)?;
     }
     Ok(())
 }
+
+/// The placeholder a stdio step writes for the id its request carried (Python `STDIO_ID`).
+const STDIO_ID: &str = "@stdio_id@";
+
+/// A stub reply's stdio dialogue (Python `stdio_problem`, `tests/contracts/catalog/fakes/stubs.py`).
+fn check_stdio(stdio: &Value) -> Result<(), String> {
+    let steps = stdio
+        .as_array()
+        .filter(|steps| !steps.is_empty())
+        .ok_or("stdio is a non-empty list of steps")?;
+    for (index, step) in steps.iter().enumerate() {
+        check_stdio_step(step).map_err(|problem| format!("stdio step {} {problem}", index + 1))?;
+    }
+    Ok(())
+}
+
+fn check_stdio_step(step: &Value) -> Result<(), String> {
+    let step = step.as_object().ok_or("is not an object")?;
+    let mut unknown: Vec<&String> = step
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "match" | "id" | "write"))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort();
+        let quoted: Vec<String> = unknown.iter().map(|key| python_string_repr(key)).collect();
+        return Err(format!("has unknown keys [{}]", quoted.join(", ")));
+    }
+    let matched = step
+        .get("match")
+        .and_then(Value::as_object)
+        .filter(|matched| !matched.is_empty())
+        .ok_or("names a non-empty match")?;
+    if !matched.values().all(Value::is_string) {
+        return Err("matches string keys to string values".into());
+    }
+    if step
+        .get("id")
+        .is_some_and(|id| !id.as_str().is_some_and(|id| !id.is_empty()))
+    {
+        return Err("id is a non-empty string".into());
+    }
+    let writes = step
+        .get("write")
+        .and_then(Value::as_array)
+        .filter(|writes| writes.iter().all(Value::is_object))
+        .ok_or("writes a list of JSON objects")?;
+    if !step.contains_key("id") && writes.iter().any(holds_stdio_id) {
+        return Err("writes the id but names none".into());
+    }
+    Ok(())
+}
+
+/// Whether any string in `value`, key or value, is exactly [`STDIO_ID`].
+fn holds_stdio_id(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text == STDIO_ID,
+        Value::Array(items) => items.iter().any(holds_stdio_id),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key == STDIO_ID || holds_stdio_id(value)),
+        _ => false,
+    }
+}
+
+/// A loopback fake's `down_until_stub`: the stub call that brings the fake up.
+fn check_stub_trigger(trigger: &Value) -> Result<(), &'static str> {
+    let trigger = object_with_keys(trigger, &["name", "argv"])
+        .filter(|trigger| trigger.len() == 2)
+        .ok_or("down_until_stub names exactly name and argv")?;
+    if !trigger
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.is_empty())
+    {
+        return Err("down_until_stub needs a non-empty stub name");
+    }
+    if !trigger
+        .get("argv")
+        .and_then(Value::as_array)
+        .is_some_and(|args| {
+            args.iter()
+                .all(|arg| arg.as_str().is_some_and(|arg| !arg.contains('\0')))
+        })
+    {
+        return Err("down_until_stub argv must be a list of strings without NULs");
+    }
+    Ok(())
+}
+
+/// The ports a loopback fake may not bind (Python `_RESERVED_LOOPBACK_PORTS`): the Qdrant
+/// fake's forbidden ports, then the Ollama and test Redis ports.
+const RESERVED_LOOPBACK_PORTS: [u64; 7] = [6333, 6334, 26333, 60891, 60892, 11434, 26379];
 
 fn check_fakes(fakes: &Value) -> Result<(), String> {
     let fakes = fakes
         .as_object()
         .ok_or("loopback_fakes must be an object keyed by fake name")?;
     for (name, fake) in fakes {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
+        if !plain_name(name) {
             return Err(format!(
                 "loopback fake name {} is not a plain name",
                 python_string_repr(name)
             ));
         }
-        let fake = object_with_keys(fake, &["port", "replies"])
+        let fake = object_with_keys(fake, &["port", "replies", "down_until_stub"])
             .filter(|fake| fake.contains_key("replies"))
             .ok_or_else(|| {
-                format!("loopback fake {name} names replies and an optional port only")
+                format!(
+                    "loopback fake {name} names replies and optionally port and down_until_stub"
+                )
             })?;
-        if !fake.get("port").is_none_or(|port| {
-            port.as_u64()
-                .is_some_and(|port| u16::try_from(port).is_ok())
-        }) {
+        if let Some(trigger) = fake.get("down_until_stub") {
+            check_stub_trigger(trigger)
+                .map_err(|detail| format!("loopback fake {name}: {detail}"))?;
+        }
+        let port = match fake.get("port") {
+            None => 0,
+            Some(port) => port
+                .as_u64()
+                .filter(|port| u16::try_from(*port).is_ok())
+                .ok_or_else(|| format!("loopback fake {name} port is an integer port number"))?,
+        };
+        if RESERVED_LOOPBACK_PORTS.contains(&port) {
             return Err(format!(
-                "loopback fake {name} port is an integer port number"
+                "loopback fake {name} port {port} is reserved for a service"
             ));
         }
         let replies = fake
@@ -252,12 +476,19 @@ fn check_fake_reply(reply: &Value) -> Result<(), &'static str> {
     let reply = object_with_keys(
         reply,
         &[
-            "body", "delay_ms", "headers", "hold", "method", "path", "status",
+            "before_case",
+            "body",
+            "delay_ms",
+            "headers",
+            "hold",
+            "method",
+            "path",
+            "status",
         ],
     )
     .ok_or(
-        "a fake reply names only ['body', 'delay_ms', 'headers', 'hold', 'method', 'path', \
-         'status']",
+        "a fake reply names only ['before_case', 'body', 'delay_ms', 'headers', 'hold', 'method', \
+         'path', 'status']",
     )?;
     let path = reply
         .get("path")
@@ -272,6 +503,9 @@ fn check_fake_reply(reply: &Value) -> Result<(), &'static str> {
     }
     if !reply.get("hold").is_none_or(Value::is_boolean) {
         return Err("a fake reply hold is a boolean");
+    }
+    if !reply.get("before_case").is_none_or(Value::is_boolean) {
+        return Err("a fake reply before_case is a boolean");
     }
     if !reply.get("delay_ms").is_none_or(|delay| {
         delay
@@ -294,6 +528,17 @@ fn object_with_keys<'a>(value: &'a Value, allowed: &[&str]) -> Option<&'a Map<St
     value
         .as_object()
         .filter(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+/// Python's `repr` of a JSON scalar; a list or object prints as its JSON text.
+fn python_repr(value: &Value) -> String {
+    match value {
+        Value::String(text) => python_string_repr(text),
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        other => other.to_string(),
+    }
 }
 
 fn json_integer(value: &Value) -> bool {
