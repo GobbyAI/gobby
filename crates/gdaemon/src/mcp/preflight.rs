@@ -391,7 +391,7 @@ impl<C> Preflight<C> {
     pub fn resolving(worker: WorkerHandle<C>) -> Self {
         Self {
             worker,
-            resolve: false,
+            resolve: true,
         }
     }
 }

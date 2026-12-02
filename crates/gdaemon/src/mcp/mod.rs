@@ -11,7 +11,8 @@ use crate::front_door::internal_call::InternalCaller;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::startup::StartForm;
 use compat_client::{CALL_REPLY_MAX_BYTES, CompatClient, LARGE_REPLY_PERMITS};
-use dispatch::{NoPostDispatch, PostDispatch, PreDispatch};
+use completion::Completion;
+use dispatch::{PostDispatch, PreDispatch};
 use gobby_core::postgres_pool::Pool;
 use preflight::{Preflight, WorkerHandle};
 use proxy_backend::ProxyBackend;
@@ -29,8 +30,7 @@ pub fn serve_completion<C: WorkerChannel + Send + 'static>(
     worker: WorkerHandle<C>,
     pool: Arc<Pool>,
 ) -> Arc<dyn PostDispatch> {
-    let _ = (worker, pool);
-    Arc::new(NoPostDispatch)
+    Arc::new(Completion::new(worker, pool))
 }
 
 /// The Proxy backend bound by the production gateway constructor: the resolving policy

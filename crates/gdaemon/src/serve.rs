@@ -347,7 +347,19 @@ where
             table,
             Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
         )
-        .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)));
+        .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)))
+        .with_post_dispatch(mcp::serve_completion(
+            WorkerHandle::new(supervisor.exchange_watch()),
+            Arc::clone(&pool),
+        ))
+        .with_proxy(mcp::serve_proxy(
+            WorkerHandle::new(supervisor.exchange_watch()),
+            mcp::serve_compat_client(
+                SocketAddr::from(([127, 0, 0, 1], backend_http)),
+                Arc::clone(&auth),
+                form,
+            ),
+        ));
         extensions.insert(tools);
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         if let Some((registry, progress)) = &recovery {

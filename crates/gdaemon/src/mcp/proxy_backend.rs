@@ -1,13 +1,31 @@
 //! The Proxy backend: a call whose decided target is not Native is dispatched by Python's
 //! loopback compatibility endpoint, after the gateway's own policy pass.
+//!
+//! The pass that decided the call is the resolving one, so its allow carries the ticket the
+//! endpoint redeems for exactly the decided tuple and pair. A decision with no ticket sends
+//! nothing: it answers the op's unresolved payload when it carried one, and otherwise that
+//! policy evaluation was refused. The call goes to the endpoint once, with the caller's own
+//! session and project references, the decided pair and the ticket. A dispatched reply must
+//! name the decided target and carry every decided argument unchanged; any other reply is an
+//! endpoint fault and answers "dispatch identity mismatch". The pair the endpoint dispatched
+//! in is handed to completion, which checks it against the authorized scope.
 
 use std::sync::Arc;
 
 use axum::http::request::Parts;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use super::compat_client::{CallReply, CompatClient, CompatError};
-use super::dispatch::{CallContext, CanonicalCall, PreDispatch};
+use super::authority::DispatchedPair;
+use super::call_tool::failure;
+use super::compat_client::{
+    CallReply, CallReq, CompatClient, CompatError, DecidedPair, PreparedTicket,
+};
+use super::completion::{self, Finish};
+use super::dispatch::{CallContext, CanonicalCall, PostDispatch, PreDispatch};
+use super::preflight::Served;
+
+/// The argument keys the endpoint may add to a decided call: its schema injection.
+const INJECTED: [&str; 2] = ["session_id", "project_id"];
 
 /// The Proxy backend: the resolving policy its calls pass, and the endpoint client.
 pub struct ProxyBackend {
@@ -61,19 +79,200 @@ impl ProxyBackend {
 
     /// Sends `call` to the endpoint once, when its decision carries a ticket.
     pub async fn call(&self, call: ProxyCall<'_>) -> Result<Proxied, CompatError> {
-        let _ = (&self.client, call);
-        Err(CompatError::Unavailable)
+        let stamp = call.context.policy_stamp.get();
+        let (Some(ticket), Some(scope)) = (
+            stamp.and_then(|stamp| stamp.ticket.clone()),
+            call.context.authorized_scope.get(),
+        ) else {
+            let unresolved = stamp.and_then(|stamp| stamp.unresolved.clone());
+            return Ok(Proxied::Answered(
+                unresolved.unwrap_or_else(|| failure("policy evaluation refused")),
+            ));
+        };
+        let request = CallReq {
+            surface: "mcp".to_owned(),
+            server_name: call.call.server.clone(),
+            tool_name: call.call.tool.clone(),
+            arguments: Value::Object(call.call.arguments.clone()),
+            body: None,
+            session_id: Some(call.session_ref.to_owned()),
+            project_id: call.project_ref.map(str::to_owned),
+            decided: Some(DecidedPair {
+                session_id: scope.session_id().map(str::to_owned),
+                project_id: scope.project_id().map(str::to_owned),
+            }),
+            prepared: Some(PreparedTicket { ticket }),
+            timeout: call.timeout,
+            cli_internal: false,
+        };
+        let mut reply = self.client.call(call.inbound, request).await?;
+        let body = std::mem::take(&mut reply.reply);
+        read_reply(call.call, body, reply)
     }
+}
+
+/// What the endpoint's `reply` to `call` answers.
+fn read_reply(call: &CanonicalCall, body: Value, held: CallReply) -> Result<Proxied, CompatError> {
+    let Value::Object(mut body) = body else {
+        return Err(CompatError::Decode);
+    };
+    if let Some(refusal) = body.get("refusal").and_then(Value::as_str) {
+        return Ok(Proxied::Answered(failure(refusal)));
+    }
+    let dispatched = body
+        .get("dispatched")
+        .and_then(Value::as_bool)
+        .ok_or(CompatError::Decode)?;
+    if body.get("result_type").and_then(Value::as_str) == Some("too_large") {
+        return Ok(Proxied::Answered(json!({
+            "success": false,
+            "error": "the call ran; its result exceeded the reply bound",
+            "error_code": "RESULT_TOO_LARGE",
+            "server_name": call.server,
+            "tool_name": call.tool,
+        })));
+    }
+    let tool_result = body.get("result_type").and_then(Value::as_str) == Some("call_tool_result");
+    let mut result = body.remove("result").ok_or(CompatError::Decode)?;
+    if tool_result && let Value::Object(map) = &mut result {
+        map.retain(|_, value| !value.is_null());
+    }
+    if !dispatched {
+        return Ok(Proxied::Answered(result));
+    }
+    if !identity_holds(call, &body) {
+        tracing::warn!(
+            server = %call.server,
+            tool = %call.tool,
+            replied_server = ?body.get("server_name"),
+            replied_tool = ?body.get("tool_name"),
+            "dispatch identity mismatch: the endpoint dispatched another call than the decided one"
+        );
+        return Ok(Proxied::Answered(json!({
+            "success": false,
+            "error": "dispatch identity mismatch",
+            "error_code": "DISPATCH_IDENTITY_MISMATCH",
+            "server_name": call.server,
+            "tool_name": call.tool,
+        })));
+    }
+    let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
+    Ok(Proxied::Dispatched {
+        result,
+        session_id: text("effective_session_id"),
+        project_id: text("project_id"),
+        tool_result,
+        reply: held,
+    })
+}
+
+/// Whether the reply names `call`'s server and tool and carries every decided argument
+/// unchanged, adding only the keys the endpoint injects.
+fn identity_holds(call: &CanonicalCall, body: &Map<String, Value>) -> bool {
+    let Some(arguments) = body.get("arguments").and_then(Value::as_object) else {
+        return false;
+    };
+    body.get("server_name").and_then(Value::as_str) == Some(call.server.as_str())
+        && body.get("tool_name").and_then(Value::as_str) == Some(call.tool.as_str())
+        && call
+            .arguments
+            .iter()
+            .all(|(key, value)| arguments.get(key) == Some(value))
+        && arguments
+            .keys()
+            .all(|key| call.arguments.contains_key(key) || INJECTED.contains(&key.as_str()))
 }
 
 /// The answer to a call whose endpoint exchange failed with `error`. Nothing is retried.
 pub fn error_answer(call: &CanonicalCall, error: &CompatError) -> Value {
-    let _ = error;
-    json!({
+    let (message, code) = match error {
+        CompatError::Unavailable | CompatError::NoOutboundForm => {
+            ("the MCP backend is unavailable", "BACKEND_UNAVAILABLE")
+        }
+        CompatError::Status(..) => (
+            "the compatibility endpoint refused the call",
+            "COMPAT_REFUSED",
+        ),
+        CompatError::Timeout
+        | CompatError::DispatchUnknown
+        | CompatError::TooLarge
+        | CompatError::Decode => (
+            "the call may have run; its reply was lost",
+            "DISPATCH_UNKNOWN",
+        ),
+    };
+    let mut answer = json!({
         "success": false,
-        "error": "the MCP backend is unavailable",
-        "error_code": "BACKEND_UNAVAILABLE",
+        "error": message,
+        "error_code": code,
         "server_name": call.server,
         "tool_name": call.tool,
-    })
+    });
+    if let CompatError::Status(status, refusal) = error {
+        answer["status"] = json!(status);
+        answer["refusal"] = refusal.clone();
+    }
+    answer
+}
+
+/// One Proxy dispatch on `/mcp`.
+pub(super) struct McpLeg<'a> {
+    pub(super) proxy: ProxyCall<'a>,
+    pub(super) caller: &'a CanonicalCall,
+    pub(super) intent: Option<&'a str>,
+}
+
+/// What a Proxy dispatch on `/mcp` answers.
+pub(super) enum McpAnswer {
+    /// A result the gateway shapes as Python's `call_tool` shapes it.
+    Shaped(Value),
+    /// An MCP tool result, answered as it stands, as the SDK passes one through.
+    ToolResult(Value),
+}
+
+/// Dispatches `leg` through `backend` and completes a dispatched result through `hook`: the
+/// pair the endpoint ran in is checked against the scope, then the after phase and offload.
+pub(super) async fn dispatch_mcp(
+    backend: &ProxyBackend,
+    hook: &dyn PostDispatch,
+    leg: McpLeg<'_>,
+) -> McpAnswer {
+    let (context, call) = (leg.proxy.context, leg.proxy.call);
+    match backend.call(leg.proxy).await {
+        Ok(Proxied::Answered(answer)) => McpAnswer::Shaped(answer),
+        Ok(Proxied::Dispatched {
+            result,
+            session_id,
+            project_id,
+            tool_result,
+            reply,
+        }) => {
+            let finish = Finish {
+                served: Served::Mcp,
+                context,
+                caller: leg.caller,
+                fin: call,
+                dispatched_pair: DispatchedPair {
+                    session_id: session_id.as_deref(),
+                    project_id: project_id.as_deref(),
+                },
+                enforce: true,
+                offload: true,
+                cli_internal: false,
+                intent: leg.intent,
+            };
+            let completed = completion::finish(hook, finish, result).await;
+            drop(reply);
+            // Completion may replace the result with an envelope or a failure, which is
+            // shaped; a tool result it left standing passes through.
+            let standing = completed.get("content").is_some_and(Value::is_array)
+                && completed.get("error_code").is_none();
+            if tool_result && standing {
+                McpAnswer::ToolResult(completed)
+            } else {
+                McpAnswer::Shaped(completed)
+            }
+        }
+        Err(error) => McpAnswer::Shaped(error_answer(call, &error)),
+    }
 }
