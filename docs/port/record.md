@@ -4238,6 +4238,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:RULE-1A -->
+- Divergence (recorded by coordinator ruling, gobby#22918, 2026-12-02 11:10 AM Central): an attestation reference `value_pattern` is admitted when Rust's `regex` or the exact-pinned `fancy-regex =0.11.0` compiles it (crates/gworkflows/src/definitions/attestation.rs, `pattern_compiles`). Python refuses any pattern its `re` cannot compile (src/gobby/workflows/definitions.py:488-495). On Python 3.14.3, `\p{L}`, `(?<n>a)` and `a**` are refused by Python and admitted by Rust; `[0-9a-f]{40}`, the only pattern the bundled rules use, is admitted by both. After Python is deleted the Rust engines' syntax is the product's syntax, and no Python-syntax emulator is built. Pinned by `value_pattern_tests::admits_rust_syntax_python_refuses`. Activation prerequisite (D19): native rule writes (RULE-2) activate only when no Python reader of rule rows remains, or RULE-2 adds a refusal for patterns Python cannot compile.
 <!-- gport:end debt:RULE-1A -->
 
 ### RULE-N1: RULE-N1: the checkout-read seam and command normalization (parsing, segments, operands)

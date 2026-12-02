@@ -10,6 +10,12 @@
 //! - `value_pattern` compiles with `regex`, else with the exact-pinned `fancy-regex` fallback,
 //!   and is refused only when both refuse. A pattern Python's `re` accepts and both refuse is a
 //!   fail-closed difference.
+//! - The converse is recorded too (coordinator ruling, 11:10 AM Central): a pattern either Rust
+//!   engine accepts and Python's `re` refuses, such as `\p{L}`, `(?<n>a)` or `a**`, is admitted.
+//!   The Rust engines' syntax is the product's syntax, and no Python-syntax emulator is built.
+//!   Native rule writes activate only once no Python reader of rule rows remains, or after they
+//!   add a refusal for patterns Python cannot compile (D19). Pinned by
+//!   `value_pattern_tests::admits_rust_syntax_python_refuses`.
 
 use serde_json::{Map, Value};
 
@@ -145,5 +151,34 @@ impl AttestationAuthorship {
         );
         out.insert("maker_kinds".into(), Value::from(self.maker_kinds.clone()));
         Value::Object(out)
+    }
+}
+
+#[cfg(test)]
+mod value_pattern_tests {
+    use serde_json::json;
+
+    use crate::definitions::RuleDefinitionBody;
+
+    fn body(pattern: &str) -> serde_json::Value {
+        json!({
+            "event": "task_close",
+            "effects": [{"type": "block", "reason": "r"}],
+            "attestation_shape": {
+                "kinds": ["synthetic"],
+                "reference": {"scheme": "s", "value_pattern": pattern},
+            },
+        })
+    }
+
+    /// Python 3.14.3 `re.compile` refuses each of these, so Python refuses the body; the Rust
+    /// engine union admits it by ruling. A pattern both engines refuse is still refused.
+    #[test]
+    fn admits_rust_syntax_python_refuses() {
+        for pattern in [r"\p{L}", "(?<n>a)", "a**"] {
+            let parsed = RuleDefinitionBody::parse(&body(pattern));
+            assert!(parsed.is_ok(), "{pattern} must be admitted: {parsed:?}");
+        }
+        assert!(RuleDefinitionBody::parse(&body("(")).is_err());
     }
 }
