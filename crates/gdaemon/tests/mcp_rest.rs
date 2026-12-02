@@ -80,6 +80,8 @@ use crate::mcp_runtime::{ContextHandles, no_node_name};
 /// The Native fixture server and the Proxy fixture server, which has no entry.
 const NATIVE: &str = "fixture-rest-native";
 const REMOTE: &str = "fixture-rest-remote";
+/// Python's brief of each Native fixture tool: its one-sentence description.
+const NATIVE_BRIEF: &str = "A REST fixture tool";
 /// Python's proxy namespace, which names no real server.
 const NAMESPACE: &str = "gobby";
 const KEY: &str = "fixture-rest-key";
@@ -119,6 +121,8 @@ struct Log {
     relays: Mutex<Vec<(String, String, String)>>,
     handed: Mutex<Vec<Handed>>,
     intents: Mutex<Vec<Option<String>>>,
+    /// Each server a native list observed, with the session it was observed for.
+    listed: Mutex<Vec<(String, String)>>,
     leases: AtomicUsize,
 }
 
@@ -149,6 +153,10 @@ impl Log {
 
     fn handed(&self) -> Vec<Handed> {
         self.handed.lock().expect("the handed log").clone()
+    }
+
+    fn listed(&self) -> Vec<(String, String)> {
+        self.listed.lock().expect("the listed log").clone()
     }
 
     /// The intent each Native dispatch's tool context carried.
@@ -473,6 +481,21 @@ impl LeaseStore for CountingLeases {
             Ok(())
         })
     }
+
+    fn observe_server<'a>(
+        &'a self,
+        session: &'a str,
+        server: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            self.0
+                .listed
+                .lock()
+                .expect("the listed log")
+                .push((session.to_owned(), server.to_owned()));
+            Ok(())
+        })
+    }
 }
 
 /// Hub state under which every agent capability is live.
@@ -752,6 +775,15 @@ impl Fixture {
             .lock()
             .expect("the context script")
             .push_back(step);
+    }
+
+    /// Python's own route `METHOD target` answers `status` and `body`.
+    fn route(&self, request: &str, status: u16, body: Value) {
+        self.script
+            .routes
+            .lock()
+            .expect("the route script")
+            .insert(request.to_owned(), (status, body));
     }
 
     fn endpoint(&self, step: Ep) {
@@ -1071,9 +1103,121 @@ fn the_proxy_mount_answers_the_five_routes_as_a_door_without_the_gateway() {
 // ---------------------------------------------------------------------------------------
 // Whole relays.
 
-/// The list routes relay whole on the native mount, as do a break-glass caller (no
-/// outbound form) and a body Python alone reads: invalid JSON, a body that is not an
-/// object, and a server named by id. None of them reaches the endpoint or the worker.
+/// The list routes answer Python's own list with the Native entries overlaid (R17):
+/// - each Native entry Python lists takes the registry's name and brief in Python's place;
+/// - the Native tools Python does not list follow in registry order;
+/// - `tool_count` counts them all.
+///
+/// A server Python does not know, by its 404 or its internal not-found, is listed by its
+/// Native entries alone. A caller under enforcement has that server recorded as listed, as
+/// Python records a server it lists.
+///
+/// These stand as Python gave them:
+/// - a server with no Native entry;
+/// - a caller with no outbound form;
+/// - a metrics listing;
+/// - any answer in another shape.
+#[test]
+fn the_list_routes_overlay_native_entries_on_pythons_answer() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let native = |name: &str| json!({"name": name, "brief": NATIVE_BRIEF});
+        let all_native = || {
+            json!([
+                native("native_tool"),
+                native("large_tool"),
+                native("failing_tool")
+            ])
+        };
+        let one = format!("/api/mcp/{NATIVE}/tools");
+        let python_one = json!({
+            "success": true,
+            "tools": [{"name": "py_only", "brief": "p"}, {"name": "native_tool", "brief": "q"}],
+            "tool_count": 2,
+        });
+        fixture.route(&format!("GET {one}"), 200, python_one.clone());
+        let unknown = format!("{one}?probe=unknown");
+        let not_known = format!("Unknown MCP server: '{NATIVE}'");
+        let not_known = json!({"detail": {"success": false, "error": not_known}});
+        fixture.route(&format!("GET {unknown}"), 404, not_known);
+        let internal = format!("{one}?probe=internal");
+        let not_internal = format!("Internal server '{NATIVE}' not found");
+        let not_internal = json!({"success": false, "error": not_internal});
+        fixture.route(&format!("GET {internal}"), 200, not_internal);
+        let odd = format!("{one}?probe=odd");
+        let python_odd = json!({"success": false, "error": "something else"});
+        fixture.route(&format!("GET {odd}"), 200, python_odd.clone());
+        let python_all = json!({"success": true, "tools": {
+            REMOTE: [{"name": "remote_tool", "brief": "r"}],
+            NATIVE: [{"name": "large_tool", "brief": "q"}],
+        }});
+        fixture.route("GET /api/mcp/tools", 200, python_all);
+        let filtered = format!("/api/mcp/tools?server_filter={NATIVE}");
+        fixture.route(
+            &format!("GET {filtered}"),
+            200,
+            json!({"success": true, "tools": {}}),
+        );
+        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+        let break_glass = Req::get(&one)
+            .without("authorization")
+            .set("x-gobby-break-glass", BREAK_GLASS);
+        let metrics = "/api/mcp/tools?include_metrics=true";
+        let remote = format!("/api/mcp/{REMOTE}/tools");
+        let mut replies = Vec::new();
+        for request in [
+            Req::get(&one),
+            Req::get(&unknown).agent(),
+            Req::get(&internal),
+            Req::get("/api/mcp/tools"),
+            Req::get(&filtered),
+            Req::get(&odd),
+            break_glass,
+            Req::get(metrics),
+            Req::get(&remote),
+        ] {
+            replies.push(fixture.send(&request).await);
+        }
+        let alone = json!({"success": true, "tools": all_native(), "tool_count": 3});
+        assert_eq!(
+            replies,
+            [
+                ok(json!({
+                    "success": true,
+                    "tools": [
+                        {"name": "py_only", "brief": "p"},
+                        native("native_tool"),
+                        native("large_tool"),
+                        native("failing_tool"),
+                    ],
+                    "tool_count": 4,
+                })),
+                ok(alone.clone()),
+                ok(alone),
+                ok(json!({"success": true, "tools": {
+                    REMOTE: [{"name": "remote_tool", "brief": "r"}],
+                    NATIVE: [native("large_tool"), native("native_tool"), native("failing_tool")],
+                }})),
+                ok(json!({"success": true, "tools": {NATIVE: all_native()}})),
+                ok(python_odd),
+                ok(python_one),
+                relayed(&Method::GET, metrics),
+                relayed(&Method::GET, &remote),
+            ]
+        );
+        assert_eq!(
+            fixture.log.listed(),
+            [(AGENT_SESSION.to_owned(), NATIVE.to_owned())]
+        );
+        assert_eq!(fixture.log.contexts().len(), 1);
+        assert_eq!(fixture.log.phases(), Vec::<String>::new());
+    });
+}
+
+/// A break-glass caller (no outbound form) and a body Python alone reads relay whole:
+/// invalid JSON, a body that is not an object, and a server named by id. None of them
+/// reaches the endpoint or the worker.
 #[test]
 fn list_routes_break_glass_and_python_only_bodies_relay_whole() {
     let hub = Hub::start();
@@ -1085,8 +1229,6 @@ fn list_routes_break_glass_and_python_only_bodies_relay_whole() {
                 .set("x-gobby-break-glass", BREAK_GLASS)
         };
         let requests = [
-            Req::get("/api/mcp/tools"),
-            Req::get(&format!("/api/mcp/{NATIVE}/tools")),
             break_glass(Req::call(NATIVE, "native_tool", json!({}))),
             break_glass(Req::per_tool(NATIVE, "native_tool", json!({}))),
             Req::new(Method::POST, "/api/mcp/tools/call").raw(b"{not json"),
