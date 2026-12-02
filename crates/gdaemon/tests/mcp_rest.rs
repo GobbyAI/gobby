@@ -1452,6 +1452,62 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
     });
 }
 
+/// A session-bound caller's CLI-internal call with no wrapper runs the pass, and both of its
+/// phases carry `cli_internal` true, Native and Proxy alike.
+#[test]
+fn a_session_bound_cli_internal_call_runs_the_pass_as_cli_internal() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        for (server, tool) in [(NATIVE, "native_tool"), (REMOTE, "remote_tool")] {
+            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            let mut decided = ticketed(server, tool, json!({}));
+            decided["effective_session_id"] = json!(AGENT_SESSION);
+            fixture.decide(decided);
+        }
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true})));
+        for (server, tool) in [(NATIVE, "native_tool"), (REMOTE, "remote_tool")] {
+            let reply = fixture
+                .send(
+                    &Req::per_tool(server, tool, json!({}))
+                        .agent()
+                        .set(CLI_INTERNAL, "1"),
+                )
+                .await;
+            assert_eq!(reply.status, 200, "{reply:?}");
+        }
+        assert_eq!(
+            fixture.log.events(),
+            [
+                "context",
+                "op before",
+                "native native_tool",
+                "op after",
+                "context",
+                "op before",
+                "endpoint",
+                "op after"
+            ]
+        );
+        let flags: Vec<(Value, Value)> = fixture
+            .log
+            .ops()
+            .iter()
+            .map(|op| (op["phase"].clone(), op["cli_internal"].clone()))
+            .collect();
+        let phases = [json!("before"), json!("after")];
+        assert_eq!(
+            flags,
+            phases
+                .iter()
+                .chain(&phases)
+                .map(|phase| (phase.clone(), json!(true)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fixture.log.sends()[0]["cli_internal"], json!(true));
+    });
+}
+
 /// A marked API-key call runs the pass with the API key's own authority, which the after
 /// phase carries too.
 #[test]
