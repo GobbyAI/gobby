@@ -23,9 +23,12 @@ pub enum SegmentSpec {
     Python {
         steps: Vec<String>,
     },
+    /// A native step. When it fails with `skip_rest_on_error`, the later steps of its
+    /// `error_scope` are skipped in that iteration, as the legacy loop's try block did.
     Native {
         step: String,
         skip_rest_on_error: bool,
+        error_scope: String,
     },
 }
 
@@ -54,11 +57,15 @@ impl GroupSpec {
                 .all(|segment| matches!(segment, SegmentSpec::Native { .. }))
     }
 
-    /// The `skip_rest_on_error` of this group's native segment for `step`.
-    pub(crate) fn native_skips_rest(&self, step: &str) -> bool {
-        self.segments.iter().any(|segment| {
-            matches!(segment, SegmentSpec::Native { step: name, skip_rest_on_error: true }
-                if name == step)
+    /// The `skip_rest_on_error` and `error_scope` of this group's native segment for `step`.
+    pub(crate) fn native_error_rule(&self, step: &str) -> Option<(bool, &str)> {
+        self.segments.iter().find_map(|segment| match segment {
+            SegmentSpec::Native {
+                step: name,
+                skip_rest_on_error,
+                error_scope,
+            } if name == step => Some((*skip_rest_on_error, error_scope.as_str())),
+            _ => None,
         })
     }
 

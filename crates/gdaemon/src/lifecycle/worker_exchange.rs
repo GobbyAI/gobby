@@ -284,6 +284,7 @@ fn periodic_frame(
             attempt,
             segment,
             iteration_deadline,
+            skip_scopes,
         } => {
             let deadline_ms = match iteration_deadline {
                 None => Value::Null,
@@ -302,6 +303,7 @@ fn periodic_frame(
                     "attempt": attempt,
                     "segment": segment,
                     "deadline_ms": deadline_ms,
+                    "skip_scopes": skip_scopes,
                 }),
             ))
         }

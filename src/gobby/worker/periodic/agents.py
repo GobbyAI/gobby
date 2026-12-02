@@ -68,11 +68,12 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
         call: Callable[[], Awaitable[object]],
         *,
         skip_rest_on_error: bool = True,
+        error_scope: str = "monitor-pass",
     ) -> StepDef:
         async def run(_context: StepContext) -> None:
             await call()
 
-        return StepDef(name, run, skip_rest_on_error)
+        return StepDef(name, run, skip_rest_on_error, error_scope)
 
     return (
         GroupDef(
@@ -81,12 +82,24 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
             capture=capture,
             next_delay_ms=lambda _capture: 30_000,
             steps=(
-                # The legacy loop catches these inside the reconcile callback, so a failure
-                # does not end the monitor pass.
-                step("credential-rotation", rotate, skip_rest_on_error=False),
-                step("reconciliation-pending-reclassify", reclassify, skip_rest_on_error=False),
-                step("closed-team-teardown", tear_down, skip_rest_on_error=False),
-                step("parked-non-task-resume", resume_non_task, skip_rest_on_error=False),
+                step("credential-rotation", rotate, error_scope="reconcile-callback"),
+                step(
+                    "reconciliation-pending-reclassify",
+                    reclassify,
+                    error_scope="reconcile-callback",
+                ),
+                step(
+                    "closed-team-teardown",
+                    tear_down,
+                    skip_rest_on_error=False,
+                    error_scope="reconcile-callback",
+                ),
+                step(
+                    "parked-non-task-resume",
+                    resume_non_task,
+                    skip_rest_on_error=False,
+                    error_scope="resume-callback",
+                ),
                 step("reconcile-pending-terminations", monitor.reconcile_pending_terminations),
                 step("reap-stale-pending", monitor.reap_stale_pending),
                 step("trust-prompts", monitor.check_trust_prompts),

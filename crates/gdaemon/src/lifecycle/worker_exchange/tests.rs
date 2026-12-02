@@ -358,7 +358,10 @@ fn start_skipping(
         attempt: attempt.to_owned(),
         segment: 0,
         iteration_deadline,
-        skip_scopes: skip_scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+        skip_scopes: skip_scopes
+            .iter()
+            .map(|scope| (*scope).to_owned())
+            .collect(),
     })
 }
 

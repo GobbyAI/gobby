@@ -1196,6 +1196,8 @@ main()
 
     #[test]
     fn rust_runner_periodic_default_runner_never_dispatches_a_segment() {
+        // test-quality: allow SLEEP_IN_TEST -- an absence over the monitor's first-run window
+        // has no event to wait on, so the test checks it for that wall-clock window
         let (daemon, _observer) = start_periodic(false, |_| Ok(()));
         let auth_status = format!("{}/api/auth/status", daemon.front_door());
         assert!(

@@ -110,9 +110,7 @@ def step(
         if fail is not None:
             raise RuntimeError(fail)
 
-    return StepDef(
-        name=name, body=body, skip_rest_on_error=skip_rest_on_error, error_scope=scope
-    )
+    return StepDef(name=name, body=body, skip_rest_on_error=skip_rest_on_error, error_scope=scope)
 
 
 def group(
@@ -771,7 +769,12 @@ async def test_refusals_and_body_failures_come_back_as_results_through_the_facad
     schedule = await wire.invoke(
         "periodic.schedule", {"generation": GENERATION, "bound_natives": []}
     )
-    start = {"group": ALPHA, "attempt": first, "deadline_ms": None, "skip_scopes": []}
+    start: dict[str, object] = {
+        "group": ALPHA,
+        "attempt": first,
+        "deadline_ms": None,
+        "skip_scopes": [],
+    }
     out_of_order = await wire.invoke("periodic.start", {**start, "segment": 3})
     started = await wire.invoke("periodic.start", {**start, "segment": 0})
     poll = {"group": ALPHA, "attempt": first, "segment": 0}

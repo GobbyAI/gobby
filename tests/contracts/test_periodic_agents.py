@@ -137,7 +137,7 @@ async def test_a_failed_native_reclassify_skips_teardown_and_the_pass_counter_ad
             assert (await _segment(runner, seq, 0))["ok"] is True
             reply = await _segment(runner, seq, 2, (RECONCILE,))
             assert reply["ok"] is True
-        assert calls == ["rotate", "resume", *CALLS] * 11
+        assert [call for call in calls if call != SWEEP] == ["rotate", "resume", *CALLS] * 11
         instance.run_acknowledged_stale_sweeps.assert_awaited_once_with(
             running_timeout_minutes=30, pending_timeout_minutes=60
         )

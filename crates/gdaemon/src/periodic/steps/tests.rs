@@ -56,7 +56,10 @@ fn listed(group: &Value) -> Shape {
             if segment["kind"] == "native" {
                 let step = &steps[0];
                 let native = (
-                    step["step"].as_str().expect("a listed step name").to_owned(),
+                    step["step"]
+                        .as_str()
+                        .expect("a listed step name")
+                        .to_owned(),
                     step["skip_rest_on_error"]
                         .as_bool()
                         .expect("a listed skip rule"),
