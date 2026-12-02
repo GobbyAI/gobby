@@ -1,4 +1,4 @@
-version: "5.0.1"
+version: "5.1.0"
 
 # This project's operating structure for seats: domain roots, worktrees, launch
 # defaults, tab layout, load and quiet hours. Bundled definitions carry roles
@@ -326,6 +326,7 @@ rules:
           - Present every time to the operator in project_policy.operator_timezone; convert UTC timestamps first.
           - Spend: OpenRouter spend under $10 needs no operator approval; report every known OpenRouter spend. Any other paid spend, or OpenRouter at $10 or more, needs operator approval (project_policy.spend_policy).
           - Friction: work around it. Fix it inline when it blocks the port; list the rest for the operator. File nothing under #25603 or #25662 and launch no team.
+          - Limits: add or raise no numeric cap (slot counts, timeouts, test or gate bounds, resource sizes) without the operator's authorization (ruling 41). When host load is harming work, stop adding load and tell the port session, which alerts the operator.
       - type: set_variable
         delivery: on_receipt
         variable: _project_policy_injected
