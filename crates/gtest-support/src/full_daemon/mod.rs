@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tempfile::TempDir;
 
-use crate::database::{DatabaseError, RunDatabase, start_run_database};
+use crate::database::{DatabaseError, RunDatabase, start_migrated_run_database};
 use crate::http_sender::get_status;
 use crate::hub_guard::{GuardMode, HubGuardError, check_test_hub};
 use crate::loopback::{self, LoopbackError, LoopbackGuard};
@@ -349,7 +349,17 @@ impl FullDaemonBuilder<'_> {
 
         // The run database exists only after the guard accepted the base URL.
         let database = match guard.mode {
-            GuardMode::TestHub => Some(start_run_database(&guard)?),
+            GuardMode::TestHub => {
+                let (protocol, assets_root_hash) = schema_identity(gdaemon)?;
+                let binary = gdaemon.to_path_buf();
+                let bootstrap_project = project.clone();
+                Some(start_migrated_run_database(
+                    &guard,
+                    protocol,
+                    &assets_root_hash,
+                    move |url| Ok(schema_apply(&binary, &bootstrap_project, url)?),
+                )?)
+            }
             GuardMode::Rehearsal => None,
         };
         let database_url = database
@@ -389,9 +399,6 @@ impl FullDaemonBuilder<'_> {
         let gterm = ensure_gterm(gdaemon, repo_root)?;
         install_gterm(&gterm, &home)?;
         srt::stage_srt(gdaemon, repo_root, &python, &home)?;
-        if guard.mode == GuardMode::TestHub {
-            schema_apply(gdaemon, &project, &database_url)?;
-        }
         daemon.operator_key = seed(&SeedContext {
             database_url: &database_url,
             home: &home,
@@ -889,7 +896,33 @@ fn random_hex() -> String {
         .collect()
 }
 
-/// `gdaemon schema apply` against the run database.
+/// Read the candidate binary's embedded schema identity.
+fn schema_identity(gdaemon: &Path) -> Result<(u32, String), FullDaemonError> {
+    let output = Command::new(gdaemon)
+        .args(["schema", "version", "--json"])
+        .env_clear()
+        .env("PATH", SYSTEM_PATH)
+        .output()
+        .map_err(io_error("read schema identity"))?;
+    if !output.status.success() {
+        return Err(FullDaemonError::Schema(
+            "schema identity command failed".into(),
+        ));
+    }
+    let identity: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| FullDaemonError::Schema(format!("read schema identity: {error}")))?;
+    let protocol = identity["runner_protocol"]
+        .as_u64()
+        .and_then(|protocol| u32::try_from(protocol).ok());
+    match (protocol, identity["assets_root_hash"].as_str()) {
+        (Some(protocol), Some(hash)) => Ok((protocol, hash.into())),
+        _ => Err(FullDaemonError::Schema(
+            "schema identity fields are missing or invalid".into(),
+        )),
+    }
+}
+
+/// `gdaemon schema apply` against the template staging database.
 fn schema_apply(gdaemon: &Path, project: &Path, database_url: &str) -> Result<(), FullDaemonError> {
     let output = Command::new(gdaemon)
         .args(["schema", "apply"])

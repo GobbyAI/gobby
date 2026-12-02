@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::fixture_database::migrated_database;
 use axum::Router;
 use axum::body::Body;
 use axum::http::request::Parts;
@@ -32,7 +33,6 @@ use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, PathMatch, RouteFamily};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
@@ -47,7 +47,7 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, mint_session_token, write_capability_signing_key,
 };
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -1086,12 +1086,8 @@ fn hub_run_database() -> (RunDatabase, postgres::Client) {
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
+    let run = migrated_database(&guard).expect("start a migrated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    SchemaRunner::new(&mut client, "public")
-        .expect("a schema runner")
-        .apply()
-        .expect("apply the schema");
     client
         .execute(
             "INSERT INTO users (id, email, name, password_hash) \

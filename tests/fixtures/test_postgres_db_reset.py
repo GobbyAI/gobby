@@ -18,6 +18,32 @@ _RESET_FK_USER_ID = "00000000-0000-4000-8000-00000000f001"
 _RESET_FK_MACHINE_ID = "00000000-0000-4000-8000-00000000f002"
 
 
+def test_cloned_databases_preserve_template_metadata(postgres_database_url: str) -> None:
+    import psycopg
+
+    from gobby.storage.schema_contract import expected_schema_identity
+    from tests.fixtures.postgres import isolated_migrated_database
+
+    identity = expected_schema_identity()
+    protocol = identity["runner_protocol"]
+    root = str(identity["assets_root_hash"])[:40]
+    metadata = """
+        SELECT ARRAY(SELECT acl::text FROM aclexplode(d.datacl) AS acl ORDER BY acl::text),
+               ARRAY(SELECT ROW(s.setrole, s.setconfig)::text FROM pg_db_role_setting s
+                     WHERE s.setdatabase = d.oid ORDER BY s.setrole)
+        FROM pg_database d WHERE d.datname = %s
+    """
+    with isolated_migrated_database(postgres_database_url) as public_url:
+        for url, layout in ((postgres_database_url, "w"), (public_url, "p")):
+            with psycopg.connect(url) as conn:
+                actual = conn.execute(metadata, (conn.info.dbname,)).fetchone()
+                expected = conn.execute(
+                    metadata, (f"gobby_tpl_{layout}{protocol}_{root}",)
+                ).fetchone()
+                assert expected is not None, f"missing {layout} template"
+                assert actual == expected, f"clone {layout} lost database privileges or settings"
+
+
 def test_isolated_test_schema_reclaims_each_completed_schema(
     postgres_database_url: str,
 ) -> None:

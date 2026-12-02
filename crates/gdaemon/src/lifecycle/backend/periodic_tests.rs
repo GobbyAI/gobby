@@ -1900,7 +1900,7 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home);
+    let (registry, deps) = super::daemon_lease(home, &BTreeSet::new());
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -1987,4 +1987,110 @@ async fn a_missing_bootstrap_is_a_hub_that_admits_the_hub_only_groups() {
         "every hub-only group is admitted: {:?}",
         lease.admitted
     );
+}
+
+/// A family that only names itself, for the activation entries the native-family set reads.
+struct NamedFamily(&'static str);
+
+impl gobby_core::route_family::RouteFamily<()> for NamedFamily {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn router(&self) -> axum::Router<()> {
+        axum::Router::new()
+    }
+}
+
+static GATED_FAMILY: NamedFamily = NamedFamily("probe-gated-family");
+const UNGATED_STEP: &str = "probe-ungated-step";
+
+fn probe_native(_database_url: &str) -> std::io::Result<Arc<dyn NativeStep>> {
+    Ok(Arc::new(ProbeNative {
+        runs: Arc::default(),
+        stubborn: false,
+        ended: Arc::default(),
+    }))
+}
+
+/// The native group, gated on `GATED_FAMILY`, beside an ungated native group.
+fn gated_lease() -> (Registry, [crate::periodic::natives::NativeEntry; 2]) {
+    let mut ungated = native_group();
+    ungated.group = "probe-ungated".to_owned();
+    ungated.segments = vec![SegmentSpec::Native {
+        step: UNGATED_STEP.to_owned(),
+        skip_rest_on_error: false,
+        error_scope: "pass".to_owned(),
+    }];
+    let entries = [
+        crate::periodic::natives::NativeEntry {
+            step: NATIVE_STEP,
+            group: NATIVE_GROUP,
+            family: Some(GATED_FAMILY.0),
+            hub_only: false,
+            construct: probe_native,
+        },
+        crate::periodic::natives::NativeEntry {
+            step: UNGATED_STEP,
+            group: "probe-ungated",
+            family: None,
+            hub_only: false,
+            construct: probe_native,
+        },
+    ];
+    (Registry::new(vec![native_group(), ungated]), entries)
+}
+
+#[test]
+fn a_family_gated_native_binds_when_its_family_runs_native() {
+    let (registry, entries) = gated_lease();
+    let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+        family: &GATED_FAMILY,
+        backend: gobby_core::bootstrap::RouteBackend::Native,
+    }]);
+    super::bind_natives(&registry, &entries, "postgresql://unused", &families, true);
+    assert_eq!(
+        registry.bound_natives(),
+        [NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]
+    );
+}
+
+#[test]
+fn a_hub_only_native_binds_on_a_hub_and_stays_with_the_worker_on_a_node() {
+    for (hub, bound) in [
+        (true, vec![NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]),
+        (false, vec![UNGATED_STEP.to_owned()]),
+    ] {
+        let (registry, mut entries) = gated_lease();
+        entries[0].hub_only = true;
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &GATED_FAMILY,
+            backend: gobby_core::bootstrap::RouteBackend::Native,
+        }]);
+        super::bind_natives(&registry, &entries, "postgresql://unused", &families, hub);
+        assert_eq!(registry.bound_natives(), bound, "hub {hub}");
+    }
+}
+
+#[test]
+fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
+    for backend in [
+        gobby_core::bootstrap::RouteBackend::Proxy,
+        gobby_core::bootstrap::RouteBackend::Compare,
+    ] {
+        let (registry, entries) = gated_lease();
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &GATED_FAMILY,
+            backend,
+        }]);
+        super::bind_natives(&registry, &entries, "postgresql://unused", &families, true);
+        // Admission schedules only bound natives, so the worker keeps the gated step.
+        assert_eq!(
+            registry.bound_natives(),
+            [UNGATED_STEP.to_owned()],
+            "{backend:?}"
+        );
+    }
 }

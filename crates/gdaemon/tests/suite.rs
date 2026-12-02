@@ -10,6 +10,7 @@ mod common;
 
 #[cfg(unix)]
 mod admin_lifecycle;
+mod fixture_database;
 
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
