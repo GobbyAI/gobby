@@ -17,6 +17,8 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tower_service::Service;
 
+pub mod projection;
+
 pub const PROJECT: &str = "1135b833-e617-5e4c-b41d-f1198e9046e9";
 pub const HUB: &str = "3b1bec02-2656-4b18-8c7f-054e6ab5faaa";
 pub const FOREIGN: &str = "8dc9096c-9402-4039-9b2b-37462dcb8144";
@@ -151,6 +153,38 @@ impl Fixture {
                 &[&HUB, &project, &path],
             ).expect("seed projected file selector");
         }
+        for (id, path, name, line) in [
+            ("15f89f8e-c2b8-5a2e-92a7-019763efa806", "main.py", "main", 8),
+            (
+                "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+                "main.py",
+                "count_words",
+                4,
+            ),
+            (
+                "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+                "util.py",
+                "tokenize",
+                5,
+            ),
+            (
+                "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8",
+                "util.py",
+                "normalize",
+                1,
+            ),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO code_symbols
+                    (id, project_id, file_path, name, qualified_name, kind, language,
+                     byte_start, byte_end, line_start, line_end, file_content_hash, content_hash)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $4, 'function', 'python',
+                         0, 1, $5, $5, $3, $1)",
+                    &[&id, &project, &path, &name, &line],
+                )
+                .expect("seed recorded path symbol");
+        }
         self.publish_falkor(falkor);
         project
     }
@@ -211,6 +245,30 @@ pub fn admitted_get(uri: &str) -> Request<Body> {
         }))
         .body(Body::empty())
         .expect("fixture request")
+}
+
+pub fn recorded_case(raw: &str) -> (String, StatusCode, Value) {
+    let case: Value = serde_json::from_str(raw).expect("recorded graph case");
+    let request = &case["request"];
+    let query: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(
+            request["query"]
+                .as_object()
+                .expect("recorded query")
+                .iter()
+                .map(|(key, value)| (key, value.as_str().expect("query string"))),
+        )
+        .finish();
+    let path = request["path"].as_str().expect("recorded path");
+    let status = case["response"]["status"]
+        .as_u64()
+        .expect("recorded status");
+    (
+        format!("{path}?{query}"),
+        StatusCode::from_u16(u16::try_from(status).expect("HTTP status width"))
+            .expect("recorded HTTP status"),
+        case["response"]["body"].clone(),
+    )
 }
 
 pub async fn answer(router: &mut Router, uri: &str) -> (StatusCode, Value) {
