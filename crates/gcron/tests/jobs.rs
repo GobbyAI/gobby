@@ -3,7 +3,7 @@ mod support;
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::DomainErrorClass::{Conflict, Forbidden, Validation};
-use gobby_cron::jobs::{JobPatch, JobQuery, Jobs, NewJob};
+use gobby_cron::jobs::{JobPatch, JobQuery, Jobs, NewJob, SystemBookkeeping};
 use gobby_cron::model::ActionType;
 use gobby_cron::schedule::ScheduleType;
 use serde_json::{Value, json};
@@ -30,6 +30,43 @@ fn interval(project_id: Uuid, name: &str) -> NewJob {
 
 fn patch(value: Value) -> JobPatch {
     serde_json::from_value(value).expect("patch shape")
+}
+
+#[tokio::test]
+async fn create_resolves_missing_and_invalid_timezones() -> Result<()> {
+    let Some(mut fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let mut stored_zone = None;
+    for (id, timezone) in [
+        ("service_create_timezone_omitted", ""),
+        ("service_create_timezone_mars_olympus", "Mars/Olympus"),
+    ] {
+        let mut input = interval(fixture.project, id);
+        input.schedule_type = ScheduleType::Cron;
+        input.interval_seconds = None;
+        input.cron_expr = Some("0 2 * * *".to_owned());
+        input.timezone = timezone.to_owned();
+        let job = Jobs::create(&mut fixture.client, input, fixed_now()).await?;
+        assert!(
+            job.timezone.parse::<chrono_tz::Tz>().is_ok(),
+            "{}",
+            job.timezone
+        );
+        if let Some(zone) = stored_zone.replace(job.timezone.clone()) {
+            assert_eq!(job.timezone, zone);
+        }
+        if std::env::var("TZ").as_deref() == Ok("Pacific/Chatham") {
+            let recording = service_case(id);
+            let expected = &recording["expect"]["result"]["job"];
+            assert_eq!(json!(job.timezone), expected["timezone"]);
+            assert_eq!(
+                serde_json::to_value(job)?["next_run_at"],
+                expected["next_run_at"]
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -440,16 +477,47 @@ async fn parked_system_rows_survive_reconciliation() -> Result<()> {
     seed_job(db, id, project, name, true, now).await?;
     let parked = Jobs::park(db, id, now).await?;
     assert!(parked.enabled && parked.next_run_at.is_none());
+    let observed = Jobs::update_system_bookkeeping(
+        db,
+        id,
+        SystemBookkeeping {
+            last_run_at: Some(Some(now)),
+            last_status: Some(Some("failed".to_owned())),
+            consecutive_failures: Some(2),
+            ..SystemBookkeeping::default()
+        },
+        now,
+    )
+    .await?;
+    assert_eq!(observed.last_run_at, Some(now));
+    assert_eq!(observed.last_status.as_deref(), Some("failed"));
+    assert_eq!(observed.consecutive_failures, 2);
+    assert_eq!(observed.next_run_at, None);
     let mut definition = interval(project, name);
     definition.interval_seconds = Some(120);
     let reconciled = Jobs::reconcile_system_definition(db, definition, now).await?;
     assert_eq!(reconciled.id, id.to_string());
     assert_eq!(reconciled.interval_seconds, Some(120));
     assert!(reconciled.enabled && reconciled.next_run_at.is_none());
+    assert_eq!(reconciled.consecutive_failures, 2);
+    assert_eq!(reconciled.last_status.as_deref(), Some("failed"));
     assert_eq!(
         Jobs::wake(db, id, now).await?.next_run_at,
         Some(now + TimeDelta::seconds(120))
     );
+    let name = "gobby:synthetic-expired-definition";
+    let mut expired = interval(project, name);
+    expired.schedule_type = ScheduleType::Once;
+    expired.interval_seconds = None;
+    expired.run_at = Some(now - TimeDelta::hours(1));
+    assert_eq!(
+        Jobs::reconcile_system_definition(db, expired, now)
+            .await
+            .unwrap_err()
+            .class(),
+        Validation
+    );
+    assert!(Jobs::get(db, project, name).await?.is_none());
     Ok(())
 }
 

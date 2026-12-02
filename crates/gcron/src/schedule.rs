@@ -48,7 +48,11 @@ pub fn compute_next_run(spec: &ScheduleSpec<'_>, now: DateTime<Utc>) -> Option<D
     }
 }
 
-fn next_cron(expression: &str, now: DateTime<Tz>) -> Option<DateTime<Utc>> {
+pub(crate) fn valid_cron_expression(expression: &str) -> bool {
+    cron_fields(expression).is_some()
+}
+
+fn cron_fields(expression: &str) -> Option<([String; 7], i64)> {
     let expression = expression.trim();
     let alias = expression.to_ascii_lowercase();
     let expression = match alias.as_str() {
@@ -70,6 +74,23 @@ fn next_cron(expression: &str, now: DateTime<Tz>) -> Option<DateTime<Utc>> {
         }
         _ => return None,
     };
+    let count = fields.len();
+    Some((
+        [
+            normalize(minute, 0, count, "")?,
+            normalize(hour, 1, count, "")?,
+            normalize(dom, 2, count, dow)?,
+            normalize(month, 3, count, "")?,
+            normalize(dow, 4, count, dom)?,
+            normalize(second, 5, count, "")?,
+            normalize(year, 6, count, "")?,
+        ],
+        advance,
+    ))
+}
+
+fn next_cron(expression: &str, now: DateTime<Tz>) -> Option<DateTime<Utc>> {
+    let ([minute, hour, dom, month, dow, second, year], advance) = cron_fields(expression)?;
 
     let mut first = DateTime::from_timestamp(now.timestamp(), 0)?
         .checked_add_signed(TimeDelta::seconds(advance))?
@@ -79,16 +100,6 @@ fn next_cron(expression: &str, now: DateTime<Tz>) -> Option<DateTime<Utc>> {
         first = first.with_second(0)?;
     }
 
-    let count = fields.len();
-    let minute = normalize(minute, 0, count, "")?;
-    let hour = normalize(hour, 1, count, "")?;
-    let (dom, dow) = (
-        normalize(dom, 2, count, dow)?,
-        normalize(dow, 4, count, dom)?,
-    );
-    let month = normalize(month, 3, count, "")?;
-    let second = normalize(second, 5, count, "")?;
-    let year = normalize(year, 6, count, "")?;
     let parser = CronParser::builder()
         .seconds(Seconds::Required)
         .year(Year::Required)

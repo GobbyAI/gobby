@@ -1,7 +1,15 @@
 use chrono::{DateTime, SecondsFormat, Timelike, Utc};
+use gobby_core::domain_error::DomainError;
+use serde::de::{
+    DeserializeOwned,
+    value::{Error as DeserializeError, StrDeserializer},
+};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
+use tokio_postgres::Row;
+use uuid::Uuid;
 
+use crate::jobs::storage_error;
 use crate::schedule::{ScheduleSpec, ScheduleType};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -69,6 +77,42 @@ pub struct CronJob {
 }
 
 impl CronJob {
+    pub(crate) fn from_row(row: &Row) -> Result<Self, DomainError> {
+        let timezone = column::<Option<String>>(row, "timezone")?
+            .filter(|zone| !zone.is_empty())
+            .unwrap_or_else(default_timezone);
+        let config: Value = column(row, "action_config")?;
+        let action_config = if config.is_null() {
+            Map::new()
+        } else {
+            serde_json::from_value(config).map_err(DomainError::internal)?
+        };
+        Ok(Self {
+            id: column::<Uuid>(row, "id")?.to_string(),
+            project_id: column::<Uuid>(row, "project_id")?.to_string(),
+            name: column(row, "name")?,
+            display_name: column(row, "display_name")?,
+            description: column(row, "description")?,
+            schedule_type: stored_enum(column(row, "schedule_type")?)?,
+            cron_expr: column(row, "cron_expr")?,
+            interval_seconds: column::<Option<i32>>(row, "interval_seconds")?.map(i64::from),
+            run_at: column(row, "run_at")?,
+            timezone,
+            action_type: stored_enum(column(row, "action_type")?)?,
+            action_config,
+            enabled: column::<Option<bool>>(row, "enabled")?.unwrap_or_default(),
+            is_system: column(row, "is_system")?,
+            next_run_at: column(row, "next_run_at")?,
+            last_run_at: column(row, "last_run_at")?,
+            last_status: column(row, "last_status")?,
+            consecutive_failures: i64::from(
+                column::<Option<i32>>(row, "consecutive_failures")?.unwrap_or_default(),
+            ),
+            created_at: column(row, "created_at")?,
+            updated_at: column(row, "updated_at")?,
+        })
+    }
+
     pub fn schedule(&self) -> ScheduleSpec<'_> {
         ScheduleSpec {
             kind: self.schedule_type,
@@ -133,6 +177,27 @@ pub struct CronRun {
 }
 
 impl CronRun {
+    pub(crate) fn from_row(row: &Row) -> Result<Self, DomainError> {
+        let status = column::<Option<&str>>(row, "status")?.filter(|status| !status.is_empty());
+        Ok(Self {
+            id: column::<Uuid>(row, "id")?.to_string(),
+            cron_job_id: column::<Uuid>(row, "cron_job_id")?.to_string(),
+            machine_id: column::<Uuid>(row, "machine_id")?.to_string(),
+            triggered_at: column(row, "triggered_at")?,
+            started_at: column(row, "started_at")?,
+            completed_at: column(row, "completed_at")?,
+            status: status.map(stored_enum).transpose()?.unwrap_or_default(),
+            output: column(row, "output")?,
+            error: column(row, "error")?,
+            agent_run_id: column::<Option<Uuid>>(row, "agent_run_id")?.map(|id| id.to_string()),
+            pipeline_execution_id: column::<Option<Uuid>>(row, "pipeline_execution_id")?
+                .map(|id| id.to_string()),
+            scheduler_owner: column(row, "scheduler_owner")?,
+            child: None,
+            created_at: column(row, "created_at")?,
+        })
+    }
+
     pub fn to_brief(&self) -> Value {
         json!({
             "id": self.id,
@@ -148,6 +213,17 @@ impl CronRun {
             "child": self.child
         })
     }
+}
+
+fn column<'a, T: tokio_postgres::types::FromSql<'a>>(
+    row: &'a Row,
+    key: &str,
+) -> Result<T, DomainError> {
+    row.try_get(key).map_err(storage_error)
+}
+
+fn stored_enum<T: DeserializeOwned>(raw: &str) -> Result<T, DomainError> {
+    T::deserialize(StrDeserializer::<DeserializeError>::new(raw)).map_err(DomainError::internal)
 }
 
 fn default_enabled() -> bool {
