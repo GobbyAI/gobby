@@ -578,6 +578,7 @@ impl CallEntry {
             offload,
             cli_internal,
             intent,
+            timeout,
             body,
             call: canonical,
         } = call;
@@ -644,7 +645,7 @@ impl CallEntry {
                         call: &canonical,
                         session_ref: "",
                         project_ref: None,
-                        timeout: None,
+                        timeout,
                         surface: Surface::Rest { body, cli_internal },
                     },
                     caller: &caller,
@@ -766,6 +767,8 @@ pub struct RestEntryCall<'a> {
     pub cli_internal: bool,
     /// The intent the call names.
     pub intent: Option<&'a str>,
+    /// The tool timeout a Proxy call is sent with, in seconds.
+    pub timeout: Option<f64>,
     /// The route's request body.
     pub body: &'a Value,
     /// The call.

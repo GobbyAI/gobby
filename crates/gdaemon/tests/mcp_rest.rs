@@ -92,6 +92,8 @@ const AGENT_SESSION: &str = "4b000000-0000-4000-8000-0000000000ab";
 const TICKET: &str = "fixture-rest-ticket";
 /// Characters in a large result: over the default offload threshold.
 const LARGE: usize = 20_000;
+/// The tool timeout a Proxy call is sent with when none is configured: the contract's.
+const DEFAULT_TOOL_TIMEOUT: f64 = 30.0;
 const WRAPPER: &str = "x-gobby-mcp-wrapper-protocol-version";
 const CLI_INTERNAL: &str = "x-gobby-cli-internal";
 const BREAK_GLASS: &str = "fixture-rest-break-glass";
@@ -1790,6 +1792,7 @@ fn an_unmarked_proxy_call_is_sent_undecided_and_takes_the_endpoints_pair() {
                 "tool_name": "remote_tool",
                 "arguments": {"q": 1},
                 "body": {"q": 1},
+                "timeout": DEFAULT_TOOL_TIMEOUT,
                 "cli_internal": false,
             })]
         );
@@ -2098,7 +2101,7 @@ fn undecided(server: &str, tool: &str, arguments: &Value, body: &Value) -> CallR
         project_id: None,
         decided: None,
         prepared: None,
-        timeout: None,
+        timeout: Some(DEFAULT_TOOL_TIMEOUT),
         cli_internal: false,
     }
 }

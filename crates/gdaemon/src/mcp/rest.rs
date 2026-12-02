@@ -25,6 +25,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use gobby_core::admission::{self, Admission};
+use gobby_core::config::exact_key_default;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
 use serde_json::{Map, Value, json};
@@ -61,6 +62,34 @@ pub const PER_TOOL_TEMPLATE: &str = "/api/mcp/{}/tools/{}";
 const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
 /// The header a CLI marks its internal calls with.
 const CLI_INTERNAL_HEADER: &str = "x-gobby-cli-internal";
+
+/// The config key Python's REST call routes read a call's tool timeout from.
+const TOOL_TIMEOUT_KEY: &str = "mcp_client_proxy.tool_timeout";
+/// Python's tool timeout when none is configured (`MCP_CALL_TIMEOUT`), in seconds.
+const FALLBACK_TOOL_TIMEOUT: f64 = 30.0;
+
+/// The tool timeout Python's REST call routes give a call (`_mcp_call_timeout`): the stored
+/// value, else the contract default, when it is a positive number, and 30 s otherwise.
+async fn tool_timeout(pool: &Pool) -> f64 {
+    let stored = match pool.get().await {
+        Ok(client) => client
+            .query_opt(
+                "SELECT value FROM config_store WHERE key = $1",
+                &[&TOOL_TIMEOUT_KEY],
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.try_get::<_, String>(0).ok()),
+        Err(_) => None,
+    };
+    stored
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .or_else(|| exact_key_default(TOOL_TIMEOUT_KEY).cloned())
+        .and_then(|value| value.as_f64())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .unwrap_or(FALLBACK_TOOL_TIMEOUT)
+}
 
 /// A REST row: after the refusal gate and authentication, from any peer.
 const fn row(method: Option<Method>, path: PathMatch, kind: Kind) -> RouteClaim {
@@ -307,7 +336,7 @@ async fn caller_context(
 }
 
 /// The endpoint request a call would send undecided, encoded.
-fn outbound(call: &RestCall, body: &Value, cli_internal: bool) -> String {
+fn outbound(call: &RestCall, body: &Value, cli_internal: bool, timeout: Option<f64>) -> String {
     let request = CallReq {
         surface: "rest".to_owned(),
         server_name: call.server.clone(),
@@ -318,7 +347,7 @@ fn outbound(call: &RestCall, body: &Value, cli_internal: bool) -> String {
         project_id: None,
         decided: None,
         prepared: None,
-        timeout: None,
+        timeout,
         cli_internal,
     };
     serde_json::to_string(&request).unwrap_or_default()
@@ -385,9 +414,17 @@ async fn call(
         Served::RestCall
     };
     let pass_runs = preflight::pass_runs(served, wrapper.is_some(), caller);
+    let backend = ready.tools.table().backend(&rest.server, &rest.tool);
+    let native = backend == Backend::Native;
+    // A Native call is bounded by its own handler; a Proxy call by Python's tool timeout.
+    let timeout = if native {
+        None
+    } else {
+        Some(tool_timeout(ready.pool).await)
+    };
     // The undecided request is checked before any context request or op frame; a decided
     // one is checked again by the Proxy backend before it is sent.
-    let encoded = outbound(&rest, &body, cli_internal);
+    let encoded = outbound(&rest, &body, cli_internal, timeout);
     if encoded.len() > REQUEST_MAX_BYTES {
         rest_shapes::count(&state.context, Counter::Total);
         let answer =
@@ -395,8 +432,6 @@ async fn call(
         return Outcome::Answer(too_large(state, &answer));
     }
     drop(encoded);
-    let backend = ready.tools.table().backend(&rest.server, &rest.tool);
-    let native = backend == Backend::Native;
     let context = if native || pass_runs {
         let arguments = Value::Object(rest.arguments.clone());
         let reply = match caller_context(state, ready.client, parts, arguments, &body).await {
@@ -457,6 +492,7 @@ async fn call(
             offload: rest.offload,
             cli_internal,
             intent: rest.intent.as_deref(),
+            timeout,
             body: &body,
             call: CanonicalCall {
                 server: rest.server,
