@@ -223,7 +223,7 @@ LEDGER_DIGESTS: dict[str, str] = {
         "1a53dacac2848b1e0f8989f876d8f7b27c1afc641c6fb7fc2348f15d24551c6a"
     ),
     "docs/contracts/parity-ledger.md": (
-        "e56b39be2a8405525e99ec011cffb42cb25bed3be1dad6808f6a4768281a5156"
+        "aa1a2077de0c48983fac1924a5b7c398edba80c5701886f7066e9a1b26743184"
     ),
 }
 
