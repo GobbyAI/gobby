@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,13 @@ import pytest
 from pydantic import ValidationError
 
 from gobby.config.app import DaemonConfig
+from gobby.config.registry import (
+    CONFIG_REGISTRY,
+    ConfigVisibility,
+    config_structured_identity_field,
+    config_structured_reference_fields,
+    is_removed_config_store_key,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_runtime_config_contract.py"
@@ -17,6 +25,17 @@ CONTRACT = (
     REPOSITORY_ROOT / "crates" / "gcore" / "assets" / "config" / "runtime_config_contract.json"
 )
 WEB_VECTORS = REPOSITORY_ROOT / "web" / "src" / "api" / "runtimeConfigCodecVectors.gen.ts"
+POLICY_VECTORS = (
+    REPOSITORY_ROOT
+    / "crates"
+    / "gcore"
+    / "src"
+    / "config"
+    / "tests"
+    / "fixtures"
+    / "contract_policy_vectors.json"
+)
+PRIVATE_ENTRY_FIELDS = ("key", "daemonKey", "identityField")
 
 
 def _generated(flag: str) -> bytes:
@@ -48,3 +67,57 @@ def test_spawn_cap_default_and_minimum() -> None:
 def test_checked_in_web_codec_vectors_match_registry() -> None:
     """The generated web codec-vector fixture must equal fresh registry output."""
     assert _generated("--stdout-web") == WEB_VECTORS.read_bytes()
+
+
+def _contract() -> dict[str, object]:
+    loaded: dict[str, object] = json.loads(CONTRACT.read_bytes())
+    return loaded
+
+
+def _entries(contract: dict[str, object]) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    for section in ("exactKeys", "patterns"):
+        value = contract[section]
+        assert isinstance(value, list)
+        entries.extend(value)
+    return entries
+
+
+def test_contract_carries_private_carrier_metadata() -> None:
+    """Every entry records daemonKey and its identity field; removed keys ride along."""
+    contract = _contract()
+    specs = {spec.key: spec for spec in CONFIG_REGISTRY.specs}
+    for entry in _entries(contract):
+        name = entry.get("key", entry.get("pattern"))
+        assert isinstance(name, str)
+        spec = specs[name]
+        assert entry["daemonKey"] is (spec.source_path is not None), name
+        if config_structured_reference_fields(spec):
+            assert entry["identityField"] == config_structured_identity_field(spec).name
+        else:
+            assert "identityField" not in entry, name
+    removed = contract["removedKeys"]
+    assert isinstance(removed, dict)
+    assert all(is_removed_config_store_key(key) for key in removed["keys"])
+    assert all(is_removed_config_store_key(section) for section in removed["sections"])
+    assert "memory_usefulness" in removed["sections"]
+
+
+def test_public_schema_is_the_public_contract_projection() -> None:
+    """GET /api/config/schema equals the public entries minus private carrier fields."""
+    properties: dict[str, object] = {}
+    for entry in _entries(_contract()):
+        if entry["visibility"] != ConfigVisibility.PUBLIC.value:
+            continue
+        name = entry.get("key", entry.get("pattern"))
+        assert isinstance(name, str)
+        properties[name] = {
+            field: value for field, value in entry.items() if field not in PRIVATE_ENTRY_FIELDS
+        }
+    schema = CONFIG_REGISTRY.json_schema(ConfigVisibility.PUBLIC)
+    assert schema["properties"] == properties
+
+
+def test_checked_in_policy_vectors_match_python() -> None:
+    """The Rust policy vectors must equal fresh output from Python's own code paths."""
+    assert _generated("--stdout-policy-vectors") == POLICY_VECTORS.read_bytes()
