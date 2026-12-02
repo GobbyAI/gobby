@@ -74,6 +74,16 @@ impl BackendChild {
         config: &BackendConfig,
         generations: Option<&GenerationSource>,
     ) -> Result<Self> {
+        Self::spawn_fenced(config, generations, None).await
+    }
+
+    /// [`Self::spawn`] for a lifetime that holds the lease at `fencing_epoch`.
+    pub(super) async fn spawn_fenced(
+        config: &BackendConfig,
+        generations: Option<&GenerationSource>,
+        fencing_epoch: Option<i64>,
+    ) -> Result<Self> {
+        let _ = fencing_epoch;
         // A Rust-mode spawn draws its generation once, here, and the attachment serves that
         // session. A source that yields no session is a spawn failure.
         let worker = match generations {

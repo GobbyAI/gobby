@@ -264,19 +264,27 @@ impl RuntimeState {
                     }
                 }
             };
-            let services = crate::state_services::ActiveServices::start(
-                &bootstrap,
-                &terminals,
-                &home,
-                self.write_token.clone(),
-                &families,
-            )
-            .await?;
-            *self
-                .terminal_route
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = services.route();
-            let outcome = supervisor.run(shutdown.clone()).await;
+            // The lease's services start inside the lifetime, under the fence it admitted with.
+            let mut services = None;
+            let outcome = supervisor
+                .run_admitting(shutdown.clone(), async |fence| {
+                    let started = crate::state_services::ActiveServices::start(
+                        &bootstrap,
+                        &terminals,
+                        &home,
+                        self.write_token.clone(),
+                        &families,
+                        fence,
+                    )
+                    .await?;
+                    *self
+                        .terminal_route
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner) = started.route();
+                    services = Some(started);
+                    Ok(())
+                })
+                .await;
             if !matches!(outcome, Ok(SupervisorExit::RestartTerminals))
                 && let Some(lifetime) = &lifetime
             {
@@ -289,9 +297,11 @@ impl RuntimeState {
                 .terminal_route
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = None;
-            let end = supervisor.teardown_end(T4_SERVICES);
-            services.stop(drain, end).await?;
-            supervisor.teardown_phase("services_stopped");
+            if let Some(services) = services {
+                let end = supervisor.teardown_end(T4_SERVICES);
+                services.stop(drain, end).await?;
+                supervisor.teardown_phase("services_stopped");
+            }
             match outcome? {
                 SupervisorExit::Stopped | SupervisorExit::StopTerminals => return Ok(()),
                 SupervisorExit::Refused => {

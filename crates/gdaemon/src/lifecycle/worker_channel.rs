@@ -76,6 +76,8 @@ pub const WORKER_MARKER_ENV: &str = "GOBBY_WORKER_MARKER";
 pub const WORKER_CHANNEL_FD_ENV: &str = "GOBBY_WORKER_CHANNEL_FD";
 /// Names the descriptor that carries the credential of this spawn.
 pub const WORKER_CREDENTIAL_FD_ENV: &str = "GOBBY_WORKER_CREDENTIAL_FD";
+/// Names the lease epoch the spawning lifetime holds; the worker's guarded writes bind to it.
+pub const WORKER_FENCING_EPOCH_ENV: &str = "GOBBY_WORKER_FENCING_EPOCH";
 /// Width of the big-endian length prefix in front of every frame.
 pub const FRAME_PREFIX_BYTES: usize = 4;
 

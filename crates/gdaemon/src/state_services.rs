@@ -14,6 +14,7 @@ use gobby_core::family::lifecycle::{
     ActivationEntry, StopMode, activate_families, deactivate_families,
 };
 use gobby_core::postgres_pool::Pool;
+use gobby_core::write_fence::WriteFence;
 use gobby_terminals::family::{RouteLatch, SupervisorMode};
 use gobby_terminals::write_api::{Route, TokenSlot};
 use std::{path::Path, sync::Arc};
@@ -43,6 +44,7 @@ impl ActiveServices {
         home: &Path,
         token: TokenSlot,
         families: &ProcessFamilies,
+        fence: Option<WriteFence>,
     ) -> Result<Self> {
         let mode = terminals.select(crate::front_door::routes::terminal_route(
             &bootstrap.front_door.routes,
@@ -56,7 +58,11 @@ impl ActiveServices {
         };
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
-            let pools = crate::native_pools::build_set(url, mode == SupervisorMode::Owner)?;
+            let pools = crate::native_pools::build_set(
+                url,
+                mode == SupervisorMode::Owner,
+                fence.as_ref(),
+            )?;
             if let (Some(writes), Some(authority)) =
                 (pools.terminal_writes, pools.terminal_authority)
             {

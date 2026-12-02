@@ -5,7 +5,7 @@ use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{StartEntry, run_start_list};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_channel::{
-    WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV,
+    WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_FENCING_EPOCH_ENV, WORKER_MARKER_ENV,
 };
 use crate::lifecycle::worker_handshake::WorkerSession;
 use crate::lifecycle::worker_handshake::{
@@ -1519,7 +1519,7 @@ async fn run_probe(
     config: &BackendConfig,
     source: Option<&GenerationSource>,
 ) -> anyhow::Result<(BackendChild, String)> {
-    let mut child = BackendChild::spawn(config, source).await?;
+    let mut child = BackendChild::spawn_fenced(config, source, Some(PROBE_EPOCH)).await?;
     let status = timeout(Duration::from_secs(10), child.child.wait()).await??;
     child.finish_stderr().await;
     assert!(
@@ -1530,6 +1530,9 @@ async fn run_probe(
     let recorded = std::fs::read_to_string(config.home.join("probe.txt"))?;
     Ok((child, recorded))
 }
+
+/// The lease epoch a probe's lifetime is spawned under.
+const PROBE_EPOCH: i64 = 7;
 
 /// The value a probe recorded for an environment variable, when the variable was set.
 fn recorded_env<'a>(recorded: &'a str, name: &str) -> Option<&'a str> {
@@ -1653,6 +1656,16 @@ async fn rust_mode_spawn_sets_the_marker_and_python_default_does_not() -> anyhow
         recorded_env(&python_recorded, WORKER_MARKER_ENV),
         None,
         "a Python-default start is not marked"
+    );
+    assert_eq!(
+        recorded_env(&rust_recorded, WORKER_FENCING_EPOCH_ENV),
+        Some(PROBE_EPOCH.to_string().as_str()),
+        "a Rust-mode worker is named the lease epoch its lifetime holds"
+    );
+    assert_eq!(
+        recorded_env(&python_recorded, WORKER_FENCING_EPOCH_ENV),
+        None,
+        "a Python-default start is named no epoch"
     );
     Ok(())
 }
@@ -1991,6 +2004,7 @@ mod gate {
     use futures_util::future::BoxFuture;
     use gobby_core::deployment::terminal_fence_key;
     use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_core::write_fence::WriteFence;
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
@@ -2550,6 +2564,138 @@ mod gate {
                 "another start can take the lease"
             );
             next.release().await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Runs `supervisor`'s lifetime with an admission that records `services` and keeps the
+    /// write fence it was handed.
+    async fn run_logging_admission(
+        supervisor: &mut BackendSupervisor,
+        stop: watch::Receiver<bool>,
+        log: &Log,
+    ) -> (Result<SupervisorExit>, Option<Option<WriteFence>>) {
+        let mut admitted = None;
+        let exit = timeout(
+            Duration::from_secs(60),
+            supervisor.run_admitting(stop, async |fence| {
+                log.push("services");
+                admitted = Some(fence);
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the lifetime did not end within 60 s")));
+        (exit, admitted)
+    }
+
+    /// The lease's services start only once the gate has committed and the lease is rechecked,
+    /// bound to the epoch the lease holds.
+    #[tokio::test]
+    async fn services_start_after_the_gate_under_the_lease_fence() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let epoch = lease
+                .lock_as("test")
+                .await
+                .fence()
+                .map(|fence| fence.epoch)
+                .context("a held lease has a fence")?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::Pass);
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let (exit, admitted) = run_logging_admission(&mut supervisor, stopped, &log).await;
+
+            assert_eq!(
+                log.entries(),
+                entries(&["gate", "services", "admit"]),
+                "no service starts before the gate returns"
+            );
+            assert_eq!(
+                admitted,
+                Some(Some(WriteFence::new(&hub.token, epoch))),
+                "the services are bound to the held lease's epoch"
+            );
+            assert_eq!(describe(&exit), "Stopped");
+            Ok(())
+        })
+        .await
+    }
+
+    /// A failed gate activates nothing, and the lease is released.
+    #[tokio::test]
+    async fn gate_failure_activates_no_service() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let reason = "Predecessor fence deadline expired (fixture)";
+            let gate = ScriptedGate::new(&log, Script::Fail(GateError::Failed(reason.to_owned())));
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let (exit, admitted) = run_logging_admission(&mut supervisor, stopped, &log).await;
+
+            assert_eq!(describe(&exit), format!("Err({reason})"));
+            assert_eq!(log.entries(), entries(&["gate"]), "nothing is activated");
+            assert_eq!(admitted, None, "the admission never ran");
+            assert!(
+                lease.lock_as("test").await.fence().is_none(),
+                "the lease was released"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// An admission that fails ends the lifetime with its error, starts no lease work, and
+    /// releases the lease.
+    #[tokio::test]
+    async fn failed_admission_releases_the_lease() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::Pass);
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = timeout(
+                Duration::from_secs(60),
+                supervisor.run_admitting(stopped, async |_| {
+                    log.push("services");
+                    anyhow::bail!("family fixture failed to activate")
+                }),
+            )
+            .await?;
+
+            assert_eq!(describe(&exit), "Err(family fixture failed to activate)");
+            assert_eq!(log.entries(), entries(&["gate", "services"]));
+            assert!(
+                lease.lock_as("test").await.fence().is_none(),
+                "the lease was released"
+            );
             Ok(())
         })
         .await

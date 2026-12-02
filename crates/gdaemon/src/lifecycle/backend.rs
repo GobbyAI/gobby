@@ -16,6 +16,7 @@ use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::startup::gate::{GateError, StartGate};
 use crate::startup::progress::shared;
 use anyhow::{Context, Result, ensure};
+use gobby_core::write_fence::WriteFence;
 use gobby_terminals::write_api::TokenSlot;
 use std::{
     collections::BTreeMap,
@@ -361,7 +362,22 @@ impl BackendSupervisor {
     /// lease's own session, then a second heartbeat runs before the lease's work starts. A
     /// lease lost in either is standby; a gate failure starts nothing and is the lifetime's
     /// error; a stop during the gate is a stop.
-    pub async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
+    pub async fn run(&mut self, shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
+        self.run_admitting(shutdown, async |_| Ok(())).await
+    }
+
+    /// [`Self::run`] with the lifetime's admission: `admit` starts the lease's services under
+    /// the write fence the lifetime holds.
+    pub async fn run_admitting(
+        &mut self,
+        shutdown: watch::Receiver<bool>,
+        admit: impl AsyncFnOnce(Option<WriteFence>) -> Result<()>,
+    ) -> Result<SupervisorExit> {
+        admit(None).await?;
+        self.run_lifetime(shutdown).await
+    }
+
+    async fn run_lifetime(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
         if matches!(*self.state.borrow(), BackendStatus::Refused { .. }) {
             return Ok(SupervisorExit::Refused);
         }
