@@ -94,7 +94,7 @@ impl Conninfo {
         if !url.username().is_empty() {
             parsed.set("user", percent_decode(url.username())?);
         }
-        if let Some(password) = url.password() {
+        if let Some(password) = url.password().filter(|password| !password.is_empty()) {
             parsed.set("password", percent_decode(password)?);
         }
         if let Some(host) = url.host_str().filter(|host| !host.is_empty()) {
@@ -111,7 +111,7 @@ impl Conninfo {
         if !path.is_empty() {
             parsed.set("dbname", percent_decode(path)?);
         }
-        for parameter in url.query().into_iter().flat_map(|query| query.split('&')) {
+        for parameter in query_parameters(url.query().unwrap_or_default())? {
             let (key, value) = parameter
                 .split_once('=')
                 .ok_or(ConninfoError::QueryParameter)?;
@@ -167,6 +167,22 @@ impl Conninfo {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// The `key=value` parameters of a URL query as libpq splits them: an empty query has none, one
+/// trailing `&` ends the list, and any other empty parameter is refused.
+fn query_parameters(query: &str) -> Result<Vec<&str>, ConninfoError> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parameters: Vec<&str> = query.split('&').collect();
+    if parameters.len() > 1 && parameters.last() == Some(&"") {
+        parameters.pop();
+    }
+    if parameters.iter().any(|parameter| parameter.is_empty()) {
+        return Err(ConninfoError::QueryParameter);
+    }
+    Ok(parameters)
 }
 
 /// psycopg's `_param_escape`: an empty value is `''`; a backslash or quote gains a backslash;

@@ -119,6 +119,38 @@ const VECTORS: &[(&str, &str, &str, &str)] = &[
         "password=pw dbname=db host=my-host options=-ctimezone=UTC application_name=a+b \
          user=role_m",
     ),
+    // An empty query, one trailing `&`, an empty port and an empty URL password add nothing; a
+    // path's trailing slash stays in the database name.
+    (
+        "postgresql://h/db?",
+        "r",
+        "pw",
+        "dbname=db host=h options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h/db?sslmode=disable&",
+        "r",
+        "pw",
+        "dbname=db host=h options=-ctimezone=UTC sslmode=disable user=r password=pw",
+    ),
+    (
+        "postgresql://h:/db",
+        "r",
+        "pw",
+        "dbname=db host=h options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h/db/",
+        "r",
+        "pw",
+        "dbname=db/ host=h options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://u:@h/db",
+        "r",
+        "pw",
+        "user=r dbname=db host=h options=-ctimezone=UTC password=pw",
+    ),
 ];
 
 #[test]
@@ -148,6 +180,8 @@ fn interactive_dsn_refuses_what_libpq_refuses() {
         "postgresql://h/db?ssl=false",
         "postgresql://h/db?application_name=%zz",
         "postgresql://h/db?application_name=%00",
+        "postgresql://h/db?&sslmode=disable",
+        "postgresql://h/db?sslmode=disable&&keepalives=1",
         "not a url",
     ] {
         assert!(
