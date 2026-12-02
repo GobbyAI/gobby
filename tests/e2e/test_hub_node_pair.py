@@ -303,7 +303,16 @@ async def test_gmcp_on_node_reaches_hub_through_relay(
 def _node_rest(
     node: EnrolledNode, method: str, path: str, body: dict[str, object] | None = None
 ) -> dict[str, object]:
-    return {}
+    with httpx.Client(
+        base_url=node.origin,
+        headers={"Authorization": f"Bearer {node.api_key}"},
+        timeout=10.0,
+    ) as client:
+        response = client.request(method, path, json=body)
+    assert response.status_code == 200, (method, path, response.status_code, response.text)
+    answer = response.json()
+    assert isinstance(answer, dict), (method, path, answer)
+    return answer
 
 
 def _hub_tool_call_count(hub: httpx.Client) -> int:
@@ -338,21 +347,28 @@ def test_rest_tool_routes_on_node_reach_hub(
     ):
         _wait_listener(node, pair_node)
         _wait_connection(hub, pair_node, connected=True, deadline=time.monotonic() + 30.0)
+        call_body = {**tool_ref, "arguments": arguments}
+        before_direct = _hub_tool_call_count(hub)
+        direct = hub.post("/api/mcp/tools/call", json=call_body)
+        assert direct.status_code == 200, direct.text
+        expected = direct.json()
+        assert expected.get("success") is True, expected
         call_count = _hub_tool_call_count(hub)
+        per_call = call_count - before_direct
+        assert per_call > 0
 
-        answer = _node_rest(
-            pair_node, "POST", "/api/mcp/tools/call", {**tool_ref, "arguments": arguments}
-        )
+        answer = _node_rest(pair_node, "POST", "/api/mcp/tools/call", call_body)
         assert answer.get("success") is True, answer
         result = answer.get("result")
         assert isinstance(result, dict), answer
         assert result.get("tasks") == [], answer
-        assert _hub_tool_call_count(hub) == call_count + 1
+        assert result == expected.get("result"), answer
+        assert _hub_tool_call_count(hub) == call_count + per_call
 
         answer = _node_rest(pair_node, "POST", f"{server_tools}/{tool_name}", arguments)
         assert answer.get("success") is True, answer
         assert answer.get("result") == result, answer
-        assert _hub_tool_call_count(hub) == call_count + 2
+        assert _hub_tool_call_count(hub) == call_count + 2 * per_call
 
         schema = _node_rest(pair_node, "POST", "/api/mcp/tools/schema", tool_ref)
         assert schema.get("success") is True, schema
@@ -372,7 +388,7 @@ def test_rest_tool_routes_on_node_reach_hub(
         tools_by_server = listed.get("tools")
         assert isinstance(tools_by_server, dict), listed
         assert tool_name in {tool["name"] for tool in tools_by_server[server_name]}, listed
-        assert _hub_tool_call_count(hub) == call_count + 2
+        assert _hub_tool_call_count(hub) == call_count + 2 * per_call
 
         compat = node.post(
             "/api/internal/mcp-compat",
