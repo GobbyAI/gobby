@@ -69,7 +69,7 @@ const UNREGISTERED_LEG: u64 = 4_000_000_000;
 const SUBSCRIBE_SESSION: &str = r#"{"type": "subscribe", "events": ["session_event"]}"#;
 const UNSUBSCRIBE_SESSION: &str = r#"{"type": "unsubscribe", "events": ["session_event"]}"#;
 
-async fn within<T>(context: &str, future: impl Future<Output = T>) -> T {
+pub(super) async fn within<T>(context: &str, future: impl Future<Output = T>) -> T {
     match timeout(STEP, future).await {
         Ok(value) => value,
         Err(_) => panic!("{context}: no progress within {STEP:?}"),
@@ -77,7 +77,7 @@ async fn within<T>(context: &str, future: impl Future<Output = T>) -> T {
 }
 
 /// One private leg as the stub bridge accepted it.
-struct Leg {
+pub(super) struct Leg {
     path: String,
     headers: HeaderMap,
     ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
@@ -108,13 +108,13 @@ impl Leg {
             .expect("decimal leg ID")
     }
 
-    async fn send(&mut self, message: Message) {
+    pub(super) async fn send(&mut self, message: Message) {
         within("bridge send", self.ws.send(message))
             .await
             .expect("bridge send");
     }
 
-    async fn next(&mut self, context: &str) -> Message {
+    pub(super) async fn next(&mut self, context: &str) -> Message {
         loop {
             match within(context, self.ws.next()).await {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
@@ -126,7 +126,7 @@ impl Leg {
 }
 
 /// The public client after a 101.
-struct Public {
+pub(super) struct Public {
     ws: WebSocketStream<TcpStream>,
     head: String,
 }
@@ -138,13 +138,13 @@ impl Public {
         Self { ws, head }
     }
 
-    async fn send(&mut self, message: Message) {
+    pub(super) async fn send(&mut self, message: Message) {
         within("public send", self.ws.send(message))
             .await
             .expect("public send");
     }
 
-    async fn next(&mut self, context: &str) -> Message {
+    pub(super) async fn next(&mut self, context: &str) -> Message {
         loop {
             match within(context, self.ws.next()).await {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
@@ -154,7 +154,7 @@ impl Public {
         }
     }
 
-    async fn text(&mut self, context: &str) -> String {
+    pub(super) async fn text(&mut self, context: &str) -> String {
         match self.next(context).await {
             Message::Text(text) => text.as_str().to_owned(),
             other => panic!("{context}: expected a text frame, got {other:?}"),
@@ -886,9 +886,8 @@ async fn bridge_ready_confines_browser_and_defaults_to_operator() {
     wait_connections(&h.broker, 2).await;
     let subscribe = json!({"type": "subscribe", "events": ["*"]}).to_string();
     browser.send(Message::text(subscribe.clone())).await;
-    let refusal: Value = serde_json::from_str(&browser.text("browser refusal").await).unwrap();
-    assert_eq!(refusal["type"], "error");
-    assert_eq!(refusal["message"], "Browser message refused");
+    let refusal = browser.text("browser refusal").await;
+    assert_eq!(refusal, super::seam_ws::confined_refusal_frame());
     operator.send(Message::text(subscribe)).await;
     let ack: Value = serde_json::from_str(&operator.text("operator subscribe").await).unwrap();
     assert_eq!(ack["type"], "subscribe_success");
@@ -1624,33 +1623,36 @@ async fn serve_front_doors(native: NativeWs, backend: SocketAddr) -> [SocketAddr
         state.native_ws = native.clone();
         state.ws_listener = ws_listener;
         let table = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
-        let door = Arc::new(FrontDoor::new(state, table));
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("front door listener");
-        *address = listener.local_addr().expect("front door address");
-        tokio::spawn(async move {
-            while let Ok((stream, peer)) = listener.accept().await {
-                let door = door.clone();
-                tokio::spawn(async move {
-                    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-                        let door = door.clone();
-                        async move {
-                            let request = request.map(Body::new);
-                            Ok::<_, std::convert::Infallible>(
-                                door.handle(request, peer, false).await,
-                            )
-                        }
-                    });
-                    let _ = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .with_upgrades()
-                        .await;
-                });
-            }
-        });
+        *address = serve_front_door(FrontDoor::new(state, table)).await;
     }
     addresses
+}
+
+async fn serve_front_door(door: FrontDoor) -> SocketAddr {
+    let door = Arc::new(door);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("front door listener");
+    let address = listener.local_addr().expect("front door address");
+    tokio::spawn(async move {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let door = door.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                    let door = door.clone();
+                    async move {
+                        let request = request.map(Body::new);
+                        Ok::<_, std::convert::Infallible>(door.handle(request, peer, false).await)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    address
 }
 
 /// Admits one upgrade on a front-door listener and returns its public socket
@@ -1900,4 +1902,42 @@ async fn bind_answers_within_the_publisher_deadline_during_a_max_publish() {
         StatusCode::NO_CONTENT,
         "publish at max batch"
     );
+}
+
+/// Reuse the scripted Python leg while allowing a test-specific front-door table.
+pub(super) struct SeamBridge {
+    h: Harness,
+    address: SocketAddr,
+}
+
+impl SeamBridge {
+    pub(super) async fn start(door: impl FnOnce(NativeWs, SocketAddr) -> FrontDoor) -> Self {
+        let (backend, legs) = stub_bridge().await;
+        let mut h = Harness::serve(backend, legs).await;
+        h.bind().await;
+        let address = serve_front_door(door(h.native.clone(), backend)).await;
+        Self { h, address }
+    }
+
+    pub(super) async fn open(
+        &mut self,
+        headers: &[(&str, &str)],
+        confined: bool,
+        welcome: &str,
+    ) -> (Public, Leg) {
+        let request = upgrade_request(BROWSER, headers)
+            .replace("host: gobby.test\r\n", "host: 127.0.0.1\r\n");
+        let connecting = tokio::spawn(handshake(self.address, request));
+        let mut leg = self.h.next_leg().await;
+        let mut ready: Value = serde_json::from_str(&ready_frame(&self.h.generation)).unwrap();
+        ready["confined"] = json!(confined);
+        leg.send(Message::text(ready.to_string())).await;
+        let (stream, head, rest) = within("public response", connecting)
+            .await
+            .expect("handshake task");
+        assert_eq!(status(&head), 101, "{head}");
+        let public = Public::upgraded(stream, head, rest).await;
+        leg.send(Message::text(welcome)).await;
+        (public, leg)
+    }
 }

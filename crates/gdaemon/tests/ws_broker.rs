@@ -182,9 +182,11 @@ async fn confined_broker_refuses_subscription_controls_without_state_change() {
         let frames = browser.drain().await;
         let replies = texts(&frames);
         assert_eq!(replies.len(), 1);
-        let response: Value = serde_json::from_str(replies[0]).unwrap();
-        assert_eq!(response["type"], "error", "{control}");
-        assert_eq!(response["message"], "Browser message refused");
+        assert_eq!(
+            replies[0],
+            super::seam_ws::confined_refusal_frame(),
+            "{control}"
+        );
         let selected = json!({"type": "workspace_event", "workspace_id": "X"});
         let foreign = json!({"type": "workspace_event", "workspace_id": "Y"});
         broker.publish(&foreign, &batch(&["foreign"]));

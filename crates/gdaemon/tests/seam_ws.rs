@@ -7,18 +7,23 @@ use std::task::{Context, Poll};
 
 use axum::Router;
 use futures_util::{Sink, poll, sink};
-use gobby_core::admission::Caller;
+use gobby_core::admission::{AgentClaims, Caller};
+use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FramePublisher;
 use gobby_core::family::websocket::{
     WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsConversationIds, WsDisconnectPhase,
-    WsFamilyPorts, WsFrame, WsHandlerError, WsLifecyclePort, WsSchedule, WsSendRefused, WsSender,
+    WsDisconnectReason, WsFamilyPorts, WsFrame, WsHandlerError, WsLifecyclePort, WsSchedule,
+    WsSendRefused, WsSender,
 };
 use gobby_core::route_family::{BoxFut, RouteFamily};
-use gobby_daemon::front_door::FrontDoorState;
-use gobby_daemon::front_door::auth::AuthState;
+use gobby_daemon::front_door::admission::browser::{
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::routes::RouteTable;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::websocket::broker::{
     Batch, BroadcastBroker, BroadcastBrokerPublisher, ConnectionId, MAX_QUEUED_BATCHES,
     Registration,
@@ -26,7 +31,7 @@ use gobby_daemon::websocket::broker::{
 use gobby_daemon::websocket::registry::ClaimMatch;
 use gobby_daemon::websocket::subscriptions::EntryMode;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 const MESSAGE_TYPE: &str = "synthetic_family_message";
@@ -461,4 +466,411 @@ async fn targeted_close_acknowledges_retirement_write_when_queue_is_full() {
         sender.close(1001, "retired".into()).await,
         Err(WsSendRefused)
     );
+}
+
+use super::native_ws_transport::{Leg, Public, SeamBridge, within};
+
+const BRIDGED_WELCOME: &str = r#"{"type":"welcome"}"#;
+const CONNECTED_REPLY: &str = r#"{"type":"fixture_connected"}"#;
+const FIXTURE_USER: &str = "seam-fixture-user";
+const FIXTURE_PROJECT: &str = "seam-fixture-project";
+const FIXTURE_SESSION: &str = "seam-fixture-session";
+const FIXTURE_MACHINE: &str = "seam-fixture-machine";
+const FIXTURE_KEY: &str = "seam-fixture-key";
+const TERMINAL_ATTACH: &str = "terminal_attach";
+
+pub(super) fn confined_refusal_frame() -> String {
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/seam_ws/frame_confined_type.json"
+    ))
+    .expect("valid Python recording");
+    recording["response"][0]
+        .as_str()
+        .expect("recorded refusal frame")
+        .to_owned()
+}
+
+fn fixture_key() -> String {
+    api_key_format::encode(&[31; 32])
+}
+
+fn fixture_caller() -> Caller {
+    Caller::ApiKey {
+        user_id: FIXTURE_USER.into(),
+        machine_id: FIXTURE_MACHINE.into(),
+        key_id: FIXTURE_KEY.into(),
+    }
+}
+
+struct FixtureKeys(String);
+
+impl KeyResolver for FixtureKeys {
+    fn resolve<'a>(&'a self, hash: &'a str) -> ResolveFuture<'a> {
+        let identity = (self.0 == hash).then(|| KeyIdentity {
+            user_id: FIXTURE_USER.into(),
+            machine_id: FIXTURE_MACHINE.into(),
+            key_id: FIXTURE_KEY.into(),
+        });
+        Box::pin(async move { Ok(identity) })
+    }
+}
+
+struct LiveFixture;
+
+impl CapabilityLiveness for LiveFixture {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async { claims.session_id == FIXTURE_SESSION })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum BridgeEvent {
+    Connected(Caller),
+    Handled(Caller, &'static str, Value),
+    Disconnected(WsDisconnectReason),
+}
+
+struct BridgeProbe {
+    events: mpsc::UnboundedSender<BridgeEvent>,
+    gate: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+    announce_lifecycle: bool,
+}
+
+impl WsClaimPort for BridgeProbe {
+    fn claims(&self) -> &'static [WsClaim] {
+        &[
+            WsClaim {
+                message_type: MESSAGE_TYPE,
+                schedule: |_| WsSchedule::OnLoop,
+            },
+            WsClaim {
+                message_type: TERMINAL_ATTACH,
+                schedule: |frame| WsSchedule::OffLoop {
+                    chain_key: frame["terminal_id"].as_str().unwrap_or_default().into(),
+                },
+            },
+        ]
+    }
+
+    fn handle<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        kind: &'static str,
+        frame: Value,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        Box::pin(async move {
+            let reply = json!({"type": "fixture_handled", "tag": frame["tag"]}).to_string();
+            let held = frame["hold"] == true;
+            let _ = self
+                .events
+                .send(BridgeEvent::Handled(connection.caller.clone(), kind, frame));
+            if held {
+                let gate = self.gate.lock().await.take().expect("a held fixture claim");
+                gate.await.expect("release held fixture claim");
+            }
+            connection
+                .sender
+                .send(WsFrame::Text(reply))
+                .await
+                .map_err(|_| WsHandlerError)
+        })
+    }
+}
+
+impl WsLifecyclePort for BridgeProbe {
+    fn connected<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        Box::pin(async move {
+            if self.announce_lifecycle {
+                let _ = self
+                    .events
+                    .send(BridgeEvent::Connected(connection.caller.clone()));
+                connection
+                    .sender
+                    .send(WsFrame::Text(CONNECTED_REPLY.into()))
+                    .await
+                    .map_err(|_| WsHandlerError)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn disconnected<'a>(
+        &'a self,
+        _: &'a WsConnection,
+        reason: WsDisconnectReason,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        Box::pin(async move {
+            if self.announce_lifecycle {
+                let _ = self.events.send(BridgeEvent::Disconnected(reason));
+            }
+            Ok(())
+        })
+    }
+}
+
+struct BridgeFamily(Mutex<Option<Arc<BridgeProbe>>>);
+
+impl RouteFamily<FrontDoorState> for BridgeFamily {
+    fn name(&self) -> &'static str {
+        "seam_bridge_fixture"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+
+    fn websocket(&self, _: &FrontDoorState) -> WsFamilyPorts {
+        let port = self
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one fixture route table");
+        WsFamilyPorts {
+            claims: Some(port.clone()),
+            lifecycle: Some(port),
+            conversation_ids: None,
+        }
+    }
+}
+
+struct BridgeFixture {
+    bridge: SeamBridge,
+    events: mpsc::UnboundedReceiver<BridgeEvent>,
+    release: oneshot::Sender<()>,
+    cookie: String,
+}
+
+impl BridgeFixture {
+    async fn start(backend: RouteBackend, announce_lifecycle: bool) -> Self {
+        let (send, events) = mpsc::unbounded_channel();
+        let (release, gate) = oneshot::channel();
+        let family: &'static BridgeFamily = Box::leak(Box::new(BridgeFamily(Mutex::new(Some(
+            Arc::new(BridgeProbe {
+                events: send,
+                gate: tokio::sync::Mutex::new(Some(gate)),
+                announce_lifecycle,
+            }),
+        )))));
+        let registry = Arc::new(BrowserTestingRegistry::new());
+        let token = registry.mint(
+            FIXTURE_USER,
+            &AgentClaims {
+                kind: "agent_run".into(),
+                session_id: FIXTURE_SESSION.into(),
+                project_id: FIXTURE_PROJECT.into(),
+                machine_id: FIXTURE_MACHINE.into(),
+                agent_run_id: Some("seam-fixture-run".into()),
+                managed_execution_id: None,
+                iat: 0,
+                exp: 0,
+            },
+        );
+        let bridge = SeamBridge::start(|native, backend_address| {
+            let resolver = Arc::new(FixtureKeys(api_key_format::hash(&fixture_key())));
+            let auth = Arc::new(
+                AuthState::new(
+                    "seam-fixture-bootstrap".into(),
+                    Some(resolver),
+                    Default::default(),
+                )
+                .unwrap(),
+            );
+            let mut state = FrontDoorState::new(backend_address, BackendState::Down, auth)
+                .with_browser_testing(BrowserTestingOwner::Native, registry, Arc::new(LiveFixture));
+            state.native_ws = native;
+            let mut families = FAMILIES.to_vec();
+            families.push(family);
+            let routes = BTreeMap::from([(family.name().to_owned(), backend)]);
+            let table = RouteTable::new(&families, &routes, &state);
+            FrontDoor::new(state, table)
+        })
+        .await;
+        Self {
+            bridge,
+            events,
+            release,
+            cookie: format!("gobby_session={token}"),
+        }
+    }
+
+    async fn keyed(&mut self, confined: bool) -> (Public, Leg) {
+        let auth = format!("Bearer {}", fixture_key());
+        self.open(&[("authorization", &auth)], confined).await
+    }
+
+    async fn confined(&mut self) -> (Public, Leg) {
+        let cookie = self.cookie.clone();
+        self.open(&[("cookie", &cookie)], true).await
+    }
+
+    async fn open(&mut self, headers: &[(&str, &str)], confined: bool) -> (Public, Leg) {
+        let (mut public, leg) = self.bridge.open(headers, confined, BRIDGED_WELCOME).await;
+        assert_eq!(
+            public.text("first application frame").await,
+            BRIDGED_WELCOME
+        );
+        (public, leg)
+    }
+}
+
+#[tokio::test]
+async fn bridged_claims_follow_backend_and_verified_caller() {
+    let frame = json!({"type": MESSAGE_TYPE, "user_id": "forged", "tag": "key"});
+    let wire = Message::text(frame.to_string());
+    for backend in [
+        RouteBackend::Proxy,
+        RouteBackend::Compare,
+        RouteBackend::Native,
+    ] {
+        let mut fixture = BridgeFixture::start(backend, false).await;
+        let (mut public, mut leg) = fixture.keyed(false).await;
+        public.send(wire.clone()).await;
+        if backend != RouteBackend::Native {
+            assert_eq!(leg.next("proxy/compare frame").await, wire);
+            assert!(fixture.events.try_recv().is_err());
+            continue;
+        }
+        let event = tokio::select! {
+            event = within("verified native callback", fixture.events.recv()) => event,
+            _ = leg.next("unexpected native claim relay") => panic!("native claim reached the Python leg"),
+        };
+        assert_eq!(
+            event,
+            Some(BridgeEvent::Handled(
+                fixture_caller(),
+                MESSAGE_TYPE,
+                frame.clone()
+            ))
+        );
+        assert_eq!(
+            public.text("native handler reply").await,
+            r#"{"tag":"key","type":"fixture_handled"}"#
+        );
+    }
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (mut unknown, mut unknown_leg) = fixture.open(&[], false).await;
+    unknown.send(wire.clone()).await;
+    assert_eq!(unknown_leg.next("unverified leg frame").await, wire);
+    let (mut contradictory, mut contradictory_leg) = fixture.keyed(true).await;
+    contradictory.send(wire.clone()).await;
+    assert_eq!(
+        contradictory_leg.next("contradictory leg frame").await,
+        wire
+    );
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn confined_controls_and_claims_emit_identical_python_frame() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (mut public, mut leg) = fixture.confined().await;
+    for frame in [
+        json!({"type":"subscribe","events":["*"]}),
+        json!({"type":"unsubscribe","events":["*"]}),
+        json!({"type": MESSAGE_TYPE}),
+        json!({"type": TERMINAL_ATTACH, "terminal_id":"A", "nested":[{"selector":{"sessionId":"other-session"}}]}),
+    ] {
+        public.send(Message::text(frame.to_string())).await;
+        let reply = tokio::select! {
+            reply = public.text("confined request refusal") => reply,
+            _ = leg.next("unexpected confined request relay") => panic!("refused frame reached the Python leg: {frame}"),
+        };
+        assert_eq!(reply, confined_refusal_frame(), "{frame}");
+    }
+    let marker = Message::text(r#"{"type":"heartbeat","tag":"marker"}"#);
+    public.send(marker.clone()).await;
+    assert_eq!(leg.next("next allowed bridge frame").await, marker);
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn off_loop_refusal_waits_behind_its_key() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (mut public, mut leg) = fixture.confined().await;
+    let held = json!({"type": TERMINAL_ATTACH, "terminal_id":"A", "hold":true, "tag":"held"});
+    let rejected =
+        json!({"type": TERMINAL_ATTACH, "terminal_id":"A", "nested":{"sessionId":"other-session"}});
+    let other = json!({"type": TERMINAL_ATTACH, "terminal_id":"B", "tag":"other"});
+    public.send(Message::text(held.to_string())).await;
+    let event = tokio::select! {
+        event = within("first native callback", fixture.events.recv()) => event,
+        _ = leg.next("unexpected scheduled claim relay") => panic!("scheduled claim reached the Python leg"),
+    };
+    assert!(
+        matches!(event, Some(BridgeEvent::Handled(Caller::BrowserConfined(_), TERMINAL_ATTACH, ref frame)) if frame == &held)
+    );
+    public.send(Message::text(rejected.to_string())).await;
+    public.send(Message::text(other.to_string())).await;
+    assert_eq!(
+        public.text("different-key reply first").await,
+        r#"{"tag":"other","type":"fixture_handled"}"#
+    );
+    fixture.release.send(()).expect("release first key");
+    assert_eq!(
+        public.text("first-key allowed reply").await,
+        r#"{"tag":"held","type":"fixture_handled"}"#
+    );
+    assert_eq!(
+        public.text("first-key queued refusal").await,
+        confined_refusal_frame()
+    );
+    assert!(
+        matches!(fixture.events.try_recv(), Ok(BridgeEvent::Handled(Caller::BrowserConfined(_), TERMINAL_ATTACH, ref frame)) if frame == &other)
+    );
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_binary_claim_and_unclaimed_opcode() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (mut public, mut leg) = fixture.keyed(false).await;
+    let frame = json!({"type":MESSAGE_TYPE,"tag":"binary"});
+    public
+        .send(Message::binary(frame.to_string().into_bytes()))
+        .await;
+    let event = tokio::select! {
+        event = within("binary JSON reaches the native claim", fixture.events.recv()) => event,
+        _ = leg.next("unexpected binary claim relay") => panic!("binary claim reached the Python leg"),
+    };
+    assert_eq!(
+        event,
+        Some(BridgeEvent::Handled(fixture_caller(), MESSAGE_TYPE, frame))
+    );
+    let unknown = Message::binary(br#"{ "type": "unclaimed_fixture" }"#.as_slice());
+    public.send(unknown.clone()).await;
+    assert_eq!(leg.next("unclaimed binary relay").await, unknown);
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_lifecycle_follows_welcome_and_cleans_up_once() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, leg) = fixture.keyed(false).await;
+    assert_eq!(
+        public.text("connect reply follows welcome").await,
+        CONNECTED_REPLY
+    );
+    assert_eq!(
+        fixture.events.try_recv(),
+        Ok(BridgeEvent::Connected(fixture_caller()))
+    );
+    public.send(Message::Close(None)).await;
+    drop(leg);
+    assert_eq!(
+        within("one disconnect callback", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
 }
