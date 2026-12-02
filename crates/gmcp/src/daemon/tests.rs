@@ -81,3 +81,25 @@ fn cancel_call_with_expired_managed_credential_never_rehandshakes() -> anyhow::R
         },
     )
 }
+
+#[test]
+fn handshake_transport_failures_take_the_httpx_names() {
+    use super::transport_failure;
+    use ureq::ErrorKind;
+    // A pending connect past its deadline is the one leg no portable loopback fixture
+    // can force; the wire cases cover the rest.
+    assert_eq!(
+        transport_failure(ErrorKind::ConnectionFailed, true),
+        "ConnectTimeout"
+    );
+    assert_eq!(
+        transport_failure(ErrorKind::ConnectionFailed, false),
+        "ConnectError"
+    );
+    assert_eq!(transport_failure(ErrorKind::Dns, false), "ConnectError");
+    assert_eq!(transport_failure(ErrorKind::Io, true), "ReadTimeout");
+    assert_eq!(
+        transport_failure(ErrorKind::BadStatus, false),
+        "TransportError"
+    );
+}

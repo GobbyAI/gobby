@@ -27,6 +27,16 @@ const CALL_ID_HEADER: &str = "X-Gobby-Call-Id";
 /// The daemon route that cancels a call by its id in the caller's namespace.
 const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
 
+/// The daemon route that rotates an expired managed capability for this execution.
+const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+
+/// The bound on one re-handshake after a managed capability expired (Python's
+/// `_REHANDSHAKE_TIMEOUT_SECONDS`).
+const REHANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The typed daemon error for a managed capability past its expiry.
+const CAPABILITY_EXPIRED: &str = "capability_expired";
+
 /// A daemon answer, or an unavailable answer for a request the daemon never received.
 enum Answer {
     Final(Value),
@@ -57,6 +67,9 @@ pub struct Dialer {
     tool_timeouts: Mutex<Option<BTreeMap<String, Duration>>>,
     /// Credentials the daemon handed out for Codex threads under the shared worker.
     thread_credentials: Mutex<BTreeMap<String, SessionCredential>>,
+    /// Serializes re-handshakes so concurrent expiries never rotate the same execution
+    /// at once. Unlike the identity locks, it is held across the handshake request.
+    rehandshake: Mutex<()>,
 }
 
 thread_local! {
@@ -229,6 +242,7 @@ impl Dialer {
                 .build(),
             tool_timeouts: Mutex::new(None),
             thread_credentials: Mutex::new(BTreeMap::new()),
+            rehandshake: Mutex::new(()),
             state: Mutex::new(CachedState {
                 // Only a managed run carries the machine key; an unspawned client never
                 // reads it.
@@ -469,59 +483,58 @@ impl Dialer {
         if let Some(call_id) = options.call_id {
             headers.insert(CALL_ID_HEADER.into(), call_id.into());
         }
-        let mut response = self.send(
-            method,
-            &format!("{base}{path}"),
-            body,
-            options,
-            &headers,
-            &auth,
-        );
+        let url = format!("{base}{path}");
+        let attempt = |auth: &Headers| {
+            let response = self.send(method, &url, body, options, &headers, auth);
+            self.read_reply(response, &base, path, options, bound_thread.as_ref())
+        };
+        let first = self.send(method, &url, body, options, &headers, &auth);
         // Only a managed run falls back to the machine key on rejection; a bound session
         // never does.
-        if managed && matches!(&response, Ok(response) if response.status() == 401) {
+        let (reply, recovered) = if managed
+            && matches!(&first, Ok(response) if response.status() == 401)
+        {
             auth = auth_headers()?;
             self.cached()?.auth = auth.clone();
             if !admit(&auth) {
                 return Ok(Answer::Final(cancelled_call()));
             }
-            response = self.send(
-                method,
-                &format!("{base}{path}"),
-                body,
-                options,
-                &headers,
-                &auth,
-            );
-        }
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                self.cached()?.last_preflight = None;
-                return Ok(if is_timeout(error.as_ref()) {
-                    Answer::Final(request_timeout(path, options.timeout))
-                } else if error.kind() == ureq::ErrorKind::ConnectionFailed {
-                    // Nothing accepted the connection, so nothing ran.
-                    Answer::Undelivered(unavailable(&base, "connection failed"))
-                } else {
-                    Answer::Final(unavailable(&base, "connection failed"))
-                });
+            match attempt(&auth)? {
+                // An expired capability gets one re-handshake and one resend.
+                Ok((_, text)) if error_code(&text).as_deref() == Some(CAPABILITY_EXPIRED) => {
+                    let renewed = match self.rehandshake(&base, &auth, options.dispatch)? {
+                        Ok(renewed) => renewed,
+                        Err(answer) => return Ok(Answer::Final(answer)),
+                    };
+                    if !admit(&renewed) {
+                        return Ok(Answer::Final(cancelled_call()));
+                    }
+                    let reply = attempt(&renewed)?;
+                    if matches!(&reply, Ok((_, text)) if error_code(text).as_deref() == Some(CAPABILITY_EXPIRED))
+                    {
+                        return Ok(Answer::Final(capability_expired(
+                            "handshake succeeded but still expired",
+                        )));
+                    }
+                    (reply, true)
+                }
+                reply => (reply, false),
             }
+        } else {
+            (
+                self.read_reply(first, &base, path, options, bound_thread.as_ref())?,
+                false,
+            )
         };
-        let status = response.status();
-        if status == 401
-            && let Some(thread) = &bound_thread
-            && let Ok(mut credentials) = self.thread_credentials.lock()
-        {
-            // The session ended or the key rotated; the next call exchanges again.
-            credentials.remove(thread);
-        }
-        let text = match response.into_string() {
-            Ok(text) => text,
-            Err(error) if is_timeout(&error) => {
-                return Ok(Answer::Final(request_timeout(path, options.timeout)));
-            }
-            Err(error) => return Err(error.into()),
+        // A finished recovery is terminal: the restart hold never replays it, so the
+        // logical call makes at most one handshake and one resend.
+        let settle = |answer: Answer| match answer {
+            Answer::Undelivered(value) if recovered => Answer::Final(value),
+            answer => answer,
+        };
+        let (status, text) = match reply {
+            Ok(reply) => reply,
+            Err(answer) => return Ok(settle(answer)),
         };
         if status == 200 {
             return serde_json::from_str(&text)
@@ -531,7 +544,7 @@ impl Dialer {
         if status == 503
             && let Some(detail) = backend_unavailable(&text)
         {
-            return Ok(Answer::Undelivered(unavailable(&base, &detail)));
+            return Ok(settle(Answer::Undelivered(unavailable(&base, &detail))));
         }
         if status == 409
             && let Ok(value) = serde_json::from_str::<Value>(&text)
@@ -543,6 +556,106 @@ impl Dialer {
         Ok(Answer::Final(
             json!({"success": false, "error": format!("HTTP {status}: {text}")}),
         ))
+    }
+
+    /// Read one attempt's status and body, or the final answer when its transport failed.
+    fn read_reply(
+        &self,
+        response: Result<ureq::Response, Box<ureq::Transport>>,
+        base: &str,
+        path: &str,
+        options: &RequestOptions<'_>,
+        bound_thread: Option<&String>,
+    ) -> anyhow::Result<Result<(u16, String), Answer>> {
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.cached()?.last_preflight = None;
+                return Ok(Err(if is_timeout(error.as_ref()) {
+                    Answer::Final(request_timeout(path, options.timeout))
+                } else if error.kind() == ureq::ErrorKind::ConnectionFailed {
+                    // Nothing accepted the connection, so nothing ran.
+                    Answer::Undelivered(unavailable(base, "connection failed"))
+                } else {
+                    Answer::Final(unavailable(base, "connection failed"))
+                }));
+            }
+        };
+        let status = response.status();
+        if status == 401
+            && let Some(thread) = bound_thread
+            && let Ok(mut credentials) = self.thread_credentials.lock()
+        {
+            // The session ended or the key rotated; the next call exchanges again.
+            credentials.remove(thread);
+        }
+        match response.into_string() {
+            Ok(text) => Ok(Ok((status, text))),
+            Err(error) if is_timeout(&error) => {
+                Ok(Err(Answer::Final(request_timeout(path, options.timeout))))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Re-handshake once after the managed capability expired, serialized across this
+    /// process's calls (stdio_proxy.py:245-280). Returns the renewed credential headers
+    /// for one resend, or the final answer: the typed blocker, or the cancelled answer.
+    fn rehandshake(
+        &self,
+        base: &str,
+        auth: &Headers,
+        dispatch: Option<&CallDispatch>,
+    ) -> anyhow::Result<Result<Headers, Value>> {
+        let cancelled = || dispatch.is_some_and(CallDispatch::is_cancelled);
+        if cancelled() {
+            return Ok(Err(cancelled_call()));
+        }
+        let _serialized = self
+            .rehandshake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled() {
+            return Ok(Err(cancelled_call()));
+        }
+        let packet = json!({
+            "machine_id": gobby_core::machine::read_local_machine_id().unwrap_or_default(),
+            "project_id": std::env::var("GOBBY_PROJECT_ID").unwrap_or_default(),
+            "session_id": env_value("GOBBY_SESSION_ID"),
+        });
+        let options = RequestOptions {
+            timeout: REHANDSHAKE_TIMEOUT,
+            ..RequestOptions::default()
+        };
+        // The handshake presents only the current credential, never the call's headers.
+        let response = self.send(
+            "POST",
+            &format!("{base}{HANDSHAKE_PATH}"),
+            Some(&packet),
+            &options,
+            &Headers::new(),
+            auth,
+        );
+        let failure = match response {
+            Err(error) => transport_failure(error.kind(), is_timeout(error.as_ref())).to_owned(),
+            Ok(response) => {
+                let status = response.status();
+                match response.into_string() {
+                    Err(error) => {
+                        transport_failure(ureq::ErrorKind::Io, is_timeout(&error)).to_owned()
+                    }
+                    Ok(_) if status == 200 => {
+                        let renewed = auth_headers()?;
+                        self.cached()?.auth = renewed.clone();
+                        return Ok(Ok(renewed));
+                    }
+                    Ok(text) => error_code(&text).unwrap_or_else(|| format!("HTTP {status}")),
+                }
+            }
+        };
+        Ok(Err(capability_expired(&format!(
+            "re-handshake failed ({failure})"
+        ))))
     }
 
     /// Send at most one cancel for a call, with the exact context its attempt in flight
@@ -675,6 +788,46 @@ fn unbound_refusal() -> Value {
         "error_code": "session_credential_unbound",
         "error": "this session has no session-bound credential, so the request was not sent; start the session from its CLI so its SessionStart hook stores one. A Codex thread on Codex's shared app-server binds once its start has registered it to that worker and its session exists; if it still cannot, relaunch it with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)",
     })
+}
+
+/// A typed daemon error from a JSON body: `error_code`, else the authentication
+/// middleware's `code` (stdio_proxy.py:116-123). Python's falsy values select nothing.
+fn error_code(text: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(text).ok()?;
+    let truthy = |value: &&Value| match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64() != Some(0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    };
+    [&body["error_code"], &body["code"]]
+        .into_iter()
+        .find(truthy)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The typed blocker for a seat whose managed capability can no longer be refreshed.
+fn capability_expired(detail: &str) -> Value {
+    json!({
+        "success": false,
+        "error_code": CAPABILITY_EXPIRED,
+        "error": format!("managed capability expired; {detail}; this seat cannot refresh its Gobby access"),
+    })
+}
+
+/// The name Python's httpx gives a handshake transport failure. A timeout while writing
+/// the request reads `ReadTimeout` here, where httpx names it `WriteTimeout`.
+fn transport_failure(kind: ureq::ErrorKind, timed_out: bool) -> &'static str {
+    match kind {
+        ureq::ErrorKind::Dns => "ConnectError",
+        ureq::ErrorKind::ConnectionFailed if timed_out => "ConnectTimeout",
+        ureq::ErrorKind::ConnectionFailed => "ConnectError",
+        _ if timed_out => "ReadTimeout",
+        _ => "TransportError",
+    }
 }
 
 fn backend_unavailable(text: &str) -> Option<String> {

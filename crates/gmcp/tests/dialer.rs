@@ -451,6 +451,50 @@ fn managed_expiry_handshake_with_malformed_http_reports_transport_error() -> any
 }
 
 #[test]
+fn restart_hold_never_replays_a_finished_expiry_recovery() -> anyhow::Result<()> {
+    const HOLD_PATH: &str = "/api/mcp/gobby-agents/tools/send_message";
+    let starting = || {
+        Response::json(
+            503,
+            json!({"status": "unavailable", "backend": {"state": "starting"}}),
+        )
+    };
+    with_expiry_responses(
+        vec![
+            Response::json(401, json!({})),
+            expired(),
+            Response::json(200, json!({})),
+            starting(),
+            // A replayed call would find a second recovery that succeeds.
+            Response::json(401, json!({})),
+            expired(),
+            Response::json(200, json!({})),
+            Response::json(200, json!({"replayed": true})),
+        ],
+        |root, server, dialer| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs_f64();
+            fs::write(
+                root.join("shutdown_intent_active.json"),
+                format!(r#"{{"source":"cli_restart","intent":"restart","timestamp":{now}}}"#),
+            )?;
+            let answer = dialer.request("POST", HOLD_PATH, Some(&json!({})), Default::default());
+            assert_eq!(answer["error_code"], "DAEMON_UNAVAILABLE", "{answer}");
+            assert_eq!(
+                server
+                    .requests()
+                    .iter()
+                    .map(|request| request.path.as_str())
+                    .collect::<Vec<_>>(),
+                [HOLD_PATH, HOLD_PATH, HANDSHAKE_PATH, HOLD_PATH]
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn persistent_managed_expiry_returns_the_typed_blocker_without_more_attempts() -> anyhow::Result<()>
 {
     with_expiry_responses(
