@@ -34,6 +34,7 @@ from gobby.storage.sessions import SessionManager
 from gobby.storage.tasks import LocalTaskManager, Task
 from gobby.storage.worktrees import LocalWorktreeManager
 from gobby.utils.daemon_git import GitFailed, GitResult, GitTimeout, daemon_git
+from gobby.workflows.checkout_fingerprint import file_fingerprint
 from gobby.workflows.commit_guard import (
     DirtyEditOwnershipInspectionError,
     active_owned_dirty_paths,
@@ -978,16 +979,23 @@ async def test_rule3_directory_write_allows_requester_owned_child(
     _git(h.repo, "add", "sub/owned.txt")
     _git(h.repo, "commit", "-m", "owned subdirectory base")
     (h.repo / "sub/owned.txt").write_text("requester dirt\n", encoding="utf-8")
+    unrelated = h.repo / "unrelated.txt"
+    unrelated.write_text("other owned work\n", encoding="utf-8")
+    recorded = ["sub/owned.txt", "unrelated.txt"]
     SessionVariableManager(h.db).merge_variables(
         h.current_session.id,
         {
-            "session_dirty_files": ["sub/owned.txt"],
-            "session_dirty_file_checkouts": {str(h.repo): ["sub/owned.txt"]},
-            **_content_ledger(h, h.current_task, ["sub/owned.txt"]),
+            "session_dirty_files": recorded,
+            "session_dirty_file_checkouts": {str(h.repo): recorded},
+            **_content_ledger(h, h.current_task, recorded),
         },
     )
-    response = await h.handler._evaluate_rules(h.event("git restore -- sub"))
+    with patch(
+        "gobby.workflows.dirty_edit_grants.file_fingerprint", wraps=file_fingerprint
+    ) as digest:
+        response = await h.handler._evaluate_rules(h.event("git restore -- sub"))
     assert response.decision == "allow", response.reason
+    assert {call.args[0] for call in digest.call_args_list} == {h.repo / "sub/owned.txt"}
 
 
 @pytest.mark.asyncio

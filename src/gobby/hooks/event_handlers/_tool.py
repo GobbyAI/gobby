@@ -209,7 +209,11 @@ class ToolEventHandlerMixin(EditAttributionMixin):
                         "Retry after the repository and daemon are available."
                     ),
                 )
-            if tool_name == "Bash" and not unproven_shell_cwd:
+            if (
+                tool_name == "Bash"
+                and not unproven_shell_cwd
+                and input_data.get("canonical_read_only") is not True
+            ):
                 self._snapshot_shell_writes(event, session_id)
                 self._begin_worktree_shell_call(event, session_id, project_id)
 
