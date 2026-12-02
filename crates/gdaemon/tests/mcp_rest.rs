@@ -116,6 +116,7 @@ struct Log {
     sends: Mutex<Vec<Value>>,
     relays: Mutex<Vec<(String, String, String)>>,
     handed: Mutex<Vec<Handed>>,
+    intents: Mutex<Vec<Option<String>>>,
     leases: AtomicUsize,
 }
 
@@ -146,6 +147,11 @@ impl Log {
 
     fn handed(&self) -> Vec<Handed> {
         self.handed.lock().expect("the handed log").clone()
+    }
+
+    /// The intent each Native dispatch's tool context carried.
+    fn intents(&self) -> Vec<Option<String>> {
+        self.intents.lock().expect("the intent log").clone()
     }
 
     fn phases(&self) -> Vec<String> {
@@ -408,6 +414,10 @@ impl Family {
                     context.project_id.clone(),
                     arguments.clone(),
                 ));
+                log.intents
+                    .lock()
+                    .expect("the intent log")
+                    .push(context.intent.clone());
                 let result = answer(&arguments);
                 async move { Ok(result) }
             },
@@ -1448,6 +1458,68 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
                 Some(DISPATCH_PROJECT.to_owned()),
                 json!({"a": 1})
             )]
+        );
+    });
+}
+
+/// The per-tool route reads `intent` as Starlette parses a query string: `+` is a space and
+/// percent escapes decode, in keys and values alike, and the last value stands. The decoded
+/// intent reaches the Native handler's context and both completion legs, whose offloaded
+/// envelopes carry its matches. A percent-encoded tool segment dispatches as its decoded
+/// name.
+#[test]
+fn a_percent_encoded_intent_is_decoded_and_reaches_the_handler_and_both_completions() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.endpoint(Ep::Echo(
+            OTHER_PROJECT,
+            json!({"success": true, "text": "y".repeat(LARGE)}),
+        ));
+        let at = |server: &str, tool: &str, query: &str| {
+            Req::post(
+                &format!("/api/mcp/{server}/tools/{tool}{query}"),
+                &json!({}),
+            )
+        };
+        let native = fixture
+            .send(&at(NATIVE, "large_tool", "?intent=read%20only"))
+            .await;
+        let echoed = fixture
+            .send(&at(
+                NATIVE,
+                "native%5Ftool",
+                "?in%74ent=first&intent=read+only",
+            ))
+            .await;
+        let proxied = fixture
+            .send(&at(REMOTE, "remote_tool", "?intent=read%20only"))
+            .await;
+        for envelope in [&native, &proxied] {
+            assert_eq!(
+                (
+                    envelope.status,
+                    &envelope.body["offloaded"],
+                    envelope.body["matches"].is_array()
+                ),
+                (200, &json!(true), true),
+                "{envelope:?}"
+            );
+        }
+        assert_eq!(echoed, ok(json!({"success": true, "echo": {}})));
+        assert_eq!(
+            fixture.log.intents(),
+            [Some("read only".to_owned()), Some("read only".to_owned())]
+        );
+        assert_eq!(
+            fixture.log.events(),
+            [
+                "context",
+                "native large_tool",
+                "context",
+                "native native_tool",
+                "endpoint"
+            ]
         );
     });
 }
