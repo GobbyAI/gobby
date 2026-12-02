@@ -11,12 +11,19 @@
       "tasks",
       "restore",
       "--input",
-      "@root:cwd@/cli-v2-backup.jsonl"
+      "@root:cwd@/cli-v2-restore.jsonl"
     ],
     "stdin": null,
-    "cwd": "project"
+    "cwd": "checkout"
   },
   "seed": [
+    {
+      "file": {
+        "path": "cli-v2-restore.jsonl",
+        "mtime": "2026-01-01T00:00:00Z",
+        "text": "{\"id\":\"c2000000-0000-4000-8000-000000000006\",\"project_id\":\"00000000-0000-0000-0000-000000000e2e\",\"title\":\"Synthetic standalone task\",\"priority\":3,\"task_type\":\"task\",\"category\":\"code\",\"created_at\":\"2026-01-06T00:00:00Z\",\"updated_at\":\"2026-01-06T00:00:00Z\",\"seq_num\":6,\"path_cache\":\"6\"}\n{\"id\":\"c2000000-0000-4000-8000-000000000005\",\"project_id\":\"00000000-0000-0000-0000-000000000e2e\",\"title\":\"Synthetic stale title\",\"priority\":2,\"task_type\":\"feature\",\"category\":\"code\",\"created_at\":\"2026-01-05T00:00:00Z\",\"updated_at\":\"2026-01-05T00:00:00Z\",\"seq_num\":5,\"path_cache\":\"5\"}\n"
+      }
+    },
     {
       "sql": "cli_v2_tasks.sql"
     },

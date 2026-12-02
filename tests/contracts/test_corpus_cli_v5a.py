@@ -399,6 +399,20 @@ def test_pipeline_execution_deltas_key_on_a_unique_column() -> None:
     assert not shared_keys, f"pipeline execution deltas keyed on a shared column: {shared_keys}"
 
 
+def test_rules_import_refuses_an_invalid_rule_and_still_writes_its_valid_sibling() -> None:
+    cases = [c for c in _cases() if c["name"] == "cli_v5a_rules_import_invalid_when"]
+    assert cases, "no case imports a file with one invalid rule"
+    (case,) = cases
+    seeded = {f"@root:cwd@/{step['file']['path']}" for step in case["seed"] if "file" in step}
+    assert _argv(case)[2] in seeded, "the import reads a file its own seed does not write"
+    assert _exit(case) == 1 and case["response"]["stdout"] == ""
+    stderr = case["response"]["stderr"]
+    assert "cli-v5a-mixed-invalid" in stderr and "'(' was never closed" in stderr, stderr
+    (delta,) = _deltas(case, "rule_definitions")
+    assert [row["name"] for row in delta["recorded"]["added"]] == ["cli-v5a-mixed-valid"]
+    assert (delta["recorded"]["removed"], delta["recorded"]["changed"]) == ([], [])
+
+
 def test_definition_reads_are_scoped_to_the_familys_synthetic_definitions() -> None:
     cases = _cases()
     assert pilot_family.startup(FAMILY).get("synthetic_only") is True, (

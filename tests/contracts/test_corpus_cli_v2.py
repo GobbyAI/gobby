@@ -246,6 +246,16 @@ def test_cli_v2_cases_are_pinned_in_manifest_order() -> None:
     assert every is not None and set(files) <= set(every), f"{FAMILY} is not in the full pin"
 
 
+def test_the_restore_case_reads_its_own_seeded_file_and_restores_only_the_absent_task() -> None:
+    (case,) = [case for case in _cases() if case["name"] == "cli_v2_tasks_restore_backup"]
+    seeded = {f"@root:cwd@/{step['file']['path']}" for step in case["seed"] if "file" in step}
+    assert _argv(case)[-1] in seeded, "the restore case reads a file its own seed does not write"
+    assert case["response"] == {"exit": 0, "stdout": "Restored 1 tasks\n", "stderr": ""}
+    (delta,) = case["db_delta"]
+    added = [row["seq_num"] for row in delta["recorded"]["added"]]
+    assert (added, delta["recorded"]["removed"], delta["recorded"]["changed"]) == ([6], [], [])
+
+
 def test_cli_v2_cases_pass_the_cli_send_policy(tmp_path: Path) -> None:
     cases = _cases()
     root = tmp_path.resolve() / "cli" / FAMILY
