@@ -1,0 +1,261 @@
+//! HTTP record contract probes against a private, migrated PostgreSQL database.
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use gobby_core::{
+    admission::{Admission, Caller},
+    bootstrap::RouteBackend,
+    family::{
+        ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
+        PublishRefused, config_channel,
+    },
+    postgres::connect_readwrite_without_grant,
+    postgres_pool::{Pool, PoolSettings},
+    route_family::RouteFamily,
+    schema::{SchemaRunner, schema_identity},
+};
+use gobby_memory::MemoryFamily;
+use gobby_test_support::{
+    database::{RunDatabase, start_migrated_run_database},
+    hub_guard::{check_test_hub, database_url_for_tests},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const CORPUS_LIST: &str = include_str!("../../../tests/contracts/v3/memory_list_ok.json");
+const CORPUS_STATS: &str = include_str!("../../../tests/contracts/v3/memory_stats_ok.json");
+const CORPUS_GET: &str = include_str!("../../../tests/contracts/v3/memory_get_ok.json");
+const CORPUS_ABSENT: &str = include_str!("../../../tests/contracts/v3/memory_get_absent.json");
+const SEED: &str = include_str!("../../../tests/contracts/v3/seeds/memory_get_ok.sql");
+const PROJECT: &str = "00000000-0000-0000-0000-000000000e2e";
+const MEMORY: &str = "a1c532a9-91d3-55d0-8bd2-534f4e767e42";
+const HIDDEN: &str = "e4c532a9-91d3-55d0-8bd2-534f4e767e42";
+
+struct RefusingPublisher;
+
+impl FramePublisher for RefusingPublisher {
+    fn publish_frames(&self, _: &Value, _: Vec<String>) -> Result<(), PublishRefused> {
+        Err(PublishRefused)
+    }
+}
+
+fn pool(url: &str) -> Arc<Pool> {
+    Arc::new(
+        Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-memory-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("build lazy test pool"),
+    )
+}
+
+fn context(pool: Arc<Pool>) -> FamilyContext {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    FamilyContext::new(ContextParts {
+        publisher: Arc::new(RefusingPublisher),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home: PathBuf::new(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions: Extensions::new(),
+    })
+}
+
+async fn database(seed: bool) -> RunDatabase {
+    tokio::task::spawn_blocking(move || {
+        let url = database_url_for_tests().expect("set isolated test hub URL");
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("use isolated test hub");
+        let identity = schema_identity();
+        let db = start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut connection = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut connection, "public")?.apply()?;
+                Ok(())
+            },
+        )
+        .expect("clone migrated test database");
+        if seed {
+            let mut connection =
+                connect_readwrite_without_grant(db.url()).expect("open private test database");
+            connection
+                .execute(
+                    "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'memory test')",
+                    &[&PROJECT],
+                )
+                .expect("seed memory project");
+            connection.batch_execute(SEED).expect("seed corpus memory");
+        }
+        db
+    })
+    .await
+    .expect("database fixture task")
+}
+
+async fn execute(db: &RunDatabase, sql: String) {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut connection =
+            connect_readwrite_without_grant(&url).expect("open private test database");
+        connection.batch_execute(&sql).expect("seed test rows");
+    })
+    .await
+    .expect("seed task");
+}
+
+fn request(path: &str) -> Request<Body> {
+    Request::builder()
+        .uri(path)
+        .extension(Admission::Admitted(Caller::BreakGlass))
+        .body(Body::empty())
+        .expect("valid test request")
+}
+
+async fn get(family: &dyn RouteFamily<()>, path: &str) -> (StatusCode, Value) {
+    let response = family.router().oneshot(request(path)).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    (parts.status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn assert_corpus(family: &dyn RouteFamily<()>, source: &str) {
+    let fixture: Value = serde_json::from_str(source).unwrap();
+    let path = fixture["request"]["path"].as_str().unwrap();
+    assert_eq!(
+        get(family, path).await,
+        (
+            StatusCode::from_u16(fixture["response"]["status"].as_u64().unwrap() as u16).unwrap(),
+            fixture["response"]["body"].clone(),
+        ),
+        "{path}",
+    );
+}
+
+#[tokio::test]
+async fn list_matches_python() {
+    let db = database(true).await;
+    let family = MemoryFamily::default();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context(pool(db.url()))).await.unwrap();
+    execute(
+        &db,
+        format!("UPDATE memories SET deleted_at = now() WHERE id = '{MEMORY}'"),
+    )
+    .await;
+    assert_corpus(family, CORPUS_LIST).await;
+    let (status, page) = get(
+        family,
+        &format!("/api/memories?visibility=all&project_id={PROJECT}&limit=0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page, json!({"memories": [], "total_memories": 1}));
+}
+
+#[tokio::test]
+async fn get_matches_python() {
+    let db = database(true).await;
+    let family = MemoryFamily::default();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context(pool(db.url()))).await.unwrap();
+    assert_corpus(family, CORPUS_GET).await;
+    assert_corpus(family, CORPUS_ABSENT).await;
+    let other_project = "00000000-0000-4000-8000-0000000000aa";
+    assert_eq!(
+        get(
+            family,
+            &format!("/api/memories/{MEMORY}?project_id={other_project}")
+        )
+        .await,
+        (StatusCode::NOT_FOUND, json!({"detail": "Memory not found"}))
+    );
+    execute(
+        &db,
+        format!(
+            "INSERT INTO memories (id, project_id, memory_type, content, source_type) \
+             VALUES ('{HIDDEN}', '{PROJECT}', 'fact', 'hidden', 'user'); \
+             UPDATE memories SET deleted_at = now() WHERE id = '{HIDDEN}'"
+        ),
+    )
+    .await;
+    assert_eq!(
+        get(family, &format!("/api/memories/{HIDDEN}")).await,
+        (StatusCode::NOT_FOUND, json!({"detail": "Memory not found"}))
+    );
+    assert_eq!(
+        get(family, "/api/memories/a1c532a9").await,
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"detail": "Internal server error"}),
+        )
+    );
+}
+
+#[tokio::test]
+async fn stats_matches_python() {
+    let db = database(false).await;
+    let family = MemoryFamily::default();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context(pool(db.url()))).await.unwrap();
+    assert_corpus(family, CORPUS_STATS).await;
+}
+
+#[tokio::test]
+async fn family_shell_and_placement() {
+    let db = database(false).await;
+    let pool = pool(db.url());
+    let node = MemoryFamily::default();
+    let node: &dyn RouteFamily<()> = &node;
+    node.start(&FamilyContext::unconfigured()).await.unwrap();
+    let (parts, _) = request("/api/memories").into_parts();
+    assert_eq!(node.default_backend(), RouteBackend::Proxy);
+    assert!(!node.claims(&parts));
+
+    let hub = MemoryFamily::default();
+    let hub: &dyn RouteFamily<()> = &hub;
+    hub.start(&context(Arc::clone(&pool))).await.unwrap();
+    assert_eq!(hub.default_backend(), RouteBackend::Proxy);
+    assert_eq!(
+        pool.status().size,
+        0,
+        "assembly opened a database connection"
+    );
+    assert!(
+        hub.claims(&parts),
+        "explicit native hub requests can be routed"
+    );
+    assert_corpus(hub, CORPUS_LIST).await;
+}
+
+#[tokio::test]
+async fn unexpected_read_errors_are_safe_and_waived() {
+    let family = MemoryFamily::default();
+    let family: &dyn RouteFamily<()> = &family;
+    family
+        .start(&context(pool("postgresql://127.0.0.1:1/unreachable")))
+        .await
+        .unwrap();
+    assert_eq!(
+        get(family, "/api/memories").await,
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"detail": "Internal server error"}),
+        )
+    );
+}
