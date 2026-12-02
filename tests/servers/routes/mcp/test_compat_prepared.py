@@ -25,15 +25,16 @@ import gobby.runner_backend as runner_backend
 from gobby.config.app import DaemonConfig
 from gobby.hooks.hook_manager import HookManager
 from gobby.mcp_proxy.manager import MCPClientManager
-from gobby.mcp_proxy.models import MCPServerConfig
+from gobby.mcp_proxy.models import MCPError, MCPServerConfig
 from gobby.mcp_proxy.server import GobbyDaemonTools
+from gobby.mcp_proxy.services.tool_proxy import ToolProxyService
 from gobby.mcp_proxy.tools.internal import InternalRegistryManager, InternalToolRegistry
 from gobby.servers.auth_service import AuthService
 from gobby.servers.http import HTTPServer
 from gobby.servers.routes.mcp.endpoints import compat
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.mcp import LocalMCPManager
-from gobby.storage.projects import LocalProjectManager
+from gobby.storage.projects import GLOBAL_PROJECT_ID, LocalProjectManager
 from gobby.storage.sessions import SessionManager
 from tests.fixtures.isolated_checkout import install_isolated_checkout_project
 from tests.fixtures.postgres import TEST_USER_ID
@@ -538,6 +539,70 @@ async def test_an_external_row_edited_in_place_dispatches_to_the_edited_row(
             "url": "https://external-b.example.test",
         }
     ]
+
+
+async def test_prepared_validation_uses_the_decided_config_schema(
+    world: PreparedWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decided = MCPServerConfig(
+        name=EXTERNAL, project_id=GLOBAL_PROJECT_ID, transport="stdio", command="unused"
+    )
+    world.manager.add_server_config(decided)
+    world.manager.cache_discovered_tools(
+        decided.id, [{"name": "lookup", "inputSchema": LOOKUP_SCHEMA}]
+    )
+    # This payload fits the new project definition but violates the decided schema.
+    arguments = {"query": True}
+    ticket = _issue(world, EXTERNAL, "lookup", arguments, compat.ExternalTarget(decided.id))
+    get_schema = cast(ToolProxyService, world.service).get_tool_schema
+
+    async def add_nearer_definition(
+        server_name: str, tool_name: str, **scope: str | None
+    ) -> dict[str, Any]:
+        nearer = _add_external(world, EXTERNAL, "https://nearer.example.test")
+        nearer_schema = {**LOOKUP_SCHEMA, "properties": {"query": {"type": "boolean"}}}
+        world.manager.cache_discovered_tools(
+            nearer.id, [{"name": "lookup", "inputSchema": nearer_schema}]
+        )
+        return await get_schema(server_name, tool_name, **scope)
+
+    monkeypatch.setattr(world.service, "get_tool_schema", add_nearer_definition)
+
+    reply = await _prepared(world, EXTERNAL, "lookup", arguments, ticket)
+
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert body["dispatched"] is False, body
+    assert body["error_code"] == "INVALID_ARGUMENTS"
+    assert world.probes.external == []
+
+
+async def test_prepared_lookup_connect_failure_uses_one_retry_budget(
+    world: PreparedWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = MCPServerConfig(
+        name=EXTERNAL, project_id=world.project_id, transport="stdio", command="unused"
+    )
+    world.manager.add_server_config(config)
+    monkeypatch.delattr(world.manager, "get_client_session")
+    monkeypatch.setattr(world.manager._lazy_connector.retry_config, "initial_delay", 0.0)
+    attempts: list[str] = []
+
+    async def refuse_start(server: MCPServerConfig) -> None:
+        attempts.append(server.id)
+        raise MCPError("server process exited before the handshake")
+
+    monkeypatch.setattr(world.manager, "_connect_server", refuse_start)
+    arguments = {"query": "hello"}
+    ticket = _issue(world, EXTERNAL, "lookup", arguments, compat.ExternalTarget(config.id))
+
+    reply = await _prepared(world, EXTERNAL, "lookup", arguments, ticket)
+
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert body["result"]["error"] == f"Failed to connect to '{EXTERNAL}' after 4 attempts"
+    assert attempts == [config.id] * 4
+    assert world.probes.external == []
 
 
 async def test_a_replaced_internal_registry_is_not_dispatched(world: PreparedWorld) -> None:
