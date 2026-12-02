@@ -1,0 +1,1634 @@
+//! The REST tool routes on the native mount, against a scripted worker and a stand-in for
+//! Python that serves both the compatibility endpoint and Python's own routes.
+//!
+//! Every case drives a real front door. The native mount's gateway is built from the
+//! production constructors: the preflight as the Native policy, the resolving preflight and
+//! the endpoint client as the Proxy backend, and completion over the isolated test hub. A
+//! Native fixture server is compiled Native; a Proxy fixture server has no entry, so its
+//! tools are Proxy.
+//!
+//! - The rows claim exactly the five REST paths, percent-encoded segments included, and the
+//!   Proxy mount answers them as a front door without the gateway does.
+//! - A caller class with no outbound form, a body Python alone reads, and a pass-running
+//!   Native call with no caller session relay whole; the list routes relay whole.
+//! - A call takes the route's own checks, then the caller context from the endpoint where
+//!   it needs one, then the call entry: the policy pass only where it runs, the dispatch,
+//!   completion, and Python's REST shapes and counters.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{HeaderName, HeaderValue, Method, Request};
+use bytes::Bytes;
+use gobby_core::admission::AgentClaims;
+use gobby_core::api_key_format;
+use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
+use gobby_core::json::Json;
+use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_core::schema::SchemaRunner;
+use gobby_core::telemetry::{SampleValue, Telemetry};
+use gobby_core::tool_error_text::extract_error_snippet;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::auth::AuthState;
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::internal_call::InternalCaller;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire};
+use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CallReq, CompatClient};
+use gobby_daemon::mcp::dispatch::PreDispatch;
+use gobby_daemon::mcp::intercept::NativeTools;
+use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
+use gobby_daemon::mcp::preflight::{Preflight, WorkerHandle};
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::{serve_completion, serve_proxy};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+
+use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION, FixedKey, auth};
+use crate::mcp_runtime::{ContextHandles, no_node_name};
+
+/// The Native fixture server and the Proxy fixture server, which has no entry.
+const NATIVE: &str = "fixture-rest-native";
+const REMOTE: &str = "fixture-rest-remote";
+const KEY: &str = "fixture-rest-key";
+/// The project the op and the endpoint answer as the dispatch project.
+const DISPATCH_PROJECT: &str = "4b000000-0000-4000-8000-0000000000cc";
+/// A project only the endpoint names.
+const OTHER_PROJECT: &str = "4b000000-0000-4000-8000-0000000000ee";
+/// The session an agent bearer is bound to.
+const AGENT_SESSION: &str = "4b000000-0000-4000-8000-0000000000ab";
+const TICKET: &str = "fixture-rest-ticket";
+/// Characters in a large result: over the default offload threshold.
+const LARGE: usize = 20_000;
+const WRAPPER: &str = "x-gobby-mcp-wrapper-protocol-version";
+const CLI_INTERNAL: &str = "x-gobby-cli-internal";
+const BREAK_GLASS: &str = "fixture-rest-break-glass";
+const SIGNING_KEY: [u8; 32] = [13; 32];
+const FORGING_KEY: [u8; 32] = [14; 32];
+/// A loopback peer, which break-glass needs.
+const PEER: &str = "127.0.0.1:4000";
+const CONTEXT_PATH: &str = "/api/internal/mcp-compat/tools/context";
+const MIB: usize = 1024 * 1024;
+
+/// What one Native handler was given: its session, its project and its arguments.
+type Handed = (Option<String>, Option<String>, Value);
+
+/// Every fixture part writes one ordered log: op frames, context requests, endpoint calls,
+/// relays to Python's routes and Native dispatches, and what each received.
+#[derive(Default)]
+struct Log {
+    events: Mutex<Vec<String>>,
+    ops: Mutex<Vec<Value>>,
+    contexts: Mutex<Vec<Value>>,
+    sends: Mutex<Vec<Value>>,
+    relays: Mutex<Vec<(String, String, String)>>,
+    handed: Mutex<Vec<Handed>>,
+    leases: AtomicUsize,
+}
+
+impl Log {
+    fn note(&self, event: String) {
+        self.events.lock().expect("the event log").push(event);
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().expect("the event log").clone()
+    }
+
+    fn ops(&self) -> Vec<Value> {
+        self.ops.lock().expect("the op log").clone()
+    }
+
+    fn contexts(&self) -> Vec<Value> {
+        self.contexts.lock().expect("the context log").clone()
+    }
+
+    fn sends(&self) -> Vec<Value> {
+        self.sends.lock().expect("the send log").clone()
+    }
+
+    fn relays(&self) -> Vec<(String, String, String)> {
+        self.relays.lock().expect("the relay log").clone()
+    }
+
+    fn handed(&self) -> Vec<Handed> {
+        self.handed.lock().expect("the handed log").clone()
+    }
+
+    fn phases(&self) -> Vec<String> {
+        self.ops()
+            .iter()
+            .map(|op| op["phase"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The scripted worker: each before phase answers the next scripted reply, after running the
+// armed action if any; every after phase answers that it ran.
+
+type Action = Box<dyn FnOnce() + Send>;
+
+struct Scripted {
+    log: Arc<Log>,
+    before: Arc<Mutex<VecDeque<Value>>>,
+    armed: Arc<Mutex<Option<Action>>>,
+}
+
+impl WorkerChannel for Scripted {
+    async fn exchange(&mut self, bytes: &[u8], _limit: usize) -> Result<Vec<u8>, ChannelError> {
+        let frame: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+        let request = frame["body"]["params"]["request"].clone();
+        let phase = request["phase"].as_str().unwrap_or("").to_owned();
+        self.log.note(format!("op {phase}"));
+        self.log.ops.lock().expect("the op log").push(request);
+        let result = if phase == "before" {
+            if let Some(action) = self.armed.lock().expect("the armed action").take() {
+                action();
+            }
+            self.before
+                .lock()
+                .expect("the script")
+                .pop_front()
+                .ok_or(ChannelError)?
+        } else {
+            json!({"after_ran": true, "after_error": null, "tracked": true, "refused": null})
+        };
+        Ok(json!({
+            "protocol_version": 1,
+            "generation": frame["generation"],
+            "operation_id": frame["operation_id"],
+            "result": result,
+        })
+        .to_string()
+        .into_bytes())
+    }
+}
+
+struct Worker {
+    log: Arc<Log>,
+    before: Arc<Mutex<VecDeque<Value>>>,
+    armed: Arc<Mutex<Option<Action>>>,
+}
+
+impl Worker {
+    fn generation(&self, number: u64) -> (ExchangeDriver, ExchangeClient<Scripted>) {
+        let (retire, _retired): (mpsc::UnboundedSender<Retire>, _) = mpsc::unbounded_channel();
+        ExchangeDriver::spawn(
+            Scripted {
+                log: Arc::clone(&self.log),
+                before: Arc::clone(&self.before),
+                armed: Arc::clone(&self.armed),
+            },
+            WorkerSession::new(number).expect("a nonzero generation"),
+            retire,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The stand-in for Python: the compatibility endpoint's context and call routes by script,
+// and every other route answered as relayed.
+
+/// What the endpoint's context route answers.
+enum Ctx {
+    /// The caller session, with the fixture's caller and dispatch projects.
+    Session(Option<&'static str>),
+    /// Python's own refusal, raised through the endpoint.
+    Status(u16, Value),
+}
+
+/// What the endpoint's call route answers.
+enum Ep {
+    /// A dispatched dict result in the decided session, or the caller session when nothing
+    /// was decided, and in this dispatch project.
+    Echo(&'static str, Value),
+    /// A dispatched MCP tool result.
+    Tool(Value),
+}
+
+struct Script {
+    contexts: Mutex<VecDeque<Ctx>>,
+    calls: Mutex<VecDeque<Ep>>,
+}
+
+fn dispatched(request: &Value, project: &str, result_type: &str, result: Value) -> Value {
+    let session = match &request["decided"]["session_id"] {
+        Value::String(session) => json!(session),
+        _ => json!(CALLER_SESSION),
+    };
+    json!({
+        "compat": 1,
+        "dispatched": true,
+        "outcome_class": "executed",
+        "server_name": request["server_name"],
+        "tool_name": request["tool_name"],
+        "arguments": request["arguments"],
+        "effective_session_id": session,
+        "project_id": project,
+        "result_type": result_type,
+        "result": result,
+    })
+}
+
+fn answer(status: u16, body: &Value) -> hyper::Response<Full<Bytes>> {
+    hyper::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("a reply")
+}
+
+fn reply(log: &Log, script: &Script, method: &Method, target: &str, body: &[u8]) -> (u16, Value) {
+    let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    if target == CONTEXT_PATH {
+        log.note("context".into());
+        log.contexts.lock().expect("the context log").push(request);
+        let step = script
+            .contexts
+            .lock()
+            .expect("the context script")
+            .pop_front();
+        return match step.unwrap_or(Ctx::Session(Some(CALLER_SESSION))) {
+            Ctx::Session(session) => (
+                200,
+                json!({
+                    "compat": 1, "session_id": session, "project_id": CALLER_PROJECT,
+                    "dispatch_project_id": DISPATCH_PROJECT,
+                }),
+            ),
+            Ctx::Status(status, body) => (status, body),
+        };
+    }
+    if target == COMPAT_CALL_PATH {
+        log.note("endpoint".into());
+        log.sends
+            .lock()
+            .expect("the send log")
+            .push(request.clone());
+        let step = script.calls.lock().expect("the call script").pop_front();
+        return match step {
+            Some(Ep::Echo(project, result)) => (200, dispatched(&request, project, "dict", result)),
+            Some(Ep::Tool(result)) => (
+                200,
+                dispatched(&request, DISPATCH_PROJECT, "call_tool_result", result),
+            ),
+            None => (500, json!({"error": "unscripted"})),
+        };
+    }
+    log.note(format!("relay {method} {target}"));
+    log.relays.lock().expect("the relay log").push((
+        method.to_string(),
+        target.to_owned(),
+        String::from_utf8_lossy(body).into_owned(),
+    ));
+    (200, json!({"relayed": format!("{method} {target}")}))
+}
+
+async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the stand-in for Python");
+    let address = listener.local_addr().expect("its address");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (log, script) = (Arc::clone(&log), Arc::clone(&script));
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let (log, script) = (Arc::clone(&log), Arc::clone(&script));
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let body = body
+                            .collect()
+                            .await
+                            .map(|body| body.to_bytes())
+                            .unwrap_or_default();
+                        let target = parts.uri.to_string();
+                        let (status, body) = reply(&log, &script, &parts.method, &target, &body);
+                        Ok::<_, Infallible>(answer(status, &body))
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    address
+}
+
+// ---------------------------------------------------------------------------------------
+// The Native fixture tools.
+
+struct Family(Arc<Log>);
+
+impl Family {
+    fn tool(log: &Arc<Log>, name: &'static str, answer: fn(&Value) -> Value) -> ToolDefinition {
+        let log = Arc::clone(log);
+        ToolDefinition::new(
+            name,
+            "A REST fixture tool",
+            move |context: ToolContext, arguments: Value| {
+                log.note(format!("native {name}"));
+                log.handed.lock().expect("the handed log").push((
+                    context.session_id.clone(),
+                    context.project_id.clone(),
+                    arguments.clone(),
+                ));
+                let result = answer(&arguments);
+                async move { Ok(result) }
+            },
+        )
+    }
+}
+
+impl ToolFamily for Family {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            NATIVE,
+            "Native REST fixture server",
+            vec![
+                Family::tool(
+                    &self.0,
+                    "native_tool",
+                    |arguments| json!({"success": true, "echo": arguments}),
+                ),
+                Family::tool(
+                    &self.0,
+                    "large_tool",
+                    |_| json!({"success": true, "text": "x".repeat(LARGE)}),
+                ),
+                Family::tool(
+                    &self.0,
+                    "failing_tool",
+                    |_| json!({"success": false, "error": "fixture failure", "code": 7}),
+                ),
+            ],
+        )
+    }
+}
+
+struct CountingLeases(Arc<Log>);
+
+impl LeaseStore for CountingLeases {
+    fn append<'a>(
+        &'a self,
+        _session: &'a str,
+        _entry: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            self.0.leases.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+
+/// Hub state under which every agent capability is live.
+struct EveryAgentLive;
+
+impl AgentAuthority for EveryAgentLive {
+    fn is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        _reference: &'a str,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The run database.
+
+struct Hub {
+    pool: Arc<Pool>,
+    runtime: tokio::runtime::Runtime,
+    run: RunDatabase,
+}
+
+impl Hub {
+    fn start() -> Self {
+        let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("DATABASE_URL names the isolated test hub");
+        let run = start_run_database(&guard).expect("start a run database");
+        let mut client =
+            connect_readwrite_without_grant(run.url()).expect("connect the run database");
+        SchemaRunner::new(&mut client, "public")
+            .expect("a schema runner")
+            .apply()
+            .expect("apply the schema");
+        client
+            .batch_execute(&format!(
+                "INSERT INTO projects (id, name) VALUES ('{CALLER_PROJECT}', 'fixture-caller'), \
+                 ('{DISPATCH_PROJECT}', 'fixture-dispatch'), ('{OTHER_PROJECT}', 'fixture-other');"
+            ))
+            .expect("seed the fixture projects");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a tokio runtime");
+        let pool = runtime.block_on(async {
+            Pool::build(
+                run.url(),
+                PoolSettings {
+                    max_size: 4,
+                    application_name: "gobby-gdaemon-mcp-rest-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .expect("a run database pool")
+        });
+        Self {
+            pool: Arc::new(pool),
+            runtime,
+            run,
+        }
+    }
+
+    fn rows(&self, sql: &str) -> Vec<Vec<String>> {
+        let mut client =
+            connect_readwrite_without_grant(self.run.url()).expect("connect the run database");
+        client
+            .query(sql, &[])
+            .expect("read the run database")
+            .iter()
+            .map(|row| (0..row.len()).map(|index| row.get(index)).collect())
+            .collect()
+    }
+
+    /// Every stored result: its project, server and tool.
+    fn stored(&self) -> Vec<Vec<String>> {
+        self.rows(
+            "SELECT project_id::text, server_name, tool_name FROM tool_results ORDER BY created_at",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The doors.
+
+/// A Gobby home holding the agent bearers' signing key and the break-glass credential.
+fn credential_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().expect("a temporary gobby home");
+    write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(home.path().join("break_glass"))
+        .expect("create the credential file");
+    file.write_all(BREAK_GLASS.as_bytes())
+        .expect("write the credential file");
+    home
+}
+
+/// An agent bearer bound to [`AGENT_SESSION`], signed with `key`.
+fn agent_bearer(key: &[u8; 32]) -> String {
+    let token = mint_agent_token(
+        key,
+        &AgentTokenClaims {
+            session_id: AGENT_SESSION,
+            project_id: CALLER_PROJECT,
+            machine_id: "4c000000-0000-4000-8000-0000000000dd",
+            iat: 1_700_000_000,
+            exp: 4_000_000_000,
+            agent_run_id: None,
+            managed_execution_id: None,
+            kind: Some("session"),
+        },
+    );
+    format!("Bearer {token}")
+}
+
+/// A front door over `python` under `mount`, or with no gateway at all for `None`.
+fn door_over(
+    python: SocketAddr,
+    context: Option<gobby_core::family::FamilyContext>,
+    mount: Option<GatewayMount>,
+    home: &tempfile::TempDir,
+) -> FrontDoor {
+    let base = FrontDoorState::new(python, BackendState::Down, auth(Arc::new(FixedKey(KEY))));
+    let state = match context {
+        Some(context) => FrontDoorState {
+            context: Arc::new(context),
+            ..base
+        },
+        None => base,
+    }
+    .with_credential_home(home.path().to_owned())
+    .with_agent_authority(Arc::new(EveryAgentLive));
+    let families = match mount {
+        Some(mount) => mount.families(FAMILIES),
+        None => FAMILIES.to_vec(),
+    };
+    let routes = RouteTable::new(&families, &BTreeMap::new(), &state);
+    FrontDoor::new(state, routes)
+}
+
+struct Fixture {
+    door: FrontDoor,
+    /// The stand-in for Python the door relays to.
+    python: SocketAddr,
+    log: Arc<Log>,
+    worker: Worker,
+    script: Arc<Script>,
+    publish: watch::Sender<Option<ExchangeClient<Scripted>>>,
+    drivers: Mutex<Vec<ExchangeDriver>>,
+    _status: watch::Sender<BackendStatus>,
+    _home: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// The native mount over the fixture tools, with the Proxy backend bound and the hub
+    /// as the serve pool.
+    async fn new(hub: &Hub) -> Self {
+        Self::mounted(hub, GatewayMount::Native).await
+    }
+
+    async fn mounted(hub: &Hub, mount: GatewayMount) -> Self {
+        let log = Arc::new(Log::default());
+        let worker = Worker {
+            log: Arc::clone(&log),
+            before: Arc::default(),
+            armed: Arc::default(),
+        };
+        let (driver, client) = worker.generation(7);
+        let (publish, current) = watch::channel(Some(client));
+        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log)))])
+            .expect("the fixture family composes");
+        let entries = ["native_tool", "large_tool", "failing_tool"]
+            .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
+        let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
+        let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
+            .expect("Native entries build with the preflight bound");
+        let script = Arc::new(Script {
+            contexts: Mutex::default(),
+            calls: Mutex::default(),
+        });
+        let address = python(Arc::clone(&log), Arc::clone(&script)).await;
+        let secret = AuthState::new("compat-boot-secret".into(), None, Default::default())
+            .expect("the endpoint client's auth");
+        let client = CompatClient::new(
+            InternalCaller::new(FrontDoorState::new(
+                address,
+                BackendState::Down,
+                Arc::new(secret),
+            )),
+            64 * MIB,
+            2,
+        );
+        let tools = NativeTools::new(
+            registry,
+            table,
+            Arc::new(crate::mcp_intercept::FixtureSessions),
+        )
+        .with_leases(Arc::new(Leases::new(Arc::new(CountingLeases(Arc::clone(
+            &log,
+        ))))))
+        .with_post_dispatch(serve_completion(
+            WorkerHandle::new(current.clone()),
+            Arc::clone(&hub.pool),
+        ))
+        .with_proxy(serve_proxy(WorkerHandle::new(current), client));
+        let mut extensions = Extensions::new();
+        extensions.insert(tools);
+        let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
+        let mut handles = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished());
+        handles.serve_pool = Some(Arc::clone(&hub.pool));
+        let context = handles.install(extensions, mount, no_node_name()).await;
+        let home = credential_home();
+        Self {
+            door: door_over(address, Some(context), Some(mount), &home),
+            python: address,
+            log,
+            worker,
+            script,
+            publish,
+            drivers: Mutex::new(vec![driver]),
+            _status: status,
+            _home: home,
+        }
+    }
+
+    fn decide(&self, reply: Value) {
+        self.worker
+            .before
+            .lock()
+            .expect("the script")
+            .push_back(reply);
+    }
+
+    fn context(&self, step: Ctx) {
+        self.script
+            .contexts
+            .lock()
+            .expect("the context script")
+            .push_back(step);
+    }
+
+    fn endpoint(&self, step: Ep) {
+        self.script
+            .calls
+            .lock()
+            .expect("the call script")
+            .push_back(step);
+    }
+
+    /// Publishes another worker generation while the next before phase is answered.
+    fn replace_while_deciding(&self) {
+        let (driver, replacement) = self.worker.generation(8);
+        self.drivers.lock().expect("the drivers").push(driver);
+        let publish = self.publish.clone();
+        *self.worker.armed.lock().expect("the armed action") = Some(Box::new(move || {
+            publish.send_replace(Some(replacement));
+        }));
+    }
+
+    async fn send(&self, request: &Req) -> Reply {
+        send(&self.door, request).await
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Requests and answers.
+
+/// A REST request under construction: by default from an API key.
+#[derive(Clone)]
+struct Req {
+    method: Method,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Req {
+    fn new(method: Method, target: &str) -> Self {
+        Self {
+            method,
+            target: target.to_owned(),
+            headers: vec![
+                ("host".into(), "127.0.0.1:60887".into()),
+                ("content-type".into(), "application/json".into()),
+                (
+                    "authorization".into(),
+                    format!("Bearer {}", api_key_format::generate()),
+                ),
+            ],
+            body: Vec::new(),
+        }
+    }
+
+    fn get(target: &str) -> Self {
+        Self::new(Method::GET, target)
+    }
+
+    fn post(target: &str, body: &Value) -> Self {
+        Self::new(Method::POST, target).raw(body.to_string().as_bytes())
+    }
+
+    /// `POST /api/mcp/tools/call` naming `server:tool` with `arguments`.
+    fn call(server: &str, tool: &str, arguments: Value) -> Self {
+        Self::post(
+            "/api/mcp/tools/call",
+            &json!({"server_name": server, "tool_name": tool, "arguments": arguments}),
+        )
+    }
+
+    /// `POST /api/mcp/{server}/tools/{tool}` with `arguments` as the body.
+    fn per_tool(server: &str, tool: &str, arguments: Value) -> Self {
+        Self::post(&format!("/api/mcp/{server}/tools/{tool}"), &arguments)
+    }
+
+    fn set(mut self, name: &str, value: &str) -> Self {
+        self.headers.retain(|(header, _)| header != name);
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    fn without(mut self, name: &str) -> Self {
+        self.headers.retain(|(header, _)| header != name);
+        self
+    }
+
+    fn raw(mut self, body: &[u8]) -> Self {
+        self.body = body.to_vec();
+        self
+    }
+
+    /// The same request from the agent bearer bound to [`AGENT_SESSION`].
+    fn agent(self) -> Self {
+        self.set("authorization", &agent_bearer(&SIGNING_KEY))
+    }
+
+    /// The same request carrying the wrapper marker.
+    fn wrapped(self) -> Self {
+        self.set(WRAPPER, "1")
+    }
+
+    fn build(&self) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(self.method.clone())
+            .uri(self.target.as_str())
+            .body(Body::from(self.body.clone()))
+            .expect("a request");
+        let headers = request.headers_mut();
+        for (name, value) in &self.headers {
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+                HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        if !self.body.is_empty() {
+            headers.insert("content-length", HeaderValue::from(self.body.len()));
+        }
+        request
+    }
+}
+
+/// An answer's status and body, with the body read as JSON where it is JSON.
+#[derive(Clone, Debug, PartialEq)]
+struct Reply {
+    status: u16,
+    body: Value,
+}
+
+async fn send(door: &FrontDoor, request: &Req) -> Reply {
+    let peer: SocketAddr = PEER.parse().expect("a fixture peer");
+    let response = tokio::time::timeout(
+        Duration::from_secs(60),
+        door.handle(request.build(), peer, false),
+    )
+    .await
+    .expect("the door answers within a minute");
+    let status = response.status().as_u16();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .map(|body| body.to_bytes())
+        .unwrap_or_default();
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    Reply { status, body }
+}
+
+fn ok(body: Value) -> Reply {
+    Reply { status: 200, body }
+}
+
+/// Python's answer to a relayed request.
+fn relayed(method: &Method, target: &str) -> Reply {
+    ok(json!({"relayed": format!("{method} {target}")}))
+}
+
+/// An allow deciding `server:tool` with `arguments`, with `extra` keys merged in.
+fn allow(server: &str, tool: &str, arguments: Value, extra: Value) -> Value {
+    let mut reply = json!({
+        "decision": "allow",
+        "server_name": server,
+        "tool_name": tool,
+        "arguments": arguments,
+        "effective_session_id": CALLER_SESSION,
+        "project_id": CALLER_PROJECT,
+        "dispatch_project_id": DISPATCH_PROJECT,
+        "outcome_class": "allowed",
+    });
+    if let (Value::Object(reply), Value::Object(extra)) = (&mut reply, extra) {
+        reply.extend(extra);
+    }
+    reply
+}
+
+fn ticketed(server: &str, tool: &str, arguments: Value) -> Value {
+    allow(server, tool, arguments, json!({"ticket": TICKET}))
+}
+
+/// The value of counter `name` under the gateway's family label.
+fn counter(name: &str) -> u64 {
+    Telemetry::global()
+        .snapshot()
+        .iter()
+        .find(|sample| {
+            sample.name == name
+                && sample
+                    .labels
+                    .iter()
+                    .any(|(key, value)| *key == "family" && value == "mcp_gateway")
+        })
+        .map_or(0, |sample| match sample.value {
+            SampleValue::Counter(total) => total,
+            _ => 0,
+        })
+}
+
+fn counters() -> [u64; 3] {
+    [
+        counter("mcp_tool_calls_total"),
+        counter("mcp_tool_calls_succeeded_total"),
+        counter("mcp_tool_calls_failed_total"),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------
+// Claims and dormancy.
+
+/// The five REST routes, as the method and a path each claims, percent-encoded segments
+/// included.
+fn claimed_requests() -> Vec<(Method, &'static str)> {
+    vec![
+        (Method::GET, "/api/mcp/tools"),
+        (Method::POST, "/api/mcp/tools/call"),
+        (Method::POST, "/api/mcp/tools/schema"),
+        (Method::GET, "/api/mcp/fixture/tools"),
+        (Method::GET, "/api/mcp/tools/tools"),
+        (Method::GET, "/api/mcp/%66ixture/tools"),
+        (Method::POST, "/api/mcp/fixture/tools/probe"),
+        (Method::POST, "/api/mcp/fixture/tools/%70robe"),
+    ]
+}
+
+/// Paths beside the five that no REST row claims.
+fn unclaimed_requests() -> Vec<(Method, &'static str)> {
+    vec![
+        (Method::GET, "/api/mcp/servers"),
+        (Method::POST, "/api/mcp/tools/recommend"),
+        (Method::POST, "/api/mcp/tools/search"),
+        (Method::POST, "/api/mcp/tools/embed"),
+        (Method::POST, "/api/mcp/tools"),
+        (Method::GET, "/api/mcp/tools/call"),
+        (Method::POST, "/api/mcp/fixture/tools"),
+        (Method::GET, "/api/mcp/fixture/tools/probe"),
+        (Method::POST, "/api/mcp/fixture/tools/probe/extra"),
+        (Method::POST, "/api/mcp/a%2Fb/tools/probe"),
+        (Method::GET, "/api/mcp/a/b/tools"),
+    ]
+}
+
+/// On the native mount the rows claim exactly the five REST paths, percent-encoded
+/// segments included: a forged agent bearer is refused there by the front door with
+/// nothing relayed, and every path beside them reaches Python's routes.
+#[test]
+fn the_rest_rows_claim_exactly_the_five_paths() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let forged = agent_bearer(&FORGING_KEY);
+        let mut observed = Vec::new();
+        for (method, path) in claimed_requests().into_iter().chain(unclaimed_requests()) {
+            let request = Req::new(method.clone(), path)
+                .set("authorization", &forged)
+                .raw(b"{}");
+            let before = fixture.log.relays().len();
+            let reply = fixture.send(&request).await;
+            let relays = fixture.log.relays().len() - before;
+            observed.push((method.to_string(), path, reply.status == 401, relays));
+        }
+        let expected: Vec<(String, &str, bool, usize)> = claimed_requests()
+            .into_iter()
+            .map(|(method, path)| (method.to_string(), path, true, 0))
+            .chain(
+                unclaimed_requests()
+                    .into_iter()
+                    .map(|(method, path)| (method.to_string(), path, false, 1)),
+            )
+            .collect();
+        assert_eq!(observed, expected);
+    });
+}
+
+/// The compiled Proxy mount registers no REST row: each of the five routes answers as a
+/// front door without the gateway answers it, relayed to Python whole.
+#[test]
+fn the_proxy_mount_answers_the_five_routes_as_a_door_without_the_gateway() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::mounted(&hub, GatewayMount::Proxy).await;
+        let home = credential_home();
+        let bare = door_over(fixture.python, None, None, &home);
+        let requests = [
+            Req::get("/api/mcp/tools"),
+            Req::call(REMOTE, "remote_tool", json!({})),
+            Req::post(
+                "/api/mcp/tools/schema",
+                &json!({"server_name": NATIVE, "tool_name": "native_tool"}),
+            ),
+            Req::get(&format!("/api/mcp/{NATIVE}/tools")),
+            Req::per_tool(NATIVE, "native_tool", json!({"a": 1})),
+        ];
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        for request in &requests {
+            observed.push(fixture.send(request).await);
+            expected.push(send(&bare, request).await);
+        }
+        assert_eq!(observed, expected);
+        assert!(
+            observed
+                .iter()
+                .zip(&requests)
+                .all(|(reply, request)| *reply == relayed(&request.method, &request.target)),
+            "{observed:?}"
+        );
+        assert_eq!(fixture.log.phases(), Vec::<String>::new());
+        assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Whole relays.
+
+/// The list routes relay whole on the native mount, as do a break-glass caller (no
+/// outbound form) and a body Python alone reads: invalid JSON, a body that is not an
+/// object, and a server named by id. None of them reaches the endpoint or the worker.
+#[test]
+fn list_routes_break_glass_and_python_only_bodies_relay_whole() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let break_glass = |request: Req| {
+            request
+                .without("authorization")
+                .set("x-gobby-break-glass", BREAK_GLASS)
+        };
+        let requests = [
+            Req::get("/api/mcp/tools"),
+            Req::get(&format!("/api/mcp/{NATIVE}/tools")),
+            break_glass(Req::call(NATIVE, "native_tool", json!({}))),
+            break_glass(Req::per_tool(NATIVE, "native_tool", json!({}))),
+            Req::new(Method::POST, "/api/mcp/tools/call").raw(b"{not json"),
+            Req::new(
+                Method::POST,
+                &format!("/api/mcp/{NATIVE}/tools/native_tool"),
+            )
+            .raw(b"[1, 2]"),
+            Req::post(
+                "/api/mcp/tools/call",
+                &json!({"server_id": "fixture-id", "tool_name": "native_tool"}),
+            ),
+        ];
+        let mut observed = Vec::new();
+        for request in &requests {
+            observed.push(fixture.send(request).await);
+        }
+        let expected: Vec<Reply> = requests
+            .iter()
+            .map(|request| relayed(&request.method, &request.target))
+            .collect();
+        assert_eq!(observed, expected);
+        let bodies: Vec<String> = fixture.log.relays().into_iter().map(|r| r.2).collect();
+        let sent: Vec<String> = requests
+            .iter()
+            .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        assert_eq!(bodies, sent, "each relay carries its body unchanged");
+        assert_eq!(
+            (fixture.log.contexts().len(), fixture.log.phases().len()),
+            (0, 0)
+        );
+        assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
+    });
+}
+
+/// A pass-running Native call whose caller context has no session is relayed whole after
+/// the one context request, with no op frame and no dispatch.
+#[test]
+fn a_pass_running_native_call_with_no_session_relays_whole() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.context(Ctx::Session(None));
+        let request = Req::call(NATIVE, "native_tool", json!({"a": 1})).wrapped();
+        let reply = fixture.send(&request).await;
+        assert_eq!(reply, relayed(&Method::POST, "/api/mcp/tools/call"));
+        assert_eq!(
+            fixture.log.events(),
+            ["context", "relay POST /api/mcp/tools/call"]
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// The route's own checks.
+
+/// The call route's own refusals, with nothing sent: a non-boolean `offload`, a call that
+/// names no server or no tool, and an inbound body over 16 MiB. A stale wrapper calling a
+/// wait tool gets Python's mismatch result.
+#[test]
+fn the_call_routes_answer_their_own_refusals_with_nothing_sent() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let detail = |error: &str| json!({"detail": {"success": false, "error": error}});
+        let required = "Required fields: server_name or server_id, and tool_name";
+        let oversized = vec![b' '; 16 * MIB + 1];
+        let cases = [
+            (
+                Req::post(
+                    "/api/mcp/tools/call",
+                    &json!({"server_name": NATIVE, "tool_name": "native_tool", "offload": "no"}),
+                ),
+                Reply {
+                    status: 400,
+                    body: detail("offload must be a boolean"),
+                },
+            ),
+            (
+                Req::post("/api/mcp/tools/call", &json!({"tool_name": "native_tool"})),
+                Reply {
+                    status: 400,
+                    body: detail(required),
+                },
+            ),
+            (
+                Req::post("/api/mcp/tools/call", &json!({"server_name": NATIVE})),
+                Reply {
+                    status: 400,
+                    body: detail(required),
+                },
+            ),
+            (
+                Req::new(Method::POST, "/api/mcp/tools/call").raw(&oversized),
+                Reply {
+                    status: 413,
+                    body: json!({"detail": "Request body too large"}),
+                },
+            ),
+            (
+                Req::per_tool(NATIVE, "wait_for_output", json!({})).set(WRAPPER, "0"),
+                ok(json!({
+                    "success": false,
+                    "error_code": "GOBBY_MCP_WRAPPER_STALE",
+                    "error": "Gobby MCP stdio wrapper protocol version is missing or \
+                              incompatible. Restart the MCP client session before running \
+                              wait tools.",
+                    "tool_name": "wait_for_output",
+                    "provided_wrapper_protocol_version": "0",
+                    "expected_wrapper_protocol_version": "1",
+                    "restart_required": true,
+                })),
+            ),
+        ];
+        let mut observed = Vec::new();
+        for (request, _) in &cases {
+            observed.push(fixture.send(request).await);
+        }
+        let expected: Vec<Reply> = cases.iter().map(|(_, reply)| reply.clone()).collect();
+        assert_eq!(observed, expected);
+        assert_eq!(fixture.log.events(), Vec::<String>::new());
+    });
+}
+
+/// Python's own refusals of the caller context, raised through the endpoint, answer
+/// verbatim with nothing dispatched and no op frame.
+#[test]
+fn a_caller_context_refusal_answers_verbatim() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let conflict = json!({"detail": {
+            "success": false, "error_code": "SESSION_REQUIRED",
+            "error": "Wrapper caller session could not be resolved",
+            "terminal_context_seen": false,
+        }});
+        let forbidden = json!({"detail": "Agent run identity mismatch"});
+        fixture.context(Ctx::Status(409, conflict.clone()));
+        fixture.context(Ctx::Status(403, forbidden.clone()));
+        let first = fixture
+            .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
+            .await;
+        let second = fixture
+            .send(&Req::per_tool(REMOTE, "remote_tool", json!({})).agent())
+            .await;
+        assert_eq!(
+            (first, second),
+            (
+                Reply {
+                    status: 409,
+                    body: conflict
+                },
+                Reply {
+                    status: 403,
+                    body: forbidden
+                }
+            )
+        );
+        assert_eq!(fixture.log.events(), ["context", "context"]);
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Native calls.
+
+/// An API-key call with no wrapper marker runs no op and tracks nothing: its scope is the
+/// endpoint's context, which the handler is given, and the dispatch writes one
+/// `tool_metrics` upsert and one `tool_call` event.
+#[test]
+fn an_unmarked_api_key_native_call_runs_no_op_and_takes_the_context_scope() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let reply = fixture
+            .send(&Req::call(NATIVE, "native_tool", json!({"a": 1})))
+            .await;
+        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(fixture.log.events(), ["context", "native native_tool"]);
+        assert_eq!(
+            fixture.log.handed(),
+            [(
+                Some(CALLER_SESSION.to_owned()),
+                Some(DISPATCH_PROJECT.to_owned()),
+                json!({"a": 1})
+            )]
+        );
+        assert_eq!(
+            fixture.log.contexts(),
+            [json!({
+                "surface": "rest",
+                "arguments": {"a": 1},
+                "body": {"server_name": NATIVE, "tool_name": "native_tool", "arguments": {"a": 1}},
+            })]
+        );
+    });
+    assert_eq!(
+        hub.rows(
+            "SELECT project_id::text, server_name, tool_name, call_count::text \
+             FROM tool_metrics"
+        ),
+        [vec![
+            DISPATCH_PROJECT.to_owned(),
+            NATIVE.to_owned(),
+            "native_tool".to_owned(),
+            "1".to_owned()
+        ]]
+    );
+    assert_eq!(
+        hub.rows("SELECT event_type, project_id::text, session_id::text, name FROM metrics_events"),
+        [vec![
+            "tool_call".to_owned(),
+            DISPATCH_PROJECT.to_owned(),
+            CALLER_SESSION.to_owned(),
+            "native_tool".to_owned()
+        ]]
+    );
+}
+
+/// An unmarked API-key call still offloads a large result, in the context's dispatch
+/// project, while the per-tool route's CLI-internal call keeps it inline.
+#[test]
+fn an_unmarked_call_offloads_and_a_cli_internal_per_tool_call_stays_inline() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let offloaded = fixture
+            .send(&Req::call(NATIVE, "large_tool", json!({})))
+            .await;
+        let inline = fixture
+            .send(&Req::per_tool(NATIVE, "large_tool", json!({})).set(CLI_INTERNAL, "1"))
+            .await;
+        assert_eq!(
+            (
+                offloaded.status,
+                &offloaded.body["success"],
+                &offloaded.body["result"]["offloaded"]
+            ),
+            (200, &json!(true), &json!(true)),
+            "{offloaded:?}"
+        );
+        assert_eq!(
+            inline,
+            ok(json!({"success": true, "text": "x".repeat(LARGE)}))
+        );
+        assert_eq!(fixture.log.phases(), Vec::<String>::new());
+    });
+    assert_eq!(
+        hub.stored(),
+        [vec![
+            DISPATCH_PROJECT.to_owned(),
+            NATIVE.to_owned(),
+            "large_tool".to_owned()
+        ]]
+    );
+}
+
+/// An agent bearer's call runs both phases. The authority the op requests and the after
+/// phase carry is the verified credential's, and the handler is given the decided scope's
+/// session and dispatch project.
+#[test]
+fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+        let mut decided = allow(NATIVE, "native_tool", json!({"a": 1}), json!({}));
+        decided["effective_session_id"] = json!(AGENT_SESSION);
+        fixture.decide(decided);
+        let reply = fixture
+            .send(&Req::per_tool(NATIVE, "native_tool", json!({"a": 1})).agent())
+            .await;
+        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(
+            fixture.log.events(),
+            ["context", "op before", "native native_tool", "op after"]
+        );
+        let ops = fixture.log.ops();
+        let authorities: Vec<(Value, Value)> = ops
+            .iter()
+            .map(|op| {
+                (
+                    op["authority"]["class"].clone(),
+                    op["authority"]["session_id"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            authorities,
+            [
+                (json!("agent"), json!(AGENT_SESSION)),
+                (json!("agent"), json!(AGENT_SESSION))
+            ]
+        );
+        assert_eq!(
+            (
+                &ops[1]["effective_session_id"],
+                &ops[1]["dispatch_project_id"]
+            ),
+            (&json!(AGENT_SESSION), &json!(DISPATCH_PROJECT))
+        );
+        assert_eq!(
+            fixture.log.handed(),
+            [(
+                Some(AGENT_SESSION.to_owned()),
+                Some(DISPATCH_PROJECT.to_owned()),
+                json!({"a": 1})
+            )]
+        );
+    });
+}
+
+/// A marked API-key call runs the pass with the API key's own authority, which the after
+/// phase carries too.
+#[test]
+fn a_marked_api_key_call_carries_its_verified_authority_through_both_phases() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.decide(allow(NATIVE, "native_tool", json!({}), json!({})));
+        let reply = fixture
+            .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
+            .await;
+        assert_eq!(reply, ok(json!({"success": true, "echo": {}})));
+        let authority = json!({"class": "api_key", "scope_user_id": "user-1"});
+        let carried: Vec<Value> = fixture
+            .log
+            .ops()
+            .iter()
+            .map(|op| op["authority"].clone())
+            .collect();
+        assert_eq!(carried, [authority.clone(), authority]);
+    });
+}
+
+/// A policy denial and an invalid call answer the op's payload in Python's REST failure
+/// shape, with no dispatch and no after phase, so the tracker sees neither; the invalid
+/// call's schema latches the lease once.
+#[test]
+fn a_policy_denial_or_an_invalid_call_dispatches_nothing_and_runs_no_after_phase() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let denied = json!({"success": false, "error": "denied by a fixture rule"});
+        let invalid = json!({
+            "success": false, "error": "bad arguments", "error_code": "INVALID_ARGUMENTS",
+            "schema": {"type": "object"},
+        });
+        fixture.decide(json!({"decision": "deny", "payload": denied}));
+        fixture.decide(json!({"decision": "invalid", "payload": invalid}));
+        let first = fixture
+            .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
+            .await;
+        let second = fixture
+            .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
+            .await;
+        assert_eq!((first, second), (ok(denied), ok(invalid)));
+        assert_eq!(fixture.log.phases(), ["before", "before"]);
+        assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
+        assert_eq!(fixture.log.leases.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// A decision whose worker generation is replaced as it is delivered authorizes nothing,
+/// on a Native tool and on a Proxy tool alike: "policy evaluation unavailable", with no
+/// handler call, no endpoint call and no lease write.
+#[test]
+fn a_generation_replaced_as_the_allow_is_delivered_authorizes_nothing() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let unavailable = ok(json!({"success": false, "error": "policy evaluation unavailable"}));
+        fixture.replace_while_deciding();
+        fixture.decide(allow(NATIVE, "native_tool", json!({}), json!({})));
+        let native = fixture
+            .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
+            .await;
+        fixture.replace_while_deciding();
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        let proxy = fixture
+            .send(&Req::call(REMOTE, "remote_tool", json!({})).wrapped())
+            .await;
+        assert_eq!((native, proxy), (unavailable.clone(), unavailable));
+        assert_eq!(
+            fixture.log.events(),
+            ["context", "op before", "context", "op before"]
+        );
+        assert_eq!(fixture.log.leases.load(Ordering::SeqCst), 0);
+    });
+}
+
+/// A schema lookup of a Native tool answers the registry's schema in Python's shape, and
+/// records the schema lease only under enforcement. A Proxy tool's lookup relays whole.
+#[test]
+fn a_native_schema_answers_natively_and_leases_only_under_enforcement() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let body = json!({"server_name": NATIVE, "tool_name": "native_tool"});
+        let unmarked = fixture
+            .send(&Req::post("/api/mcp/tools/schema", &body))
+            .await;
+        let marked = fixture
+            .send(&Req::post("/api/mcp/tools/schema", &body).wrapped())
+            .await;
+        let remote = Req::post(
+            "/api/mcp/tools/schema",
+            &json!({"server_name": REMOTE, "tool_name": "remote_tool"}),
+        );
+        let relay = fixture.send(&remote).await;
+        let schema = ok(json!({
+            "success": true,
+            "name": "native_tool",
+            "inputSchema": {"type": "object"},
+            "server": NATIVE,
+            "description": "A REST fixture tool",
+        }));
+        assert_eq!(
+            (unmarked, marked, relay),
+            (
+                schema.clone(),
+                schema,
+                relayed(&Method::POST, "/api/mcp/tools/schema")
+            )
+        );
+        assert_eq!(fixture.log.leases.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.log.phases(), Vec::<String>::new());
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// Proxy calls.
+
+/// An unmarked API-key call to a Proxy tool makes no context request and runs no op: it
+/// reaches the endpoint once, undecided, on the REST surface with the route's body, and
+/// its scope is the pair the endpoint reports, so a large result is stored in that
+/// project.
+#[test]
+fn an_unmarked_proxy_call_is_sent_undecided_and_takes_the_endpoints_pair() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.endpoint(Ep::Echo(
+            OTHER_PROJECT,
+            json!({"success": true, "text": "y".repeat(LARGE)}),
+        ));
+        let reply = fixture
+            .send(&Req::per_tool(REMOTE, "remote_tool", json!({"q": 1})))
+            .await;
+        assert_eq!(
+            (
+                reply.status,
+                &reply.body["success"],
+                &reply.body["result"]["offloaded"]
+            ),
+            (200, &json!(true), &json!(true)),
+            "{reply:?}"
+        );
+        assert_eq!(fixture.log.events(), ["endpoint"]);
+        assert_eq!(
+            fixture.log.sends(),
+            [json!({
+                "surface": "rest",
+                "server_name": REMOTE,
+                "tool_name": "remote_tool",
+                "arguments": {"q": 1},
+                "body": {"q": 1},
+                "cli_internal": false,
+            })]
+        );
+    });
+    assert_eq!(
+        hub.stored(),
+        [vec![
+            OTHER_PROJECT.to_owned(),
+            REMOTE.to_owned(),
+            "remote_tool".to_owned()
+        ]]
+    );
+}
+
+/// A marked call to a Proxy tool takes one context request and one resolving op, then
+/// reaches the endpoint once with the decided pair and the ticket, and the after phase runs.
+#[test]
+fn a_marked_proxy_call_sends_the_decided_pair_and_its_ticket() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({"q": 1})));
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true, "n": 1})));
+        let reply = fixture
+            .send(&Req::call(REMOTE, "remote_tool", json!({"q": 1})).wrapped())
+            .await;
+        assert_eq!(reply, ok(json!({"success": true, "n": 1})));
+        assert_eq!(
+            fixture.log.events(),
+            ["context", "op before", "endpoint", "op after"]
+        );
+        assert_eq!(fixture.log.ops()[0]["resolve"], json!(true));
+        let sent = &fixture.log.sends()[0];
+        assert_eq!(
+            (
+                &sent["surface"],
+                &sent["decided"],
+                &sent["prepared"],
+                &sent["body"]
+            ),
+            (
+                &json!("rest"),
+                &json!({"session_id": CALLER_SESSION, "project_id": CALLER_PROJECT}),
+                &json!({"ticket": TICKET}),
+                &json!({"server_name": REMOTE, "tool_name": "remote_tool", "arguments": {"q": 1}}),
+            )
+        );
+    });
+}
+
+/// A per-tool CLI-internal call to a Proxy tool tells the endpoint so.
+#[test]
+fn a_cli_internal_per_tool_proxy_call_is_sent_as_cli_internal() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true})));
+        let reply = fixture
+            .send(&Req::per_tool(REMOTE, "remote_tool", json!({})).set(CLI_INTERNAL, "1"))
+            .await;
+        assert_eq!(reply, ok(json!({"success": true})));
+        assert_eq!(fixture.log.sends()[0]["cli_internal"], json!(true));
+    });
+}
+
+/// Python's REST failure shapes: a failed MCP tool result is wrapped with its error
+/// snippet and the result, and a failed dict answers itself with `success: false`.
+#[test]
+fn failed_results_answer_pythons_rest_failure_shapes() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let tool_result =
+            json!({"content": [{"type": "text", "text": "it broke"}], "isError": true});
+        fixture.endpoint(Ep::Tool(tool_result.clone()));
+        let wrapped = fixture
+            .send(&Req::per_tool(REMOTE, "remote_tool", json!({})))
+            .await;
+        let flat = fixture
+            .send(&Req::call(NATIVE, "failing_tool", json!({})))
+            .await;
+        let snippet = extract_error_snippet(&Json::from(&tool_result));
+        assert_eq!(
+            (wrapped, flat),
+            (
+                ok(json!({"error": snippet, "result": tool_result, "success": false})),
+                ok(json!({"success": false, "error": "fixture failure", "code": 7})),
+            )
+        );
+    });
+}
+
+/// The three call counters move as Python's route moves them: every call the gateway
+/// answers counts once in the total, a success or a failure once more, and a route
+/// refusal in the total only. A relayed call counts nothing here, since Python counts it.
+#[test]
+fn the_call_counters_move_as_pythons_route_moves_them() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let start = counters();
+        fixture
+            .send(&Req::call(NATIVE, "native_tool", json!({})))
+            .await;
+        fixture
+            .send(&Req::per_tool(NATIVE, "failing_tool", json!({})))
+            .await;
+        fixture
+            .send(&Req::post(
+                "/api/mcp/tools/call",
+                &json!({"server_name": NATIVE}),
+            ))
+            .await;
+        fixture
+            .send(&Req::new(Method::POST, "/api/mcp/tools/call").raw(b"{not json"))
+            .await;
+        let end = counters();
+        let moved: Vec<u64> = end
+            .iter()
+            .zip(start)
+            .map(|(end, start)| end - start)
+            .collect();
+        assert_eq!(moved, [3, 1, 1]);
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// The outbound bound.
+
+/// A call whose request to the endpoint would exceed 16 MiB, though its own body is within
+/// the inbound bound, answers the too-large envelope worded for a request, with no context
+/// request, no op frame and nothing sent.
+#[test]
+fn an_oversized_rest_call_answers_too_large_with_nothing_sent() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let arguments = json!({"blob": "z".repeat(9 * MIB)});
+        let body =
+            json!({"server_name": REMOTE, "tool_name": "remote_tool", "arguments": arguments});
+        let request = Req::post("/api/mcp/tools/call", &body).wrapped();
+        let reply = fixture.send(&request).await;
+        let outbound = CallReq {
+            surface: "rest".into(),
+            server_name: REMOTE.into(),
+            tool_name: "remote_tool".into(),
+            arguments,
+            body: Some(body),
+            session_id: None,
+            project_id: None,
+            decided: None,
+            prepared: None,
+            timeout: None,
+            cli_internal: false,
+        };
+        let size = serde_json::to_vec(&outbound)
+            .expect("the request encodes")
+            .len();
+        assert_eq!(
+            reply,
+            ok(json!({
+                "offloaded": false,
+                "stored": false,
+                "reason": "too_large",
+                "server_name": REMOTE,
+                "tool_name": "remote_tool",
+                "content_kind": "json",
+                "total_chars": size,
+                "stored_chars": 0,
+                "retrieval_available": false,
+                "guidance": "The request is over the 16 MiB bound on a tool call sent to the \
+                             backend. Nothing was sent and the tool did not run. Send a \
+                             smaller request.",
+                "success": false,
+            }))
+        );
+        assert_eq!(fixture.log.events(), Vec::<String>::new());
+    });
+}

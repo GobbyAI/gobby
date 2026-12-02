@@ -50,6 +50,9 @@ pub enum PathMatch {
     Segment(&'static str),
     /// The path starts with the string.
     RawPrefix(&'static str),
+    /// The path has the template's segments, each `{}` standing for exactly one non-empty
+    /// segment and every other segment equal to the template's, with nothing past the last.
+    Template(&'static str),
     /// Every path.
     Any,
 }
@@ -101,6 +104,7 @@ impl RouteClaim {
                 .strip_prefix(segment)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
             PathMatch::RawPrefix(prefix) => path.starts_with(prefix),
+            PathMatch::Template(_) => false,
             PathMatch::Any => true,
         };
         let kind_matches = match self.kind {
@@ -228,6 +232,73 @@ pub trait RouteFamily<S>: Send + Sync {
         _ctx: &'a FamilyContext,
     ) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template(path: &'static str) -> RouteClaim {
+        RouteClaim {
+            method: None,
+            path: PathMatch::Template(path),
+            gate: Gate::AfterRefusal,
+            credential: Credential::AfterAuthenticate,
+            peer: PeerRule::Any,
+            kind: Kind::Any,
+        }
+    }
+
+    /// A template claims exactly one non-empty segment for each `{}`, its literal segments
+    /// as written, and nothing past its last segment.
+    #[test]
+    fn a_template_claims_one_non_empty_segment_per_placeholder_and_nothing_more() {
+        let (server, tool) = (
+            template("/api/mcp/{}/tools"),
+            template("/api/mcp/{}/tools/{}"),
+        );
+        let paths = [
+            "/api/mcp/fixture/tools",
+            "/api/mcp/tools/tools",
+            "/api/mcp/fixture/tools/probe",
+            "/api/mcp//tools",
+            "/api/mcp/fixture/tools/",
+            "/api/mcp/fixture/tools/probe/extra",
+            "/api/mcp/fixture//tools",
+            "/api/mcp/tools",
+            "/api/mcp/servers",
+            "/api/mcp/tools/recommend",
+            "/api/mcp/tools/search",
+            "/api/mcp/tools/embed",
+            "/api/mcp/tools/call",
+            "/api/mcp/fixture/tool",
+            "/api/mcpx/fixture/tools",
+            "/api/mcp/a/b/tools",
+        ];
+        let observed: Vec<(&str, bool, bool)> = paths
+            .iter()
+            .map(|path| {
+                (
+                    *path,
+                    server.matches(&Method::GET, path, false),
+                    tool.matches(&Method::POST, path, false),
+                )
+            })
+            .collect();
+        let claimed = |path: &str| match path {
+            "/api/mcp/fixture/tools" | "/api/mcp/tools/tools" => (true, false),
+            "/api/mcp/fixture/tools/probe" => (false, true),
+            _ => (false, false),
+        };
+        let expected: Vec<(&str, bool, bool)> = paths
+            .iter()
+            .map(|path| {
+                let (server, tool) = claimed(path);
+                (*path, server, tool)
+            })
+            .collect();
+        assert_eq!(observed, expected);
     }
 }
 
