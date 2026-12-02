@@ -123,16 +123,59 @@ staged.replace(answer)
 """
 
 
-def _get_detached(url: str, answer: Path) -> tuple[int, Any]:
-    """GET ``url`` from a process whose parent has exited, so it is no descendant of this one."""
-    shell = '"$0" -c "$1" "$2" "$3" "$$" &'
-    subprocess.run(["/bin/sh", "-c", shell, sys.executable, GET_SCRIPT, url, answer], check=True)
+# Sends argv[3] as the content-length of a POST to argv[1]:argv[2] with a 3-byte body, then
+# writes the answer's status, or "none", to argv[4], once its parent is no longer argv[5].
+RAW_POST_SCRIPT = """
+import os, pathlib, socket, sys, time
+host, port, length = sys.argv[1:4]
+answer, parent = pathlib.Path(sys.argv[4]), int(sys.argv[5])
+while os.getppid() == parent:
+    time.sleep(0.01)
+head = f"POST /v1/models HTTP/1.1\\r\\nHost: {host}\\r\\nContent-Length: {length}\\r\\n\\r\\n"
+with socket.create_connection((host, int(port)), timeout=5) as conn:
+    conn.sendall(head.encode() + b"abc")
+    try:
+        status = conn.recv(64).split(b" ")[1].decode()
+    except (TimeoutError, IndexError):
+        status = "none"
+staged = answer.with_suffix(".staged")
+staged.write_text(status)
+staged.replace(answer)
+"""
+
+
+def _run_detached(script: str, answer: Path, *args: object) -> str:
+    """Run ``script`` in a process whose parent has exited, so it is no descendant of this one."""
+    shell = '"$0" -c "$@" "$$" &'
+    argv = ["/bin/sh", "-c", shell, sys.executable, script, *map(str, args)]
+    subprocess.run(argv, check=True)
     deadline = time.monotonic() + 20.0
     while not answer.exists():
         assert time.monotonic() < deadline, "the detached process wrote no answer"
         time.sleep(0.02)
-    status, body = answer.read_text().split(" ", 1)
+    return answer.read_text()
+
+
+def _get_detached(url: str, answer: Path) -> tuple[int, Any]:
+    """GET ``url`` from a process outside this one's tree."""
+    status, body = _run_detached(GET_SCRIPT, answer, url, answer).split(" ", 1)
     return int(status), json.loads(body)
+
+
+@pytest.mark.parametrize("length", ["100000", "synthetic"], ids=["incomplete", "malformed"])
+def test_a_fixed_port_fake_refuses_an_outside_body_without_reading_it(
+    tmp_path: Path, length: str
+) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((LOOPBACK_HOST, 0))
+        free = probe.getsockname()[1]
+    reply = ScriptedReply("POST", "/v1/models", body={"turn": 1})
+    with LoopbackProvider("synthetic_fixed", (reply,), port=free) as fake:
+        answer = tmp_path / "outside"
+        status = _run_detached(RAW_POST_SCRIPT, answer, LOOPBACK_HOST, free, length, answer)
+        logged = fake.requests()
+    assert status == "404", f"a process outside the tree got {status} for content-length {length}"
+    assert logged == [], f"its request is logged: {logged}"
 
 
 def test_a_fixed_port_fake_serves_only_its_own_process_tree(tmp_path: Path) -> None:

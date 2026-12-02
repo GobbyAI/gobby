@@ -45,3 +45,25 @@ pub(crate) fn contract_body_placeholders(
 ) -> Value {
     b64_json::contracted_response(large_body::contract(response, lengths), answers)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::holds_body_placeholders;
+    use super::large_body::placeholder;
+
+    #[test]
+    fn a_large_body_placeholder_held_by_the_recording_alone_is_found() {
+        let request = json!({"method": "GET", "path": "/synthetic"});
+        let recording = json!({"status": 200, "body": placeholder(64)});
+        assert!(holds_body_placeholders(&request, &recording));
+    }
+
+    #[test]
+    fn a_case_with_no_placeholder_is_not_held() {
+        let request = json!({"method": "GET", "path": "/synthetic"});
+        let recording = json!({"status": 200, "body": "synthetic answer"});
+        assert!(!holds_body_placeholders(&request, &recording));
+    }
+}

@@ -123,7 +123,8 @@ def _below_the_launch(
 
     def read_url(_database: Any) -> str | None:
         seen["read_before_launch"] = seen["launches"] == 0
-        return seen.get("seeded") if effective is None else effective
+        url = seen.get("effective", effective)
+        return seen.get("seeded") if url is None else url
 
     @contextmanager
     def launch(*_args: Any, **_options: Any) -> Iterator[Any]:
@@ -185,6 +186,24 @@ def test_an_unissued_effective_url_is_refused_before_the_spawn(
     assert seen["launches"] == 0
     with pytest.raises(httpx.ConnectError), _client(str(seen["seeded"])) as client:
         client.get("/")
+
+
+def test_a_restart_onto_an_unissued_url_is_refused_before_the_replacement_spawns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _below_the_launch(monkeypatch, tmp_path, None)
+    edge = Mock(spec=FakeEdge)
+    with recorder_daemon_v3.isolated_daemon(
+        "run", "base", None, edge, run_root=tmp_path / "run"
+    ) as daemon:
+        assert daemon.launch is not None
+        _, start = daemon.launch
+        # A case's seed moves the stored URL off the run's issued set before a restart.
+        seen["effective"] = "http://localhost:6333"
+        with pytest.raises(RecorderError, match="vector store"):
+            with start():
+                pytest.fail("the replacement daemon should never start")
+        assert seen["launches"] == 1
 
 
 def test_a_stored_removed_key_does_not_hide_the_effective_url(
