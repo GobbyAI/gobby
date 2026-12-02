@@ -1077,6 +1077,27 @@ fn scope_headers(request: &Received) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn a_scope_header_the_inbound_connection_field_nominates_does_not_reach_the_compat_endpoint()
+{
+    let (backend, seen) = recording_backend(CONTEXT_REPLY).await;
+    let client = client(backend);
+    // Python's own route never sees a field `Connection` names, since every hop strips it.
+    let parts = api_key_inbound(&[
+        ("connection", "X-Gobby-Session-Id, keep-alive"),
+        ("x-gobby-session-id", SESSION),
+        ("x-gobby-project-id", PROJECT),
+    ]);
+
+    let outcome = client.context(&parts, context_req()).await.map(|_| ());
+    let scopes: Vec<_> = take(&seen).iter().map(scope_headers).collect();
+
+    assert_eq!(
+        (outcome, scopes),
+        (Ok(()), vec![pairs(&[("x-gobby-project-id", PROJECT)])])
+    );
+}
+
+#[tokio::test]
 async fn the_inbound_scope_headers_reach_the_compat_endpoint_for_every_class_and_no_other_path() {
     let (backend, seen) = recording_backend(CONTEXT_REPLY).await;
     let caller = caller(backend);

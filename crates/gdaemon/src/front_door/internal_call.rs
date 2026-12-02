@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, HttpBody as _};
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE};
+use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE};
 use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Method, Request, Response, Uri};
 use gobby_core::admission::{Admission, Caller, InternalCall, InternalCallError, OutboundRequest};
@@ -314,11 +314,19 @@ impl InternalCall for InternalCaller {
 
 /// Carries the inbound request's session selectors and project headers into `headers`,
 /// since the compatibility endpoint selects a call's scope from them as Python's own
-/// route does. A header the credential already bound keeps its bound values.
+/// route does. A header the credential already bound keeps its bound values, and a header
+/// the inbound `Connection` field nominates is not carried, as no hop forwards it to Python.
 fn carry_scope_headers(inbound: &HeaderMap, headers: &mut HeaderMap) {
+    let nominated: Vec<String> = inbound
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .collect();
     for name in SESSION_SELECTOR_HEADERS.into_iter().chain(PROJECT_HEADERS) {
         let name = header_name(name);
-        if headers.contains_key(&name) {
+        if headers.contains_key(&name) || nominated.iter().any(|token| token == name.as_str()) {
             continue;
         }
         for value in inbound.get_all(&name) {
