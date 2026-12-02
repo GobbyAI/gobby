@@ -58,7 +58,7 @@ disposable container and never on 127.0.0.1:60892.
    - Run `docker exec gobby-postgres-test-1 pg_restore --list /tmp/cut.dump > $D/toc.full`.
    - Write `$D/toc.sel` from it:
      - comment out every `TABLE DATA` line except those for the five tables;
-     - comment out every `FK CONSTRAINT` line.
+     - comment out every `FK CONSTRAINT`, `POLICY` and `ROW SECURITY` line.
    - Every other schema object stays, including functions that generated columns need, such
      as `memories_tags_to_text`.
    - When the preflight free space exceeds twice the dump's restored size, use `toc.full`
