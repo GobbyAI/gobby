@@ -80,6 +80,11 @@ fn populated_optional_payload_fields_match_python() {
     assert_payload_variant("populated");
 }
 
+#[test]
+fn hook_integer_coercion_matches_python_with_signed_bounds() {
+    assert_payload_variant("integer_coercion");
+}
+
 fn assert_payload_variant(variant: &str) {
     let fixture = support::fixture();
     let cases = fixture["models"].as_array().expect("typed payloads");
@@ -89,10 +94,13 @@ fn assert_payload_variant(variant: &str) {
         let direction = case["direction"].as_str().unwrap();
         let hook_type = case["hook_type"].as_str().unwrap();
         let output = project_payload(direction, hook_type, &case["payload"]);
+        let expected = &case["expect"];
+        let expected = (case["known_bad"].is_null() && !expected.is_null()).then_some(expected);
         assert_eq!(
             output.as_ref(),
-            Some(&case["expect"]),
-            "{variant} {direction} {hook_type}"
+            expected,
+            "{variant} {direction} {hook_type} {}",
+            case["payload"],
         );
     }
     assert!(checked > 0, "no {variant} payload cases");
@@ -143,23 +151,21 @@ fn unsupported_response_field_presence_matches_python() {
 #[test]
 fn enqueue_timestamp_matches_python() {
     let fixture = support::fixture();
-    let cases = fixture["base_helpers"]
-        .as_array()
-        .expect("base helper vectors");
-    let actual: Vec<_> = cases
-        .iter()
-        .map(|case| {
-            json!(
-                hook_event_timestamp(
-                    &case["native"],
-                    chrono::DateTime::parse_from_rfc3339(case["now"].as_str().unwrap()).unwrap(),
-                )
-                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false)
+    let mismatches: Vec<_> = ["base_helpers", "enqueue_timestamps"]
+        .into_iter()
+        .flat_map(|key| fixture[key].as_array().expect("timestamp vectors"))
+        .filter_map(|case| {
+            let actual = hook_event_timestamp(
+                &case["native"],
+                chrono::DateTime::parse_from_rfc3339(case["now"].as_str().unwrap()).unwrap(),
             )
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false);
+            // Known-bad rows keep Python's outcome and assert the native fail-closed one.
+            let expected = case.get("native_timestamp").unwrap_or(&case["timestamp"]);
+            (*expected != actual.as_str()).then_some((case, actual))
         })
         .collect();
-    let expected: Vec<_> = cases.iter().map(|case| case["timestamp"].clone()).collect();
-    assert_eq!(actual, expected);
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
     let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T01:02:03+00:00").unwrap();
     for (source, expected) in [
         ("20261202T010205", "2026-12-02T01:02:05+00:00"),

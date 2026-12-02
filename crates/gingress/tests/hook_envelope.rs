@@ -113,7 +113,8 @@ fn wire_truthiness_and_required_fields_match_python() {
                     _ => "unexpected_refusal",
                 }}),
             };
-            (actual != case["expect"]).then_some((&case["id"], &case["expect"], actual))
+            let expected = case.get("native_expect").unwrap_or(&case["expect"]);
+            (actual != *expected).then_some((&case["id"], expected, actual))
         })
         .collect();
     assert!(mismatches.is_empty(), "{mismatches:#?}");

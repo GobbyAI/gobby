@@ -165,11 +165,20 @@ fn integer_value<E: Error>(value: &Value) -> Result<i64, E> {
             let whole = value.split_once('.').and_then(|(whole, fraction)| {
                 (!fraction.is_empty() && fraction.bytes().all(|c| c == b'0')).then_some(whole)
             });
-            whole.unwrap_or(value).parse().ok()
+            integer_text(whole.unwrap_or(value))
         }
         _ => None,
     };
     integer.ok_or_else(|| E::custom("expected an integer"))
+}
+
+/// Pydantic's lax int text: single underscores only between digits, never after the sign.
+fn integer_text(value: &str) -> Option<i64> {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+        return None;
+    }
+    value.replace('_', "").parse().ok()
 }
 
 fn optional_nonnegative_integer<'de, D: Deserializer<'de>>(

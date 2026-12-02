@@ -1686,6 +1686,96 @@
       "pending": []
     }
   ],
+  "enqueue_timestamps": [
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T24:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-03T00:00:00+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T24:00:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-03T00:00:00+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "9999-12-31T24:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T24:00:00.000001"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "known_bad": "D18: stray character before the UTC offset",
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:03 +05:00"
+      },
+      "native_timestamp": "2026-12-02T01:02:03+00:00",
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+05:00"
+    },
+    {
+      "known_bad": "D18: stray character before the UTC offset",
+      "native": {
+        "_enqueued_at": "2026-12-02T05:06:07\tZ"
+      },
+      "native_timestamp": "2026-12-02T01:02:03+00:00",
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T05:06:07+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:03  +05:00"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T0102.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:03+0530.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    },
+    {
+      "native": {
+        "_enqueued_at": "2026-12-02T01:02:03+05:30.5"
+      },
+      "now": "2026-12-02T01:02:03+00:00",
+      "timestamp": "2026-12-02T01:02:03+00:00"
+    }
+  ],
   "limits": [
     {
       "expect": 395,
@@ -5246,6 +5336,340 @@
         }
       },
       "variant": "populated"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 9223372036854775807,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": 9223372036854775807,
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 9223372036854775808,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "known_bad": "D18: out-of-range hook integer",
+      "payload": {
+        "estimated_tokens": 9223372036854775808,
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 1000,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "1_000",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "estimated_tokens": 1000,
+        "external_id": "sample",
+        "machine_id": null,
+        "metadata": {},
+        "prompt_text": "",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "+1_000.00",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "1__000",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "_1000",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "1000_",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "user-prompt-submit",
+      "payload": {
+        "estimated_tokens": "1_000.0_0",
+        "external_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        }
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 9223372036854775807,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": 9223372036854775807,
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 9223372036854775808,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "known_bad": "D18: out-of-range hook integer",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": 9223372036854775808,
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 1000,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "1_000",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": {
+        "cwd": null,
+        "delta": "sample",
+        "external_id": "sample",
+        "final": false,
+        "index": 1000,
+        "machine_id": null,
+        "message_id": "sample",
+        "permission_mode": null,
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "transcript_path": null,
+        "turn_id": "sample"
+      },
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "+1_000.00",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "1__000",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "_1000",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "1000_",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
+    },
+    {
+      "direction": "input",
+      "expect": null,
+      "hook_type": "message-display",
+      "payload": {
+        "delta": "  sample  ",
+        "external_id": "  sample  ",
+        "final": false,
+        "index": "1_000.0_0",
+        "message_id": "  sample  ",
+        "synthetic_extension": {
+          "enabled": true
+        },
+        "turn_id": "  sample  "
+      },
+      "variant": "integer_coercion"
     }
   ],
   "persistence": [
@@ -6150,6 +6574,40 @@
       "wire": {
         "critical": 0,
         "hook_type": "Stop",
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "numeric-hook-type",
+      "known_bad": "D18: non-string wire hook type",
+      "native_expect": {
+        "error": "missing_hook_type"
+      },
+      "wire": {
+        "hook_type": 5,
+        "schema_version": 1,
+        "source": "codex"
+      }
+    },
+    {
+      "expect": {
+        "critical": false,
+        "input_data": {}
+      },
+      "id": "object-hook-type",
+      "known_bad": "D18: non-string wire hook type",
+      "native_expect": {
+        "error": "missing_hook_type"
+      },
+      "wire": {
+        "hook_type": {
+          "a": 1
+        },
         "schema_version": 1,
         "source": "codex"
       }
