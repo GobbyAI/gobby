@@ -245,7 +245,14 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
 
     /// One begin or poll under its 1 s wait. A call that wrote no frame reached nothing on the
     /// worker, so it is made again at the next tick until `end`.
-    async fn call(&self, action: &str, proof_id: &str, end: Instant) -> Result<Value, OpError> {
+    /// `retries` counts the calls made again.
+    async fn call(
+        &self,
+        action: &str,
+        proof_id: &str,
+        end: Instant,
+        retries: &mut u32,
+    ) -> Result<Value, OpError> {
         let params = json!({"action": action, "proof_id": proof_id});
         loop {
             let deadline = end.min(Instant::now() + PROOF_CALL);
@@ -255,6 +262,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
                 .await
             {
                 Err(OpError::Unwritten) if Instant::now() < end => {
+                    *retries += 1;
                     sleep_until(end.min(Instant::now() + PROOF_POLL)).await;
                 }
                 answer => return answer,
@@ -265,10 +273,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
     /// Begins the proof and polls it to its answer: None passes. An error names the call.
     async fn prove(
         &self,
+        retries: &mut u32,
     ) -> Result<Result<Option<String>, PortUnavailable>, (&'static str, OpError)> {
         let end = Instant::now() + PROOF_BOUND;
         let begun = self
-            .call("begin", "", end)
+            .call("begin", "", end, retries)
             .await
             .map_err(|e| ("begin", e))?;
         let Some(proof_id) = begun["proof_id"].as_str() else {
@@ -280,7 +289,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
                 return Err(("poll", OpError::Unwritten));
             }
             let reply = self
-                .call("poll", proof_id, end)
+                .call("poll", proof_id, end, retries)
                 .await
                 .map_err(|e| ("poll", e))?;
             match (reply["done"].as_bool(), reply.get("refusal")) {
@@ -298,22 +307,33 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
 impl<C: WorkerChannel + Send + 'static> StartProofPort for WorkerStartProof<C> {
     fn refusal(&self) -> BoxFuture<'_, Result<Option<String>, PortUnavailable>> {
         Box::pin(async {
-            let (call, error) = match self.prove().await {
-                Ok(answer) => return answer,
-                Err(failed) => failed,
+            let started = Instant::now();
+            let mut retries = 0;
+            let answer = match self.prove(&mut retries).await {
+                Ok(answer) => answer,
+                Err((call, error)) => {
+                    tracing::warn!(target: "gobby.daemon", call, ?error, "start proof call failed");
+                    match error {
+                        OpError::NotServing => Err(PortUnavailable),
+                        OpError::OpFailed(message) => Ok(Some(message)),
+                        OpError::UnknownCommand => Ok(Some(
+                            "start proof is unavailable: unknown_command".to_owned(),
+                        )),
+                        // Unwritten escapes `call` only at the 62 s bound.
+                        OpError::Unwritten => Ok(Some(PROOF_LATE.to_owned())),
+                        OpError::Deadline => Ok(Some(PROOF_MISSED.to_owned())),
+                        OpError::Channel => Ok(Some(PROOF_CLOSED.to_owned())),
+                    }
+                }
             };
-            tracing::warn!(target: "gobby.daemon", call, ?error, "start proof call failed");
-            match error {
-                OpError::NotServing => Err(PortUnavailable),
-                OpError::OpFailed(message) => Ok(Some(message)),
-                OpError::UnknownCommand => Ok(Some(
-                    "start proof is unavailable: unknown_command".to_owned(),
-                )),
-                // Unwritten escapes `call` only at the 62 s bound.
-                OpError::Unwritten => Ok(Some(PROOF_LATE.to_owned())),
-                OpError::Deadline => Ok(Some(PROOF_MISSED.to_owned())),
-                OpError::Channel => Ok(Some(PROOF_CLOSED.to_owned())),
-            }
+            tracing::info!(
+                target: "gobby.daemon",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                retries,
+                passed = matches!(answer, Ok(None)),
+                "start proof finished"
+            );
+            answer
         })
     }
 }
