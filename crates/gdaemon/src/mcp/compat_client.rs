@@ -4,16 +4,35 @@
 //! the credential the front door verified on the inbound request. A daemon-owned call goes
 //! through the fixed-destination forward with its typed authority.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::request::Parts;
-use serde::Serialize;
+use axum::http::{HeaderMap, HeaderValue, Method, Response};
+use gobby_core::admission::{InternalCall as _, InternalCallError, OutboundRequest};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout_at};
 
 use super::authority::DaemonOwnedAuthority;
 use crate::front_door::internal_call::InternalCaller;
+
+/// The path prefix of Python's loopback compatibility endpoint.
+pub const COMPAT_PREFIX: &str = "/api/internal/mcp-compat";
+/// The compatibility endpoint's `tools/call` path.
+pub const COMPAT_CALL_PATH: &str = "/api/internal/mcp-compat/tools/call";
+
+/// The inbound caller's markers that reach the endpoint beside its credential, as they
+/// reach Python's own routes. None is a credential.
+const FORWARDED_MARKERS: [&str; 3] = [
+    "x-gobby-cli-internal",
+    "x-gobby-runtime-grant",
+    "x-gobby-mcp-wrapper-protocol-version",
+];
 
 /// The largest `tools/call` reply the gateway reads.
 pub const CALL_REPLY_MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -60,7 +79,7 @@ pub struct ContextReq {
 }
 
 /// The caller context the endpoint derived.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ContextReply {
     /// The effective session.
     pub session_id: Option<String>,
@@ -204,40 +223,195 @@ impl CompatClient {
     /// The caller context the endpoint derives for the inbound caller.
     pub async fn context(
         &self,
-        _inbound: &Parts,
-        _req: ContextReq,
+        inbound: &Parts,
+        req: ContextReq,
     ) -> Result<ContextReply, CompatError> {
-        let _ = (
-            &self.caller,
-            self.slack,
-            self.route_deadline,
-            self.call_reply_max,
-        );
-        let _ = (self.large_reply_bytes, &self.large);
-        Err(CompatError::Unavailable)
+        let reply = self.route(inbound, "tools/context", &req).await?;
+        serde_json::from_value(reply).map_err(|_| CompatError::Decode)
     }
 
     /// The endpoint's tool list for the inbound caller.
-    pub async fn list(&self, _inbound: &Parts, _req: ListReq) -> Result<Json, CompatError> {
-        Err(CompatError::Unavailable)
+    pub async fn list(&self, inbound: &Parts, req: ListReq) -> Result<Json, CompatError> {
+        self.route(inbound, "tools/list", &req).await
     }
 
     /// The endpoint's tool schema for the inbound caller.
-    pub async fn schema(&self, _inbound: &Parts, _req: SchemaReq) -> Result<Json, CompatError> {
-        Err(CompatError::Unavailable)
+    pub async fn schema(&self, inbound: &Parts, req: SchemaReq) -> Result<Json, CompatError> {
+        self.route(inbound, "tools/schema", &req).await
     }
 
-    /// One tool call for the inbound caller.
-    pub async fn call(&self, _inbound: &Parts, _req: CallReq) -> Result<CallReply, CompatError> {
-        Err(CompatError::Unavailable)
+    /// One tool call for the inbound caller. It is sent at most once: once it may have been
+    /// sent, a lost reply or an elapsed deadline is [`CompatError::DispatchUnknown`].
+    pub async fn call(&self, inbound: &Parts, req: CallReq) -> Result<CallReply, CompatError> {
+        let deadline = self.call_deadline(req.timeout);
+        let outbound = outbound(inbound, COMPAT_CALL_PATH, &req)?;
+        self.exchange(
+            Effect::Call,
+            deadline,
+            self.caller.forward(inbound, outbound),
+        )
+        .await
     }
 
-    /// One daemon-owned tool call under `authority`.
+    /// One daemon-owned tool call under `authority`, through the fixed-destination
+    /// forward. Its surface is always `daemon`, and it carries no policy pair or ticket.
     pub async fn call_daemon_owned(
         &self,
-        _authority: &DaemonOwnedAuthority,
-        _req: CallReq,
+        authority: &DaemonOwnedAuthority,
+        req: CallReq,
     ) -> Result<CallReply, CompatError> {
-        Err(CompatError::Unavailable)
+        let deadline = self.call_deadline(req.timeout);
+        let req = CallReq {
+            surface: "daemon".to_owned(),
+            decided: None,
+            prepared: None,
+            ..req
+        };
+        let body = serde_json::to_value(&req).map_err(|_| CompatError::Decode)?;
+        self.exchange(
+            Effect::Call,
+            deadline,
+            self.caller.forward_daemon_owned(authority, body),
+        )
+        .await
     }
+
+    /// One request with no effect to `route`, answered with its decoded reply.
+    async fn route<T: Serialize>(
+        &self,
+        inbound: &Parts,
+        route: &str,
+        req: &T,
+    ) -> Result<Json, CompatError> {
+        let deadline = Instant::now() + self.route_deadline;
+        let outbound = outbound(inbound, &format!("{COMPAT_PREFIX}/{route}"), req)?;
+        let reply = self
+            .exchange(
+                Effect::None,
+                deadline,
+                self.caller.forward(inbound, outbound),
+            )
+            .await?;
+        Ok(reply.reply)
+    }
+
+    /// A call's deadline: its tool timeout, or the route deadline, plus the slack.
+    fn call_deadline(&self, timeout: Option<f64>) -> Instant {
+        let budget = timeout
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds.max(0.0)).ok())
+            .unwrap_or(self.route_deadline);
+        Instant::now() + budget.saturating_add(self.slack)
+    }
+
+    /// Sends one request through `send` and reads its reply by `deadline`.
+    ///
+    /// The reply's length is bounded from its head before any body byte is read: a reply
+    /// with no `Content-Length`, or one above the route's bound, is too large. A call reply
+    /// above the large-reply size waits for a permit and holds it while it lives.
+    async fn exchange<F>(
+        &self,
+        effect: Effect,
+        deadline: Instant,
+        send: F,
+    ) -> Result<CallReply, CompatError>
+    where
+        F: Future<Output = Result<Response<Body>, InternalCallError>>,
+    {
+        let elapsed = |_| effect.elapsed();
+        let response = timeout_at(deadline, send)
+            .await
+            .map_err(elapsed)?
+            .map_err(|error| effect.unsent_or_lost(error))?;
+        let bound = match effect {
+            Effect::Call => self.call_reply_max,
+            Effect::None => LARGE_REPLY_BYTES,
+        };
+        let length = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|length| *length <= bound)
+            .ok_or(CompatError::TooLarge)?;
+        let permit = if matches!(effect, Effect::Call) && length > self.large_reply_bytes {
+            let permit = timeout_at(deadline, Arc::clone(&self.large).acquire_owned())
+                .await
+                .map_err(elapsed)?
+                .map_err(|_| effect.elapsed())?;
+            Some(permit)
+        } else {
+            None
+        };
+        let status = response.status();
+        let bytes = timeout_at(deadline, axum::body::to_bytes(response.into_body(), length))
+            .await
+            .map_err(elapsed)?
+            .map_err(|_| CompatError::Decode)?;
+        if bytes.len() != length {
+            return Err(CompatError::Decode);
+        }
+        if !status.is_success() {
+            let body = serde_json::from_slice(&bytes).unwrap_or(Json::Null);
+            return Err(CompatError::Status(status.as_u16(), body));
+        }
+        let reply = serde_json::from_slice(&bytes).map_err(|_| CompatError::Decode)?;
+        Ok(CallReply { reply, permit })
+    }
+}
+
+/// Whether a request may have had an effect once it was sent.
+#[derive(Clone, Copy)]
+enum Effect {
+    /// Context, list and schema: safe to report as a timeout.
+    None,
+    /// A tool call: once sent, it may have run.
+    Call,
+}
+
+impl Effect {
+    /// The error for a deadline that elapsed.
+    fn elapsed(self) -> CompatError {
+        match self {
+            Effect::None => CompatError::Timeout,
+            Effect::Call => CompatError::DispatchUnknown,
+        }
+    }
+
+    /// The error for a forward that gave no response.
+    fn unsent_or_lost(self, error: InternalCallError) -> CompatError {
+        match error {
+            InternalCallError::Unbound
+            | InternalCallError::ConfinedUnsupported
+            | InternalCallError::DaemonOwnedUnsupported => CompatError::NoOutboundForm,
+            InternalCallError::Unavailable => CompatError::Unavailable,
+            InternalCallError::BadGateway(_) => match self {
+                Effect::None => CompatError::Unavailable,
+                Effect::Call => CompatError::DispatchUnknown,
+            },
+        }
+    }
+}
+
+/// The outbound `POST` of `req` to `path`, carrying the inbound caller's forwardable
+/// markers. The internal caller adds the verified credential and the proof.
+fn outbound<T: Serialize>(
+    inbound: &Parts,
+    path: &str,
+    req: &T,
+) -> Result<OutboundRequest, CompatError> {
+    let body = serde_json::to_vec(req).map_err(|_| CompatError::Decode)?;
+    let mut headers = HeaderMap::new();
+    for name in FORWARDED_MARKERS {
+        for value in inbound.headers.get_all(name) {
+            headers.append(name, value.clone());
+        }
+    }
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    Ok(OutboundRequest {
+        method: Method::POST,
+        path: path.to_owned(),
+        query: None,
+        headers,
+        body: Body::from(body),
+    })
 }

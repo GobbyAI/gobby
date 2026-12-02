@@ -68,34 +68,32 @@
 //! ```
 
 use axum::http::request::Parts;
-use gobby_core::admission::{Caller, LauncherScope};
+use gobby_core::admission::{self, Admission, Caller, LauncherScope};
 use gobby_core::postgres_pool::Pool;
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
+use uuid::Uuid;
 
-/// The authority of one call. Unsealed until its constructors land.
+use crate::front_door::internal_call::VerifiedCredential;
+
+/// The authority of one call. Only [`EffectAuthority::from_verified`] and
+/// [`EffectAuthority::daemon_owned`] build one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EffectAuthority {
-    /// A resolved API key.
-    ApiKey {
-        /// The worker database-scope user: the key's user.
-        scope_user_id: String,
-    },
-    /// A class A browser session.
-    Browser {
-        /// The worker database-scope user: the signed-in user.
-        scope_user_id: String,
-    },
-    /// An agent or session bearer.
+pub struct EffectAuthority(Kind);
+
+/// The authority kinds, private so no caller builds one from loose fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    /// A resolved API key, with the key's user as the worker database-scope user.
+    ApiKey { scope_user_id: String },
+    /// A class A browser session, with the signed-in user as the database-scope user.
+    Browser { scope_user_id: String },
+    /// An agent or session bearer: its claims, and the owner of the machine they name
+    /// when that machine's row exists.
     Agent {
-        /// The session the credential is bound to.
         session_id: String,
-        /// The agent run the credential belongs to, if any.
         agent_run_id: Option<String>,
-        /// The credential's project.
         project_id: String,
-        /// The machine the credential was minted on.
         machine_id: String,
-        /// The owner of that machine, when its row exists.
         scope_user_id: Option<String>,
     },
     /// Execution the daemon owns.
@@ -133,70 +131,167 @@ pub enum AuthorityClass {
 }
 
 impl EffectAuthority {
-    /// The authority of the request `parts`, from the credential the front door verified.
+    /// The authority of the request `parts`, from the caller admission verified and the
+    /// credential it attached beside it. An agent credential's database-scope user is the
+    /// owner of the machine its claims name, read from `db`.
     pub async fn from_verified(
-        _parts: &Parts,
-        _db: &Pool,
+        parts: &Parts,
+        db: &Pool,
     ) -> Result<EffectAuthority, AuthorityError> {
-        Err(AuthorityError::Missing)
+        let Admission::Admitted(caller) = admission::of(parts) else {
+            return Err(AuthorityError::Missing);
+        };
+        let verified = parts.extensions.get::<VerifiedCredential>().is_some();
+        let kind = match caller {
+            Caller::BreakGlass | Caller::BrowserConfined(_) => {
+                return Err(AuthorityError::NoOutboundForm);
+            }
+            Caller::Internal { .. } | Caller::DaemonOwned { .. } => {
+                return Err(AuthorityError::Missing);
+            }
+            _ if !verified => return Err(AuthorityError::Missing),
+            Caller::ApiKey { user_id, .. } => Kind::ApiKey {
+                scope_user_id: user_id.clone(),
+            },
+            Caller::Browser { user_id } => Kind::Browser {
+                scope_user_id: user_id.clone(),
+            },
+            Caller::Agent(claims) => Kind::Agent {
+                session_id: claims.session_id.clone(),
+                agent_run_id: claims.agent_run_id.clone(),
+                project_id: claims.project_id.clone(),
+                machine_id: claims.machine_id.clone(),
+                scope_user_id: machine_owner(db, &claims.machine_id).await,
+            },
+        };
+        Ok(EffectAuthority(kind))
     }
 
     /// The authority of daemon-owned execution.
     pub fn daemon_owned(authority: DaemonOwnedAuthority) -> EffectAuthority {
-        EffectAuthority::DaemonOwned(authority)
+        EffectAuthority(Kind::DaemonOwned(authority))
     }
 
     /// The authority's kind.
     pub fn class(&self) -> AuthorityClass {
-        AuthorityClass::ApiKey
+        match &self.0 {
+            Kind::ApiKey { .. } => AuthorityClass::ApiKey,
+            Kind::Browser { .. } => AuthorityClass::Browser,
+            Kind::Agent { .. } => AuthorityClass::Agent,
+            Kind::DaemonOwned(_) => AuthorityClass::DaemonOwned,
+        }
     }
 
     /// The authority's wire object.
     pub fn to_wire(&self) -> Json {
-        Json::Null
+        match &self.0 {
+            Kind::ApiKey { scope_user_id } => {
+                json!({"class": "api_key", "scope_user_id": scope_user_id})
+            }
+            Kind::Browser { scope_user_id } => {
+                json!({"class": "browser", "scope_user_id": scope_user_id})
+            }
+            Kind::Agent {
+                session_id,
+                agent_run_id,
+                project_id,
+                machine_id,
+                scope_user_id,
+            } => json!({
+                "class": "agent",
+                "session_id": session_id,
+                "agent_run_id": agent_run_id,
+                "project_id": project_id,
+                "machine_id": machine_id,
+                "scope_user_id": scope_user_id,
+            }),
+            Kind::DaemonOwned(authority) => authority.to_wire(),
+        }
     }
 }
 
 impl DaemonOwnedAuthority {
     /// The authority of a daemon-owned `caller`, or `None` for any other caller.
-    pub fn from_caller(_caller: &Caller) -> Option<DaemonOwnedAuthority> {
-        None
+    pub fn from_caller(caller: &Caller) -> Option<DaemonOwnedAuthority> {
+        match caller {
+            Caller::DaemonOwned {
+                pipeline_execution_id,
+                launcher,
+            } => Some(DaemonOwnedAuthority {
+                pipeline_execution_id: pipeline_execution_id.clone(),
+                launcher: launcher.clone(),
+            }),
+            Caller::ApiKey { .. }
+            | Caller::BreakGlass
+            | Caller::Browser { .. }
+            | Caller::BrowserConfined(_)
+            | Caller::Agent(_)
+            | Caller::Internal { .. } => None,
+        }
     }
 
     /// The authority's wire object.
     pub fn to_wire(&self) -> Json {
-        Json::Null
+        let (bound, user_id) = match &self.launcher {
+            LauncherScope::Unbound => (false, None),
+            LauncherScope::Bound { user_id } => (true, user_id.as_deref()),
+        };
+        json!({
+            "class": "daemon_owned",
+            "pipeline_execution_id": self.pipeline_execution_id,
+            "launcher_bound": bound,
+            "launcher_user_id": user_id,
+        })
     }
 }
 
-/// The owner of the machine `machine_id` names, or `None` for a missing row or a failed
-/// lookup.
-pub async fn machine_owner(_db: &Pool, _machine_id: &str) -> Option<String> {
-    None
+/// The owner of the machine `machine_id` names, or `None` for an id that is not a UUID, a
+/// missing row or a failed lookup.
+pub async fn machine_owner(db: &Pool, machine_id: &str) -> Option<String> {
+    let id = Uuid::parse_str(machine_id).ok()?;
+    let client = db.get().await.ok()?;
+    let row = client
+        .query_opt("SELECT owner_user_id FROM machines WHERE id = $1", &[&id])
+        .await
+        .ok()??;
+    let owner: Option<Uuid> = row.try_get(0).ok()?;
+    owner.map(|owner| owner.to_string())
 }
 
-/// The session the credential of `caller` is bound to, if it carries one.
-pub fn bound_session(_caller: &Caller) -> Option<&str> {
-    None
+/// The session the credential of `caller` is bound to: an agent or session bearer's.
+pub fn bound_session(caller: &Caller) -> Option<&str> {
+    match caller {
+        Caller::Agent(claims) => Some(claims.session_id.as_str()),
+        Caller::ApiKey { .. }
+        | Caller::BreakGlass
+        | Caller::Browser { .. }
+        | Caller::BrowserConfined(_)
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. } => None,
+    }
 }
 
-/// The user the credential of `caller` was verified for, if it carries one.
-pub fn verified_user_id(_caller: &Caller) -> Option<&str> {
-    None
+/// The user the credential of `caller` was verified for: an API key's, or a browser
+/// session's, confined or not.
+pub fn verified_user_id(caller: &Caller) -> Option<&str> {
+    match caller {
+        Caller::ApiKey { user_id, .. } | Caller::Browser { user_id } => Some(user_id.as_str()),
+        Caller::BrowserConfined(confinement) => Some(confinement.user_id.as_str()),
+        Caller::BreakGlass
+        | Caller::Agent(_)
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. } => None,
+    }
 }
 
-/// An authority with the session and project its call was authorized for. Unsealed until
-/// its constructor lands.
+/// An authority with the session and project its call was authorized for. Only this
+/// crate builds one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedScope {
-    /// The call's authority.
-    pub authority: EffectAuthority,
-    /// The authorized session.
-    pub session_id: Option<String>,
-    /// The authorized project.
-    pub project_id: Option<String>,
-    /// The project the dispatch runs in.
-    pub dispatch_project_id: Option<String>,
+    authority: EffectAuthority,
+    session_id: Option<String>,
+    project_id: Option<String>,
+    dispatch_project_id: Option<String>,
 }
 
 /// The session and project a dispatch reported it ran with.
@@ -252,9 +347,16 @@ impl AuthorizedScope {
         self.dispatch_project_id.as_deref()
     }
 
-    /// Whether `dispatched` is the authorized session and dispatch project.
-    pub fn check_dispatched(&self, _dispatched: &DispatchedPair<'_>) -> Result<(), ScopeMismatch> {
-        Err(ScopeMismatch)
+    /// Whether `dispatched` is exactly the authorized session and dispatch project. A
+    /// missing side matches only a missing side.
+    pub fn check_dispatched(&self, dispatched: &DispatchedPair<'_>) -> Result<(), ScopeMismatch> {
+        if dispatched.session_id == self.session_id()
+            && dispatched.project_id == self.dispatch_project_id()
+        {
+            Ok(())
+        } else {
+            Err(ScopeMismatch)
+        }
     }
 }
 
