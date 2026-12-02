@@ -1,0 +1,424 @@
+//! ACP terminal lifecycle (`acp_terminal.py`).
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::process::Child;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use super::ChildEnvironment;
+use super::filesystem::{FsError, py_os_error, resolve_lenient};
+use super::launch::{env_key_eq, resolve_executable};
+
+const DEFAULT_OUTPUT_BYTE_LIMIT: i64 = 20_000;
+const MAX_OUTPUT_BYTE_LIMIT: i64 = 16 * 1024 * 1024;
+const READ_CHUNK: usize = 8192;
+const READER_JOIN: Duration = Duration::from_secs(1);
+const ENV_ALLOWLIST: [&str; 7] = [
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "UV_CACHE_DIR",
+];
+const WINDOWS_PLATFORM_KEYS: [&str; 3] = ["SystemRoot", "ComSpec", "PATHEXT"];
+
+#[derive(Default)]
+struct Output {
+    data: Vec<u8>,
+    truncated: bool,
+}
+
+struct Terminal {
+    child: Child,
+    status: Option<ExitStatus>,
+    reader: Option<JoinHandle<()>>,
+    output: Arc<std::sync::Mutex<Output>>,
+}
+
+impl Terminal {
+    fn refresh(&mut self) -> Option<ExitStatus> {
+        if self.status.is_none() {
+            self.status = self.child.try_wait().ok().flatten();
+        }
+        self.status
+    }
+
+    async fn wait(&mut self) -> Option<ExitStatus> {
+        if self.status.is_none() {
+            self.status = self.child.wait().await.ok();
+        }
+        self.status
+    }
+
+    async fn kill(&mut self) {
+        if self.refresh().is_none() {
+            let _ = self.child.start_kill();
+            self.wait().await;
+        }
+    }
+
+    async fn join_reader(&mut self) {
+        if let Some(mut reader) = self.reader.take()
+            && tokio::time::timeout(READER_JOIN, &mut reader)
+                .await
+                .is_err()
+        {
+            reader.abort();
+        }
+    }
+}
+
+/// Owns ACP terminal IDs and their child processes.
+#[derive(Default)]
+pub(crate) struct TerminalManager {
+    terminals: Mutex<HashMap<String, Arc<Mutex<Terminal>>>>,
+}
+
+fn invalid(message: impl Into<String>) -> FsError {
+    (-32602, message.into())
+}
+
+fn output_limit(value: &Value) -> Result<usize, FsError> {
+    let error = || invalid("terminal/create outputByteLimit must be an integer");
+    let parsed = match value {
+        Value::Null => DEFAULT_OUTPUT_BYTE_LIMIT,
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().map(|_| i64::MAX))
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|float| float.is_finite())
+                    .map(|float| float.trunc() as i64)
+            })
+            .ok_or_else(error)?,
+        Value::String(text) => text.trim().parse::<i64>().map_err(|_| error())?,
+        _ => return Err(error()),
+    };
+    Ok(usize::try_from(parsed.clamp(0, MAX_OUTPUT_BYTE_LIMIT)).unwrap_or(0))
+}
+
+fn args(value: &Value) -> Result<Vec<OsString>, FsError> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(OsString::from)
+                    .ok_or_else(|| invalid("terminal/create args must be strings"))
+            })
+            .collect(),
+        _ => Err(invalid("terminal/create args must be an array")),
+    }
+}
+
+fn expand_user(path: &str) -> PathBuf {
+    match (path.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+fn cwd(value: &Value, default_cwd: Option<&Path>) -> Result<PathBuf, FsError> {
+    let error = || invalid("terminal/create cwd must be an absolute path");
+    let path = match value {
+        Value::Null => match default_cwd.filter(|cwd| !cwd.as_os_str().is_empty()) {
+            Some(cwd) => cwd.to_path_buf(),
+            None => std::env::current_dir().map_err(|_| error())?,
+        },
+        Value::String(text) if text.is_empty() => std::env::current_dir().map_err(|_| error())?,
+        Value::String(text) => {
+            let path = expand_user(text);
+            if !path.is_absolute() {
+                return Err(error());
+            }
+            path
+        }
+        _ => return Err(error()),
+    };
+    Ok(resolve_lenient(&path))
+}
+
+fn set_env(env: &mut Vec<(OsString, OsString)>, key: OsString, value: OsString) {
+    match env.iter_mut().find(|(name, _)| env_key_eq(name, &key)) {
+        Some(entry) => *entry = (key, value),
+        None => env.push((key, value)),
+    }
+}
+
+fn environment(
+    value: &Value,
+    base_env: &ChildEnvironment,
+) -> Result<Vec<(OsString, OsString)>, FsError> {
+    let mut env = Vec::new();
+    let platform: &[&str] = if cfg!(windows) {
+        &WINDOWS_PLATFORM_KEYS
+    } else {
+        &[]
+    };
+    for key in ENV_ALLOWLIST.iter().chain(platform) {
+        if let Some((name, value)) = base_env
+            .iter()
+            .find(|(name, _)| env_key_eq(name, std::ffi::OsStr::new(key)))
+        {
+            set_env(&mut env, name.clone(), value.clone());
+        }
+    }
+    let value_error = || invalid("terminal/create env values must be strings");
+    match value {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (name, value) in map {
+                let value = value.as_str().ok_or_else(value_error)?;
+                set_env(&mut env, name.into(), value.into());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                let entry = item
+                    .as_object()
+                    .ok_or_else(|| invalid("terminal/create env entries must be objects"))?;
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| invalid("terminal/create env entries require a name"))?;
+                let value = match entry.get("value") {
+                    None => "",
+                    Some(value) => value.as_str().ok_or_else(value_error)?,
+                };
+                set_env(&mut env, name.into(), value.into());
+            }
+        }
+        _ => return Err(invalid("terminal/create env must be an array")),
+    }
+    set_env(&mut env, "GOBBY_HOOKS_DISABLED".into(), "1".into());
+    set_env(&mut env, "GOBBY_ACP_CHILD_TOOL".into(), "1".into());
+    Ok(env)
+}
+
+fn trim_output(output: &mut Output, limit: usize) {
+    if output.data.len() <= limit {
+        return;
+    }
+    output.truncated = true;
+    let mut start = output.data.len() - limit;
+    while start < output.data.len() && output.data[start] & 0b1100_0000 == 0b1000_0000 {
+        start += 1;
+    }
+    output.data.drain(..start);
+}
+
+/// UTF-8 decode that omits malformed sequences (Python `errors="ignore"`).
+fn decode_ignoring_invalid(mut bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    loop {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                text.push_str(valid);
+                return text;
+            }
+            Err(error) => {
+                let (valid, rest) = bytes.split_at(error.valid_up_to());
+                text.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                let skip = error.error_len().unwrap_or(rest.len());
+                bytes = &rest[skip..];
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_name(signal: i32) -> String {
+    const NAMES: &[(i32, &str)] = &[
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGQUIT, "SIGQUIT"),
+        (libc::SIGILL, "SIGILL"),
+        (libc::SIGTRAP, "SIGTRAP"),
+        (libc::SIGABRT, "SIGABRT"),
+        (libc::SIGBUS, "SIGBUS"),
+        (libc::SIGFPE, "SIGFPE"),
+        (libc::SIGKILL, "SIGKILL"),
+        (libc::SIGUSR1, "SIGUSR1"),
+        (libc::SIGSEGV, "SIGSEGV"),
+        (libc::SIGUSR2, "SIGUSR2"),
+        (libc::SIGPIPE, "SIGPIPE"),
+        (libc::SIGALRM, "SIGALRM"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGCHLD, "SIGCHLD"),
+        (libc::SIGCONT, "SIGCONT"),
+        (libc::SIGSTOP, "SIGSTOP"),
+        (libc::SIGTSTP, "SIGTSTP"),
+        (libc::SIGTTIN, "SIGTTIN"),
+        (libc::SIGTTOU, "SIGTTOU"),
+        (libc::SIGURG, "SIGURG"),
+        (libc::SIGXCPU, "SIGXCPU"),
+        (libc::SIGXFSZ, "SIGXFSZ"),
+        (libc::SIGVTALRM, "SIGVTALRM"),
+        (libc::SIGPROF, "SIGPROF"),
+        (libc::SIGWINCH, "SIGWINCH"),
+        (libc::SIGIO, "SIGIO"),
+        (libc::SIGSYS, "SIGSYS"),
+    ];
+    NAMES
+        .iter()
+        .find(|(number, _)| *number == signal)
+        .map_or_else(|| format!("SIG{signal}"), |(_, name)| (*name).into())
+}
+
+fn exit_status(status: Option<ExitStatus>) -> Value {
+    let Some(status) = status else {
+        return Value::Null;
+    };
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return json!({"exitCode": null, "signal": signal_name(signal)});
+    }
+    json!({"exitCode": status.code(), "signal": null})
+}
+
+impl TerminalManager {
+    /// Validate and spawn. Validation failures are -32602; spawn failures -32000.
+    pub(crate) async fn create(
+        &self,
+        command: &str,
+        params: &serde_json::Map<String, Value>,
+        default_cwd: Option<&Path>,
+        base_env: &ChildEnvironment,
+    ) -> Result<Value, FsError> {
+        let null = Value::Null;
+        let field = |key: &str| params.get(key).unwrap_or(&null);
+        let limit = output_limit(field("outputByteLimit"))?;
+        let args = args(field("args"))?;
+        let cwd = cwd(field("cwd"), default_cwd)?;
+        let env = environment(field("env"), base_env)?;
+        let path = env
+            .iter()
+            .find(|(name, _)| env_key_eq(name, std::ffi::OsStr::new("PATH")))
+            .map(|(_, value)| value.clone());
+        let program = resolve_executable(std::ffi::OsStr::new(command), &cwd, path.as_deref());
+        let spawn_error =
+            |error: std::io::Error| (-32000, py_os_error(&error, Path::new(&program)));
+        let (reader, writer) = std::io::pipe().map_err(spawn_error)?;
+        let stderr = writer.try_clone().map_err(spawn_error)?;
+        let mut process = tokio::process::Command::new(&program);
+        process
+            .args(&args)
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(stderr)
+            .kill_on_drop(true);
+        let child = process.spawn().map_err(spawn_error)?;
+        drop(process);
+
+        let output = Arc::new(std::sync::Mutex::new(Output::default()));
+        let sink = output.clone();
+        let reader = tokio::task::spawn_blocking(move || {
+            let mut reader = reader;
+            let mut chunk = vec![0_u8; READ_CHUNK];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => return,
+                    Ok(count) => {
+                        let mut output = sink.lock().unwrap_or_else(|poison| poison.into_inner());
+                        output.data.extend_from_slice(&chunk[..count]);
+                        trim_output(&mut output, limit);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        log::debug!("ACP terminal reader failed: {error}");
+                        return;
+                    }
+                }
+            }
+        });
+        let id = format!("term_{}", uuid::Uuid::new_v4().simple());
+        let terminal = Terminal {
+            child,
+            status: None,
+            reader: Some(reader),
+            output,
+        };
+        self.terminals
+            .lock()
+            .await
+            .insert(id.clone(), Arc::new(Mutex::new(terminal)));
+        Ok(json!({"terminalId": id}))
+    }
+
+    async fn get(&self, id: &str) -> Result<Arc<Mutex<Terminal>>, FsError> {
+        self.terminals
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| invalid(format!("Unknown terminalId: {id}")))
+    }
+
+    pub(crate) async fn output(&self, id: &str) -> Result<Value, FsError> {
+        let terminal = self.get(id).await?;
+        let mut terminal = terminal.lock().await;
+        let status = terminal.refresh();
+        let (text, truncated) = {
+            let output = terminal
+                .output
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (decode_ignoring_invalid(&output.data), output.truncated)
+        };
+        Ok(json!({"output": text, "truncated": truncated, "exitStatus": exit_status(status)}))
+    }
+
+    pub(crate) async fn wait_for_exit(&self, id: &str) -> Result<Value, FsError> {
+        let terminal = self.get(id).await?;
+        let mut terminal = terminal.lock().await;
+        let status = terminal.wait().await;
+        terminal.join_reader().await;
+        let status = exit_status(status);
+        Ok(if status.is_null() {
+            json!({"exitCode": null, "signal": null})
+        } else {
+            status
+        })
+    }
+
+    pub(crate) async fn kill(&self, id: &str) -> Result<Value, FsError> {
+        let terminal = self.get(id).await?;
+        let mut terminal = terminal.lock().await;
+        terminal.kill().await;
+        terminal.join_reader().await;
+        Ok(json!({}))
+    }
+
+    pub(crate) async fn release(&self, id: &str) -> Result<Value, FsError> {
+        self.kill(id).await?;
+        self.terminals.lock().await.remove(id);
+        Ok(json!({}))
+    }
+
+    pub(crate) async fn release_all(&self) {
+        let ids: Vec<String> = self.terminals.lock().await.keys().cloned().collect();
+        for id in ids {
+            if let Err((_, message)) = self.release(&id).await {
+                log::debug!("Failed to release ACP terminal {id}: {message}");
+            }
+        }
+    }
+}

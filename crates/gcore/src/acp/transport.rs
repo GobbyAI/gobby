@@ -1,0 +1,230 @@
+//! Line transport over the provider's stdio, the stderr ring and the stop ladder.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// Largest accepted stdout frame, excluding its newline.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+const STDERR_CHUNK: usize = 4096;
+const STDERR_RING: usize = 64 * 1024;
+const STOP_GRACE: Duration = Duration::from_secs(15);
+
+/// Newline-delimited reader. The partial line lives in the struct, so a timed-out
+/// read loses nothing.
+pub(crate) struct LineReader {
+    inner: BufReader<ChildStdout>,
+    partial: Vec<u8>,
+    failed: bool,
+}
+
+impl LineReader {
+    pub(crate) fn new(stdout: ChildStdout) -> Self {
+        Self {
+            inner: BufReader::new(stdout),
+            partial: Vec::new(),
+            failed: false,
+        }
+    }
+
+    fn oversized(&mut self) -> io::Error {
+        self.failed = true;
+        self.partial = Vec::new();
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACP stdout frame exceeds 16 MiB",
+        )
+    }
+
+    /// The next line without its newline; `None` at EOF.
+    pub(crate) async fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ACP stdout frame exceeds 16 MiB",
+            ));
+        }
+        loop {
+            let buffer = self.inner.fill_buf().await?;
+            if buffer.is_empty() {
+                if self.partial.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(std::mem::take(&mut self.partial)));
+            }
+            if let Some(newline) = buffer.iter().position(|&byte| byte == b'\n') {
+                self.partial.extend_from_slice(&buffer[..newline]);
+                self.inner.consume(newline + 1);
+                if self.partial.len() > MAX_FRAME {
+                    return Err(self.oversized());
+                }
+                return Ok(Some(std::mem::take(&mut self.partial)));
+            }
+            let length = buffer.len();
+            self.partial.extend_from_slice(buffer);
+            self.inner.consume(length);
+            if self.partial.len() > MAX_FRAME {
+                return Err(self.oversized());
+            }
+        }
+    }
+}
+
+/// Drains provider stderr into a bounded ring for diagnostics.
+pub(crate) struct StderrDrain {
+    ring: Arc<Mutex<VecDeque<u8>>>,
+    finished: watch::Receiver<bool>,
+    task: JoinHandle<()>,
+}
+
+impl StderrDrain {
+    pub(crate) fn start(stderr: ChildStderr) -> Self {
+        Self::from_reader(stderr)
+    }
+
+    fn from_reader(mut stderr: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        let ring = Arc::new(Mutex::new(VecDeque::new()));
+        let (done, finished) = watch::channel(false);
+        let sink = ring.clone();
+        let task = tokio::spawn(async move {
+            let mut chunk = vec![0_u8; STDERR_CHUNK];
+            while let Ok(count @ 1..) = stderr.read(&mut chunk).await {
+                let mut ring = sink.lock().unwrap_or_else(|poison| poison.into_inner());
+                ring.extend(&chunk[..count]);
+                let excess = ring.len().saturating_sub(STDERR_RING);
+                ring.drain(..excess);
+            }
+            let _ = done.send(true);
+        });
+        Self {
+            ring,
+            finished,
+            task,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<u8> {
+        let ring = self
+            .ring
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        ring.iter().copied().collect()
+    }
+
+    pub(crate) async fn wait_finished(&self, limit: Duration) {
+        let mut finished = self.finished.clone();
+        let _ = tokio::time::timeout(limit, finished.wait_for(|done| *done)).await;
+    }
+
+    pub(crate) fn stop(&self) {
+        self.task.abort();
+    }
+}
+
+/// Serialized writes to the provider's stdin.
+pub(crate) struct Writer {
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+}
+
+impl Writer {
+    pub(crate) fn new(stdin: ChildStdin) -> Self {
+        Self {
+            stdin: tokio::sync::Mutex::new(Some(stdin)),
+        }
+    }
+
+    pub(crate) async fn write_message(&self, message: &Value) -> io::Result<()> {
+        let mut stdin = self.stdin.lock().await;
+        let stdin = stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        write_line(stdin, message).await
+    }
+
+    /// Close stdin so the provider sees EOF.
+    pub(crate) async fn close(&self) {
+        drop(self.stdin.lock().await.take());
+    }
+
+    /// A JSON-RPC result; a closed pipe is logged, never an error.
+    pub(crate) async fn result(&self, id: &Value, result: &Value) {
+        let mut stdin = self.stdin.lock().await;
+        match stdin.as_mut() {
+            Some(stdin) => {
+                let _ = write_rpc_result(stdin, id, result).await;
+            }
+            None => log::debug!("ACP client pipe closed while writing JSON-RPC response"),
+        }
+    }
+
+    /// A JSON-RPC error; a closed pipe is logged, never an error.
+    pub(crate) async fn error(&self, id: &Value, code: i64, message: &str) {
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message},
+        });
+        let mut stdin = self.stdin.lock().await;
+        match stdin.as_mut() {
+            Some(stdin) => ignore_closed_pipe(write_line(stdin, &response).await),
+            None => log::debug!("ACP client pipe closed while writing JSON-RPC response"),
+        }
+    }
+}
+
+async fn write_line(writer: &mut (impl AsyncWrite + Unpin), message: &Value) -> io::Result<()> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    writer.write_all(&line).await?;
+    writer.flush().await
+}
+
+fn ignore_closed_pipe(result: io::Result<()>) {
+    if let Err(error) = result {
+        log::debug!("ACP client pipe closed while writing JSON-RPC response: {error}");
+    }
+}
+
+/// Write `{"jsonrpc","id","result"}`; a closed pipe is not a client error.
+pub(crate) async fn write_rpc_result(
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: &Value,
+    result: &Value,
+) -> io::Result<()> {
+    let response = json!({"jsonrpc": "2.0", "id": id, "result": result});
+    ignore_closed_pipe(write_line(writer, &response).await);
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub(crate) enum ShutdownStep {
+    CloseStdin,
+    Wait(Option<Duration>),
+    Terminate,
+    Kill,
+}
+
+/// EOF, wait, terminate, wait, kill, reap (`acp_client.py:945-975`). `advance`
+/// performs one step and returns true once the process has exited.
+pub(crate) async fn stop_ladder(mut advance: impl AsyncFnMut(ShutdownStep) -> bool) {
+    use ShutdownStep::{CloseStdin, Kill, Terminate, Wait};
+    for step in [
+        CloseStdin,
+        Wait(Some(STOP_GRACE)),
+        Terminate,
+        Wait(Some(STOP_GRACE)),
+        Kill,
+        Wait(None),
+    ] {
+        if advance(step).await {
+            return;
+        }
+    }
+}

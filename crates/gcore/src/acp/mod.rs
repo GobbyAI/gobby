@@ -128,72 +128,41 @@ pub enum AcpEvent {
     Provider { event_type: String, data: Value },
 }
 
-pub struct AcpClient;
-pub struct AcpPrompt;
-
-impl AcpClient {
-    pub async fn start(
-        _options: AcpLaunchOptions,
-        _callbacks: AcpCallbacks,
-    ) -> Result<Self, ClientError> {
-        Err(ClientError::Launch("ACP client is unavailable".into()))
-    }
-
-    pub async fn create_session(&mut self, _cwd: Option<PathBuf>) -> Result<Value, ClientError> {
-        Err(ClientError::Unsupported("session/new".into()))
-    }
-
-    pub async fn load_session(
-        &mut self,
-        _session_id: &SessionId,
-        _cwd: Option<PathBuf>,
-    ) -> Result<Value, ClientError> {
-        Err(ClientError::Unsupported("session/load".into()))
-    }
-
-    pub async fn session_request(
-        &mut self,
-        method: &str,
-        _params: Value,
-    ) -> Result<Value, ClientError> {
-        Err(ClientError::Unsupported(method.into()))
-    }
-
-    pub fn session_id(&self) -> Option<&SessionId> {
-        None
-    }
-
-    pub fn session_capabilities(&self) -> Value {
-        Value::Null
-    }
-
-    pub async fn send(
-        &mut self,
-        _input: PromptInput,
-        _pre_tool: Option<PreToolCallback>,
-    ) -> Result<AcpPrompt, ClientError> {
-        Err(ClientError::Unsupported("session/prompt".into()))
-    }
-
-    pub async fn cancel(&mut self) -> Result<(), ClientError> {
-        Err(ClientError::Unsupported("session/cancel".into()))
-    }
-
-    pub async fn stop(&mut self) {}
-}
-
-impl AcpPrompt {
-    pub async fn next(&mut self) -> Option<Result<AcpEvent, ClientError>> {
-        None
-    }
-}
-
-/// Private host dispatch for the independent watchdog.
-pub fn supervisor_main(_endpoint: &std::ffi::OsStr) -> Result<i32, ClientError> {
-    Err(ClientError::Launch("ACP supervisor is unavailable".into()))
-}
-
+mod client;
+mod content;
 #[cfg(test)]
 mod contracts;
-#[cfg(test)]
 mod diagnostics;
+mod filesystem;
+mod grok;
+mod launch;
+mod protocol;
+mod requests;
+mod session;
+#[cfg(unix)]
+mod supervisor;
+#[cfg(windows)]
+#[path = "supervisor_windows.rs"]
+mod supervisor;
+mod terminal;
+mod transport;
+
+pub use content::{normalize_acp_tool_name, normalize_available_commands};
+pub use protocol::AcpPrompt;
+pub use session::extract_session_infos;
+#[cfg(any(unix, windows))]
+pub use supervisor::supervisor_main;
+
+/// A started ACP provider connection.
+pub struct AcpClient {
+    conn: Arc<protocol::Connection>,
+    #[cfg(any(unix, windows))]
+    process: supervisor::Supervised,
+    sandbox_cleanup: Option<Box<dyn FnOnce() + Send>>,
+    session_id: Option<SessionId>,
+    cwd: PathBuf,
+    additional_directories: Vec<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    stopped: bool,
+}

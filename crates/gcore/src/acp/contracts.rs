@@ -1,20 +1,13 @@
 use std::ffi::OsStr;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::AsyncWrite;
 
-#[derive(Debug, PartialEq, Eq, Copy, Clone)]
-enum ShutdownStep {
-    CloseStdin,
-    Wait(Option<Duration>),
-    Terminate,
-    Kill,
-}
-
-async fn stop_ladder(_advance: impl AsyncFnMut(ShutdownStep) -> bool) {}
+use super::diagnostics::initialize_diagnostic;
+use super::filesystem::{commit_atomic_write, resolve_contained as resolve_without_roots};
+use super::protocol::{cancel_preserving_interruption, prompt_idle_timeout};
+use super::transport::{ShutdownStep, stop_ladder, write_rpc_result};
 
 #[tokio::test]
 async fn acp_stop_uses_eof_terminate_kill_ladder() {
@@ -39,13 +32,6 @@ async fn acp_stop_uses_eof_terminate_kill_ladder() {
     }
 }
 
-async fn cancel_preserving_interruption(
-    _interruption: io::Error,
-    _cancel: impl AsyncFnOnce() -> io::Result<()>,
-) -> io::Error {
-    io::Error::other("cancellation unavailable")
-}
-
 #[tokio::test]
 async fn prompt_cancellation_preserves_cancellation_when_cancel_write_fails() {
     let mut attempted = false;
@@ -62,14 +48,6 @@ async fn prompt_cancellation_preserves_cancellation_when_cancel_write_fails() {
     assert_eq!(result.to_string(), "synthetic caller cancellation");
 }
 
-async fn write_rpc_result(
-    _writer: &mut (impl AsyncWrite + Unpin),
-    _id: &Value,
-    _result: &Value,
-) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
 #[tokio::test]
 async fn write_json_rpc_result_ignores_closed_client_pipe() {
     let (mut writer, reader) = tokio::io::duplex(64);
@@ -77,13 +55,6 @@ async fn write_json_rpc_result_ignores_closed_client_pipe() {
     write_rpc_result(&mut writer, &json!(2), &Value::Null)
         .await
         .expect("a closed input pipe cannot turn a provider request into a client error");
-}
-
-fn commit_atomic_write(
-    _install: impl FnOnce() -> io::Result<()>,
-    _cleanup: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[test]
@@ -107,10 +78,6 @@ fn write_text_file_preserves_write_error_when_cleanup_fails() {
     assert_eq!(error.to_string(), "replace failed");
 }
 
-fn prompt_idle_timeout(_explicit: Option<f64>, _environment: Option<&OsStr>) -> Duration {
-    Duration::ZERO
-}
-
 #[test]
 fn acp_prompt_timeout_uses_explicit_positive_finite_override_then_env_then_default() {
     for (explicit, env, expected) in [
@@ -132,14 +99,6 @@ fn acp_prompt_timeout_uses_explicit_positive_finite_override_then_env_then_defau
     }
 }
 
-fn resolve_without_roots(
-    _target: &Path,
-    _roots: &[PathBuf],
-    _cwd: Option<&Path>,
-) -> Result<PathBuf, (i64, &'static str)> {
-    Ok(PathBuf::new())
-}
-
 #[test]
 fn filesystem_requires_a_usable_root_or_session_cwd() {
     let dir = tempfile::tempdir().unwrap();
@@ -148,16 +107,6 @@ fn filesystem_requires_a_usable_root_or_session_cwd() {
         resolve_without_roots(&target, &[], None),
         Err((-32000, "No ACP session roots are available")),
     );
-}
-
-fn initialize_diagnostic(
-    _provider: &str,
-    _display: &str,
-    _purpose: &str,
-    _reply: &Value,
-    _credentials: &[&str],
-) -> Value {
-    Value::Null
 }
 
 #[test]

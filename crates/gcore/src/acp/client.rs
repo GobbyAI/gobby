@@ -1,0 +1,426 @@
+//! `AcpClient` lifecycle: launch, handshake, sessions, prompts and stop.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::content::{extract_text, normalize_prompt_blocks, py_repr};
+use super::diagnostics::{credential_values, diagnostic_excerpt, initialize_diagnostic};
+use super::launch::{env_get, plan_launch, provider_cwd};
+use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
+use super::transport::{LineReader, ShutdownStep, StderrDrain, Writer, stop_ladder};
+use super::{
+    AcpCallbacks, AcpClient, AcpLaunchOptions, AcpPrompt, ClientError, PreToolCallback,
+    PromptInput, SessionId,
+};
+
+const PROMPT_TIMEOUT_ENV_GROK: &str = "GOBBY_GROK_ACP_PROMPT_TIMEOUT_SECONDS";
+
+fn lossy(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+impl AcpClient {
+    /// Launch the provider under the watchdog and complete the ACP handshake.
+    pub async fn start(
+        options: AcpLaunchOptions,
+        callbacks: AcpCallbacks,
+    ) -> Result<Self, ClientError> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (options, callbacks);
+            return Err(ClientError::Unsupported(
+                "ACP clients are not available on this platform".into(),
+            ));
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let plan = plan_launch(&options, &callbacks).await?;
+            let mut sandbox_cleanup = plan.sandbox_cleanup;
+            let launched = super::supervisor::launch(
+                &options.supervisor,
+                &plan.argv,
+                &plan.env,
+                &provider_cwd(&options),
+            )
+            .await;
+            let mut process = match launched {
+                Ok(process) => process,
+                Err(error) => {
+                    if let Some(cleanup) = sandbox_cleanup.take() {
+                        cleanup();
+                    }
+                    return Err(error);
+                }
+            };
+            let (Some(stdin), Some(stdout), Some(stderr)) = (
+                process.watchdog.stdin.take(),
+                process.watchdog.stdout.take(),
+                process.watchdog.stderr.take(),
+            ) else {
+                return Err(ClientError::Launch(
+                    "ACP provider stdio is unavailable".into(),
+                ));
+            };
+            let prompt_env = (options.cli_name == "grok")
+                .then(|| env_get(&options.base_env, PROMPT_TIMEOUT_ENV_GROK))
+                .flatten();
+            let conn = Connection::new(ConnectionParts {
+                writer: Writer::new(stdin),
+                reader: LineReader::new(stdout),
+                stderr: StderrDrain::start(stderr),
+                pre_tool: callbacks.pre_tool.clone(),
+                cli_name: options.cli_name.clone(),
+                display_name: options.display_name.clone(),
+                cwd: options.cwd.clone(),
+                caller_roots: options.roots.iter().map(|root| lossy(root)).collect(),
+                base_env: options.base_env.clone(),
+                request_timeout: options.request_timeout,
+                prompt_timeout: prompt_idle_timeout(
+                    options.prompt_timeout.map(|timeout| timeout.as_secs_f64()),
+                    prompt_env,
+                ),
+                credentials: credential_values(&plan.env),
+            });
+            let mut client = Self {
+                conn: Arc::new(conn),
+                process,
+                sandbox_cleanup,
+                session_id: None,
+                cwd: options.cwd.clone(),
+                additional_directories: options
+                    .additional_directories
+                    .iter()
+                    .map(|path| lossy(path))
+                    .filter(|path| !path.is_empty())
+                    .collect(),
+                model: options.model.clone(),
+                reasoning_effort: options.reasoning_effort.clone(),
+                stopped: false,
+            };
+            if let Err(error) = client.handshake(&options, &callbacks).await {
+                client.process.terminate();
+                client.stop().await;
+                return Err(error);
+            }
+            Ok(client)
+        }
+    }
+
+    async fn handshake(
+        &mut self,
+        options: &AcpLaunchOptions,
+        callbacks: &AcpCallbacks,
+    ) -> Result<(), ClientError> {
+        if let Some(after) = &callbacks.after_process_spawned {
+            after()
+                .await
+                .map_err(|error| ClientError::Launch(error.to_string()))?;
+        }
+        let version = options.protocol_version;
+        let reply = self
+            .conn
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": version,
+                    "clientInfo": {"name": "gobby", "version": "1.0.0"},
+                    "clientCapabilities": {
+                        "terminal": true,
+                        "fs": {"readTextFile": true, "writeTextFile": true},
+                    },
+                }),
+            )
+            .await?;
+        log::debug!(
+            "ACP initialize: {}",
+            initialize_diagnostic(
+                &options.cli_name,
+                &options.display_name,
+                &options.purpose,
+                &reply,
+                &self.conn.credentials,
+            )
+        );
+        let negotiated = reply.get("protocolVersion").cloned().unwrap_or(Value::Null);
+        if negotiated != json!(version) {
+            return Err(ClientError::Unsupported(format!(
+                "ACP protocol version mismatch: requested {version}, agent selected {}",
+                py_repr(&negotiated)
+            )));
+        }
+        self.conn
+            .state()
+            .update_agent_capabilities(reply.get("agentCapabilities").unwrap_or(&Value::Null));
+        let cached = reply
+            .get("authMethods")
+            .and_then(Value::as_array)
+            .is_some_and(|methods| {
+                methods
+                    .iter()
+                    .any(|method| method.get("id") == Some(&json!("cached_token")))
+            });
+        if options.supports_cached_auth && cached {
+            self.conn
+                .request("authenticate", json!({"methodId": "cached_token"}))
+                .await?;
+        }
+        if !options.auto_session {
+            self.conn.state().clear_session();
+            return Ok(());
+        }
+        let requested = options.session_id.clone();
+        let load = requested.is_some() && self.conn.state().supports_load();
+        match requested.as_ref().filter(|_| load) {
+            Some(id) => self.open_session(Some(id), None).await?,
+            None => self.open_session(None, None).await?,
+        };
+        if self.session_id.is_none()
+            && let Some(id) = requested
+        {
+            self.conn.state().session_id = Some(id.0);
+            self.refresh_session_id();
+        }
+        Ok(())
+    }
+
+    fn refresh_session_id(&mut self) {
+        self.session_id = self.conn.state().session_id.clone().map(SessionId);
+    }
+
+    async fn open_session(
+        &mut self,
+        load: Option<&SessionId>,
+        cwd: Option<PathBuf>,
+    ) -> Result<Value, ClientError> {
+        let cwd = cwd
+            .map(|cwd| lossy(&cwd))
+            .filter(|cwd| !cwd.is_empty())
+            .or_else(|| Some(lossy(&self.cwd)).filter(|cwd| !cwd.is_empty()))
+            .unwrap_or_else(|| ".".into());
+        let mut params = serde_json::Map::new();
+        if let Some(id) = load {
+            params.insert("sessionId".into(), json!(id.0));
+        }
+        params.insert("cwd".into(), json!(cwd));
+        params.insert("mcpServers".into(), json!([]));
+        let send_additional = !self.additional_directories.is_empty()
+            && self.conn.state().supports("additional_directories");
+        if send_additional {
+            params.insert(
+                "additionalDirectories".into(),
+                json!(self.additional_directories),
+            );
+        }
+        if let Some(model) = self.model.as_deref().filter(|model| !model.is_empty()) {
+            params.insert("model".into(), json!(model));
+        }
+        if let Some(effort) = self
+            .reasoning_effort
+            .as_deref()
+            .filter(|effort| !effort.is_empty() && *effort != "auto")
+        {
+            params.insert("reasoningEffort".into(), json!(effort));
+        }
+        let method = if load.is_some() {
+            "session/load"
+        } else {
+            "session/new"
+        };
+        let result = self.conn.request(method, Value::Object(params)).await?;
+        {
+            let mut state = self.conn.state();
+            state.update_session_info(&result, load.map(|id| id.0.as_str()));
+            state.session_cwd = Some(cwd);
+            state.accepted_additional = if send_additional {
+                self.additional_directories.clone()
+            } else {
+                Vec::new()
+            };
+        }
+        self.refresh_session_id();
+        Ok(result)
+    }
+
+    pub async fn create_session(&mut self, cwd: Option<PathBuf>) -> Result<Value, ClientError> {
+        self.open_session(None, cwd).await
+    }
+
+    pub async fn load_session(
+        &mut self,
+        session_id: &SessionId,
+        cwd: Option<PathBuf>,
+    ) -> Result<Value, ClientError> {
+        if !self.conn.state().supports_load() {
+            return Err(ClientError::Unsupported("session/load".into()));
+        }
+        self.open_session(Some(session_id), cwd).await
+    }
+
+    /// `session/list`, `session/resume`, `session/close` and `session/delete`, each
+    /// only when the provider advertised it.
+    pub async fn session_request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ClientError> {
+        let capability = match method {
+            "session/list" => "list",
+            "session/resume" => "resume",
+            "session/close" => "close",
+            "session/delete" => "delete",
+            _ => return Err(ClientError::Unsupported(method.into())),
+        };
+        if !self.conn.state().supports(capability) {
+            return Err(ClientError::Unsupported(method.into()));
+        }
+        let fallback = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let result = self.conn.request(method, params).await?;
+        if method == "session/resume" {
+            self.conn
+                .state()
+                .update_session_info(&result, fallback.as_deref());
+            self.refresh_session_id();
+        }
+        Ok(result)
+    }
+
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
+    }
+
+    pub fn session_capabilities(&self) -> Value {
+        self.conn.state().capabilities_json()
+    }
+
+    /// Send `session/prompt`; the returned stream owns the read side until done.
+    pub async fn send(
+        &mut self,
+        input: PromptInput,
+        pre_tool: Option<PreToolCallback>,
+    ) -> Result<AcpPrompt, ClientError> {
+        #[cfg(any(unix, windows))]
+        if let Ok(Some(status)) = self.process.watchdog.try_wait() {
+            return Err(ClientError::Refused(format!(
+                "{} ACP process has exited ({status})",
+                self.conn.display_name
+            )));
+        }
+        let Some(session_id) = self.session_id.clone() else {
+            return Err(ClientError::Refused(
+                "missing session ID for session/prompt".into(),
+            ));
+        };
+        let prompt = match input {
+            PromptInput::Text(text) => vec![json!({"type": "text", "text": text})],
+            PromptInput::Blocks(blocks) => {
+                normalize_prompt_blocks(&blocks, self.conn.state().agent_capabilities())
+            }
+        };
+        let guard = self.conn.reader.clone().lock_owned().await;
+        let id = self.conn.next_id();
+        *self.conn.active_prompt() = Some(session_id.0.clone());
+        let request = json!({
+            "jsonrpc": "2.0",
+            "method": "session/prompt",
+            "params": {"sessionId": session_id.0, "prompt": prompt},
+            "id": id,
+        });
+        if let Err(error) = self.conn.writer.write_message(&request).await {
+            *self.conn.active_prompt() = None;
+            return Err(error.into());
+        }
+        log::debug!(
+            "Sent prompt to {} ACP: {}",
+            self.conn.display_name,
+            diagnostic_excerpt(
+                &extract_text(&json!(prompt)),
+                &self.conn.credentials,
+                80,
+                false
+            )
+        );
+        Ok(AcpPrompt {
+            conn: self.conn.clone(),
+            guard: Some(guard),
+            request_id: id,
+            session_id: session_id.0,
+            pre_tool,
+            pending: VecDeque::new(),
+        })
+    }
+
+    /// Notify `session/cancel` for the active prompt's session, if any.
+    pub async fn cancel(&mut self) -> Result<(), ClientError> {
+        let active = self.conn.active_prompt().clone();
+        let target = active.or_else(|| self.session_id.as_ref().map(|id| id.0.clone()));
+        let Some(target) = target else {
+            return Ok(());
+        };
+        self.conn
+            .writer
+            .write_message(&cancel_notification(&target))
+            .await?;
+        Ok(())
+    }
+
+    /// Release terminals, run the EOF/terminate/kill ladder, then clean up once.
+    pub async fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.conn.terminals.release_all().await;
+        let conn = self.conn.clone();
+        #[cfg(any(unix, windows))]
+        {
+            let process = &mut self.process;
+            if matches!(process.watchdog.try_wait(), Ok(None)) {
+                stop_ladder(async |step| match step {
+                    ShutdownStep::CloseStdin => {
+                        conn.writer.close().await;
+                        false
+                    }
+                    ShutdownStep::Wait(Some(limit)) => {
+                        tokio::time::timeout(limit, process.watchdog.wait())
+                            .await
+                            .is_ok()
+                    }
+                    ShutdownStep::Wait(None) => {
+                        let _ = process.watchdog.wait().await;
+                        true
+                    }
+                    ShutdownStep::Terminate => {
+                        process.terminate();
+                        false
+                    }
+                    ShutdownStep::Kill => {
+                        process.kill();
+                        false
+                    }
+                })
+                .await;
+            }
+        }
+        if let Some(cleanup) = self.sandbox_cleanup.take() {
+            cleanup();
+        }
+        conn.stderr.stop();
+        conn.state().reset();
+        *conn.active_prompt() = None;
+        self.session_id = None;
+    }
+}
+
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.sandbox_cleanup.take() {
+            cleanup();
+        }
+    }
+}

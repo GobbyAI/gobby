@@ -1,5 +1,113 @@
-fn diagnostic_excerpt(_text: &str, _credentials: &[&str], _limit: usize, _tail: bool) -> String {
-    String::new()
+//! Credential redaction for ACP diagnostics.
+
+use serde_json::{Map, Value};
+
+use super::ChildEnvironment;
+
+pub(crate) const REDACTED: &str = "[REDACTED]";
+const COMPACT_STDERR_TAIL: usize = 300;
+
+/// Nonempty values of admitted environment keys whose names contain KEY, TOKEN or
+/// SECRET (ASCII case-insensitive), longest first so overlapping values redact whole.
+pub(crate) fn credential_values(env: &ChildEnvironment) -> Vec<String> {
+    let mut values: Vec<String> = env
+        .iter()
+        .filter(|(key, _)| {
+            let key = key.to_string_lossy().to_ascii_uppercase();
+            ["KEY", "TOKEN", "SECRET"]
+                .iter()
+                .any(|marker| key.contains(marker))
+        })
+        .map(|(_, value)| value.to_string_lossy().into_owned())
+        .filter(|value| !value.is_empty())
+        .collect();
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
+}
+
+pub(crate) fn redact<S: AsRef<str>>(text: &str, credentials: &[S]) -> String {
+    let mut text = text.to_owned();
+    for credential in credentials {
+        let credential = credential.as_ref();
+        if !credential.is_empty() && text.contains(credential) {
+            text = text.replace(credential, REDACTED);
+        }
+    }
+    text
+}
+
+pub(crate) fn redact_json<S: AsRef<str>>(value: &Value, credentials: &[S]) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact(text, credentials)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json(item, credentials))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), redact_json(item, credentials)))
+                .collect::<Map<_, _>>(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Redact first, then keep the first or last `limit` characters.
+pub(crate) fn diagnostic_excerpt<S: AsRef<str>>(
+    text: &str,
+    credentials: &[S],
+    limit: usize,
+    tail: bool,
+) -> String {
+    let redacted = redact(text, credentials);
+    let count = redacted.chars().count();
+    if count <= limit {
+        return redacted;
+    }
+    if tail {
+        redacted.chars().skip(count - limit).collect()
+    } else {
+        redacted.chars().take(limit).collect()
+    }
+}
+
+/// Python `_compact_stderr`: stripped nonblank lines joined by spaces, keeping the
+/// last 300 characters behind `...`. Redaction happens before truncation.
+pub(crate) fn compact_stderr<S: AsRef<str>>(bytes: &[u8], credentials: &[S]) -> Option<String> {
+    let text = redact(&String::from_utf8_lossy(bytes), credentials);
+    let joined = super::content::py_splitlines(&text)
+        .into_iter()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.is_empty() {
+        return None;
+    }
+    let count = joined.chars().count();
+    if count <= COMPACT_STDERR_TAIL {
+        return Some(joined);
+    }
+    let tail: String = joined.chars().skip(count - COMPACT_STDERR_TAIL).collect();
+    Some(format!("...{tail}"))
+}
+
+pub(crate) fn initialize_diagnostic<S: AsRef<str>>(
+    provider: &str,
+    display: &str,
+    purpose: &str,
+    reply: &Value,
+    credentials: &[S],
+) -> Value {
+    serde_json::json!({
+        "provider": provider,
+        "provider_display": display,
+        "purpose": purpose,
+        "payload": redact_json(reply, credentials),
+    })
 }
 
 #[test]

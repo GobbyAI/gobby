@@ -221,7 +221,7 @@ for line in sys.stdin:
 #[tokio::test]
 async fn acp_prompt_preserves_advertised_rich_types_and_normalizes_updates() {
     let fixture = Fixture::new("grok_handshake_prompt");
-    let options = scripted_options(
+    let mut options = scripted_options(
         &fixture,
         r#"
 import json
@@ -256,6 +256,9 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}))
 "#,
     );
+    // Base `acp_stream.py` normalization; Grok's override has its own test.
+    options.cli_name = "fixture-acp".into();
+    options.display_name = "Fixture ACP".into();
     let mut client = AcpClient::start(options, AcpCallbacks::default())
         .await
         .expect("start ACP for structured prompt");

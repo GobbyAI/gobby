@@ -1,0 +1,222 @@
+//! Provider argv, environment and sandbox composition.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+use super::filesystem::lexical_normalize;
+use super::{AcpCallbacks, AcpLaunchOptions, ChildEnvironment, ClientError, SandboxRequest};
+
+const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
+/// Pane identity the daemon's own environment may carry (`agents/constants.py:39-47`).
+const IDENTITY_KEYS: [&str; 7] = [
+    "GOBBY_TERMINAL_ID",
+    "GOBBY_NODE_ID",
+    "GOBBY_NODE_REF",
+    "GOBBY_WORKSPACE_ID",
+    "GOBBY_TAB_ID",
+    "GOBBY_PANE_ID",
+    "GOBBY_PANE_REF",
+];
+const SANDBOX_DAEMON_PORT: u16 = 60887;
+const SANDBOX_WEBSOCKET_PORT: u16 = 60888;
+
+/// Environment keys compare case-insensitively on Windows and exactly elsewhere.
+pub(crate) fn env_key_eq(left: &OsStr, right: &OsStr) -> bool {
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
+fn remove_key(env: &mut ChildEnvironment, key: &str) {
+    env.retain(|name, _| !env_key_eq(name, OsStr::new(key)));
+}
+
+fn set_key(env: &mut ChildEnvironment, key: OsString, value: OsString) {
+    env.retain(|name, _| !env_key_eq(name, &key));
+    env.insert(key, value);
+}
+
+pub(crate) fn env_get<'a>(env: &'a ChildEnvironment, key: &str) -> Option<&'a OsStr> {
+    env.iter()
+        .find(|(name, _)| env_key_eq(name, OsStr::new(key)))
+        .map(|(_, value)| value.as_os_str())
+}
+
+/// Base minus the daemon token and pane identity, then overrides, then required
+/// entries, then the forced child markers.
+pub(crate) fn compose_env(options: &AcpLaunchOptions) -> ChildEnvironment {
+    let mut env = options.base_env.clone();
+    for key in IDENTITY_KEYS.iter().chain([&AGENT_TOKEN]) {
+        remove_key(&mut env, key);
+    }
+    for (key, value) in options.env_overrides.iter().chain(&options.required_env) {
+        set_key(&mut env, key.clone(), value.clone());
+    }
+    set_key(&mut env, "GOBBY_HOOKS_DISABLED".into(), "1".into());
+    set_key(&mut env, "GOBBY_ACP_CHILD".into(), "1".into());
+    env
+}
+
+/// Absolute stays; a relative name with a separator joins `cwd` lexically; a bare
+/// name takes the first executable file on `path`. Unresolved names stay bare.
+pub(crate) fn resolve_executable(program: &OsStr, cwd: &Path, path: Option<&OsStr>) -> OsString {
+    let candidate = Path::new(program);
+    if candidate.is_absolute() {
+        return program.to_owned();
+    }
+    if candidate.components().count() > 1 {
+        return lexical_normalize(&cwd.join(candidate)).into_os_string();
+    }
+    let extensions: Vec<String> = if cfg!(windows) {
+        vec![String::new(), ".exe".into(), ".cmd".into(), ".bat".into()]
+    } else {
+        vec![String::new()]
+    };
+    for directory in path.map(std::env::split_paths).into_iter().flatten() {
+        for extension in &extensions {
+            let mut name = program.to_owned();
+            name.push(extension);
+            let file = directory.join(&name);
+            if is_executable(&file) {
+                return file.into_os_string();
+            }
+        }
+    }
+    program.to_owned()
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+/// `_build_launch_command`: Grok inserts model and effort before its final
+/// transport argument; other providers append them.
+pub(crate) fn build_argv(options: &AcpLaunchOptions) -> Result<Vec<OsString>, ClientError> {
+    let executable = match &options.cli_path {
+        Some(path) => path.clone().into_os_string(),
+        None => {
+            let found = resolve_executable(
+                OsStr::new(&options.cli_name),
+                &options.cwd,
+                env_get(&options.base_env, "PATH"),
+            );
+            if !Path::new(&found).is_absolute() {
+                return Err(ClientError::Launch(format!(
+                    "{} CLI not found in PATH",
+                    options.display_name
+                )));
+            }
+            found
+        }
+    };
+    let mut selection: Vec<OsString> = Vec::new();
+    if let Some(model) = options.model.as_deref().filter(|model| !model.is_empty()) {
+        selection.extend(["--model".into(), model.into()]);
+    }
+    let effort = options.reasoning_effort.as_deref();
+    let grok = options.cli_name == "grok";
+    if grok && let Some(effort) = effort.filter(|effort| !effort.is_empty() && *effort != "auto") {
+        selection.extend(["--reasoning-effort".into(), effort.into()]);
+    }
+    let mut argv = vec![executable];
+    match options.base_args.split_last() {
+        Some((transport, leading)) if grok => {
+            argv.extend(leading.iter().cloned());
+            argv.extend(selection);
+            argv.extend(options.extra_args.iter().cloned());
+            argv.push(transport.clone());
+        }
+        _ => {
+            argv.extend(options.base_args.iter().cloned());
+            argv.extend(selection);
+            argv.extend(options.extra_args.iter().cloned());
+        }
+    }
+    Ok(argv)
+}
+
+pub(crate) struct LaunchPlan {
+    pub(crate) argv: Vec<OsString>,
+    pub(crate) env: ChildEnvironment,
+    pub(crate) sandbox_cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Compose argv and environment, wrapping both through the sandbox when enabled.
+/// The daemon token is stripped after every sandbox merge.
+pub(crate) async fn plan_launch(
+    options: &AcpLaunchOptions,
+    callbacks: &AcpCallbacks,
+) -> Result<LaunchPlan, ClientError> {
+    let mut argv = build_argv(options)?;
+    let mut env = compose_env(options);
+    let mut sandbox_cleanup = None;
+    if let Some(sandbox) = options
+        .sandbox
+        .as_ref()
+        .filter(|sandbox| sandbox.policy.get("enabled") == Some(&serde_json::Value::Bool(true)))
+    {
+        let prepare = callbacks.sandbox_prepare.as_ref().ok_or_else(|| {
+            ClientError::Refused(
+                "sandbox is enabled but no sandbox preparation is available".into(),
+            )
+        })?;
+        let request = SandboxRequest {
+            options: super::SandboxOptions {
+                policy: sandbox.policy.clone(),
+                run_id: sandbox.run_id.clone(),
+            },
+            provider: options.cli_name.clone(),
+            workspace: options.cwd.clone(),
+            prompt_file: None,
+            daemon_port: SANDBOX_DAEMON_PORT,
+            websocket_port: SANDBOX_WEBSOCKET_PORT,
+            api_base: None,
+            argv: argv.clone(),
+            env: env.clone(),
+        };
+        let launch = prepare(request)
+            .await
+            .map_err(|error| ClientError::Launch(format!("sandbox preparation failed: {error}")))?;
+        argv = launch.argv;
+        for (key, value) in launch.environment_overlay {
+            set_key(&mut env, key, value);
+        }
+        remove_key(&mut env, AGENT_TOKEN);
+        sandbox_cleanup = Some(launch.cleanup);
+    }
+    if argv.is_empty() {
+        if let Some(cleanup) = sandbox_cleanup {
+            cleanup();
+        }
+        return Err(ClientError::Launch("empty provider argv".into()));
+    }
+    argv[0] = resolve_executable(&argv[0], &options.cwd, env_get(&env, "PATH"));
+    Ok(LaunchPlan {
+        argv,
+        env,
+        sandbox_cleanup,
+    })
+}
+
+/// The cwd the provider starts in, falling back to `.` as Python does.
+pub(crate) fn provider_cwd(options: &AcpLaunchOptions) -> PathBuf {
+    if options.cwd.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        options.cwd.clone()
+    }
+}

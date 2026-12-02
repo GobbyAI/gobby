@@ -279,7 +279,7 @@ async fn assert_terminal_tool_event_masks_env(private: Value, public: Value) {
         .find(|line| line["json"]["method"] == "terminal/create")
         .expect("terminal callback");
     create["json"]["params"]["env"] = private.clone();
-    let mut expected_input = create["json"]["params"].clone();
+    let request_params = create["json"]["params"].clone();
     let request_id = create["json"]["id"].clone();
     fixture.write_script(&script);
     let observed = Arc::new(AtomicBool::new(false));
@@ -296,21 +296,18 @@ async fn assert_terminal_tool_event_masks_env(private: Value, public: Value) {
         })),
         ..AcpCallbacks::default()
     };
-    assert_eq!(expected_input["command"], "@PYTHON@");
-    expected_input["command"] = json!(python());
-    expected_input["env"] = public;
-    expected_input.as_object_mut().unwrap().remove("sessionId");
-    for (key, default) in [
-        ("args", json!([])),
-        ("cwd", Value::Null),
-        ("outputByteLimit", Value::Null),
-    ] {
-        expected_input
-            .as_object_mut()
-            .unwrap()
-            .entry(key)
-            .or_insert(default);
-    }
+    assert_eq!(request_params["command"], "@PYTHON@");
+    // Python's key order (`acp_client_requests.py:492-498`), not the request's.
+    let expected_input = json!({
+        "command": python(),
+        "args": request_params["args"].clone(),
+        "cwd": request_params.get("cwd").cloned().unwrap_or(Value::Null),
+        "env": public,
+        "outputByteLimit": request_params
+            .get("outputByteLimit")
+            .cloned()
+            .unwrap_or(Value::Null),
+    });
     let mut client = AcpClient::start(fixture.options(), callbacks)
         .await
         .expect("start ACP");

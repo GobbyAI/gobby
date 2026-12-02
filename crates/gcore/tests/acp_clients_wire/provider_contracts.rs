@@ -206,9 +206,13 @@ async fn terminal_process_uses_null_stdin_merged_pipe_and_resolved_executable() 
         Value::Null,
     );
     let capture = terminal_capture(&fixture).await;
+    // The fake records the run root as its `@ROOT@` placeholder (`loader.py:408-424`).
+    let shown = terminal
+        .strip_prefix(&fixture.root)
+        .expect("terminal under the run root");
     assert_eq!(
         response(&capture, 103)["result"]["output"],
-        format!("{}\nmerged\n", terminal.display())
+        format!("@ROOT@/{}\nmerged\n", shown.display())
     );
     assert_eq!(response(&capture, 102)["result"]["exitCode"], 0);
 }
