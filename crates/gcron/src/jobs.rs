@@ -365,7 +365,7 @@ impl Jobs {
     }
 }
 
-async fn lock_job(
+pub(crate) async fn lock_job(
     db: &impl GenericClient,
     project_id: Option<Uuid>,
     id: Uuid,

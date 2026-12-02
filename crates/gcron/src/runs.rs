@@ -1,5 +1,5 @@
 use gobby_core::domain_error::DomainError;
-use tokio_postgres::{Client, Row};
+use tokio_postgres::{Client, GenericClient, Row};
 use uuid::Uuid;
 
 use crate::jobs::{Page, PageRequest, storage_error};
@@ -14,8 +14,19 @@ const SCOPED_HISTORY: &str = "SELECT r.*, p.status AS pipeline_status, a.status 
 pub struct Runs;
 
 impl Runs {
-    pub async fn count_running(_db: &Client, _machine_id: Uuid) -> Result<i64, DomainError> {
-        Ok(0)
+    pub async fn count_running(
+        db: &impl GenericClient,
+        machine_id: Uuid,
+    ) -> Result<i64, DomainError> {
+        let row = db
+            .query_one(
+                "SELECT COUNT(*) FROM cron_runs
+                 WHERE machine_id = $1 AND status IN ('pending', 'running')",
+                &[&machine_id],
+            )
+            .await
+            .map_err(storage_error)?;
+        row.try_get(0).map_err(storage_error)
     }
 
     pub async fn get(
