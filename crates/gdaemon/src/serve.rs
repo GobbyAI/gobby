@@ -680,6 +680,7 @@ pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
             bind_host: DEFAULT_BIND_HOST.to_owned(),
             daemon_port: DEFAULT_DAEMON_PORT,
             websocket_port: DEFAULT_WEBSOCKET_PORT,
+            ui_port: gobby_core::bootstrap::DEFAULT_UI_PORT,
             front_door: FrontDoorBootstrap::default(),
         });
     if !bootstrap.front_door.enabled {

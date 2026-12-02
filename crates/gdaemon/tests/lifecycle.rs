@@ -1647,6 +1647,7 @@ async fn start_runtime(
         bind_host: "127.0.0.1".into(),
         daemon_port: 0,
         websocket_port: 0,
+        ui_port: 0,
         front_door: Default::default(),
     };
     let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;

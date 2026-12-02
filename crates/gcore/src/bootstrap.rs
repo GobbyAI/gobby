@@ -36,6 +36,9 @@ pub const DEFAULT_WEBSOCKET_PORT: u16 = 60888;
 /// Default bind host when bootstrap.yaml is missing or malformed.
 pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 
+/// Default dev UI (Vite) port when bootstrap.yaml does not set `ui_port`.
+pub const DEFAULT_UI_PORT: u16 = 60889;
+
 /// Offset from a public port to the loopback port Python binds behind the front door.
 pub const BACKEND_PORT_OFFSET: u16 = 100;
 
@@ -52,6 +55,7 @@ pub struct HubDatabaseBootstrap {
     pub bind_host: String,
     pub daemon_port: u16,
     pub websocket_port: u16,
+    pub ui_port: u16,
     pub front_door: FrontDoorBootstrap,
 }
 
@@ -77,6 +81,7 @@ impl std::fmt::Debug for HubDatabaseBootstrap {
             .field("bind_host", &self.bind_host)
             .field("daemon_port", &self.daemon_port)
             .field("websocket_port", &self.websocket_port)
+            .field("ui_port", &self.ui_port)
             .field("front_door", &self.front_door)
             .finish()
     }
@@ -256,6 +261,7 @@ pub fn parse_hub_database_bootstrap(
         bind_host,
         daemon_port,
         websocket_port: port_field(&yaml, "websocket_port", DEFAULT_WEBSOCKET_PORT),
+        ui_port: 0,
         front_door,
     }))
 }
@@ -408,6 +414,9 @@ fn non_empty_trimmed(value: &str) -> Option<String> {
     let trimmed = run_mode::python_strip(value);
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
+
+#[cfg(test)]
+mod ui_port_tests;
 
 #[cfg(test)]
 mod tests {
