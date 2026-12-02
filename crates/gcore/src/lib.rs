@@ -16,6 +16,8 @@ pub mod process_identity;
 pub mod project;
 
 // Always available - lightweight foundation modules.
+#[cfg(feature = "acp-client")]
+pub mod acp;
 pub mod ai_context;
 pub mod ai_types;
 pub mod config;

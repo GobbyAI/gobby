@@ -14,6 +14,7 @@ autotests = false
 
 [features]
 default = []
+acp-client = ["dep:tokio", "tokio/process", "tokio/io-util"]
 postgres = ["dep:postgres", "dep:postgres-openssl", "dep:base64", "dep:scrypt"]
 postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio"]
 falkor = ["dep:redis"]
@@ -99,6 +100,17 @@ path = "tests/catalog_manifest_freshness.rs"
 [[test]]
 name = "schema_contract"
 path = "tests/schema_contract.rs"
+
+[[test]]
+name = "acp_clients_wire"
+path = "tests/acp_clients_wire.rs"
+required-features = ["acp-client"]
+
+[[test]]
+name = "acp_supervisor_fixture"
+path = "tests/acp_clients_wire/supervisor_fixture.rs"
+harness = false
+required-features = ["acp-client"]
 
 # Native platform integrations keep their unsafe boundaries local.
 [lints]
