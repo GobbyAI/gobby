@@ -154,8 +154,9 @@ async def serve_worker(
     ``lease`` becomes the runner's daemon lease and its runtime grants and front-door secret are
     bound, as Python mode binds them after create; then the stop is armed
     (``gobby.worker.stop``). Once it is stopping, a frame gets
-    ``worker_unusable``, and the stop closes the channel when Python's shutdown has run. The
-    channel is closed on return.
+    ``worker_unusable``, and the stop closes the channel when Python's shutdown has run. Once
+    armed, a channel that ends with no stop requested runs that same stop. The channel is
+    closed on return.
     """
     # Imported here so that a start which takes no worker boot never loads the facade chain.
     from gobby.worker import stop
@@ -173,11 +174,15 @@ async def serve_worker(
             verbose=verbose,
             on_ready=serving.arm,
         )
+        # Whether serving ended on its own rather than by a cancel; see stop.settle_stop.
+        channel_ended = False
         try:
             while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
                 await serving.serve_frame(facade.handle, request)
+            channel_ended = True
         except (FrameError, ConnectionError) as exc:
             logger.warning("worker channel closed: %s", exc)
+            channel_ended = True
         except asyncio.CancelledError:
             # The stop cancels an abandoned frame when it closes the channel; that cancel ends
             # serving. Any other cancel stays a cancel.
@@ -187,7 +192,7 @@ async def serve_worker(
             current.uncancel()
         finally:
             if serving.runner is not None:
-                await stop.settle_stop(serving.runner)
+                await stop.settle_stop(serving.runner, channel_ended=channel_ended)
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()

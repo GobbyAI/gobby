@@ -173,6 +173,9 @@ async def _serve_in_process(
         return create
 
     monkeypatch.setattr("gobby.worker.facade.runner_create_factory", factory)
+    # Closing the channel past READY runs the worker's stop. In process, the shutdown sequence
+    # would reap pytest's own children, so it is a no-op here; child tests run the real one.
+    monkeypatch.setattr("gobby.worker.stop._shutdown_runner", AsyncMock(name="shutdown_runner"))
     parent, child = socket.socketpair()
     reader, writer = await asyncio.open_connection(sock=parent)
     serve = asyncio.create_task(

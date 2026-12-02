@@ -62,13 +62,21 @@ SLOW_OP = "test.slow"
 STALLED_OP = "test.stalled"
 START_OP = "test.start"
 BIND_OP = "test.bind"
+# Starts a long-lived child of the worker in its own session, as daemon git runs, so only the
+# worker's child reap can end it.
+SPAWN_OP = "test.spawn_session_child"
+SESSION_CHILD_SECONDS = 600
 # The child serves the real http_serve op on an ephemeral loopback port, with a recording
 # terminal host, and its shutdown runs Python's real sequence.
 SERVING_MODE = "serve_http"
 # The child runs Python's real sequence directly on a serving runner with the same recorders.
 SEQUENCE_SERVING_MODE = "sequence_serving"
+# The real sequence on a host whose SRT install verifies. A stop preserves the SRT monitor, and
+# the reap leaves every child alone when the install cannot be verified, as in a bare test home;
+# this mode stands in a verified install, so the reap runs as it does on an installed machine.
+REAPING_MODE = "real_shutdown_reaping"
 # Modes whose shutdown runs Python's real sequence, with its side effects recorded.
-REAL_SEQUENCE_MODES = ("real_shutdown", SERVING_MODE)
+REAL_SEQUENCE_MODES = ("real_shutdown", SERVING_MODE, REAPING_MODE)
 # Python's own uvicorn drain budget, which the worker's http_serve stores (gobby.worker.services).
 UVICORN_DRAIN_SECONDS = 15
 
@@ -238,12 +246,17 @@ def _handler_label(signum: signal.Signals) -> str:
 def _child_create(record: _Recorder, mode: str) -> Callable[[], Coroutine[Any, Any, object]]:
     async def create() -> object:
         runner = _ChildRunner(record, serving=mode == SERVING_MODE)
-        for phase in InitPhase:
-            async with phase_scope(phase, runner):
-                record("phase_body", phase=phase.value, sigterm=_handler_label(signal.SIGTERM))
-                if mode == "park_final" and phase is InitPhase.RUNTIME_SERVICES:
-                    record("final_parked")
-                    await asyncio.Event().wait()
+        try:
+            for phase in InitPhase:
+                async with phase_scope(phase, runner):
+                    record("phase_body", phase=phase.value, sigterm=_handler_label(signal.SIGTERM))
+                    if mode == "park_final" and phase is InitPhase.RUNTIME_SERVICES:
+                        record("final_parked")
+                        await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Where GobbyRunner.create runs its rollback.
+            record("create_cancelled")
+            raise
         return runner
 
     return create
@@ -266,6 +279,20 @@ async def _child_stalled_op() -> str:
 async def _child_start_op() -> str:
     _child_record()("start_op_ran")
     return "started"
+
+
+async def _child_spawn_op() -> int:
+    """Start a child in its own session and return its PID; only the reap can end it."""
+    process = subprocess.Popen(
+        ["sleep", str(SESSION_CHILD_SECONDS)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    _CHILD["session_child"] = process
+    _child_record()("session_child", pid=process.pid)
+    return process.pid
 
 
 class _BoundServer:
@@ -293,6 +320,7 @@ _CHILD_OPS: Mapping[str, DomainOp] = {
         (STALLED_OP, "_child_stalled_op"),
         (START_OP, "_child_start_op"),
         (BIND_OP, "_child_bind_op"),
+        (SPAWN_OP, "_child_spawn_op"),
     )
 }
 
@@ -369,6 +397,12 @@ def _install_shutdown_double(record: _Recorder, mode: str, home: Path) -> None:
     real = runner_lifecycle_shutdown.shutdown_daemon_services
     if mode in REAL_SEQUENCE_MODES:
         _install_sequence_recorders(record)
+    if mode == REAPING_MODE:
+        from gobby.agents import srt_monitor
+
+        # Paths no child runs, so the reap pins no monitor and keeps nothing for SRT.
+        verified = (str(home / "node"), str(home / "runner.mjs"))
+        vars(srt_monitor)["verified_monitor_paths"] = lambda: verified
 
     async def recording(
         runner: Any, server: Any, server_task: Any, drain: int, **callbacks: Any
