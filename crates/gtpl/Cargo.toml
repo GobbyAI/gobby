@@ -17,7 +17,10 @@ unicode-properties = { version = "0.1.4", default-features = false, features = [
 
 [dev-dependencies]
 gobby-assets = { path = "../gassets" }
+gobby-test-support = { path = "../gtest-support" }
+postgres = "0.19"
 tempfile = "3"
+tokio = { version = "1", features = ["rt"] }
 
 [lints]
 workspace = true

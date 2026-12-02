@@ -157,6 +157,10 @@ test-group = 'harness-full-daemon'
 filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
 
+[[profile.default.overrides]]
+filter = 'package(gobby-templates) & test(/^database::/)'
+test-group = 'serial-db'
+
 # The daemon suites run gterm and the gdaemon fixture examples. Build them before
 # any test's timeout starts. Two cargo invocations, because one build of both
 # packages would unify their features and rebuild each against the other's set.
