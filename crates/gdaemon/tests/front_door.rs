@@ -2350,6 +2350,20 @@ pub(super) fn forwarding_door_with_context(
     client: proxy::ProxyClient,
     context: gobby_core::family::FamilyContext,
 ) -> FrontDoor {
+    let state = forwarding_state(target, client, context);
+    let routes: BTreeMap<String, RouteBackend> = routes
+        .iter()
+        .map(|(name, backend)| ((*name).to_owned(), *backend))
+        .collect();
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    FrontDoor::new(state, table)
+}
+
+fn forwarding_state(
+    target: SocketAddr,
+    client: proxy::ProxyClient,
+    context: gobby_core::family::FamilyContext,
+) -> FrontDoorState {
     let resolver: Arc<dyn KeyResolver> = Arc::new(FixedResolver {
         calls: Mutex::new(Vec::new()),
         identity: Some(KeyIdentity {
@@ -2368,12 +2382,7 @@ pub(super) fn forwarding_door_with_context(
     );
     state.client = client;
     state.context = Arc::new(context);
-    let routes: BTreeMap<String, RouteBackend> = routes
-        .iter()
-        .map(|(name, backend)| ((*name).to_owned(), *backend))
-        .collect();
-    let table = RouteTable::new(FAMILIES, &routes, &state);
-    FrontDoor::new(state, table)
+    state
 }
 
 /// An authenticated GET of `path`, asking to upgrade to WebSocket when `upgrade`.
@@ -2526,6 +2535,71 @@ async fn code_index_search_uses_proxy_default_and_native_opt_in() {
     assert_eq!(
         (status, body.as_ref()),
         (StatusCode::OK, b"recorded".as_slice())
+    );
+}
+
+struct CodeIndexMutationProbe(Arc<std::sync::atomic::AtomicUsize>);
+
+impl gobby_core::route_family::RouteFamily<FrontDoorState> for CodeIndexMutationProbe {
+    fn name(&self) -> &'static str {
+        "code_index_mutation_probe"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api/code-index"]
+    }
+
+    fn router(&self) -> axum::Router<FrontDoorState> {
+        let hits = Arc::clone(&self.0);
+        axum::Router::new().fallback(move || async move {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            StatusCode::OK
+        })
+    }
+}
+
+#[tokio::test]
+async fn code_index_mutations_fail_closed_before_grant_binding() {
+    let (target, forwarded) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let state = forwarding_state(
+        target,
+        proxy::client(),
+        gobby_core::family::FamilyContext::unconfigured(),
+    );
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Exercise the real refusal with an otherwise callable native handler before
+    // the production family claims grant routes.
+    let probe = Box::leak(Box::new(CodeIndexMutationProbe(Arc::clone(&writes))));
+    let routes = BTreeMap::from([("code_index_mutation_probe".to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(&[probe], &routes, &state);
+    let native = FrontDoor::new(state, table);
+    for operation in ["clear", "rebuild"] {
+        let uri = format!(
+            "/api/code-index/graph/{operation}?project_id=00000000-0000-0000-0000-000000000001"
+        );
+        let mut api_key = forwarding_request(&uri, false);
+        *api_key.method_mut() = hyper::Method::POST;
+        let unauthenticated = Request::post(&uri).body(Body::empty()).expect("request");
+        for (request, code) in [
+            (api_key, "missing_grant"),
+            (unauthenticated, "missing_auth"),
+        ] {
+            let (status, _, body) = door_answer(&native, request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("refusal body");
+            assert_eq!(body["code"], code, "{uri}");
+        }
+    }
+    assert_eq!(
+        writes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "refusal must bypass the native mutation handler",
+    );
+    assert_eq!(
+        forwarded.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "unadmitted graph writes must never reach a mutating backend",
     );
 }
 

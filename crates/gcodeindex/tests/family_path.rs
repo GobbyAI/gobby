@@ -160,7 +160,12 @@ fn path_replays_the_recorded_direction() {
         (status, expected)
     );
 
-    connect_readwrite_without_grant(fixture.database_url())
+    let database = fixture.database();
+    if database.name().is_none() {
+        eprintln!("absent-extension replay requires a named run database");
+        return;
+    }
+    connect_readwrite_without_grant(database.url())
         .expect("isolated run database")
         .batch_execute("DROP EXTENSION pg_search CASCADE")
         .expect("remove pg_search from the isolated run database");

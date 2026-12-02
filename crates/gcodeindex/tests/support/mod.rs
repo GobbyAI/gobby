@@ -117,7 +117,7 @@ impl Fixture {
 
     pub fn projected_checkout(&self, falkor: &IsolatedFalkor) -> String {
         let mut client =
-            connect_readwrite_without_grant(self.database_url()).expect("fixture database");
+            connect_readwrite_without_grant(self.database().url()).expect("fixture database");
         let checkout = self.home.path().join("checkout");
         let project: String = client.query_one(
             "INSERT INTO code_indexed_projects (id) VALUES (gen_random_uuid()) RETURNING id::text",
@@ -205,8 +205,8 @@ impl Fixture {
         ).expect("publish isolated Falkor config");
     }
 
-    pub fn database_url(&self) -> &str {
-        self.run.url()
+    pub fn database(&self) -> &RunDatabase {
+        &self.run
     }
 
     fn context(&self, home: &Path) -> FamilyContext {
@@ -277,10 +277,11 @@ pub fn recorded_case(raw: &str) -> (String, StatusCode, Value) {
 }
 
 pub async fn answer(router: &mut Router, uri: &str) -> (StatusCode, Value) {
-    let response = router
-        .call(admitted_get(uri))
-        .await
-        .expect("route response");
+    answer_request(router, admitted_get(uri)).await
+}
+
+pub async fn answer_request(router: &mut Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = router.call(request).await.expect("route response");
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
