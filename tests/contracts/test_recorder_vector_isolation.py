@@ -206,6 +206,26 @@ def test_a_restart_onto_an_unissued_url_is_refused_before_the_replacement_spawns
         assert seen["launches"] == 1
 
 
+def test_a_restart_refuses_a_store_issued_after_its_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _below_the_launch(monkeypatch, tmp_path, None)
+    edge = Mock(spec=FakeEdge)
+    with recorder_daemon_v3.isolated_daemon(
+        "run", "base", None, edge, run_root=tmp_path / "run"
+    ) as daemon:
+        assert daemon.launch is not None
+        _, start = daemon.launch
+        # A later group's daemon is issued a store while this run is still retained.
+        later = run_stores("run_00000000cafe")
+        recorder_v3_engines._stores.append(later)
+        seen["effective"] = later.qdrant_url
+        with pytest.raises(RecorderError, match="vector store"):
+            with start():
+                pytest.fail("the replacement daemon should never start")
+        assert seen["launches"] == 1
+
+
 def test_a_stored_removed_key_does_not_hide_the_effective_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
