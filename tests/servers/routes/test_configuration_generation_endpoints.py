@@ -1,0 +1,109 @@
+"""Error contract of the generation-endpoint activation route."""
+
+from collections.abc import Mapping
+from typing import cast
+
+import pytest
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
+
+from gobby.agents.local_model import LocalModelError
+from gobby.ai.endpoint_activation import EndpointActivationResult
+from gobby.config.ai import GenerationEndpointConfig
+from gobby.config.app import DaemonConfig
+from gobby.servers.exception_handlers import register_exception_handlers
+from gobby.servers.routes.configuration_context import ConfigurationRouteContext
+from gobby.servers.routes.configuration_generation_endpoints import (
+    register_generation_endpoint_routes,
+)
+
+_ROUTE_MODULE = "gobby.servers.routes.configuration_generation_endpoints"
+
+
+class _EndpointService:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def desired_config(self) -> DaemonConfig:
+        return DaemonConfig()
+
+    def desired_secret(self, _key: str) -> str | None:
+        return None
+
+    async def patch_flat(
+        self,
+        *,
+        expected_revision: int,
+        values: Mapping[str, object],
+        unset: frozenset[str] = frozenset(),
+        probe_verified: bool = False,
+    ) -> dict[str, object]:
+        self.calls.append(dict(values))
+        return {"committed": True, "revision": expected_revision + 1}
+
+
+class _FakeContext:
+    def __init__(self, service: _EndpointService) -> None:
+        self.service = service
+
+    def get_config_service(self) -> _EndpointService:
+        return self.service
+
+
+def _client(service: _EndpointService) -> TestClient:
+    app = FastAPI()
+    register_exception_handlers(app)
+    router = APIRouter(prefix="/api/config")
+    register_generation_endpoint_routes(
+        router,
+        cast(ConfigurationRouteContext, _FakeContext(service)),
+    )
+    app.include_router(router)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def test_activate_invalid_endpoint_config_is_422() -> None:
+    service = _EndpointService()
+
+    response = _client(service).put(
+        "/api/config/generation-endpoints/local/activate",
+        json={
+            "expected_revision": 3,
+            "protocol": "vllm",
+            "wire_api": "chat-completions",
+            "api_base": "http://localhost:8321/v1",
+            "model": "   ",
+        },
+    )
+
+    assert response.status_code == 422
+    assert "model must be set for generation endpoints" in response.text
+    assert service.calls == []
+
+
+def test_activate_local_model_error_is_422(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = _EndpointService()
+
+    async def probe(
+        _name: str,
+        _endpoint: GenerationEndpointConfig,
+        _config: DaemonConfig,
+    ) -> EndpointActivationResult:
+        raise LocalModelError("vLLM model catalog is unreachable")
+
+    monkeypatch.setattr(f"{_ROUTE_MODULE}.probe_chat_completions_endpoint", probe)
+
+    response = _client(service).put(
+        "/api/config/generation-endpoints/local/activate",
+        json={
+            "expected_revision": 3,
+            "protocol": "vllm",
+            "wire_api": "chat-completions",
+            "api_base": "http://localhost:8321/v1",
+            "model": "auto",
+        },
+    )
+
+    assert response.status_code == 422
+    assert "vLLM model catalog is unreachable" in response.text
+    assert service.calls == []
