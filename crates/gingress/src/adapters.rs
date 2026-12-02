@@ -27,3 +27,13 @@ pub fn first_hook_metadata_lines(_metadata: &Value) -> Vec<String> {
 pub fn response_reason(_decision: &str, _reason: Option<&str>) -> Option<&'static str> {
     None
 }
+
+pub fn hook_event_timestamp(_native: &Value, _now: &str) -> String {
+    String::new()
+}
+
+pub fn copy_platform_session_metadata(
+    _native: &Value,
+    _metadata: &mut serde_json::Map<String, Value>,
+) {
+}

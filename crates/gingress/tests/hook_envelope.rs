@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 #[path = "support/corpus_projection.rs"]
 mod corpus_projection;
+mod support;
 
 #[test]
 fn recorded_envelopes_match_wire_contract() {
@@ -66,7 +67,6 @@ fn keyed_operations_use_only_admitted_header() {
         enqueued_at: None,
         response_capability: Value::Null,
     };
-    let delivery = envelope.delivery(Some("header-id"), None);
     let keyed_calls = |delivery: &gobby_ingress::envelope::AdapterDelivery| {
         delivery.key.as_ref().map_or_else(Vec::new, |key| {
             ["claim", "renew", "replay", "finalize"]
@@ -75,13 +75,44 @@ fn keyed_operations_use_only_admitted_header() {
                 .collect()
         })
     };
-    assert_eq!(
-        keyed_calls(&delivery),
-        ["claim", "renew", "replay", "finalize"]
-            .map(|operation| (operation, "header-id".to_owned()))
-    );
-    assert_eq!(delivery.input_data["source_event_id"], "header-id");
-    let unkeyed = envelope.delivery(None, None);
-    assert!(keyed_calls(&unkeyed).is_empty());
-    assert!(unkeyed.input_data.get("source_event_id").is_none());
+    for header in [None, Some(" \t ")] {
+        let delivery = envelope.delivery(header, None);
+        assert!(keyed_calls(&delivery).is_empty());
+        assert!(delivery.input_data.get("source_event_id").is_none());
+    }
+    for header in [" \t header-id  ", "header-id"] {
+        let delivery = envelope.delivery(Some(header), None);
+        assert_eq!(
+            keyed_calls(&delivery),
+            ["claim", "renew", "replay", "finalize"]
+                .map(|operation| (operation, "header-id".to_owned())),
+            "{header:?}"
+        );
+        assert_eq!(delivery.input_data["source_event_id"], "header-id");
+    }
+}
+
+#[test]
+fn wire_truthiness_and_required_fields_match_python() {
+    let fixture = support::fixture();
+    let mismatches: Vec<_> = fixture["wire"]
+        .as_array()
+        .expect("wire cases")
+        .iter()
+        .filter_map(|case| {
+            let actual = match Envelope::parse(&case["wire"]) {
+                Ok(envelope) => {
+                    json!({"input_data": envelope.input_data, "critical": envelope.critical})
+                }
+                Err(error) => json!({"error": match error {
+                    EnvelopeError::UnsupportedVersion => "unsupported_version",
+                    EnvelopeError::MissingSource => "missing_source",
+                    EnvelopeError::MissingHookType => "missing_hook_type",
+                    _ => "unexpected_refusal",
+                }}),
+            };
+            (actual != case["expect"]).then_some((&case["id"], &case["expect"], actual))
+        })
+        .collect();
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
 }

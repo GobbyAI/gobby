@@ -1,6 +1,15 @@
 use gobby_ingress::adapters::{
-    AdapterKind, capabilities::capability_profile, first_hook_metadata_lines,
-    hook_types::project_payload, response_reason, select,
+    AdapterKind,
+    capabilities::{
+        capability_profile, hook_supports_model_context, present_unsupported_response_fields,
+    },
+    copy_platform_session_metadata,
+    degradation::{
+        HookManagerDatabases, persist_kwargs_from_hook_response, persist_kwargs_from_mapping,
+    },
+    first_hook_metadata_lines, hook_event_timestamp,
+    hook_types::project_payload,
+    response_reason, select,
 };
 use gobby_ingress::envelope::Envelope;
 use serde_json::json;
@@ -9,6 +18,8 @@ mod support;
 
 #[test]
 fn source_alone_selects_the_adapter() {
+    assert_eq!(select("claude_code"), None);
+    assert_eq!(select("unknown"), None);
     for (source, expected) in [
         ("claude", AdapterKind::ClaudeCode),
         ("codex", AdapterKind::CodexHooks),
@@ -55,17 +66,153 @@ fn capabilities_match_python() {
 
 #[test]
 fn typed_payload_families_match_python() {
+    assert_payload_variant("required");
+}
+
+#[test]
+fn populated_optional_payload_fields_match_python() {
+    assert_payload_variant("populated");
+}
+
+fn assert_payload_variant(variant: &str) {
     let fixture = support::fixture();
-    for case in fixture["models"].as_array().expect("typed payloads") {
+    let cases = fixture["models"].as_array().expect("typed payloads");
+    let mut checked = 0;
+    for case in cases.iter().filter(|case| case["variant"] == variant) {
+        checked += 1;
         let direction = case["direction"].as_str().unwrap();
         let hook_type = case["hook_type"].as_str().unwrap();
         let output = project_payload(direction, hook_type, &case["payload"]);
         assert_eq!(
             output.as_ref(),
             Some(&case["expect"]),
-            "{direction} {hook_type}"
+            "{variant} {direction} {hook_type}"
         );
     }
+    assert!(checked > 0, "no {variant} payload cases");
+}
+
+#[test]
+fn model_context_support_matches_python() {
+    let fixture = support::fixture();
+    let cases = fixture["model_context"]
+        .as_array()
+        .expect("model context vectors");
+    let actual: Vec<_> = cases
+        .iter()
+        .map(|case| {
+            hook_supports_model_context(
+                case["source"].as_str().unwrap(),
+                case["event_type"].as_str().unwrap(),
+                &case["metadata"],
+            )
+        })
+        .collect();
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|case| case["expect"].as_bool().unwrap())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn unsupported_response_field_presence_matches_python() {
+    let fixture = support::fixture();
+    let cases = fixture["response_presence"]
+        .as_array()
+        .expect("response presence vectors");
+    let actual: Vec<_> = cases
+        .iter()
+        .map(|case| {
+            json!(present_unsupported_response_fields(
+                &case["response"],
+                case["source"].as_str().zip(case["hook_type"].as_str()),
+            ))
+        })
+        .collect();
+    let expected: Vec<_> = cases.iter().map(|case| case["expect"].clone()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn enqueue_timestamp_matches_python() {
+    let fixture = support::fixture();
+    let cases = fixture["base_helpers"]
+        .as_array()
+        .expect("base helper vectors");
+    let actual: Vec<_> = cases
+        .iter()
+        .map(|case| {
+            json!(hook_event_timestamp(
+                &case["native"],
+                case["now"].as_str().unwrap(),
+            ))
+        })
+        .collect();
+    let expected: Vec<_> = cases.iter().map(|case| case["timestamp"].clone()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn platform_session_metadata_matches_python() {
+    let fixture = support::fixture();
+    let cases = fixture["base_helpers"]
+        .as_array()
+        .expect("base helper vectors");
+    let actual: Vec<_> = cases
+        .iter()
+        .map(|case| {
+            let mut metadata = serde_json::Map::from_iter([("keep".to_owned(), json!(true))]);
+            copy_platform_session_metadata(&case["native"], &mut metadata);
+            json!(metadata)
+        })
+        .collect();
+    let expected: Vec<_> = cases.iter().map(|case| case["metadata"].clone()).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn response_persistence_inputs_match_python() {
+    let fixture = support::fixture();
+    let cases = fixture["persistence"]
+        .as_array()
+        .expect("persistence vectors");
+    for case in cases.iter().filter(|case| !case["hook"].is_null()) {
+        let manager = &case["manager"];
+        let persist = persist_kwargs_from_hook_response(
+            &case["metadata"],
+            HookManagerDatabases {
+                private: manager["_database"].as_str(),
+                public: manager["db"].as_str(),
+                sessions: manager["session_db"].as_str(),
+            },
+            str::to_owned,
+        );
+        assert_eq!(
+            json!({"session_id": persist.session_id, "store": persist.store}),
+            case["hook"],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn mapping_persistence_inputs_match_python() {
+    let fixture = support::fixture();
+    let cases = fixture["persistence"]
+        .as_array()
+        .expect("persistence vectors");
+    let actual: Vec<_> = cases
+        .iter()
+        .map(|case| {
+            let response = json!({"metadata": case["metadata"]});
+            let persist =
+                persist_kwargs_from_mapping(&response, Some("mapping-store"), Some("fallback"));
+            json!({"session_id": persist.session_id, "store": persist.store})
+        })
+        .collect();
+    let expected: Vec<_> = cases.iter().map(|case| case["mapping"].clone()).collect();
+    assert_eq!(actual, expected);
 }
 
 #[test]
