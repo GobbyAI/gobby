@@ -2140,6 +2140,67 @@ async fn the_supervised_lifetime_spawns_only_after_a_heartbeat_on_the_lease_sess
     .await
 }
 
+#[tokio::test]
+async fn failed_periodic_admission_preserves_the_lease_and_spawns_no_worker() -> Result<()> {
+    use gobby_core::{bootstrap::RunMode, family::FamilyContext, recovery_step::RecoveryProgress};
+    use gobby_daemon::lifecycle::{recovery::driver::RecoveryDriver, worker_handshake::RunnerMode};
+    use gobby_daemon::periodic::{AdmissionDeps, Cadence, GroupSpec, Registry};
+
+    database_case(async |db| {
+        let home = TempDir::new()?;
+        let mut lease = db.lease("periodic-admission-owner")?;
+        ensure!(lease.try_acquire().await?, "fixture must hold the lease");
+        let fence = lease.fence().context("initial lease fence")?.epoch;
+        let lease = Arc::new(NamedLock::new(lease));
+        let claim =
+            claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
+        let config = backend_config(home.path(), &backend_argv(READY_UNTIL_EOF)?)?;
+        let recovery = RecoveryDriver::new(
+            &[],
+            Vec::new(),
+            Vec::new(),
+            FamilyContext::unconfigured(),
+            RecoveryProgress::new(),
+            RunMode::Standalone,
+            0,
+        );
+        let registry = || {
+            // The monitor group requires a native binding that this registry omits.
+            Arc::new(Registry::new(vec![GroupSpec {
+                group: "agent-monitor".into(),
+                segments: Vec::new(),
+                slots: Vec::new(),
+                node_slots: None,
+                hub_only: true,
+                iteration_timeout: None,
+                cadence: Cadence {
+                    first_run: Duration::ZERO,
+                    next: Duration::from_secs(1),
+                },
+            }]))
+        };
+        let mut supervisor = BackendSupervisor::with_runner(
+            Some(Arc::clone(&lease)),
+            claim,
+            config,
+            RunnerMode::Rust,
+        )
+        .with_recovery(Arc::new(recovery))
+        .with_periodic(registry, AdmissionDeps { hub: true });
+        let (_stop, rx) = watch::channel(false);
+        let error = timeout(Duration::from_secs(10), supervisor.run(rx))
+            .await?
+            .expect_err("missing native binding must refuse lease work");
+
+        assert!(format!("{error:#}").contains("UnknownStep"), "{error:#}");
+        assert!(!home.path().join("ready").exists());
+        let mut held = lease.lock_as("test").await;
+        assert_eq!(held.fence().map(|fence| fence.epoch), Some(fence));
+        held.release().await
+    })
+    .await
+}
+
 /// Appends `a` to `starts`, writes its PID to `ready`, then polls every 10 ms for `leave` and
 /// exits 1. It writes no intent, so its exit is a crash.
 const EXITS_WHEN_TOLD: &str = r#"import os,pathlib,time

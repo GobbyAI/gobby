@@ -192,6 +192,10 @@ async fn duplicate_names_and_registration_after_start_are_rejected() -> Result<(
         host.register("zero", Duration::ZERO, || async { Ok(()) })
             .is_err()
     );
+    assert!(
+        host.register("", Duration::from_secs(1), || async { Ok(()) })
+            .is_err()
+    );
     host.start()?;
     assert!(
         counter(&mut host, "two")

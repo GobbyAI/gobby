@@ -28,8 +28,9 @@ use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_test_support::database::start_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tokio_postgres::NoTls;
 
 use super::RECOVERY_ORDER;
@@ -40,6 +41,7 @@ use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
 use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
+use crate::lifecycle::shutdown_intent::ExitReadHold;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::progress::shared;
 
@@ -1096,7 +1098,8 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
     let lease = Arc::new(NamedLock::new(lease));
 
     let home = tempfile::tempdir()?;
-    let config = fixture_config(home.path(), &json!({}));
+    let mut config = fixture_config(home.path(), &json!({"exit_after": READY, "exit_status": 1}));
+    config.heartbeat_interval = Duration::from_millis(100);
     let claim =
         claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
     let driver = driver(
@@ -1106,8 +1109,14 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
         Vec::new(),
     );
     let mut supervisor =
-        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, RunnerMode::Rust)
+        BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Rust)
             .with_recovery(Arc::new(driver));
+    let (release, held) = watch::channel(true);
+    let parked = Arc::new(Notify::new());
+    supervisor.hold_exit_reads(ExitReadHold {
+        held,
+        parked: Arc::clone(&parked),
+    });
     let (_stop, stop_rx) = watch::channel(false);
     let observe = async {
         ensure!(
@@ -1117,13 +1126,15 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
             .await,
             "the worker's recovery order must mark the row ready"
         );
-        let held = lease.lock_as("test holds final release").await;
-        loss.publish();
-        ensure!(
-            wait_until(SPAWN_WAIT, recovery_pending).await,
-            "the startup row is still ready while the final release is held"
+        timeout(SPAWN_WAIT, parked.notified())
+            .await
+            .context("the supervisor must park after the worker exits")?;
+        assert!(
+            recovery_pending(),
+            "the child exit must mark the row pending before after_lifetime"
         );
-        drop(held);
+        loss.publish();
+        release.send(false)?;
         Ok(())
     };
     let (exit, ()) = tokio::try_join!(supervisor.run(stop_rx), observe)?;

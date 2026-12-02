@@ -5038,6 +5038,7 @@ Contract of the SEAM-FAMILY chunk (#25950), as built on its branch. The frozen t
 ### Frozen files
 
 The R4 deletion exception covers these four edits. The files remain frozen.
+The exception covers the deletions and the rewrites they required, with no other behavior change: imports, documentation, and the activation signature in `crates/gcore/src/family/lifecycle.rs:8,229–237`; activation documentation in `crates/gcore/src/route_family.rs:190–197`; imports and the node-only shutdown and drain signatures in `crates/gdaemon/src/heartbeat.rs:10,26,123–147,183–191`; and imports, documentation, the activation call, and `stop(self, …)` in `crates/gdaemon/src/state_services.rs:1–8,38,79,104–107`.
 
 - **Found Work** `crates/gcore/src/family/lifecycle.rs` deleted the job sink, staging API, and their activation bookkeeping.
 - **Found Work** `crates/gcore/src/route_family.rs` removed the activation documentation for staged jobs.

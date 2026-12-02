@@ -912,14 +912,23 @@ async fn proxied_family_gets_no_hooks() {
     let log = new_log();
     let proxied = Hooked::leak("dorm_proxy", RouteBackend::Proxy, &log);
     let native = Hooked::leak("dorm_native", RouteBackend::Native, &log);
+    let compare = Hooked::leak("dorm_compare", RouteBackend::Compare, &log);
     let ctx = FamilyContext::unconfigured();
 
     assert_eq!(
-        activate_families(&[entry(proxied), entry(native)], &ctx, UNWIND_BUDGET).await,
+        activate_families(
+            &[entry(proxied), entry(native), entry(compare)],
+            &ctx,
+            UNWIND_BUDGET,
+        )
+        .await,
         Ok(StartReport::default())
     );
 
-    assert_eq!(events(&log), vec!["activate:dorm_native"]);
+    assert_eq!(
+        events(&log),
+        vec!["activate:dorm_native", "activate:dorm_compare"]
+    );
 }
 
 /// A Native family whose one pre-authentication row answers with the caller the

@@ -188,8 +188,8 @@ pub trait RouteFamily<S>: Send + Sync {
         Box::pin(async { Ok(()) })
     }
     /// Runs once per lease acquisition, before the supervised lifetime's entry heartbeat.
-    /// An effect that needs the lease's authority (a write, a spawned task, a call a peer daemon must not
-    /// repeat) must carry its own fence, by stopping on the context's lease state or by
+    /// An effect that needs the lease's authority (a write, a spawned task, a call a peer daemon
+    /// must not repeat) must carry its own fence, by stopping on the context's lease state or by
     /// guarding the effect in its own SQL. Heartbeats verify that lease state only from the
     /// admission to the lifetime's last heartbeat before its release; outside that interval it
     /// can read Active with nothing verifying it, so an effect that must not outlive the lease
