@@ -11,8 +11,8 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
-use super::content::{normalize_notification, py_repr, py_str};
-use super::diagnostics::{compact_stderr, diagnostic_excerpt, redact};
+use super::content::normalize_notification;
+use super::diagnostics::{compact_stderr, diagnostic_excerpt, redact, redacted_repr};
 use super::grok::normalize_grok_notification;
 use super::session::{SessionState, extract_session_id};
 use super::terminal::TerminalManager;
@@ -173,13 +173,13 @@ impl Connection {
     }
 
     /// Python `err.get("message", str(err))` with admitted credentials redacted.
+    /// A string is shown as is and any other value as its Python `str()`, which for
+    /// a container is its repr; redaction runs before that escaping.
     pub(crate) fn error_message(&self, error: &Value) -> String {
-        let text = match error.get("message") {
-            Some(message) => py_str(message),
-            None if error.is_object() || error.is_array() => py_repr(error),
-            None => py_str(error),
-        };
-        redact(&text, &self.credentials)
+        match error.get("message").unwrap_or(error) {
+            Value::String(text) => redact(text, &self.credentials),
+            other => redacted_repr(other, &self.credentials),
+        }
     }
 
     async fn eof_error(&self, method: &str) -> ClientError {
@@ -228,7 +228,7 @@ impl Connection {
                 if *response_id != json!(id) {
                     log::debug!(
                         "Ignoring stale ACP {method} response id={}",
-                        redact(&py_repr(response_id), &self.credentials)
+                        redacted_repr(response_id, &self.credentials)
                     );
                     continue;
                 }
@@ -268,10 +268,11 @@ pub(crate) fn event_from(kind: String, data: Value, credentials: &[String]) -> A
             stats: data.get("stats").cloned().unwrap_or(Value::Null),
         },
         "error" => AcpEvent::Error {
-            message: redact(
-                &data.get("message").map(py_str).unwrap_or_default(),
-                credentials,
-            ),
+            message: match data.get("message") {
+                Some(Value::String(text)) => redact(text, credentials),
+                Some(other) => redacted_repr(other, credentials),
+                None => String::new(),
+            },
             code: data.get("code").and_then(Value::as_i64),
         },
         _ => AcpEvent::Provider {

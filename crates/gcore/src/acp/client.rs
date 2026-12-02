@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::content::{extract_text, normalize_prompt_blocks, py_repr};
-use super::diagnostics::{credential_values, diagnostic_excerpt, initialize_diagnostic, redact};
+use super::content::{extract_text, normalize_prompt_blocks};
+use super::diagnostics::{
+    credential_values, diagnostic_excerpt, initialize_diagnostic, redacted_repr,
+};
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
 use super::transport::{LineReader, ShutdownStep, StderrDrain, Writer, stop_ladder};
@@ -140,7 +142,7 @@ impl AcpClient {
         if negotiated != json!(version) {
             return Err(ClientError::Unsupported(format!(
                 "ACP protocol version mismatch: requested {version}, agent selected {}",
-                redact(&py_repr(&negotiated), &self.conn.credentials)
+                redacted_repr(&negotiated, &self.conn.credentials)
             )));
         }
         self.conn

@@ -1012,3 +1012,67 @@ Path(sys.argv[1]).touch()
         "cleanup ran after the provider exited"
     );
 }
+
+#[tokio::test]
+async fn provider_error_redaction_survives_quote_and_backslash_escaping() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let program = r#"
+import json
+import os
+import sys
+secret = os.environ["SYNTHETIC_QUOTED_KEY"]
+failing = sys.argv[1]
+replies = {
+    "message": {"code": -32020, "message": "denied " + secret},
+    "missing": {"code": -32021, "data": secret},
+    "nested": {"code": -32022, "message": {"detail": secret}},
+}
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    if method == failing:
+        reply = {"error": replies[sys.argv[2]]}
+    elif method == "initialize":
+        reply = {"result": {"protocolVersion": 1}}
+    elif method == "session/new":
+        reply = {"result": {"sessionId": "quoted"}}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], **reply}))
+"#;
+    let secret = r#"synthetic'quoted\credential"value"#;
+    let expected = [
+        ("message", -32020, "denied [REDACTED]"),
+        ("missing", -32021, "{'code': -32021, 'data': '[REDACTED]'}"),
+        ("nested", -32022, "{'detail': '[REDACTED]'}"),
+    ];
+    for (shape, code, text) in expected {
+        for failing in ["initialize", "session/prompt"] {
+            let mut options = scripted_options(&fixture, program);
+            options.base_args.extend([failing.into(), shape.into()]);
+            options
+                .required_env
+                .insert("SYNTHETIC_QUOTED_KEY".into(), secret.into());
+            let observed = if failing == "initialize" {
+                match AcpClient::start(options, AcpCallbacks::default()).await {
+                    Err(ClientError::Protocol { code, message }) => (Some(code), message),
+                    _ => panic!("expected the initialize RPC error"),
+                }
+            } else {
+                let mut client = AcpClient::start(options, AcpCallbacks::default())
+                    .await
+                    .expect("start the quoted-credential provider");
+                let events = prompt(&mut client).await;
+                client.stop().await;
+                match events.expect("prompt error event").as_slice() {
+                    [AcpEvent::Error { code, message }] => (*code, message.clone()),
+                    other => panic!("expected one prompt error event, got {other:?}"),
+                }
+            };
+            assert_eq!(
+                (observed.0, observed.1.as_str()),
+                (Some(code), text),
+                "{failing} {shape}"
+            );
+            assert!(!observed.1.contains("credential"), "{failing} {shape}");
+        }
+    }
+}

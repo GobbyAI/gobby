@@ -55,6 +55,14 @@ pub(crate) fn redact_json<S: AsRef<str>>(value: &Value, credentials: &[S]) -> Va
     }
 }
 
+/// Python `repr()` of a provider value with credentials redacted. Each string is
+/// redacted before repr escapes its quotes and backslashes, so an escaped
+/// credential cannot survive; the text is redacted again after formatting.
+pub(crate) fn redacted_repr<S: AsRef<str>>(value: &Value, credentials: &[S]) -> String {
+    let shown = super::content::py_repr(&redact_json(value, credentials));
+    redact(&shown, credentials)
+}
+
 /// Redact first, then keep the first or last `limit` characters.
 pub(crate) fn diagnostic_excerpt<S: AsRef<str>>(
     text: &str,

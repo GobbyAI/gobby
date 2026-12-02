@@ -58,6 +58,12 @@ fn call_id(conn: &Connection, id: &Value, kind: &str) -> String {
     }
 }
 
+/// Resolve raw roots; canonicalization is filesystem I/O, so only blocking work
+/// calls this.
+fn resolved_roots(roots: &[String]) -> Vec<PathBuf> {
+    normalize_roots(roots.iter().map(String::as_str))
+}
+
 /// Run filesystem I/O on the blocking pool, as Python uses `asyncio.to_thread`.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, FsError> + Send + 'static,
@@ -75,7 +81,8 @@ pub(crate) struct PendingWrite {
     call: String,
     path: Value,
     content: Value,
-    roots: Vec<PathBuf>,
+    /// Raw request-time roots, resolved on the blocking pool.
+    roots: Vec<String>,
     cwd: PathBuf,
 }
 
@@ -91,8 +98,10 @@ impl PendingWrite {
             cwd,
         } = self;
         let target = path.clone();
-        let written =
-            blocking(move || write_text_file(&target, &roots, Some(&cwd), &content)).await;
+        let written = blocking(move || {
+            write_text_file(&target, &resolved_roots(&roots), Some(&cwd), &content)
+        })
+        .await;
         match written {
             Ok(bytes) => {
                 conn.writer.result(&id, &Value::Null).await;
@@ -157,14 +166,17 @@ fn params(request: &Map<String, Value>) -> Option<&Map<String, Value>> {
     request.get("params").and_then(Value::as_object)
 }
 
-/// Caller roots plus accepted additional directories, and the session cwd.
-fn session_scope(conn: &Connection, state: &SessionState) -> (Vec<PathBuf>, PathBuf) {
-    let roots = normalize_roots(
-        conn.caller_roots
-            .iter()
-            .chain(&state.accepted_additional)
-            .map(String::as_str),
-    );
+/// The request-time scope: caller roots plus accepted additional directories as
+/// raw strings, and the session cwd. It does no filesystem I/O, because it runs
+/// under the session-state lock on the async worker; the blocking work resolves
+/// the roots with `resolved_roots`.
+fn session_scope(conn: &Connection, state: &SessionState) -> (Vec<String>, PathBuf) {
+    let roots = conn
+        .caller_roots
+        .iter()
+        .chain(&state.accepted_additional)
+        .cloned()
+        .collect();
     let cwd = state
         .session_cwd
         .clone()
@@ -214,7 +226,10 @@ async fn filesystem(
             field(params, "line").clone(),
             field(params, "limit").clone(),
         );
-        let read = blocking(move || read_text_file(&path, &roots, Some(&cwd), &line, &limit)).await;
+        let read = blocking(move || {
+            read_text_file(&path, &resolved_roots(&roots), Some(&cwd), &line, &limit)
+        })
+        .await;
         match read {
             Ok(content) => conn.writer.result(id, &json!({"content": content})).await,
             Err((code, message)) => conn.writer.error(id, code, &message).await,
