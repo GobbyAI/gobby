@@ -223,6 +223,7 @@ async fn signed_restart_with_a_machine_selector_reaches_the_signed_verifier() {
 /// path, never the selector's bound-credential refusal.
 #[tokio::test]
 async fn partial_signed_header_with_a_machine_selector_takes_the_signed_path() {
+    // test-quality: allow NO_ASSERTION -- Ingress::assert_signed_rejected asserts each 401 and that no port ran
     let mut ingress = Ingress::new(Script::default(), Resolver::Fixture);
     let key_and_selector = || {
         request(RESTART_PATH)
