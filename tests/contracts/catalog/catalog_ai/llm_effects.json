@@ -65,19 +65,6 @@
       }
     },
     {
-      "id": "vision_startup_sweep",
-      "kind": "vector",
-      "target": "tests.contracts.catalog.catalog_ai.llm_targets:vision_startup_sweep",
-      "expect": {
-        "result": {
-          "old_removed": true,
-          "link_removed": true,
-          "target_kept": true,
-          "fresh_kept": true
-        }
-      }
-    },
-    {
       "id": "switch_lmstudio_missing_base",
       "kind": "vector",
       "target": "tests.contracts.catalog.catalog_ai.llm_targets:switch_lmstudio_missing_base",

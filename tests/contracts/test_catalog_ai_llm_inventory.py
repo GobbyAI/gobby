@@ -1,4 +1,4 @@
-"""Require the catalog's named generation, chat, vision, decision and switch recordings."""
+"""Require the catalog's named generation, chat, decision and switch recordings."""
 
 from __future__ import annotations
 
@@ -16,11 +16,6 @@ DEFERRED = {f"{FAMILY}_switch_start_{name}": reason for name, reason in CRASH_GA
 # Each cannot_record name maps to its in-process twin, the evidence its row names.
 CANNOT_RECORD: dict[str, str] = {
     f"{FAMILY}_chat_droid_tool_callback": "chat_droid_tool_callback",
-    f"{FAMILY}_vision_claude_upload": "vision_claude_upload",
-    f"{FAMILY}_vision_codex_responses": "vision_codex_responses",
-    f"{FAMILY}_vision_hostile_filename": "vision_hostile_filename",
-    f"{FAMILY}_vision_temp_mode_and_cleanup": "vision_temp_mode_and_cleanup",
-    f"{FAMILY}_vision_startup_sweep": "vision_startup_sweep",
     f"{FAMILY}_switch_start_lmstudio_missing_base": "switch_lmstudio_missing_base",
     f"{FAMILY}_decisions_malformed_reply": "decisions_malformed_reply",
     f"{FAMILY}_decisions_log_state_redaction": "decisions_log_state_redaction",

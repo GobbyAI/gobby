@@ -44,7 +44,7 @@ daemon per group, described under Daemon groups.
 - `cli_v5b`: the `gobby comms`, `mcp-proxy`, `projects` and `files` commands, each run in a sealed CLI home. Shared; a success that changes a server or channel the shared daemon holds runs with `"daemon": "own"`. Startup keys: `synthetic_only`, `config`, `channels`, `secrets`, `mcp_servers`.
 - `catalog_skills`: the skill routes and tools, with the skill hub and package installs behind CLI stubs and the vector store and embeddings behind loopback fakes. Shared. Startup keys: `config`, `definitions`, `loopback_fakes`.
 - `catalog_plans`: the plan routes and tools, with plan expansion against a held loopback model. Shared. Startup keys: `definitions`, `git_histories`.
-- `catalog_ai`: the LLM, embedding, vision, voice status, model inventory, decision and usage routes, against loopback provider fakes and CLI stubs. Shared. Startup keys: `config`, `definitions`, `loopback_fakes`.
+- `catalog_ai`: the LLM, embedding, voice status, model inventory, decision and usage routes, against loopback provider fakes and CLI stubs. Shared. Startup keys: `config`, `definitions`, `loopback_fakes`.
 - `catalog_tpl`: the template routes for installed rules, prompts and other bundled definitions. Shared. Startup keys: `definitions`.
 - `catalog_cron`: the cron job routes and tools. Shared. Startup keys: `definitions`.
 - `catalog_src`: the source control routes and tools: status, branches, merges, merge resolution and conflict prediction. Shared. Startup keys: `definitions`, `git_histories`.
