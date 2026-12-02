@@ -3,8 +3,9 @@
 //!
 //! The rows claim `GET /api/mcp/tools`, `POST /api/mcp/tools/call`,
 //! `POST /api/mcp/tools/schema`, `GET /api/mcp/{server}/tools` and
-//! `POST /api/mcp/{server}/tools/{tool}`. The list routes relay whole, and so does any
-//! request the native runtime cannot serve. A call is served in this order:
+//! `POST /api/mcp/{server}/tools/{tool}`. Any request the native runtime cannot serve
+//! relays whole. A list route answers Python's own list, fetched by relaying the request
+//! whole, with the Native entries it concerns overlaid (R17). A call is served in this order:
 //!
 //! 0. A caller class with no outbound form relays whole, as does a body only Python reads
 //!    as Python does: one that is not a JSON object, or that names a server by id.
@@ -21,8 +22,9 @@
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::http::header::CONTENT_LENGTH;
 use axum::http::request::Parts;
-use axum::http::{Method, Request, Response, StatusCode};
+use axum::http::{HeaderMap, Method, Request, Response, StatusCode, response};
 use bytes::Bytes;
 use gobby_core::admission::{self, Admission};
 use gobby_core::config::exact_key_default;
@@ -169,15 +171,18 @@ enum Outcome {
     Relay,
 }
 
-/// Answers one request a REST row claimed. The list routes relay whole, as does every
-/// request when the native runtime cannot serve it.
+/// Answers one request a REST row claimed: the rows claim a list route only by `GET` and
+/// every other route only by `POST`. Every request relays whole when the native runtime
+/// cannot serve it.
 pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     let runtime = state.context.extension::<NativeRuntime>();
-    let ready = runtime.as_deref().and_then(Ready::of);
-    let Some(ready) = ready.filter(|_| request.method() == Method::POST) else {
+    let Some(ready) = runtime.as_deref().and_then(Ready::of) else {
         return proxy::forward(state, request).await;
     };
     let path = request_path::of(&request).into_owned();
+    if request.method() == Method::GET {
+        return list(state, &ready, request, &path).await;
+    }
     let (parts, body) = request.into_parts();
     let (bytes, trailers) = match read_capped_to(body, REQUEST_MAX_BYTES).await {
         Read::Whole { bytes, trailers } => (bytes, trailers),
@@ -196,6 +201,119 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
         Outcome::Relay => {
             proxy::forward(state, Request::from_parts(parts, resend(bytes, trailers))).await
         }
+    }
+}
+
+/// Serves a list route (R17): Python's own answer, fetched by relaying the request whole so
+/// Python reads its scope and session selectors as it always does, with the Native entries
+/// it concerns overlaid. Under enforcement, a server listed by its Native entries alone is
+/// recorded for the caller's session, as Python records a server it lists
+/// (`execution.py:278-282`). Python's answer stands for:
+/// - a listing with no Native entry, or one asking for metrics;
+/// - a caller with no outbound form;
+/// - any answer that is not the list or not-found shape.
+async fn list(
+    state: &FrontDoorState,
+    ready: &Ready<'_>,
+    request: Request<Body>,
+    path: &str,
+) -> Response<Body> {
+    let (parts, body) = request.into_parts();
+    let native = native_listing(ready.tools, &parts, path);
+    let (Ok(wrapper), Admission::Admitted(caller)) =
+        (wrapper_version(&parts), admission::of(&parts))
+    else {
+        return proxy::forward(state, Request::from_parts(parts, body)).await;
+    };
+    if native.is_empty()
+        || EffectAuthority::from_verified(&parts, ready.pool)
+            .await
+            .is_err()
+    {
+        return proxy::forward(state, Request::from_parts(parts, body)).await;
+    }
+    let per_server = path != TOOLS_PATH;
+    let session = if per_server && preflight::pass_runs(Served::RestCall, wrapper.is_some(), caller)
+    {
+        let empty = json!({});
+        match caller_context(state, ready.client, &parts, empty.clone(), &empty).await {
+            Ok(reply) => reply.session_id,
+            Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => return answer,
+        }
+    } else {
+        None
+    };
+    let response = proxy::forward(state, Request::from_parts(parts, body)).await;
+    let (head, bytes, trailers, answer) = match read_answer(state, response).await {
+        Ok(read) => read,
+        Err(response) => return response,
+    };
+    let status = head.status.as_u16();
+    let overlaid = match &native[..] {
+        [(server, entries)] if per_server => {
+            rest_shapes::overlay_server(status, &answer, server, entries)
+                .map(|(listed, alone)| (listed, alone.then_some(server)))
+        }
+        _ => rest_shapes::overlay_all(status, &answer, &native).map(|listed| (listed, None)),
+    };
+    let Some((listed, observed)) = overlaid else {
+        return Response::from_parts(head, resend(bytes, trailers));
+    };
+    if let (Some(server), Some(session), Some(leases)) = (observed, session, ready.tools.leases()) {
+        leases.observe_server(&session, server).await;
+    }
+    rest_shapes::ok(&listed)
+}
+
+/// The Native entries a list route concerns, by server in registry order, each `{name,
+/// brief}` as Python's internal registry lists it; servers with none are left out. None
+/// for a listing that asks for metrics, which only Python composes.
+fn native_listing(tools: &NativeTools, parts: &Parts, path: &str) -> Vec<(String, Vec<Value>)> {
+    let server = if path == TOOLS_PATH {
+        if query_pairs(parts)
+            .iter()
+            .any(|(name, _)| name == "include_metrics")
+        {
+            return Vec::new();
+        }
+        query_param(parts, "server_filter")
+    } else {
+        // The server-list row's template claimed exactly these five segments.
+        let segments: Vec<&str> = path.split('/').collect();
+        let ["", "api", "mcp", server, "tools"] = segments[..] else {
+            return Vec::new();
+        };
+        Some(server.to_owned())
+    };
+    rest_shapes::native_entries(tools, server)
+}
+
+/// Python's answer read whole, when it is JSON of a known length within the outbound bound
+/// that serde_json keeps as written: its head, bytes, trailers and value. Any other answer
+/// as it stands.
+async fn read_answer(
+    state: &FrontDoorState,
+    response: Response<Body>,
+) -> Result<(response::Parts, Bytes, Option<HeaderMap>, Value), Response<Body>> {
+    let length = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    if !length.is_some_and(|length| length <= REQUEST_MAX_BYTES) {
+        return Err(response);
+    }
+    let (head, body) = response.into_parts();
+    match read_capped_to(body, REQUEST_MAX_BYTES).await {
+        Read::Whole { bytes, trailers } => match serde_json::from_slice(&bytes) {
+            Ok(answer) if !writes_an_integer_held_as_float(&bytes) => {
+                Ok((head, bytes, trailers, answer))
+            }
+            _ => Err(Response::from_parts(head, resend(bytes, trailers))),
+        },
+        Read::Broken(body) => Err(Response::from_parts(head, body)),
+        // The framing holds the body to its declared length, within the bound.
+        Read::TooLarge => Err(state.backend_unavailable()),
     }
 }
 
@@ -232,11 +350,10 @@ fn wrapper_version(parts: &Parts) -> Result<Option<&str>, ()> {
     }
 }
 
-/// The per-tool route's `intent` query parameter as Starlette reads it, through
-/// `parse_qsl(keep_blank_values=True)`: pairs split on `&`, `+` read as a space and percent
-/// escapes decoded as `unquote` decodes them, in names and values alike, and the last value
-/// standing. Absent when empty.
-fn query_intent(parts: &Parts) -> Option<String> {
+/// The request's query as Starlette parses it, through `parse_qsl(keep_blank_values=True)`:
+/// pairs split on `&`, `+` read as a space and percent escapes decoded as `unquote` decodes
+/// them, in names and values alike.
+fn query_pairs(parts: &Parts) -> Vec<(String, String)> {
     let unquote = |text: &str| {
         DecodedPath::decode(&text.replace('+', " "))
             .as_str()
@@ -244,13 +361,24 @@ fn query_intent(parts: &Parts) -> Option<String> {
     };
     parts
         .uri
-        .query()?
+        .query()
+        .unwrap_or("")
         .split('&')
         .filter(|pair| !pair.is_empty())
-        .filter_map(|pair| {
+        .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (unquote(key) == "intent").then(|| unquote(value))
+            (unquote(key), unquote(value))
         })
+        .collect()
+}
+
+/// Query parameter `name` as a route's optional text parameter reads it: the last value
+/// standing, absent when empty.
+fn query_param(parts: &Parts, name: &str) -> Option<String> {
+    query_pairs(parts)
+        .into_iter()
+        .filter(|(key, _)| key == name)
+        .map(|(_, value)| value)
         .next_back()
         .filter(|value| !value.is_empty())
 }
@@ -387,7 +515,7 @@ async fn call(
             tool: tool.to_owned(),
             arguments: body.clone(),
             offload: !cli_internal,
-            intent: query_intent(parts),
+            intent: query_param(parts, "intent"),
         })
     } else {
         match read_call(&body) {

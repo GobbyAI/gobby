@@ -1,7 +1,9 @@
 //! Python's REST tool-route answers: the route refusals, the stale wrapper's wait-tool
 //! result, the shapes `_process_tool_proxy_result` gives a call's result, the call
-//! counters, and the too-large answer to a request over the outbound bound.
+//! counters, the too-large answer to a request over the outbound bound, and the list
+//! routes' overlay of Native entries on Python's lists.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use axum::body::Body;
@@ -12,6 +14,10 @@ use gobby_core::json::Json;
 use gobby_core::tool_error_text::{extract_error_snippet, render_bounded_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use serde::Deserialize;
+
+use super::discovery::brief;
+use super::intercept::NativeTools;
+use super::routing::Backend;
 use serde_json::{Value, json};
 
 /// The wrapper contract gmcp and Python share.
@@ -153,6 +159,125 @@ pub(super) fn request_too_large(server: &str, tool: &str, chars: usize) -> Value
         "retrieval_available": false,
         "guidance": REQUEST_TOO_LARGE_GUIDANCE,
     })
+}
+
+/// The Native entries of `server`, or of every registry server, by server in registry
+/// order: each `{name, brief}` as Python's internal registry lists it. Servers with none are
+/// left out.
+pub(super) fn native_entries(
+    tools: &NativeTools,
+    server: Option<String>,
+) -> Vec<(String, Vec<Value>)> {
+    let (registry, table) = (tools.registry(), tools.table());
+    let servers: Vec<String> = match server {
+        Some(server) => vec![server],
+        None => registry
+            .servers()
+            .map(|(server, _)| server.to_owned())
+            .collect(),
+    };
+    servers
+        .into_iter()
+        .map(|server| {
+            let entries = registry
+                .tools(&server)
+                .filter(|tool| table.backend(&server, tool.name()) == Backend::Native)
+                .map(|tool| {
+                    let brief = brief(tool.description(), tool.brief(), tool.input_schema());
+                    json!({"name": tool.name(), "brief": brief})
+                })
+                .collect();
+            (server, entries)
+        })
+        .filter(|(_, entries): &(String, Vec<Value>)| !entries.is_empty())
+        .collect()
+}
+
+/// One server's list with that server's `native` entries overlaid by name: Python's entries
+/// in its order, each Native one taking the registry's entry, then the Native entries
+/// Python did not list, in registry order.
+fn overlaid(python: &[Value], native: &[Value]) -> Vec<Value> {
+    fn name(entry: &Value) -> Option<&str> {
+        entry.get("name").and_then(Value::as_str)
+    }
+    let mut listed = HashSet::new();
+    let mut tools: Vec<Value> = python
+        .iter()
+        .map(|item| {
+            let own = native
+                .iter()
+                .find(|entry| name(item).is_some() && name(entry) == name(item));
+            match own {
+                Some(entry) => {
+                    listed.insert(name(entry));
+                    entry.clone()
+                }
+                None => item.clone(),
+            }
+        })
+        .collect();
+    tools.extend(
+        native
+            .iter()
+            .filter(|entry| !listed.contains(&name(entry)))
+            .cloned(),
+    );
+    tools
+}
+
+/// Python's answer to `GET /api/mcp/{server}/tools` (`list_mcp_tools`) with `server`'s
+/// `native` entries overlaid, paired with whether they answered alone. Python's list takes
+/// the overlay and a recounted `tool_count`. Python's answers for a server it does not know
+/// give way to the Native entries alone: the internal not-found (`execution.py:286-290`)
+/// and the 404 unknown server (`:303-307`). `None` for any other answer, which stands.
+pub(super) fn overlay_server(
+    status: u16,
+    answer: &Value,
+    server: &str,
+    native: &[Value],
+) -> Option<(Value, bool)> {
+    if status == 200 && answer.get("success") == Some(&Value::Bool(true)) {
+        let mut listed = answer.as_object()?.clone();
+        let tools = overlaid(listed.get("tools")?.as_array()?, native);
+        listed.insert("tool_count".into(), json!(tools.len()));
+        listed.insert("tools".into(), Value::Array(tools));
+        return Some((Value::Object(listed), false));
+    }
+    let unknown = format!("Unknown MCP server: '{server}'");
+    let internal = format!("Internal server '{server}' not found");
+    let unknown =
+        status == 404 && *answer == json!({"detail": {"success": false, "error": unknown}});
+    let internal = status == 200 && *answer == json!({"success": false, "error": internal});
+    (unknown || internal).then(|| {
+        let alone = json!({"success": true, "tools": native, "tool_count": native.len()});
+        (alone, true)
+    })
+}
+
+/// Python's answer to `GET /api/mcp/tools` (`list_all_mcp_tools`, `discovery.py:221-322`)
+/// with each server's `native` entries overlaid on that server's list, or listed after
+/// Python's servers when Python lists none. `None` for any other answer, which stands.
+pub(super) fn overlay_all(
+    status: u16,
+    answer: &Value,
+    native: &[(String, Vec<Value>)],
+) -> Option<Value> {
+    if status != 200 || answer.get("success") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let mut listed = answer.as_object()?.clone();
+    let Value::Object(servers) = listed.get_mut("tools")? else {
+        return None;
+    };
+    for (server, entries) in native {
+        let tools = match servers.get(server) {
+            Some(Value::Array(python)) => overlaid(python, entries),
+            Some(_) => return None,
+            None => entries.clone(),
+        };
+        servers.insert(server.clone(), Value::Array(tools));
+    }
+    Some(Value::Object(listed))
 }
 
 /// A call's result as Python's REST routes answer it (`_process_tool_proxy_result`), with
