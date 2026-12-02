@@ -148,7 +148,8 @@ def _lock_and_notify_functions(db: HubDatabase) -> list[str]:
     """Every advisory-lock function the hub has, plus pg_notify: effects READ ONLY allows."""
     rows = db.fetchall(
         "SELECT DISTINCT proname::text AS name FROM pg_proc "
-        "WHERE proname LIKE 'pg\\_%advisory\\_%' OR proname = 'pg_notify' ORDER BY 1"
+        "WHERE proname LIKE %s OR proname = 'pg_notify' ORDER BY 1",
+        ("pg\\_%advisory\\_%",),
     )
     return [str(row["name"]) for row in rows]
 

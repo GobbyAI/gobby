@@ -299,9 +299,7 @@ async def test_serve_worker_answers_a_handshake_over_the_channel() -> None:
     reader, writer = await asyncio.open_connection(sock=parent)
     serve = asyncio.create_task(
         serve_worker(
-            WorkerBoot(
-                channel_fd=child.detach(), fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
-            )
+            WorkerBoot(channel_fd=child.detach(), fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL)
         )
     )
     try:
@@ -347,9 +345,7 @@ async def test_serve_worker_builds_the_runner_factory(monkeypatch: pytest.Monkey
     reader, writer = await asyncio.open_connection(sock=parent)
     serve = asyncio.create_task(
         serve_worker(
-            WorkerBoot(
-                channel_fd=child.detach(), fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
-            )
+            WorkerBoot(channel_fd=child.detach(), fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL)
         )
     )
     try:
