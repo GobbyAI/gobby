@@ -734,41 +734,15 @@ impl NativeWs {
         self.release(&captured.generation, id);
     }
 
-    /// Serves a connection whose verified caller agrees with the bridge: the leg's first
-    /// frame is the welcome, written through the connection's sender, and the connect
-    /// hooks run once it reaches the socket, before the relay reads a public frame.
+    /// Serves a connection whose verified caller agrees with the bridge. The connection
+    /// enrolls on registration, so losing either side before the welcome still runs its
+    /// disconnect hooks once. The leg's first frame is the welcome, written through the
+    /// connection's sender, and the connect hooks run once it reaches the socket, before
+    /// the relay reads a public frame.
     async fn serve_verified(self, mut relay: Relay, registry: Arc<WsRegistry>, caller: Caller) {
-        let broker = &self.inner.broker;
-        let welcome = loop {
-            tokio::select! {
-                message = relay.leg_rx.next() => match message {
-                    Some(Ok(Message::Text(text))) => break WsFrame::Text(text.as_str().to_owned()),
-                    Some(Ok(Message::Binary(bytes))) => break WsFrame::Binary(bytes.to_vec()),
-                    Some(Ok(Message::Close(frame))) => {
-                        let frame = frame.unwrap_or_else(|| close_frame(CloseCode::Error, ""));
-                        broker.close(&relay.registration, frame);
-                        return;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) | None => {
-                        broker.close(&relay.registration, close_frame(CloseCode::Error, BRIDGE_GONE));
-                        return;
-                    }
-                },
-                frame = &mut relay.stop => {
-                    let frame = frame.unwrap_or_else(|_| close_frame(CloseCode::Error, ""));
-                    close_leg(&mut relay.leg_tx, frame).await;
-                    return;
-                }
-                _ = &mut relay.done => {
-                    close_leg(&mut relay.leg_tx, close_frame(CloseCode::Error, "")).await;
-                    return;
-                }
-            }
-        };
         let Some(connection) = Connection::new(
             Arc::clone(&self.inner.connections),
-            broker.clone(),
+            self.inner.broker.clone(),
             relay.registration.clone(),
             caller,
             registry.lifecycle().to_vec(),
@@ -779,8 +753,20 @@ impl NativeWs {
         let context = Arc::clone(connection.context());
         // The relay's own exits end the connection, so no writer signal preempts it.
         connection
-            .run(welcome, std::future::pending::<()>(), move |scheduler| {
+            .run_with(std::future::pending::<()>(), move |scheduler, greeting| {
                 Box::pin(async move {
+                    let Some(welcome) = self.welcome(&mut relay).await else {
+                        return;
+                    };
+                    if !greeting.send(welcome).await {
+                        // The writer is gone; a generation stop that landed meanwhile wins.
+                        let frame = relay
+                            .stop
+                            .try_recv()
+                            .unwrap_or_else(|_| close_frame(CloseCode::Error, ""));
+                        close_leg(&mut relay.leg_tx, frame).await;
+                        return;
+                    }
                     let claims = Claims {
                         registry: Some(registry),
                         verified: Some(Verified {
@@ -792,6 +778,39 @@ impl NativeWs {
                 })
             })
             .await;
+    }
+
+    /// Reads the leg's first application frame. Any earlier end of either side is
+    /// handled as the relay handles it and yields none.
+    async fn welcome(&self, relay: &mut Relay) -> Option<WsFrame> {
+        let broker = &self.inner.broker;
+        loop {
+            tokio::select! {
+                message = relay.leg_rx.next() => match message {
+                    Some(Ok(Message::Text(text))) => return Some(WsFrame::Text(text.as_str().to_owned())),
+                    Some(Ok(Message::Binary(bytes))) => return Some(WsFrame::Binary(bytes.to_vec())),
+                    Some(Ok(Message::Close(frame))) => {
+                        let frame = frame.unwrap_or_else(|| close_frame(CloseCode::Error, ""));
+                        broker.close(&relay.registration, frame);
+                        return None;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => {
+                        broker.close(&relay.registration, close_frame(CloseCode::Error, BRIDGE_GONE));
+                        return None;
+                    }
+                },
+                frame = &mut relay.stop => {
+                    let frame = frame.unwrap_or_else(|_| close_frame(CloseCode::Error, ""));
+                    close_leg(&mut relay.leg_tx, frame).await;
+                    return None;
+                }
+                _ = &mut relay.done => {
+                    close_leg(&mut relay.leg_tx, close_frame(CloseCode::Error, "")).await;
+                    return None;
+                }
+            }
+        }
     }
 
     /// Relays frames between the public and private sides, taking each frame a Native

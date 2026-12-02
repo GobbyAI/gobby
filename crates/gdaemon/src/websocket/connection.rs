@@ -122,11 +122,38 @@ impl Connection {
         &self.context
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the bridged transport reads its welcome in run_with"
+        )
+    )]
     pub(super) async fn run(
-        mut self,
+        self,
         welcome: WsFrame,
         writer_done: impl Future,
         drive: impl for<'a> FnOnce(&'a mut Scheduler) -> BoxFut<'a, ()>,
+    ) {
+        self.run_with(writer_done, move |scheduler, greeting| {
+            // The drive's future is polled only once the welcome was written.
+            let drive = drive(scheduler);
+            Box::pin(async move {
+                if greeting.send(welcome).await {
+                    drive.await;
+                }
+            })
+        })
+        .await;
+    }
+
+    /// Runs an enrolled connection whose drive obtains the welcome itself. The connect
+    /// hooks run only once [`Welcome::send`] reaches the socket; a drive that returns
+    /// without sending it ends the connection with its disconnect hooks alone.
+    pub(super) async fn run_with(
+        mut self,
+        writer_done: impl Future,
+        drive: impl for<'a> FnOnce(&'a mut Scheduler, Welcome<'a>) -> BoxFut<'a, ()>,
     ) {
         let mut state = self.runtime.state.subscribe();
         let mut scheduler = self.runtime.scheduler();
@@ -134,12 +161,7 @@ impl Connection {
             biased;
             _ = state.wait_for(|state| matches!(state.phase, Phase::Closing | Phase::Finished)) => true,
             _ = writer_done => false,
-            _ = async {
-                if self.context.sender.send(welcome).await.is_ok() {
-                    self.connected().await;
-                    drive(&mut scheduler).await;
-                }
-            } => false,
+            _ = drive(&mut scheduler, Welcome { connection: &self }) => false,
         };
         if shutdown_close {
             let close = self.context.sender.close(1001, SHUTDOWN.into());
@@ -186,6 +208,23 @@ impl Connection {
                 );
             }
         }
+    }
+}
+
+/// The one welcome a running connection writes before its connect hooks.
+pub(super) struct Welcome<'a> {
+    connection: &'a Connection,
+}
+
+impl Welcome<'_> {
+    /// Writes the welcome through the connection's acknowledged sender, then runs the
+    /// connect hooks. Returns false, with no hook run, when the write failed.
+    pub(super) async fn send(self, frame: WsFrame) -> bool {
+        if self.connection.context.sender.send(frame).await.is_err() {
+            return false;
+        }
+        self.connection.connected().await;
+        true
     }
 }
 
