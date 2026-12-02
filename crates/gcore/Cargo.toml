@@ -93,6 +93,11 @@ name = "suite"
 path = "tests/suite.rs"
 
 [[test]]
+name = "keyword_backend"
+path = "tests/keyword_backend.rs"
+required-features = ["search"]
+
+[[test]]
 name = "catalog_manifest_freshness"
 path = "tests/catalog_manifest_freshness.rs"
 

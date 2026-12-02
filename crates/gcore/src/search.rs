@@ -9,6 +9,79 @@ use std::collections::HashMap;
 /// RRF constant — matches Python RRF_K in code_index/searcher.py.
 const RRF_K: f64 = 60.0;
 
+pub mod keyword {
+    #[derive(Clone, Copy)]
+    pub struct TableSpec {
+        pub name: &'static str,
+        pub aliases: &'static [&'static str],
+        pub columns: &'static [&'static str],
+        pub tie_break: &'static [&'static str],
+        pub active_column: Option<&'static str>,
+    }
+
+    pub enum Filter<'a> {
+        Equals(&'static str, &'a str),
+        IsTrue(&'static str),
+        IsFalse(&'static str),
+        Any(&'a [Filter<'a>]),
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Bind {
+        Text(String),
+        Limit(i64),
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Statement {
+        pub sql: String,
+        pub params: Vec<Bind>,
+    }
+
+    pub fn render(
+        _table: &TableSpec,
+        _query: &str,
+        _limit: i64,
+        _filters: &[Filter<'_>],
+        _allowed_ids: Option<&[&str]>,
+    ) -> Option<Statement> {
+        None
+    }
+
+    pub fn table_for_alias<'a>(_specs: &'a [TableSpec], _alias: &str) -> Option<&'a TableSpec> {
+        None
+    }
+
+    pub fn normalize_scores(_scores: &[f64]) -> Vec<f64> {
+        Vec::new()
+    }
+
+    #[derive(Default)]
+    pub struct FittedIndex;
+
+    impl FittedIndex {
+        pub fn fit(&mut self, _items: &[(&str, &str)]) {}
+
+        pub fn search(&self, _query: &str, _limit: usize) -> Vec<(String, f64)> {
+            Vec::new()
+        }
+
+        pub fn mark_update(&mut self) {}
+
+        pub fn needs_refit(&self) -> bool {
+            false
+        }
+
+        pub fn len(&self) -> usize {
+            0
+        }
+
+        pub fn is_empty(&self) -> bool {
+            true
+        }
+    }
+}
+
 /// BM25 score function installed by pg_search/PostgresML.
 pub const BM25_SCORE_FUNCTION: &str = "pdb.score";
 

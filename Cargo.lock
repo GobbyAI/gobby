@@ -2680,6 +2680,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-tasks"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "gobby-core",
+ "gobby-test-support",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
 name = "gobby-terminal"
 version = "0.1.41"
 dependencies = [
