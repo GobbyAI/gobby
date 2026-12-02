@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_files_migrate_unknown_option",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby files migrate",
+  "invocation": {
+    "argv": [
+      "files",
+      "migrate",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

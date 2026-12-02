@@ -54,6 +54,7 @@ from tests.contracts import (
 from tests.contracts.catalog import daemon_cases, post_answer_wait
 from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
 from tests.contracts.catalog.fakes.qdrant import HoldableProxy
+from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -489,12 +490,22 @@ def _cli_env(home: Path, daemon_url: str) -> dict[str, str]:
 def send_cli(
     argv: Sequence[str], *, stdin: str | None, scratch: Path, daemon_url: str
 ) -> dict[str, Any]:
-    """Run the checkout's gobby entry point in a sealed environment with a temporary home."""
+    """Run the checkout's gobby entry point in a sealed environment with a temporary home.
+
+    The CLI send policy checks ``argv`` first, with ``scratch`` as the cwd and no run database,
+    so a refused argv runs nothing.
+    """
     home = scratch / "home"
     home.mkdir(parents=True, exist_ok=True)
+    sent = check_cli_send(
+        {"name": "send_cli", "invocation": {"argv": list(argv)}},
+        home=home,
+        cwd=scratch,
+        database_url="",
+    )
     env = _cli_env(home, daemon_url)
     result = subprocess.run(
-        [str(REPO_ROOT / ".venv" / "bin" / "gobby"), *argv],
+        [str(REPO_ROOT / ".venv" / "bin" / "gobby"), *sent.argv],
         input=stdin,
         env=env,
         capture_output=True,
@@ -716,20 +727,41 @@ def _run_case(
                             llm_edge, effect["match"], run_url=run.url, seed_dir=SEED_DIR
                         )
                     )
+                elif channel == "external_argv":
+                    from tests.contracts import recorder_v3_cli
+
+                    root = recorder_v3_cli.cli_sandbox_root(scratch, str(case["family"]))
+                    captures[index] = stack.enter_context(
+                        recorder_v3_cli.external_argv_capture(root, effect["match"]["tools"])
+                    )
+                elif channel == "cli_files_write":
+                    from tests.contracts.recorder_v3_cli_fixtures import cli_files_capture
+
+                    captures[index] = cli_files_capture(effect["match"])
+            # A cli run arms these once its sandbox and cwd fixture are open.
+            cli_files = [
+                captures[i] for i, e in enumerate(effects) if e["channel"] == "cli_files_write"
+            ]
 
             def deliver(sent: Mapping[str, Any]) -> Any:
-                if context is None:
-                    filled = with_captured_values(sent, captured)
-                    return _send(kind, filled, client, daemon, operator=operator, scratch=scratch)
+                # With a recipe context the prepared send goes out; without one, ``context`` is
+                # _send's own default. Either way the seed-captured values are filled in.
                 answer = _send(
                     kind,
-                    with_captured_values(prepared.sent, captured),
+                    with_captured_values(sent if context is None else prepared.sent, captured),
                     client,
                     daemon,
                     operator=operator,
                     scratch=scratch,
                     context=context,
+                    run=run,
+                    cli_files=cli_files,
+                    edge=edge,
+                    seeded_checkout=checkout,
                 )
+                # Only a recipe send mints ids and writes the run's paths as placeholders.
+                if context is None:
+                    return answer
                 minted.extend(minted_attachment_ids(case, answer))
                 answer = minted_as(answer, minted=minted)
                 # Only a case with a seeded checkout writes the run's own paths as placeholders.
@@ -818,11 +850,18 @@ def _send(
     operator: Mapping[str, str],
     scratch: Path,
     context: Any = None,
+    run: RunDatabase | None = None,
+    cli_files: Sequence[Any] = (),
+    edge: ProviderEdgeLog | None = None,
+    seeded_checkout: Path | None = None,
 ) -> Any:
     """Send one case of the given kind and return its raw response, redacted by kind.
 
-    With a recipe ``context`` the case's declared credential sends its recipe's headers. Each
-    loopback fake URL, base64url-JSON and large-body placeholder and fixture URL token is expanded
+    With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
+    case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
+    and arms its ``cli_files`` captures just before its child starts. A cli case's child goes
+    through ``edge``, the run's provider edge, as the run's daemon does. Each loopback fake URL,
+    base64url-JSON and large-body placeholder and fixture URL token is expanded
     here, just before the request leaves.
     """
     from tests.contracts.recorder_v3_case import LANDED_CREDENTIALS as LANDED
@@ -882,11 +921,20 @@ def _send(
             until=invocation.get("until"),
         )
     if kind == "cli":
-        return send_cli(
-            invocation["argv"],
-            stdin=invocation.get("stdin"),
+        from tests.contracts.recorder_v3_cli import CliProviderEdge, send_cli_case
+
+        if run is None:
+            raise RecorderError("a cli case needs its run database")
+        if edge is not None and not isinstance(edge, CliProviderEdge):
+            raise RecorderError("a cli case's provider edge names no proxy or test authority")
+        return send_cli_case(
+            case,
+            run=run,
+            daemon=daemon,
             scratch=scratch,
-            daemon_url=daemon.http_url,
+            cli_files=cli_files,
+            edge=edge,
+            seeded_checkout=seeded_checkout,
         )
     raise RecorderError(f"unknown kind {kind!r}")
 

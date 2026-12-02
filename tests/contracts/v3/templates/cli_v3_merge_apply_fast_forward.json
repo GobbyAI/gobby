@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_apply_fast_forward",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby merge apply",
+  "invocation": {
+    "argv": [
+      "merge",
+      "apply"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "synthetic_merge"
+    },
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_merge_worktree.sql"
+    },
+    {
+      "sql": "cli_v3_merge_pending.sql"
+    },
+    {
+      "sql": "cli_v3_merge_apply_checkout.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "source_branch"
+      ],
+      "columns": [
+        "source_branch",
+        "status"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

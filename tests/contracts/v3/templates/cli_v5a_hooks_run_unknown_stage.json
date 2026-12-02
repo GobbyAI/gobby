@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_run_unknown_stage",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby hooks run",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "run",
+      "no-such-stage"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

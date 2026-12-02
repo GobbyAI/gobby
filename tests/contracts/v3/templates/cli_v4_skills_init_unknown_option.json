@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_init_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills init",
+  "invocation": {
+    "argv": [
+      "skills",
+      "init",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_hold_clear",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rollback hold clear",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "hold",
+      "clear",
+      "--path",
+      "."
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "mask": []
+}

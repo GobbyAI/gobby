@@ -1,0 +1,12 @@
+{
+  "schema_version": 3,
+  "cases": [
+    "cli_cited_schema_help.json"
+  ],
+  "families": {
+    "cli_cited": {
+      "parity": "proxy",
+      "origin": "python"
+    }
+  }
+}

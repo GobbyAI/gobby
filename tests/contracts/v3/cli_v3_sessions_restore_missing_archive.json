@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_restore_missing_archive",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby sessions restore",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "restore",
+      "a3110000-0000-4000-8000-000000000001",
+      "--path",
+      "@root:home@/restored.jsonl",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "No archive found or original file still exists.\n"
+  },
+  "mask": []
+}

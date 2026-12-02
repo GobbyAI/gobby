@@ -1835,15 +1835,6 @@
     "catalog_ai_status_endpoint_capabilities.json",
     "catalog_ai_status_decision_routes.json",
     "catalog_ai_status_openai_audio_config.json",
-    "catalog_ai_vision_local_upload.json",
-    "catalog_ai_vision_error_mapping.json",
-    "catalog_ai_vision_invalid_description.json",
-    "catalog_ai_vision_unavailable.json",
-    "catalog_ai_vision_unproven_provider.json",
-    "catalog_ai_vision_upload_limit.json",
-    "catalog_ai_vision_upload_limit_accepts_exact_size.json",
-    "catalog_ai_vision_status_claude_discovery.json",
-    "catalog_ai_vision_status_claude_absent.json",
     "catalog_ai_status_whisper_availability.json",
     "catalog_ai_switch_status_idle_error.json",
     "catalog_ai_switch_start_active_conflict.json",
@@ -3259,6 +3250,750 @@
     "workspace_gap_wait_bad_pattern.json",
     "workspace_gap_wait_stale.json",
     "workspace_gap_wait_unknown.json",
+    "cli_v2_plan_help.json",
+    "cli_v2_plan_unknown_subcommand.json",
+    "cli_v2_plan_coverage_db_tree.json",
+    "cli_v2_plan_coverage_missing_options.json",
+    "cli_v2_plan_coverage_help.json",
+    "cli_v2_plans_help.json",
+    "cli_v2_plans_unknown_subcommand.json",
+    "cli_v2_plans_archive_strategy.json",
+    "cli_v2_plans_archive_absent.json",
+    "cli_v2_plans_archive_help.json",
+    "cli_v2_plans_list_seeded.json",
+    "cli_v2_plans_list_archived.json",
+    "cli_v2_plans_list_bad_state.json",
+    "cli_v2_plans_register_readme.json",
+    "cli_v2_plans_register_missing_file.json",
+    "cli_v2_plans_register_help.json",
+    "cli_v2_plans_review_evidence_json.json",
+    "cli_v2_plans_review_evidence_bad_limit.json",
+    "cli_v2_plans_review_evidence_empty.json",
+    "cli_v2_plans_review_runs_task_ref.json",
+    "cli_v2_plans_review_runs_missing_ref.json",
+    "cli_v2_plans_show_strategy.json",
+    "cli_v2_plans_show_absent.json",
+    "cli_v2_plans_validate_readme.json",
+    "cli_v2_plans_validate_plan_fixture.json",
+    "cli_v2_plans_validate_missing_file.json",
+    "cli_v2_plans_validate_help.json",
+    "cli_v2_tasks_help.json",
+    "cli_v2_tasks_unknown_subcommand.json",
+    "cli_v2_tasks_backup_output.json",
+    "cli_v2_tasks_backup_scratch_cwd.json",
+    "cli_v2_tasks_blocked_seeded.json",
+    "cli_v2_tasks_blocked_json.json",
+    "cli_v2_tasks_blocked_bad_limit.json",
+    "cli_v2_tasks_clean_confirmed.json",
+    "cli_v2_tasks_clean_unconfirmed.json",
+    "cli_v2_tasks_close_open_task.json",
+    "cli_v2_tasks_close_already_closed.json",
+    "cli_v2_tasks_commit_help.json",
+    "cli_v2_tasks_commit_unknown_subcommand.json",
+    "cli_v2_tasks_commit_auto_no_mentions.json",
+    "cli_v2_tasks_commit_auto_unknown_option.json",
+    "cli_v2_tasks_commit_link_head.json",
+    "cli_v2_tasks_commit_link_unresolved_sha.json",
+    "cli_v2_tasks_commit_list_linked.json",
+    "cli_v2_tasks_commit_list_none_linked.json",
+    "cli_v2_tasks_commit_list_unknown_task.json",
+    "cli_v2_tasks_commit_unlink_linked.json",
+    "cli_v2_tasks_commit_unlink_missing_reason.json",
+    "cli_v2_tasks_compact_help.json",
+    "cli_v2_tasks_compact_unknown_subcommand.json",
+    "cli_v2_tasks_compact_analyze_days.json",
+    "cli_v2_tasks_compact_analyze_bad_days.json",
+    "cli_v2_tasks_compact_apply_closed_task.json",
+    "cli_v2_tasks_compact_apply_seq_ref.json",
+    "cli_v2_tasks_compact_apply_missing_summary.json",
+    "cli_v2_tasks_compact_stats_seeded.json",
+    "cli_v2_tasks_compact_stats_extra_argument.json",
+    "cli_v2_tasks_create_bug.json",
+    "cli_v2_tasks_create_depends_on.json",
+    "cli_v2_tasks_create_unknown_dependency.json",
+    "cli_v2_tasks_create_bad_type.json",
+    "cli_v2_tasks_de_escalate_escalated.json",
+    "cli_v2_tasks_de_escalate_not_escalated.json",
+    "cli_v2_tasks_delete_confirmed.json",
+    "cli_v2_tasks_delete_has_children.json",
+    "cli_v2_tasks_delete_unconfirmed.json",
+    "cli_v2_tasks_dep_help.json",
+    "cli_v2_tasks_dep_unknown_subcommand.json",
+    "cli_v2_tasks_dep_add_blocks.json",
+    "cli_v2_tasks_dep_add_unknown_blocker.json",
+    "cli_v2_tasks_dep_cycles_none.json",
+    "cli_v2_tasks_dep_cycles_extra_argument.json",
+    "cli_v2_tasks_dep_remove_linked.json",
+    "cli_v2_tasks_dep_remove_not_linked.json",
+    "cli_v2_tasks_dep_tree_blocked_child.json",
+    "cli_v2_tasks_dep_tree_unknown_task.json",
+    "cli_v2_tasks_diff_linked.json",
+    "cli_v2_tasks_diff_stats.json",
+    "cli_v2_tasks_diff_none_linked.json",
+    "cli_v2_tasks_diff_unknown_task.json",
+    "cli_v2_tasks_doctor_seeded.json",
+    "cli_v2_tasks_doctor_extra_argument.json",
+    "cli_v2_tasks_expand_help.json",
+    "cli_v2_tasks_expand_unknown_subcommand.json",
+    "cli_v2_tasks_expand_apply_compiled.json",
+    "cli_v2_tasks_expand_apply_unknown_run.json",
+    "cli_v2_tasks_expand_apply_help.json",
+    "cli_v2_tasks_expand_compile_unknown_task.json",
+    "cli_v2_tasks_expand_compile_help.json",
+    "cli_v2_tasks_expand_reset_no_output.json",
+    "cli_v2_tasks_expand_reset_unknown_task.json",
+    "cli_v2_tasks_expand_resume_unknown_run.json",
+    "cli_v2_tasks_expand_resume_compiled_run.json",
+    "cli_v2_tasks_expand_resume_failed_run.json",
+    "cli_v2_tasks_expand_resume_completed_run.json",
+    "cli_v2_tasks_expand_resume_help.json",
+    "cli_v2_tasks_expand_status_completed.json",
+    "cli_v2_tasks_expand_status_json.json",
+    "cli_v2_tasks_expand_status_unknown_run.json",
+    "cli_v2_tasks_expand_validate_plan_readme.json",
+    "cli_v2_tasks_expand_validate_plan_fixture.json",
+    "cli_v2_tasks_expand_validate_plan_missing_file.json",
+    "cli_v2_tasks_expand_validate_plan_help.json",
+    "cli_v2_tasks_label_help.json",
+    "cli_v2_tasks_label_unknown_subcommand.json",
+    "cli_v2_tasks_label_add_new_label.json",
+    "cli_v2_tasks_label_add_unknown_task.json",
+    "cli_v2_tasks_label_remove_present.json",
+    "cli_v2_tasks_label_remove_unknown_task.json",
+    "cli_v2_tasks_list_seeded.json",
+    "cli_v2_tasks_list_json.json",
+    "cli_v2_tasks_list_closed.json",
+    "cli_v2_tasks_list_bad_state.json",
+    "cli_v2_tasks_ready_seeded.json",
+    "cli_v2_tasks_ready_json_flat.json",
+    "cli_v2_tasks_ready_bad_limit.json",
+    "cli_v2_tasks_reindex_project.json",
+    "cli_v2_tasks_reindex_extra_argument.json",
+    "cli_v2_tasks_reopen_closed_task.json",
+    "cli_v2_tasks_reopen_open_task.json",
+    "cli_v2_tasks_restore_backup.json",
+    "cli_v2_tasks_restore_missing_file.json",
+    "cli_v2_tasks_search_keyword.json",
+    "cli_v2_tasks_search_json.json",
+    "cli_v2_tasks_search_empty_query.json",
+    "cli_v2_tasks_show_child.json",
+    "cli_v2_tasks_show_unknown_task.json",
+    "cli_v2_tasks_stats_seeded.json",
+    "cli_v2_tasks_stats_json.json",
+    "cli_v2_tasks_suggest_seeded.json",
+    "cli_v2_tasks_suggest_json.json",
+    "cli_v2_tasks_update_title_priority.json",
+    "cli_v2_tasks_update_unknown_parent.json",
+    "cli_v2_tasks_validation_history_empty.json",
+    "cli_v2_tasks_validation_history_json.json",
+    "cli_v2_tasks_validation_history_unknown_task.json",
+    "cli_v2_tasks_expand_compile_seeded.json",
+    "cli_v3_agents_check_synthetic.json",
+    "cli_v3_agents_check_unknown.json",
+    "cli_v3_agents_cleanup_dry_run.json",
+    "cli_v3_agents_cleanup_unknown_option.json",
+    "cli_v3_agents_help.json",
+    "cli_v3_agents_kill_unknown.json",
+    "cli_v3_agents_kill_unknown_option.json",
+    "cli_v3_agents_list_synthetic.json",
+    "cli_v3_agents_list_unknown_option.json",
+    "cli_v3_agents_runs_help.json",
+    "cli_v3_agents_runs_list_seeded.json",
+    "cli_v3_agents_runs_list_unknown_option.json",
+    "cli_v3_agents_runs_show_seeded.json",
+    "cli_v3_agents_runs_show_unknown.json",
+    "cli_v3_agents_runs_unknown_subcommand.json",
+    "cli_v3_agents_show_synthetic.json",
+    "cli_v3_agents_show_unknown.json",
+    "cli_v3_agents_spawn_missing_reasoning_effort.json",
+    "cli_v3_agents_spawn_unknown_option.json",
+    "cli_v3_agents_stats_seeded.json",
+    "cli_v3_agents_stats_unknown_option.json",
+    "cli_v3_agents_status_seeded.json",
+    "cli_v3_agents_status_unknown.json",
+    "cli_v3_agents_steps_seeded.json",
+    "cli_v3_agents_steps_unknown_option.json",
+    "cli_v3_agents_stop_unknown.json",
+    "cli_v3_agents_stop_unknown_option.json",
+    "cli_v3_agents_unknown_subcommand.json",
+    "cli_v3_build_sweep_report.json",
+    "cli_v3_build_sweep_unknown_option.json",
+    "cli_v3_clones_create_unknown_option.json",
+    "cli_v3_clones_create_unsupported_route.json",
+    "cli_v3_clones_delete_unknown_option.json",
+    "cli_v3_clones_delete_unsupported_route.json",
+    "cli_v3_clones_help.json",
+    "cli_v3_clones_list_seeded.json",
+    "cli_v3_clones_list_unknown_option.json",
+    "cli_v3_clones_merge_unknown_option.json",
+    "cli_v3_clones_merge_unsupported_route.json",
+    "cli_v3_clones_spawn_unknown_clone.json",
+    "cli_v3_clones_spawn_unknown_option.json",
+    "cli_v3_clones_sync_unknown_option.json",
+    "cli_v3_clones_sync_unsupported_route.json",
+    "cli_v3_clones_unknown_subcommand.json",
+    "cli_v3_merge_abort_no_active.json",
+    "cli_v3_merge_abort_unknown_option.json",
+    "cli_v3_merge_apply_no_active.json",
+    "cli_v3_merge_apply_unknown_option.json",
+    "cli_v3_merge_help.json",
+    "cli_v3_merge_resolve_no_active.json",
+    "cli_v3_merge_resolve_unknown_option.json",
+    "cli_v3_merge_start_human.json",
+    "cli_v3_merge_start_unknown_option.json",
+    "cli_v3_merge_status_no_active.json",
+    "cli_v3_merge_status_unknown_option.json",
+    "cli_v3_merge_unknown_subcommand.json",
+    "cli_v3_nodes_help.json",
+    "cli_v3_nodes_list_json.json",
+    "cli_v3_nodes_list_unknown_option.json",
+    "cli_v3_nodes_unknown_subcommand.json",
+    "cli_v3_panes_close_unknown.json",
+    "cli_v3_panes_close_unknown_option.json",
+    "cli_v3_panes_help.json",
+    "cli_v3_panes_move_unknown.json",
+    "cli_v3_panes_move_unknown_option.json",
+    "cli_v3_panes_read_unknown.json",
+    "cli_v3_panes_read_unknown_option.json",
+    "cli_v3_panes_rename_unknown.json",
+    "cli_v3_panes_rename_unknown_option.json",
+    "cli_v3_panes_send_unknown.json",
+    "cli_v3_panes_send_unknown_option.json",
+    "cli_v3_panes_split_conflicting_directions.json",
+    "cli_v3_panes_split_unknown_option.json",
+    "cli_v3_panes_swap_unknown.json",
+    "cli_v3_panes_swap_unknown_option.json",
+    "cli_v3_panes_unknown_subcommand.json",
+    "cli_v3_panes_wait_unknown.json",
+    "cli_v3_panes_wait_unknown_option.json",
+    "cli_v3_sessions_backfill_context_windows_dry_run.json",
+    "cli_v3_sessions_backfill_context_windows_unknown_option.json",
+    "cli_v3_sessions_delete_confirmed.json",
+    "cli_v3_sessions_delete_unknown.json",
+    "cli_v3_sessions_help.json",
+    "cli_v3_sessions_list_seeded.json",
+    "cli_v3_sessions_list_unknown_option.json",
+    "cli_v3_sessions_messages_seeded.json",
+    "cli_v3_sessions_messages_unknown.json",
+    "cli_v3_sessions_renumber_dry_run.json",
+    "cli_v3_sessions_renumber_unknown_option.json",
+    "cli_v3_sessions_restore_missing_archive.json",
+    "cli_v3_sessions_restore_unknown_session.json",
+    "cli_v3_sessions_show_seeded.json",
+    "cli_v3_sessions_show_unknown.json",
+    "cli_v3_sessions_stats_seeded.json",
+    "cli_v3_sessions_stats_unknown_option.json",
+    "cli_v3_sessions_summarize_unknown_option.json",
+    "cli_v3_sessions_summarize_unknown_session.json",
+    "cli_v3_sessions_terminate_terminal_unknown.json",
+    "cli_v3_sessions_terminate_terminal_unknown_option.json",
+    "cli_v3_sessions_unknown_subcommand.json",
+    "cli_v3_workspaces_create_empty.json",
+    "cli_v3_workspaces_create_unknown_option.json",
+    "cli_v3_workspaces_delete_unknown.json",
+    "cli_v3_workspaces_delete_unknown_option.json",
+    "cli_v3_workspaces_help.json",
+    "cli_v3_workspaces_list_json.json",
+    "cli_v3_workspaces_list_unknown_option.json",
+    "cli_v3_workspaces_rebalance_tab_unknown.json",
+    "cli_v3_workspaces_rebalance_tab_unknown_option.json",
+    "cli_v3_workspaces_show_unknown.json",
+    "cli_v3_workspaces_show_unknown_option.json",
+    "cli_v3_workspaces_unknown_subcommand.json",
+    "cli_v3_worktrees_claim_seeded.json",
+    "cli_v3_worktrees_claim_unknown_option.json",
+    "cli_v3_worktrees_cleanup_dry_run.json",
+    "cli_v3_worktrees_cleanup_unknown_option.json",
+    "cli_v3_worktrees_create_local.json",
+    "cli_v3_worktrees_create_unknown_option.json",
+    "cli_v3_worktrees_delete_unconfirmed.json",
+    "cli_v3_worktrees_delete_unknown_option.json",
+    "cli_v3_worktrees_help.json",
+    "cli_v3_worktrees_list_seeded.json",
+    "cli_v3_worktrees_list_unknown_option.json",
+    "cli_v3_worktrees_release_seeded.json",
+    "cli_v3_worktrees_release_unknown_option.json",
+    "cli_v3_worktrees_show_seeded.json",
+    "cli_v3_worktrees_show_unknown.json",
+    "cli_v3_worktrees_stale_json.json",
+    "cli_v3_worktrees_stale_unknown_option.json",
+    "cli_v3_worktrees_stats_json.json",
+    "cli_v3_worktrees_stats_unknown_option.json",
+    "cli_v3_worktrees_sync_unknown.json",
+    "cli_v3_worktrees_sync_unknown_option.json",
+    "cli_v3_worktrees_unknown_subcommand.json",
+    "cli_v3_merge_abort_seeded.json",
+    "cli_v3_merge_apply_fast_forward.json",
+    "cli_v3_merge_resolve_human.json",
+    "cli_v3_merge_resolve_ai_unavailable.json",
+    "cli_v3_agents_cleanup_stale.json",
+    "cli_v3_sessions_backfill_context_windows_apply.json",
+    "cli_v3_sessions_renumber_apply.json",
+    "cli_v3_sessions_summarize_transcript.json",
+    "cli_v3_workspaces_delete_empty.json",
+    "cli_v3_workspaces_show_seeded.json",
+    "cli_v3_workspaces_rebalance_tab_seeded.json",
+    "cli_v3_worktrees_cleanup_stale.json",
+    "cli_v3_worktrees_delete_orphan.json",
+    "cli_v3_worktrees_sync_seeded.json",
+    "cli_v3_worktrees_claim_own_machine.json",
+    "cli_v3_worktrees_delete_own_machine.json",
+    "cli_v3_worktrees_release_own_machine.json",
+    "cli_v3_worktrees_sync_own_machine.json",
+    "cli_v3_sessions_restore_archived.json",
+    "cli_v3_build_sweep_apply_aged.json",
+    "cli_v3_sessions_approve_dirty_paths.json",
+    "cli_v4_embeddings_catalog_catalog.json",
+    "cli_v4_embeddings_catalog_unknown_option.json",
+    "cli_v4_embeddings_doctor_unknown_option.json",
+    "cli_v4_embeddings_doctor_unresolved.json",
+    "cli_v4_embeddings_help.json",
+    "cli_v4_embeddings_switch_missing_key.json",
+    "cli_v4_embeddings_switch_unknown_option.json",
+    "cli_v4_embeddings_unknown_subcommand.json",
+    "cli_v4_feedback_digest_seeded.json",
+    "cli_v4_feedback_digest_unknown_option.json",
+    "cli_v4_feedback_help.json",
+    "cli_v4_feedback_list_seeded.json",
+    "cli_v4_feedback_list_unknown_option.json",
+    "cli_v4_feedback_observations_seeded.json",
+    "cli_v4_feedback_observations_unknown_option_case.json",
+    "cli_v4_feedback_results_seeded.json",
+    "cli_v4_feedback_results_unknown_option.json",
+    "cli_v4_feedback_review_no_pending.json",
+    "cli_v4_feedback_review_unknown_option.json",
+    "cli_v4_feedback_status_json.json",
+    "cli_v4_feedback_status_unknown_option.json",
+    "cli_v4_feedback_unknown_subcommand.json",
+    "cli_v4_memory_backfill_unscoped_lessons_empty.json",
+    "cli_v4_memory_backfill_unscoped_lessons_unknown_option.json",
+    "cli_v4_memory_backup_seeded.json",
+    "cli_v4_memory_backup_unknown_option.json",
+    "cli_v4_memory_clear_graph_declined.json",
+    "cli_v4_memory_clear_graph_unconfigured.json",
+    "cli_v4_memory_clear_graph_unknown_option.json",
+    "cli_v4_memory_create_stored.json",
+    "cli_v4_memory_create_unknown_option.json",
+    "cli_v4_memory_dedupe_applied.json",
+    "cli_v4_memory_dedupe_unknown_option.json",
+    "cli_v4_memory_delete_seeded.json",
+    "cli_v4_memory_delete_unknown_option.json",
+    "cli_v4_memory_dream_apply.json",
+    "cli_v4_memory_dream_help.json",
+    "cli_v4_memory_dream_revert_seeded.json",
+    "cli_v4_memory_dream_revert_unknown_option.json",
+    "cli_v4_memory_dream_revert_unknown_run.json",
+    "cli_v4_memory_dream_status_unknown_option.json",
+    "cli_v4_memory_dream_status_unknown_run.json",
+    "cli_v4_memory_dream_status_unsupported_prompt_syntax.json",
+    "cli_v4_memory_dream_unknown_subcommand.json",
+    "cli_v4_memory_dream_unsupported_prompt_syntax.json",
+    "cli_v4_memory_export_seeded.json",
+    "cli_v4_memory_export_unknown_option.json",
+    "cli_v4_memory_graph_counts_unconfigured.json",
+    "cli_v4_memory_graph_counts_unknown_option.json",
+    "cli_v4_memory_help.json",
+    "cli_v4_memory_invalidate_declined.json",
+    "cli_v4_memory_invalidate_tracked_rebuild.json",
+    "cli_v4_memory_invalidate_unknown_option.json",
+    "cli_v4_memory_list_seeded.json",
+    "cli_v4_memory_list_unknown_option.json",
+    "cli_v4_memory_rebuild_crossrefs_seeded.json",
+    "cli_v4_memory_rebuild_crossrefs_unknown_option.json",
+    "cli_v4_memory_rebuild_graph_unknown_option.json",
+    "cli_v4_memory_rebuild_graph_unsupported_prompt_syntax.json",
+    "cli_v4_memory_recall_seeded.json",
+    "cli_v4_memory_recall_unknown_option.json",
+    "cli_v4_memory_reconcile_dry_run.json",
+    "cli_v4_memory_reconcile_unknown_option.json",
+    "cli_v4_memory_reindex_embeddings_unconfigured.json",
+    "cli_v4_memory_reindex_embeddings_unknown_option.json",
+    "cli_v4_memory_restore_missing_file.json",
+    "cli_v4_memory_restore_seeded.json",
+    "cli_v4_memory_restore_unknown_option.json",
+    "cli_v4_memory_show_seeded.json",
+    "cli_v4_memory_show_unknown_option.json",
+    "cli_v4_memory_stats_seeded.json",
+    "cli_v4_memory_stats_unknown_option.json",
+    "cli_v4_memory_unknown_subcommand.json",
+    "cli_v4_memory_update_seeded.json",
+    "cli_v4_memory_update_unknown_option.json",
+    "cli_v4_observations_help.json",
+    "cli_v4_observations_list_seeded.json",
+    "cli_v4_observations_list_unknown_option.json",
+    "cli_v4_observations_unknown_subcommand.json",
+    "cli_v4_skills_disable_seeded.json",
+    "cli_v4_skills_disable_unknown_option.json",
+    "cli_v4_skills_doc_markdown.json",
+    "cli_v4_skills_doc_unknown_option.json",
+    "cli_v4_skills_enable_seeded.json",
+    "cli_v4_skills_enable_unknown_option.json",
+    "cli_v4_skills_help.json",
+    "cli_v4_skills_hub_add_added.json",
+    "cli_v4_skills_hub_add_unknown_option.json",
+    "cli_v4_skills_hub_help.json",
+    "cli_v4_skills_hub_list_configured.json",
+    "cli_v4_skills_hub_list_unknown_option.json",
+    "cli_v4_skills_hub_unknown_subcommand.json",
+    "cli_v4_skills_init_initialized.json",
+    "cli_v4_skills_init_unknown_option.json",
+    "cli_v4_skills_install_local.json",
+    "cli_v4_skills_install_unknown_option.json",
+    "cli_v4_skills_list_seeded.json",
+    "cli_v4_skills_list_unknown_option.json",
+    "cli_v4_skills_meta_get_seeded.json",
+    "cli_v4_skills_meta_get_unknown_option.json",
+    "cli_v4_skills_meta_help.json",
+    "cli_v4_skills_meta_set_seeded.json",
+    "cli_v4_skills_meta_set_unknown_option.json",
+    "cli_v4_skills_meta_unknown_subcommand.json",
+    "cli_v4_skills_meta_unset_seeded.json",
+    "cli_v4_skills_meta_unset_unknown_option.json",
+    "cli_v4_skills_new_scaffold.json",
+    "cli_v4_skills_new_unknown_option.json",
+    "cli_v4_skills_remove_seeded.json",
+    "cli_v4_skills_remove_unknown_option.json",
+    "cli_v4_skills_search_unknown_hub.json",
+    "cli_v4_skills_search_unknown_option.json",
+    "cli_v4_skills_show_seeded.json",
+    "cli_v4_skills_show_unknown_option.json",
+    "cli_v4_skills_unknown_subcommand.json",
+    "cli_v4_skills_update_unknown_option.json",
+    "cli_v4_skills_update_unknown_skill.json",
+    "cli_v4_skills_validate_missing_file.json",
+    "cli_v4_skills_validate_unknown_option.json",
+    "cli_v4_skills_validate_valid.json",
+    "cli_v4_test_quality_audit_clean.json",
+    "cli_v4_test_quality_audit_unknown_option.json",
+    "cli_v4_test_quality_help.json",
+    "cli_v4_test_quality_unknown_subcommand.json",
+    "cli_v4_test_types_audit_clean.json",
+    "cli_v4_test_types_audit_unknown_option.json",
+    "cli_v4_test_types_help.json",
+    "cli_v4_test_types_suppressions_clean.json",
+    "cli_v4_test_types_suppressions_unknown_option.json",
+    "cli_v4_test_types_unknown_subcommand.json",
+    "cli_v1a_datastores_help.json",
+    "cli_v1a_datastores_unknown_subcommand.json",
+    "cli_v1a_hub_backup_help.json",
+    "cli_v1a_hub_backup_unknown_subcommand.json",
+    "cli_v1a_postgres_help.json",
+    "cli_v1a_postgres_unknown_subcommand.json",
+    "cli_v1a_qdrant_help.json",
+    "cli_v1a_qdrant_unknown_subcommand.json",
+    "cli_v1a_rollback_help.json",
+    "cli_v1a_rollback_unknown_subcommand.json",
+    "cli_v1a_rollback_hold_help.json",
+    "cli_v1a_rollback_hold_unknown_subcommand.json",
+    "cli_v1a_rollback_pin_help.json",
+    "cli_v1a_rollback_pin_unknown_subcommand.json",
+    "cli_v1a_schema_help.json",
+    "cli_v1a_schema_unknown_subcommand.json",
+    "cli_v1a_service_help.json",
+    "cli_v1a_service_unknown_subcommand.json",
+    "cli_v1a_cutover_not_a_workspace.json",
+    "cli_v1a_cutover_unknown_hold_token.json",
+    "cli_v1a_cutover_unknown_option.json",
+    "cli_v1a_datastores_expose_no_tailscale_address.json",
+    "cli_v1a_datastores_expose_missing_bind.json",
+    "cli_v1a_datastores_rotate_password_unknown_service.json",
+    "cli_v1a_health_not_running.json",
+    "cli_v1a_health_unknown_option.json",
+    "cli_v1a_hub_backup_refused.json",
+    "cli_v1a_hub_backup_restore_missing_backup.json",
+    "cli_v1a_hub_backup_restore_missing_database_url.json",
+    "cli_v1a_pack_dry_run.json",
+    "cli_v1a_pack_archive.json",
+    "cli_v1a_pack_unknown_option.json",
+    "cli_v1a_unpack_dry_run.json",
+    "cli_v1a_unpack_missing_archive.json",
+    "cli_v1a_unpack_no_postgres.json",
+    "cli_v1a_unpack_without_manifest.json",
+    "cli_v1a_postgres_backup_refused.json",
+    "cli_v1a_postgres_backup_unknown_option.json",
+    "cli_v1a_postgres_force_revoke_run_unknown_execution.json",
+    "cli_v1a_postgres_force_revoke_run_not_a_uuid.json",
+    "cli_v1a_postgres_install_refused.json",
+    "cli_v1a_postgres_install_unknown_option.json",
+    "cli_v1a_postgres_repair_code_index.json",
+    "cli_v1a_postgres_repair_code_index_unknown_option.json",
+    "cli_v1a_postgres_restore_unverified.json",
+    "cli_v1a_postgres_restore_missing_dump.json",
+    "cli_v1a_postgres_scoped_roles.json",
+    "cli_v1a_postgres_scoped_roles_unknown_option.json",
+    "cli_v1a_postgres_status.json",
+    "cli_v1a_postgres_status_unknown_option.json",
+    "cli_v1a_qdrant_install_refused.json",
+    "cli_v1a_qdrant_install_bad_port.json",
+    "cli_v1a_qdrant_status.json",
+    "cli_v1a_qdrant_status_unknown_option.json",
+    "cli_v1a_restart_unknown_option.json",
+    "cli_v1a_start_unknown_option.json",
+    "cli_v1a_status_not_running.json",
+    "cli_v1a_status_unknown_option.json",
+    "cli_v1a_stop_not_running.json",
+    "cli_v1a_stop_unknown_option.json",
+    "cli_v1a_schema_apply.json",
+    "cli_v1a_schema_apply_unknown_option.json",
+    "cli_v1a_service_status_not_installed.json",
+    "cli_v1a_service_status_unknown_option.json",
+    "cli_v1a_service_enable_unknown_option.json",
+    "cli_v1a_service_install.json",
+    "cli_v1a_service_install_unknown_option.json",
+    "cli_v1a_service_disable.json",
+    "cli_v1a_service_disable_unknown_option.json",
+    "cli_v1a_service_enable.json",
+    "cli_v1a_service_uninstall_unconfirmed.json",
+    "cli_v1a_service_uninstall.json",
+    "cli_v1a_rollback_list.json",
+    "cli_v1a_rollback_list_unknown_option.json",
+    "cli_v1a_rollback_burn_unknown_generation.json",
+    "cli_v1a_rollback_burn_unknown_binary.json",
+    "cli_v1a_rollback_pin_unknown_generation.json",
+    "cli_v1a_rollback_pin_extend_unknown_generation.json",
+    "cli_v1a_rollback_pin_extend_missing_until.json",
+    "cli_v1a_rollback_unpin_unknown_generation.json",
+    "cli_v1a_rollback_unpin_missing_generation.json",
+    "cli_v1a_rollback_hold_set.json",
+    "cli_v1a_rollback_hold_set_missing_task.json",
+    "cli_v1a_rollback_hold_status.json",
+    "cli_v1a_rollback_hold_status_unknown_flag.json",
+    "cli_v1a_rollback_hold_extend_wrong_token.json",
+    "cli_v1a_rollback_hold_clear.json",
+    "cli_v1a_rollback_hold_clear_missing_path.json",
+    "cli_v1a_rollback_restore_absent_generation.json",
+    "cli_v1a_rollback_restore_bin_and_all.json",
+    "cli_v1b_auth_credentials_mismatched_confirmation.json",
+    "cli_v1b_auth_credentials_reset.json",
+    "cli_v1b_auth_help.json",
+    "cli_v1b_auth_key_bare.json",
+    "cli_v1b_auth_key_help.json",
+    "cli_v1b_auth_key_list_not_enrolled.json",
+    "cli_v1b_auth_key_revoke_not_a_uuid.json",
+    "cli_v1b_auth_key_revoke_not_enrolled.json",
+    "cli_v1b_auth_key_show_not_enrolled.json",
+    "cli_v1b_auth_key_unknown_subcommand.json",
+    "cli_v1b_auth_login_no_hub.json",
+    "cli_v1b_auth_unknown_subcommand.json",
+    "cli_v1b_init_git_repo.json",
+    "cli_v1b_init_missing_path.json",
+    "cli_v1b_install_git_hooks_not_installed.json",
+    "cli_v1b_install_no_tty.json",
+    "cli_v1b_secrets_delete_absent.json",
+    "cli_v1b_secrets_delete_seeded.json",
+    "cli_v1b_secrets_delete_unconfirmed.json",
+    "cli_v1b_secrets_get_absent.json",
+    "cli_v1b_secrets_get_seeded.json",
+    "cli_v1b_secrets_help.json",
+    "cli_v1b_secrets_list_global.json",
+    "cli_v1b_secrets_list_scope_conflict.json",
+    "cli_v1b_secrets_rekey_key_file.json",
+    "cli_v1b_secrets_rekey_passphrase_no_input.json",
+    "cli_v1b_secrets_set_empty_value.json",
+    "cli_v1b_secrets_set_global.json",
+    "cli_v1b_secrets_unknown_subcommand.json",
+    "cli_v1b_sync_unknown_type.json",
+    "cli_v1b_sync_verify_only_forced.json",
+    "cli_v1b_tokens_audit_all.json",
+    "cli_v1b_tokens_audit_no_scope.json",
+    "cli_v1b_tokens_help.json",
+    "cli_v1b_tokens_ledger_absent_task.json",
+    "cli_v1b_tokens_ledger_no_scope.json",
+    "cli_v1b_tokens_ledger_task.json",
+    "cli_v1b_tokens_quota_unknown_option.json",
+    "cli_v1b_tokens_quota_unknown_provider.json",
+    "cli_v1b_tokens_stats.json",
+    "cli_v1b_tokens_stats_unknown_option.json",
+    "cli_v1b_tokens_unknown_subcommand.json",
+    "cli_v1b_ui_build_no_web_dir.json",
+    "cli_v1b_ui_build_unknown_option.json",
+    "cli_v1b_ui_dev_no_web_dir.json",
+    "cli_v1b_ui_expose_bad_port.json",
+    "cli_v1b_ui_expose_no_tailscale_state.json",
+    "cli_v1b_ui_help.json",
+    "cli_v1b_ui_install_deps_no_web_dir.json",
+    "cli_v1b_ui_mcp_expose_funnel_bad_port.json",
+    "cli_v1b_ui_mcp_expose_no_tailscale_state.json",
+    "cli_v1b_ui_mcp_unexpose_forget.json",
+    "cli_v1b_ui_mcp_unexpose_none_recorded.json",
+    "cli_v1b_ui_restart_disabled.json",
+    "cli_v1b_ui_restart_production.json",
+    "cli_v1b_ui_sign_in_link_unknown_option.json",
+    "cli_v1b_ui_start_disabled.json",
+    "cli_v1b_ui_start_production.json",
+    "cli_v1b_ui_status_disabled.json",
+    "cli_v1b_ui_status_production.json",
+    "cli_v1b_ui_status_unknown_option.json",
+    "cli_v1b_ui_stop_not_running.json",
+    "cli_v1b_ui_stop_unknown_option.json",
+    "cli_v1b_ui_unexpose_forget.json",
+    "cli_v1b_ui_unexpose_no_tailscale_state.json",
+    "cli_v1b_ui_unknown_subcommand.json",
+    "cli_v1b_uninstall_git_hooks.json",
+    "cli_v1b_uninstall_unconfirmed.json",
+    "cli_v1b_install_git_hooks_installed.json",
+    "cli_v5a_cron_help.json",
+    "cli_v5a_cron_unknown_subcommand.json",
+    "cli_v5a_hooks_help.json",
+    "cli_v5a_hooks_unknown_subcommand.json",
+    "cli_v5a_pipelines_help.json",
+    "cli_v5a_pipelines_unknown_subcommand.json",
+    "cli_v5a_pipelines_runs_help.json",
+    "cli_v5a_pipelines_runs_unknown_subcommand.json",
+    "cli_v5a_rules_help.json",
+    "cli_v5a_rules_unknown_subcommand.json",
+    "cli_v5a_variables_help.json",
+    "cli_v5a_variables_unknown_subcommand.json",
+    "cli_v5a_webhooks_help.json",
+    "cli_v5a_webhooks_unknown_subcommand.json",
+    "cli_v5a_cron_add.json",
+    "cli_v5a_cron_add_invalid_config.json",
+    "cli_v5a_cron_list.json",
+    "cli_v5a_cron_list_unknown_project.json",
+    "cli_v5a_cron_edit.json",
+    "cli_v5a_cron_edit_no_changes.json",
+    "cli_v5a_cron_run.json",
+    "cli_v5a_cron_run_unknown_job.json",
+    "cli_v5a_cron_runs.json",
+    "cli_v5a_cron_runs_unknown_job.json",
+    "cli_v5a_cron_toggle.json",
+    "cli_v5a_cron_toggle_system_row.json",
+    "cli_v5a_cron_park.json",
+    "cli_v5a_cron_park_non_system.json",
+    "cli_v5a_cron_wake.json",
+    "cli_v5a_cron_wake_unknown_job.json",
+    "cli_v5a_cron_remove_unconfirmed.json",
+    "cli_v5a_cron_remove.json",
+    "cli_v5a_hooks_list.json",
+    "cli_v5a_hooks_list_unknown_option.json",
+    "cli_v5a_hooks_status.json",
+    "cli_v5a_hooks_status_unknown_option.json",
+    "cli_v5a_hooks_disable.json",
+    "cli_v5a_hooks_disable_not_a_project.json",
+    "cli_v5a_hooks_enable.json",
+    "cli_v5a_hooks_enable_not_a_project.json",
+    "cli_v5a_hooks_run_dry_run.json",
+    "cli_v5a_hooks_run_unknown_stage.json",
+    "cli_v5a_hooks_test.json",
+    "cli_v5a_hooks_test_unknown_event.json",
+    "cli_v5a_pipelines_list.json",
+    "cli_v5a_pipelines_list_unknown_option.json",
+    "cli_v5a_pipelines_show.json",
+    "cli_v5a_pipelines_show_unknown.json",
+    "cli_v5a_pipelines_check.json",
+    "cli_v5a_pipelines_check_unknown.json",
+    "cli_v5a_pipelines_run.json",
+    "cli_v5a_pipelines_run_unknown.json",
+    "cli_v5a_pipelines_approve_unknown_token.json",
+    "cli_v5a_pipelines_approve.json",
+    "cli_v5a_pipelines_reject_unknown_token.json",
+    "cli_v5a_pipelines_reject.json",
+    "cli_v5a_pipelines_history.json",
+    "cli_v5a_pipelines_history_bad_limit.json",
+    "cli_v5a_pipelines_search.json",
+    "cli_v5a_pipelines_search_bad_limit.json",
+    "cli_v5a_pipelines_runs_list.json",
+    "cli_v5a_pipelines_runs_list_unknown_status.json",
+    "cli_v5a_pipelines_runs_show.json",
+    "cli_v5a_pipelines_runs_show_unknown.json",
+    "cli_v5a_pipelines_import.json",
+    "cli_v5a_pipelines_import_not_a_pipeline.json",
+    "cli_v5a_rules_list.json",
+    "cli_v5a_rules_list_unknown_option.json",
+    "cli_v5a_rules_show.json",
+    "cli_v5a_rules_show_unknown.json",
+    "cli_v5a_rules_export.json",
+    "cli_v5a_rules_export_unknown_option.json",
+    "cli_v5a_rules_disable.json",
+    "cli_v5a_rules_disable_unknown.json",
+    "cli_v5a_rules_enable.json",
+    "cli_v5a_rules_enable_unknown.json",
+    "cli_v5a_rules_import.json",
+    "cli_v5a_rules_import_not_yaml.json",
+    "cli_v5a_rules_audit.json",
+    "cli_v5a_rules_audit_bad_limit.json",
+    "cli_v5a_variables_set.json",
+    "cli_v5a_variables_set_unknown_session.json",
+    "cli_v5a_variables_get.json",
+    "cli_v5a_variables_get_unknown_session.json",
+    "cli_v5a_webhooks_list.json",
+    "cli_v5a_webhooks_list_unknown_option.json",
+    "cli_v5a_webhooks_test.json",
+    "cli_v5a_webhooks_test_unknown_endpoint.json",
+    "cli_v5a_rules_import_invalid_when.json",
+    "cli_v5b_comms_help.json",
+    "cli_v5b_comms_unknown_subcommand.json",
+    "cli_v5b_comms_channels_help.json",
+    "cli_v5b_comms_channels_unknown_subcommand.json",
+    "cli_v5b_files_help.json",
+    "cli_v5b_files_unknown_subcommand.json",
+    "cli_v5b_mcp_proxy_help.json",
+    "cli_v5b_mcp_proxy_unknown_subcommand.json",
+    "cli_v5b_projects_help.json",
+    "cli_v5b_projects_unknown_subcommand.json",
+    "cli_v5b_comms_status.json",
+    "cli_v5b_comms_status_unknown_option.json",
+    "cli_v5b_comms_channels_list.json",
+    "cli_v5b_comms_channels_list_unknown_option.json",
+    "cli_v5b_comms_channels_list_default.json",
+    "cli_v5b_comms_channels_list_default_unknown_option.json",
+    "cli_v5b_comms_send.json",
+    "cli_v5b_comms_send_unknown_channel.json",
+    "cli_v5b_comms_attach.json",
+    "cli_v5b_comms_attach_bad_filename.json",
+    "cli_v5b_comms_channels_add.json",
+    "cli_v5b_comms_channels_add_invalid_config.json",
+    "cli_v5b_comms_channels_remove_unconfirmed.json",
+    "cli_v5b_comms_channels_remove.json",
+    "cli_v5b_comms_channels_remove_unknown_channel.json",
+    "cli_v5b_files_migrate.json",
+    "cli_v5b_files_migrate_unknown_option.json",
+    "cli_v5b_mcp_proxy_status.json",
+    "cli_v5b_mcp_proxy_status_unknown_option.json",
+    "cli_v5b_mcp_proxy_list_servers.json",
+    "cli_v5b_mcp_proxy_list_servers_unknown_option.json",
+    "cli_v5b_mcp_proxy_list_tools.json",
+    "cli_v5b_mcp_proxy_list_tools_unknown_option_case.json",
+    "cli_v5b_mcp_proxy_get_schema.json",
+    "cli_v5b_mcp_proxy_get_schema_unknown_tool.json",
+    "cli_v5b_mcp_proxy_get_schema_missing_tool.json",
+    "cli_v5b_mcp_proxy_call_tool.json",
+    "cli_v5b_mcp_proxy_call_tool_bad_argument.json",
+    "cli_v5b_mcp_proxy_search_tools.json",
+    "cli_v5b_mcp_proxy_search_tools_bad_top_k.json",
+    "cli_v5b_mcp_proxy_recommend_tools_no_embedding_provider.json",
+    "cli_v5b_mcp_proxy_recommend_tools_unknown_mode.json",
+    "cli_v5b_mcp_proxy_list_templates.json",
+    "cli_v5b_mcp_proxy_list_templates_outside_project.json",
+    "cli_v5b_mcp_proxy_show_template.json",
+    "cli_v5b_mcp_proxy_show_template_unknown.json",
+    "cli_v5b_mcp_proxy_oauth_shape.json",
+    "cli_v5b_mcp_proxy_oauth_shape_unknown_server.json",
+    "cli_v5b_mcp_proxy_auth_unknown_server.json",
+    "cli_v5b_mcp_proxy_refresh.json",
+    "cli_v5b_mcp_proxy_refresh_unknown_option.json",
+    "cli_v5b_mcp_proxy_add_server.json",
+    "cli_v5b_mcp_proxy_add_server_no_transport.json",
+    "cli_v5b_mcp_proxy_import_server.json",
+    "cli_v5b_mcp_proxy_import_server_no_source.json",
+    "cli_v5b_mcp_proxy_remove_server.json",
+    "cli_v5b_mcp_proxy_remove_server_unknown_server.json",
+    "cli_v5b_projects_list.json",
+    "cli_v5b_projects_list_unknown_option.json",
+    "cli_v5b_projects_show.json",
+    "cli_v5b_projects_show_unknown.json",
+    "cli_v5b_projects_repair.json",
+    "cli_v5b_projects_repair_outside_project.json",
+    "cli_v5b_projects_refresh_verification.json",
+    "cli_v5b_projects_refresh_verification_outside_project.json",
+    "cli_v5b_projects_rebind.json",
+    "cli_v5b_projects_rebind_unknown_project.json",
+    "cli_v5b_projects_rename.json",
+    "cli_v5b_projects_rename_taken_name.json",
+    "cli_v5b_projects_delete.json",
+    "cli_v5b_projects_delete_confirmation_mismatch.json",
+    "cli_v5b_projects_purge_confirmation_mismatch.json",
+    "cli_v5b_projects_purge.json",
     "catalog_tpl_http_rules_list_ok.json",
     "catalog_tpl_http_rules_list_bad_enabled.json",
     "catalog_tpl_http_rules_list_group_filter.json",
@@ -4233,15 +4968,23 @@
       "parity": "proxy",
       "origin": "python"
     },
-    "catalog_skills": {
+    "sessions_http": {
       "parity": "proxy",
       "origin": "python"
     },
-    "catalog_plans": {
+    "sessions_mcp": {
       "parity": "proxy",
       "origin": "python"
     },
-    "catalog_ai": {
+    "agents_http": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "agents_mcp": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "worktrees": {
       "parity": "proxy",
       "origin": "python"
     },
@@ -4285,35 +5028,31 @@
       "parity": "proxy",
       "origin": "python"
     },
-    "catalog_tpl": {
+    "cli_v2": {
       "parity": "proxy",
       "origin": "python"
     },
-    "catalog_cron": {
+    "cli_v3": {
       "parity": "proxy",
       "origin": "python"
     },
-    "catalog_src": {
+    "cli_v4": {
       "parity": "proxy",
       "origin": "python"
     },
-    "sessions_http": {
+    "cli_v1a": {
       "parity": "proxy",
       "origin": "python"
     },
-    "sessions_mcp": {
+    "cli_v1b": {
       "parity": "proxy",
       "origin": "python"
     },
-    "agents_http": {
+    "cli_v5a": {
       "parity": "proxy",
       "origin": "python"
     },
-    "agents_mcp": {
-      "parity": "proxy",
-      "origin": "python"
-    },
-    "worktrees": {
+    "cli_v5b": {
       "parity": "proxy",
       "origin": "python"
     },
@@ -4348,6 +5087,30 @@
     "mcp_cors": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "catalog_skills": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "catalog_plans": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "catalog_ai": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "catalog_tpl": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "catalog_cron": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "catalog_src": {
+      "parity": "proxy",
+      "origin": "python"
     }
   },
   "shared_families": [
@@ -4358,6 +5121,11 @@
     "closure_nodefault",
     "gateway",
     "callers",
+    "sessions_http",
+    "sessions_mcp",
+    "agents_http",
+    "agents_mcp",
+    "worktrees",
     "a1_config",
     "a1_runtime",
     "auth",
@@ -4367,279 +5135,25 @@
     "files_hub",
     "terminal_gap",
     "workspace_gap",
+    "cli_v2",
+    "cli_v3",
+    "cli_v4",
+    "cli_v1a",
+    "cli_v1b",
+    "cli_v5a",
+    "cli_v5b",
+    "memory",
+    "memory_engines",
+    "chat_ws",
+    "code_index",
     "catalog_skills",
     "catalog_plans",
     "catalog_ai",
     "catalog_tpl",
     "catalog_cron",
-    "catalog_src",
-    "sessions_http",
-    "sessions_mcp",
-    "agents_http",
-    "agents_mcp",
-    "worktrees",
-    "memory",
-    "memory_engines",
-    "chat_ws",
-    "code_index"
+    "catalog_src"
   ],
   "startup": {
-    "catalog_skills": {
-      "config": {
-        "skills.soft_delete_retention_days": 36500,
-        "databases.qdrant.url": "@loopback:skills_vectors@",
-        "ai.embeddings.api_base": "@loopback:skills_embeddings@/v1"
-      },
-      "definitions": {
-        "agents": [
-          {
-            "name": "default",
-            "definition": {
-              "name": "default",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-skills-caller",
-            "definition": {
-              "name": "synthetic-skills-caller",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      },
-      "loopback_fakes": {
-        "skills_vectors": {
-          "replies": []
-        },
-        "skills_embeddings": {
-          "replies": []
-        }
-      }
-    },
-    "a1_runtime": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "default",
-            "definition": {
-              "name": "default",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-caller",
-            "definition": {
-              "name": "synthetic-caller",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-activator",
-            "definition": {
-              "name": "synthetic-activator",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      }
-    },
-    "a1_config": {
-      "sql": [
-        "a1_config_prompts.sql"
-      ]
-    },
-    "terminal_gap": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "synthetic-terminal-caller",
-            "definition": {
-              "name": "synthetic-terminal-caller",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-none-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-wake-guarded",
-            "definition": {
-              "name": "synthetic-wake-guarded",
-              "message_sender_capabilities": [
-                "synthetic-capability"
-              ],
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-none-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      }
-    },
-    "files_hub": {
-      "git_histories": {
-        "files": {
-          "commits": [
-            {
-              "branch": "trunk",
-              "message": "synthetic-files",
-              "files": {
-                "README.md": "Files corpus.\n",
-                ".gitignore": "*.env\n",
-                "Zeta.txt": "zeta\n",
-                "alpha.txt": "alpha\n",
-                "archive.zip": "not really a zip\n",
-                "diagram.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>void 0</script></svg>\n",
-                "docs/guide.md": "# Guide\n",
-                "notes.json": "{\"a\": 1}\n",
-                "src/app.py": "print('app')\n",
-                "src/util/helpers.py": "def helper():\n    return 1\n"
-              }
-            }
-          ],
-          "expected_shas": [
-            "40299a07cbe7a176efe91da3be7cf79434bc84a7"
-          ]
-        },
-        "unborn": {
-          "commits": [],
-          "expected_shas": []
-        }
-      }
-    },
-    "projects": {
-      "git_histories": {
-        "base": {
-          "commits": [
-            {
-              "branch": "trunk",
-              "message": "synthetic-base",
-              "files": {
-                "README.md": "Synthetic base.\n"
-              }
-            }
-          ],
-          "expected_shas": [
-            "370f771a3f7ab6bab858639c83ba753c408b9a05"
-          ]
-        }
-      }
-    },
-    "obs_mcp": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "synthetic-metrics-caller",
-            "definition": {
-              "name": "synthetic-metrics-caller",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-none-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      }
-    },
-    "catalog_cron": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "default",
-            "definition": {
-              "name": "default",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-cron-caller",
-            "definition": {
-              "name": "synthetic-cron-caller",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      }
-    },
     "communications": {
       "config": {
         "communications.enabled": true
@@ -7217,6 +7731,1248 @@
       },
       "break_glass": true
     },
+    "sessions_http": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-sessions-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      },
+      "git_histories": {
+        "base": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-base",
+              "files": {
+                "README.md": "Synthetic base.\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "370f771a3f7ab6bab858639c83ba753c408b9a05"
+          ]
+        }
+      }
+    },
+    "sessions_mcp": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-sessions-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      },
+      "git_histories": {
+        "base": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-base",
+              "files": {
+                "README.md": "Synthetic base.\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "370f771a3f7ab6bab858639c83ba753c408b9a05"
+          ]
+        }
+      }
+    },
+    "agents_http": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "agents_mcp": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-mcp-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-open-recipient",
+            "definition": {
+              "name": "synthetic-open-recipient",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-mcp-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-restricted-recipient",
+            "definition": {
+              "name": "synthetic-restricted-recipient",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-mcp-*"
+                  ],
+                  "exclude": []
+                }
+              },
+              "message_sender_capabilities": [
+                "synthetic_message_sender"
+              ]
+            }
+          },
+          {
+            "name": "synthetic-capable-sender",
+            "definition": {
+              "name": "synthetic-capable-sender",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-mcp-*"
+                  ],
+                  "exclude": []
+                }
+              },
+              "capabilities": [
+                "synthetic_message_sender"
+              ]
+            }
+          },
+          {
+            "name": "synthetic-wildcard-sender",
+            "definition": {
+              "name": "synthetic-wildcard-sender",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-mcp-*"
+                  ],
+                  "exclude": []
+                }
+              },
+              "capabilities": [
+                "*"
+              ]
+            }
+          },
+          {
+            "name": "synthetic-uncapable-sender",
+            "definition": {
+              "name": "synthetic-uncapable-sender",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-mcp-*"
+                  ],
+                  "exclude": []
+                }
+              },
+              "capabilities": [
+                "synthetic_other_capability"
+              ]
+            }
+          },
+          {
+            "name": "synthetic-team-seat",
+            "definition": {
+              "name": "synthetic-team-seat",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-agents-mcp-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ],
+        "pipelines": [
+          {
+            "name": "synthetic-team-flow",
+            "definition": {
+              "name": "synthetic-team-flow",
+              "steps": [
+                {
+                  "id": "synthetic-seat",
+                  "prompt": "Synthetic seat."
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "worktrees": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-worktrees-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-worktree-noter",
+            "definition": {
+              "name": "synthetic-worktree-noter",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-worktrees-*"
+                  ],
+                  "exclude": []
+                }
+              },
+              "capabilities": [
+                "manage_worktree_notes"
+              ]
+            }
+          }
+        ]
+      },
+      "git_histories": {
+        "base": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-base",
+              "files": {
+                "README.md": "Synthetic base.\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "370f771a3f7ab6bab858639c83ba753c408b9a05"
+          ]
+        },
+        "candidate": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-base",
+              "files": {
+                "README.md": "Synthetic base.\n"
+              }
+            },
+            {
+              "branch": "synthetic-candidate",
+              "message": "synthetic-candidate",
+              "files": {
+                "synthetic/change.txt": "Synthetic candidate change.\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "370f771a3f7ab6bab858639c83ba753c408b9a05",
+            "427e27558468e475b080b5455c10a46e38c1733b"
+          ]
+        },
+        "follow": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-base",
+              "files": {
+                "README.md": "Synthetic base.\n"
+              }
+            },
+            {
+              "branch": "synthetic-candidate",
+              "message": "synthetic-candidate",
+              "files": {
+                "synthetic/change.txt": "Synthetic candidate change.\n"
+              }
+            },
+            {
+              "branch": "synthetic-follow",
+              "message": "synthetic-follow",
+              "files": {
+                "synthetic/follow.txt": "Synthetic follow change.\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "370f771a3f7ab6bab858639c83ba753c408b9a05",
+            "427e27558468e475b080b5455c10a46e38c1733b",
+            "f7deb39133f2f9215b03396f1218e1e6a8f776e9"
+          ]
+        }
+      }
+    },
+    "a1_runtime": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-caller",
+            "definition": {
+              "name": "synthetic-caller",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-activator",
+            "definition": {
+              "name": "synthetic-activator",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "a1_config": {
+      "sql": [
+        "a1_config_prompts.sql"
+      ]
+    },
+    "terminal_gap": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-terminal-caller",
+            "definition": {
+              "name": "synthetic-terminal-caller",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-none-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-wake-guarded",
+            "definition": {
+              "name": "synthetic-wake-guarded",
+              "message_sender_capabilities": [
+                "synthetic-capability"
+              ],
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-none-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "files_hub": {
+      "git_histories": {
+        "files": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-files",
+              "files": {
+                "README.md": "Files corpus.\n",
+                ".gitignore": "*.env\n",
+                "Zeta.txt": "zeta\n",
+                "alpha.txt": "alpha\n",
+                "archive.zip": "not really a zip\n",
+                "diagram.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>void 0</script></svg>\n",
+                "docs/guide.md": "# Guide\n",
+                "notes.json": "{\"a\": 1}\n",
+                "src/app.py": "print('app')\n",
+                "src/util/helpers.py": "def helper():\n    return 1\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "40299a07cbe7a176efe91da3be7cf79434bc84a7"
+          ]
+        },
+        "unborn": {
+          "commits": [],
+          "expected_shas": []
+        }
+      }
+    },
+    "projects": {
+      "git_histories": {
+        "base": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-base",
+              "files": {
+                "README.md": "Synthetic base.\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "370f771a3f7ab6bab858639c83ba753c408b9a05"
+          ]
+        }
+      }
+    },
+    "obs_mcp": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-metrics-caller",
+            "definition": {
+              "name": "synthetic-metrics-caller",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-none-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "cli_v2": {
+      "synthetic_only": true,
+      "config": {
+        "ai.generation.endpoints.synthetic-expansion.api_base": "@loopback:synthetic_expansion@/v1",
+        "ai.generation.endpoints.synthetic-expansion.model": "synthetic-expansion",
+        "gobby-tasks.expansion.candidates": [
+          "endpoint:synthetic-expansion/synthetic-expansion"
+        ],
+        "gobby-tasks.expansion.prompt_path": "synthetic-expansion/user",
+        "gobby-tasks.expansion.system_prompt_path": "synthetic-expansion/system"
+      },
+      "loopback_fakes": {
+        "synthetic_expansion": {
+          "replies": [
+            {
+              "method": "POST",
+              "path": "/v1/chat/completions",
+              "body": {
+                "id": "synthetic-completion",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "synthetic-expansion",
+                "choices": [
+                  {
+                    "index": 0,
+                    "message": {
+                      "role": "assistant",
+                      "content": "{\"phases\":[],\"tasks\":[{\"id\":\"synthetic-task\",\"phase_id\":\"phase-1\",\"title\":\"Write the fixture\",\"description\":\"Write a synthetic file.\",\"priority\":2,\"task_type\":\"task\",\"category\":\"code\",\"validation\":\"The fixture file contains the expected text.\",\"affected_files\":[\"fixture.txt\"]}],\"dependencies\":[],\"execution_groups\":[]}"
+                    },
+                    "finish_reason": "stop"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "git_histories": {
+        "plan_checkout": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-base",
+              "files": {
+                "README.md": "Synthetic base.\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "370f771a3f7ab6bab858639c83ba753c408b9a05"
+          ]
+        }
+      }
+    },
+    "cli_v3": {
+      "synthetic_only": true,
+      "config": {
+        "context_window_overrides.synthetic-cli-model": 4000,
+        "session_summary.enabled": false
+      },
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-checkout-agent",
+            "definition": {
+              "name": "synthetic-checkout-agent",
+              "description": "Synthetic agent for CLI definitions.",
+              "prompts": {
+                "agent": "Inspect the synthetic checkout."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      },
+      "git_histories": {
+        "synthetic_merge": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-base",
+              "files": {
+                "README.md": "Synthetic base.\n"
+              }
+            },
+            {
+              "branch": "synthetic-merge",
+              "message": "synthetic-incoming",
+              "files": {
+                "README.md": "Synthetic incoming.\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "370f771a3f7ab6bab858639c83ba753c408b9a05",
+            "85c0deca4ad57c91598b678c5bfbd7e34ee8762a"
+          ]
+        }
+      }
+    },
+    "cli_v4": {
+      "synthetic_only": true,
+      "config": {
+        "ai.generation.endpoints.synthetic-dream.api_base": "@loopback:synthetic_dream@/v1",
+        "ai.generation.endpoints.synthetic-dream.model": "synthetic-dream",
+        "memory.dream.candidates": [
+          "endpoint:synthetic-dream/synthetic-dream"
+        ],
+        "memory.dream.enabled": true,
+        "memory.dream.related_evidence_enabled": false
+      },
+      "loopback_fakes": {
+        "synthetic_dream": {
+          "replies": [
+            {
+              "method": "POST",
+              "path": "/v1/chat/completions",
+              "body": {
+                "id": "synthetic-dream-completion",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "synthetic-dream",
+                "choices": [
+                  {
+                    "index": 0,
+                    "message": {
+                      "role": "assistant",
+                      "content": "{\"actions\":[{\"memory_id\":\"b4440000-0000-4000-8000-000000000001\",\"action\":\"keep\",\"reason\":\"Synthetic orchard inventory is current.\",\"confidence\":1}],\"summary\":\"Synthetic orchard reviewed.\"}"
+                    },
+                    "finish_reason": "stop"
+                  }
+                ]
+              },
+              "delay_ms": 5000
+            }
+          ]
+        }
+      }
+    },
+    "cli_v1a": {
+      "synthetic_only": true
+    },
+    "cli_v1b": {
+      "synthetic_only": true
+    },
+    "cli_v5a": {
+      "synthetic_only": true,
+      "definitions": {
+        "rules": [
+          {
+            "name": "cli-v5a-rule",
+            "definition": {
+              "event": "stop",
+              "when": "False",
+              "group": "cli-v5a",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "cli-v5a"
+                }
+              ]
+            }
+          },
+          {
+            "name": "cli-v5a-enable-target",
+            "enabled": false,
+            "definition": {
+              "event": "stop",
+              "when": "False",
+              "group": "cli-v5a-toggles",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "cli-v5a-enable-target"
+                }
+              ]
+            }
+          },
+          {
+            "name": "cli-v5a-disable-target",
+            "enabled": true,
+            "definition": {
+              "event": "stop",
+              "when": "False",
+              "group": "cli-v5a-toggles",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "cli-v5a-disable-target"
+                }
+              ]
+            }
+          }
+        ],
+        "pipelines": [
+          {
+            "name": "cli-v5a-pipeline",
+            "definition": {
+              "name": "cli-v5a-pipeline",
+              "description": "Synthetic pipeline.",
+              "tags": [
+                "cli-v5a"
+              ],
+              "steps": [
+                {
+                  "id": "skipped",
+                  "exec": "true",
+                  "condition": "False"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "git_histories": {
+        "cli-v5a-files": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-cli-v5a-files",
+              "files": {
+                "cli-v5a-rules.yaml": "group: cli-v5a-imported\nrules:\n  cli-v5a-imported-rule:\n    event: stop\n    when: \"False\"\n    effects:\n      - type: block\n        reason: cli-v5a-imported\n",
+                "cli-v5a.lobster": "name: cli-v5a-imported\ndescription: Synthetic imported pipeline.\nsteps:\n  - id: skipped\n    command: \"true\"\n    condition: \"False\"\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "c6d00879e518e305dd29875b2c31f0b6d87deb36"
+          ]
+        }
+      },
+      "config": {
+        "hook_extensions.webhooks.enabled": true,
+        "hook_extensions.webhooks.endpoints": [
+          {
+            "name": "cli-v5a-webhook",
+            "url": "https://cli-v5a-webhook.example/hook",
+            "retry_count": 0
+          }
+        ]
+      }
+    },
+    "cli_v5b": {
+      "synthetic_only": true,
+      "config": {
+        "communications.enabled": true,
+        "code_index.enabled": true
+      },
+      "channels": [
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+          "channel_type": "slack",
+          "name": "cli-v5b-slack",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:cli_v5b_slack_bot_token",
+            "signing_secret": "$secret:cli_v5b_slack_signing_secret",
+            "default_destination": "C0CLIV5B0001"
+          }
+        },
+        {
+          "id": "c5b00000-0000-4000-8000-0000000000c2",
+          "channel_type": "gobby_chat",
+          "name": "cli-v5b-retired-channel",
+          "enabled": true,
+          "config": {}
+        }
+      ],
+      "secrets": [
+        "cli_v5b_slack_bot_token",
+        "cli_v5b_slack_signing_secret"
+      ],
+      "mcp_servers": [
+        {
+          "name": "cli-v5b-fixture",
+          "transport": "stdio",
+          "command": "@python@",
+          "args": [
+            "-I",
+            "@fixtures@/gateway/fixture_mcp_server.py"
+          ]
+        },
+        {
+          "name": "cli-v5b-retired-server",
+          "transport": "stdio",
+          "command": "cli-v5b-absent-command",
+          "enabled": false,
+          "description": "Synthetic server for remove."
+        }
+      ]
+    },
+    "memory": {
+      "engines": {
+        "memory": true,
+        "graph": true,
+        "dream": true
+      },
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-memory-seat",
+            "definition": {
+              "name": "synthetic-memory-seat",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-memory-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "memory_engines": {
+      "engines": {
+        "memory": true,
+        "graph": true,
+        "dream": true,
+        "completions": true
+      },
+      "config": {
+        "memory.temporal_decay_half_life_days": 0,
+        "memory.kg.max_rebuild_concurrency": 1
+      },
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-memory-seat",
+            "definition": {
+              "name": "synthetic-memory-seat",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-memory-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "chat_ws": {
+      "engines": {
+        "web_chat_sandbox": false
+      },
+      "fake_agents": {
+        "claude": "agents/chat_ws_claude.json",
+        "codex": "agents/chat_ws_codex.json",
+        "grok": "agents/chat_ws_grok.json"
+      }
+    },
+    "mux": {
+      "mcp_fixtures": [
+        {
+          "name": "mux-stdio",
+          "transport": "stdio",
+          "script": "mux_stdio.json"
+        },
+        {
+          "name": "mux-http",
+          "transport": "http",
+          "script": "mux_http.json"
+        },
+        {
+          "name": "mux-stdio-refusing",
+          "transport": "stdio",
+          "script": "mux_stdio_refusing.json"
+        },
+        {
+          "name": "mux-gated-strict-drop",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "strict",
+            "repair_null_policy": "drop"
+          }
+        },
+        {
+          "name": "mux-gated-strict-empty",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "strict",
+            "repair_null_policy": "empty"
+          }
+        },
+        {
+          "name": "mux-gated-repair-drop",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "repair",
+            "repair_null_policy": "drop"
+          }
+        },
+        {
+          "name": "mux-gated-repair-empty",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "repair",
+            "repair_null_policy": "empty"
+          }
+        },
+        {
+          "name": "mux-gated-off-drop",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "off",
+            "repair_null_policy": "drop"
+          }
+        },
+        {
+          "name": "mux-gated-off-empty",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "off",
+            "repair_null_policy": "empty"
+          }
+        }
+      ]
+    },
+    "code_index": {
+      "engines": {
+        "code_index": true,
+        "graph": true
+      },
+      "code_index_project": {
+        "files": {
+          "main.py": "from util import tokenize\n\n\ndef count_words(text):\n    return len(tokenize(text))\n\n\ndef main():\n    return count_words(\"Hello corpus world\")\n",
+          "util.py": "def normalize(text):\n    return text.strip().lower()\n\n\ndef tokenize(text):\n    return normalize(text).split()\n"
+        }
+      }
+    },
+    "comms_ext": {
+      "config": {
+        "communications.enabled": true,
+        "communications.webhook_base_url": "https://corpus-webhooks.test",
+        "web_chat_sandbox.enabled": false
+      },
+      "fake_agents": {
+        "claude": "agents/comms_ext_claude.json"
+      },
+      "channels": [
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+          "channel_type": "slack",
+          "name": "corpus-slack",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:corpus_slack_bot_token",
+            "signing_secret": "$secret:corpus_slack_signing_secret",
+            "default_destination": "C0CORPUS0001"
+          }
+        },
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+          "channel_type": "telegram",
+          "name": "corpus-telegram",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:corpus_telegram_bot_token",
+            "allow_from": [
+              "700001"
+            ]
+          }
+        },
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0003",
+          "channel_type": "discord",
+          "name": "corpus-discord",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:corpus_discord_bot_token",
+            "enable_gateway": false
+          }
+        }
+      ],
+      "secrets": [
+        "corpus_slack_bot_token",
+        "corpus_slack_signing_secret",
+        "corpus_telegram_bot_token",
+        "corpus_discord_bot_token",
+        "corpus_discord_public_key",
+        "corpus_telegram_webhook_secret"
+      ],
+      "sql": [
+        "comms_ext_discord_public_key.sql",
+        "comms_ext_telegram_webhook_secret.sql"
+      ],
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-comms-seat",
+            "definition": {
+              "name": "synthetic-comms-seat",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-comms-admin",
+            "definition": {
+              "name": "synthetic-comms-admin",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              },
+              "communications_admin": true
+            }
+          },
+          {
+            "name": "synthetic-comms-operator",
+            "definition": {
+              "name": "synthetic-comms-operator",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              },
+              "operator_messaging": true,
+              "capabilities": [
+                "auto_attach_operator_conversations"
+              ]
+            }
+          },
+          {
+            "name": "synthetic-comms-responder",
+            "definition": {
+              "name": "synthetic-comms-responder",
+              "surfaces": [
+                "persona"
+              ],
+              "prompts": {
+                "persona": "Synthetic responder."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ],
+        "pipelines": [
+          {
+            "name": "synthetic-compose-report",
+            "definition": {
+              "name": "synthetic-compose-report",
+              "operator_messaging": true,
+              "steps": [
+                {
+                  "id": "compose",
+                  "mcp": {
+                    "server": "gobby-communications",
+                    "tool": "compose_status_report",
+                    "arguments": {
+                      "channel": "corpus-telegram",
+                      "integration_branch": "main",
+                      "operator_timezone": "UTC",
+                      "load_threshold": 1000000.0
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "chat_history": {
+      "files_home_files": {
+        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2001/corpus-note.txt": "corpus attachment one",
+        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2002/corpus-bound.txt": "corpus attachment two"
+      }
+    },
+    "catalog_skills": {
+      "config": {
+        "skills.soft_delete_retention_days": 36500,
+        "databases.qdrant.url": "@loopback:skills_vectors@",
+        "ai.embeddings.api_base": "@loopback:skills_embeddings@/v1"
+      },
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-skills-caller",
+            "definition": {
+              "name": "synthetic-skills-caller",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      },
+      "loopback_fakes": {
+        "skills_vectors": {
+          "replies": []
+        },
+        "skills_embeddings": {
+          "replies": []
+        }
+      }
+    },
+    "catalog_cron": {
+      "definitions": {
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-cron-caller",
+            "definition": {
+              "name": "synthetic-cron-caller",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "catalog_tpl": {
       "definitions": {
         "rules": [
@@ -7634,696 +9390,6 @@
             }
           ]
         }
-      }
-    },
-    "sessions_http": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "default",
-            "definition": {
-              "name": "default",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-sessions-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      },
-      "git_histories": {
-        "base": {
-          "commits": [
-            {
-              "branch": "trunk",
-              "message": "synthetic-base",
-              "files": {
-                "README.md": "Synthetic base.\n"
-              }
-            }
-          ],
-          "expected_shas": [
-            "370f771a3f7ab6bab858639c83ba753c408b9a05"
-          ]
-        }
-      }
-    },
-    "sessions_mcp": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "default",
-            "definition": {
-              "name": "default",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-sessions-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      },
-      "git_histories": {
-        "base": {
-          "commits": [
-            {
-              "branch": "trunk",
-              "message": "synthetic-base",
-              "files": {
-                "README.md": "Synthetic base.\n"
-              }
-            }
-          ],
-          "expected_shas": [
-            "370f771a3f7ab6bab858639c83ba753c408b9a05"
-          ]
-        }
-      }
-    },
-    "agents_http": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "default",
-            "definition": {
-              "name": "default",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-agents-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      }
-    },
-    "agents_mcp": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "default",
-            "definition": {
-              "name": "default",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-agents-mcp-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-open-recipient",
-            "definition": {
-              "name": "synthetic-open-recipient",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-agents-mcp-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-restricted-recipient",
-            "definition": {
-              "name": "synthetic-restricted-recipient",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-agents-mcp-*"
-                  ],
-                  "exclude": []
-                }
-              },
-              "message_sender_capabilities": [
-                "synthetic_message_sender"
-              ]
-            }
-          },
-          {
-            "name": "synthetic-capable-sender",
-            "definition": {
-              "name": "synthetic-capable-sender",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-agents-mcp-*"
-                  ],
-                  "exclude": []
-                }
-              },
-              "capabilities": [
-                "synthetic_message_sender"
-              ]
-            }
-          },
-          {
-            "name": "synthetic-wildcard-sender",
-            "definition": {
-              "name": "synthetic-wildcard-sender",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-agents-mcp-*"
-                  ],
-                  "exclude": []
-                }
-              },
-              "capabilities": [
-                "*"
-              ]
-            }
-          },
-          {
-            "name": "synthetic-uncapable-sender",
-            "definition": {
-              "name": "synthetic-uncapable-sender",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-agents-mcp-*"
-                  ],
-                  "exclude": []
-                }
-              },
-              "capabilities": [
-                "synthetic_other_capability"
-              ]
-            }
-          },
-          {
-            "name": "synthetic-team-seat",
-            "definition": {
-              "name": "synthetic-team-seat",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-agents-mcp-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ],
-        "pipelines": [
-          {
-            "name": "synthetic-team-flow",
-            "definition": {
-              "name": "synthetic-team-flow",
-              "steps": [
-                {
-                  "id": "synthetic-seat",
-                  "prompt": "Synthetic seat."
-                }
-              ]
-            }
-          }
-        ]
-      }
-    },
-    "worktrees": {
-      "definitions": {
-        "agents": [
-          {
-            "name": "default",
-            "definition": {
-              "name": "default",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-worktrees-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-worktree-noter",
-            "definition": {
-              "name": "synthetic-worktree-noter",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-worktrees-*"
-                  ],
-                  "exclude": []
-                }
-              },
-              "capabilities": [
-                "manage_worktree_notes"
-              ]
-            }
-          }
-        ]
-      },
-      "git_histories": {
-        "base": {
-          "commits": [
-            {
-              "branch": "trunk",
-              "message": "synthetic-base",
-              "files": {
-                "README.md": "Synthetic base.\n"
-              }
-            }
-          ],
-          "expected_shas": [
-            "370f771a3f7ab6bab858639c83ba753c408b9a05"
-          ]
-        },
-        "candidate": {
-          "commits": [
-            {
-              "branch": "trunk",
-              "message": "synthetic-base",
-              "files": {
-                "README.md": "Synthetic base.\n"
-              }
-            },
-            {
-              "branch": "synthetic-candidate",
-              "message": "synthetic-candidate",
-              "files": {
-                "synthetic/change.txt": "Synthetic candidate change.\n"
-              }
-            }
-          ],
-          "expected_shas": [
-            "370f771a3f7ab6bab858639c83ba753c408b9a05",
-            "427e27558468e475b080b5455c10a46e38c1733b"
-          ]
-        },
-        "follow": {
-          "commits": [
-            {
-              "branch": "trunk",
-              "message": "synthetic-base",
-              "files": {
-                "README.md": "Synthetic base.\n"
-              }
-            },
-            {
-              "branch": "synthetic-candidate",
-              "message": "synthetic-candidate",
-              "files": {
-                "synthetic/change.txt": "Synthetic candidate change.\n"
-              }
-            },
-            {
-              "branch": "synthetic-follow",
-              "message": "synthetic-follow",
-              "files": {
-                "synthetic/follow.txt": "Synthetic follow change.\n"
-              }
-            }
-          ],
-          "expected_shas": [
-            "370f771a3f7ab6bab858639c83ba753c408b9a05",
-            "427e27558468e475b080b5455c10a46e38c1733b",
-            "f7deb39133f2f9215b03396f1218e1e6a8f776e9"
-          ]
-        }
-      }
-    },
-    "memory": {
-      "engines": {
-        "memory": true,
-        "graph": true,
-        "dream": true
-      },
-      "definitions": {
-        "agents": [
-          {
-            "name": "synthetic-memory-seat",
-            "definition": {
-              "name": "synthetic-memory-seat",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-memory-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      }
-    },
-    "memory_engines": {
-      "engines": {
-        "memory": true,
-        "graph": true,
-        "dream": true,
-        "completions": true
-      },
-      "config": {
-        "memory.temporal_decay_half_life_days": 0,
-        "memory.kg.max_rebuild_concurrency": 1
-      },
-      "definitions": {
-        "agents": [
-          {
-            "name": "synthetic-memory-seat",
-            "definition": {
-              "name": "synthetic-memory-seat",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [
-                    "name:synthetic-memory-*"
-                  ],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ]
-      }
-    },
-    "chat_ws": {
-      "engines": {
-        "web_chat_sandbox": false
-      },
-      "fake_agents": {
-        "claude": "agents/chat_ws_claude.json",
-        "codex": "agents/chat_ws_codex.json",
-        "grok": "agents/chat_ws_grok.json"
-      }
-    },
-    "mux": {
-      "mcp_fixtures": [
-        {
-          "name": "mux-stdio",
-          "transport": "stdio",
-          "script": "mux_stdio.json"
-        },
-        {
-          "name": "mux-http",
-          "transport": "http",
-          "script": "mux_http.json"
-        },
-        {
-          "name": "mux-stdio-refusing",
-          "transport": "stdio",
-          "script": "mux_stdio_refusing.json"
-        },
-        {
-          "name": "mux-gated-strict-drop",
-          "transport": "stdio",
-          "script": "mux_gated.json",
-          "template": "openapi",
-          "template_values": {
-            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
-            "output_validation": "strict",
-            "repair_null_policy": "drop"
-          }
-        },
-        {
-          "name": "mux-gated-strict-empty",
-          "transport": "stdio",
-          "script": "mux_gated.json",
-          "template": "openapi",
-          "template_values": {
-            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
-            "output_validation": "strict",
-            "repair_null_policy": "empty"
-          }
-        },
-        {
-          "name": "mux-gated-repair-drop",
-          "transport": "stdio",
-          "script": "mux_gated.json",
-          "template": "openapi",
-          "template_values": {
-            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
-            "output_validation": "repair",
-            "repair_null_policy": "drop"
-          }
-        },
-        {
-          "name": "mux-gated-repair-empty",
-          "transport": "stdio",
-          "script": "mux_gated.json",
-          "template": "openapi",
-          "template_values": {
-            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
-            "output_validation": "repair",
-            "repair_null_policy": "empty"
-          }
-        },
-        {
-          "name": "mux-gated-off-drop",
-          "transport": "stdio",
-          "script": "mux_gated.json",
-          "template": "openapi",
-          "template_values": {
-            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
-            "output_validation": "off",
-            "repair_null_policy": "drop"
-          }
-        },
-        {
-          "name": "mux-gated-off-empty",
-          "transport": "stdio",
-          "script": "mux_gated.json",
-          "template": "openapi",
-          "template_values": {
-            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
-            "output_validation": "off",
-            "repair_null_policy": "empty"
-          }
-        }
-      ]
-    },
-    "code_index": {
-      "engines": {
-        "code_index": true,
-        "graph": true
-      },
-      "code_index_project": {
-        "files": {
-          "main.py": "from util import tokenize\n\n\ndef count_words(text):\n    return len(tokenize(text))\n\n\ndef main():\n    return count_words(\"Hello corpus world\")\n",
-          "util.py": "def normalize(text):\n    return text.strip().lower()\n\n\ndef tokenize(text):\n    return normalize(text).split()\n"
-        }
-      }
-    },
-    "comms_ext": {
-      "config": {
-        "communications.enabled": true,
-        "communications.webhook_base_url": "https://corpus-webhooks.test",
-        "web_chat_sandbox.enabled": false
-      },
-      "fake_agents": {
-        "claude": "agents/comms_ext_claude.json"
-      },
-      "channels": [
-        {
-          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
-          "channel_type": "slack",
-          "name": "corpus-slack",
-          "enabled": true,
-          "config": {
-            "bot_token": "$secret:corpus_slack_bot_token",
-            "signing_secret": "$secret:corpus_slack_signing_secret",
-            "default_destination": "C0CORPUS0001"
-          }
-        },
-        {
-          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
-          "channel_type": "telegram",
-          "name": "corpus-telegram",
-          "enabled": true,
-          "config": {
-            "bot_token": "$secret:corpus_telegram_bot_token",
-            "allow_from": [
-              "700001"
-            ]
-          }
-        },
-        {
-          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0003",
-          "channel_type": "discord",
-          "name": "corpus-discord",
-          "enabled": true,
-          "config": {
-            "bot_token": "$secret:corpus_discord_bot_token",
-            "enable_gateway": false
-          }
-        }
-      ],
-      "secrets": [
-        "corpus_slack_bot_token",
-        "corpus_slack_signing_secret",
-        "corpus_telegram_bot_token",
-        "corpus_discord_bot_token",
-        "corpus_discord_public_key",
-        "corpus_telegram_webhook_secret"
-      ],
-      "sql": [
-        "comms_ext_discord_public_key.sql",
-        "comms_ext_telegram_webhook_secret.sql"
-      ],
-      "definitions": {
-        "agents": [
-          {
-            "name": "synthetic-comms-seat",
-            "definition": {
-              "name": "synthetic-comms-seat",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          },
-          {
-            "name": "synthetic-comms-admin",
-            "definition": {
-              "name": "synthetic-comms-admin",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              },
-              "communications_admin": true
-            }
-          },
-          {
-            "name": "synthetic-comms-operator",
-            "definition": {
-              "name": "synthetic-comms-operator",
-              "prompts": {
-                "agent": "Synthetic seat."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              },
-              "operator_messaging": true,
-              "capabilities": [
-                "auto_attach_operator_conversations"
-              ]
-            }
-          },
-          {
-            "name": "synthetic-comms-responder",
-            "definition": {
-              "name": "synthetic-comms-responder",
-              "surfaces": [
-                "persona"
-              ],
-              "prompts": {
-                "persona": "Synthetic responder."
-              },
-              "workflows": {
-                "rule_selectors": {
-                  "include": [],
-                  "exclude": []
-                }
-              }
-            }
-          }
-        ],
-        "pipelines": [
-          {
-            "name": "synthetic-compose-report",
-            "definition": {
-              "name": "synthetic-compose-report",
-              "operator_messaging": true,
-              "steps": [
-                {
-                  "id": "compose",
-                  "mcp": {
-                    "server": "gobby-communications",
-                    "tool": "compose_status_report",
-                    "arguments": {
-                      "channel": "corpus-telegram",
-                      "integration_branch": "main",
-                      "operator_timezone": "UTC",
-                      "load_threshold": 1000000.0
-                    }
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      }
-    },
-    "chat_history": {
-      "files_home_files": {
-        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2001/corpus-note.txt": "corpus attachment one",
-        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2002/corpus-bound.txt": "corpus attachment two"
       }
     }
   },

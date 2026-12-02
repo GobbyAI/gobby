@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_add",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "daemon": "own",
+  "ledger_key": "CLI gobby comms channels add",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "add",
+      "gobby_chat",
+      "cli-v5b-chat"
+    ],
+    "stdin": null
+  },
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "channel_type",
+        "enabled",
+        "config_json"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

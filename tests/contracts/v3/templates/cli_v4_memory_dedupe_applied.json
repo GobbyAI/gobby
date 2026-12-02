@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_dedupe_applied",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory dedupe",
+  "invocation": {
+    "argv": [
+      "memory",
+      "dedupe",
+      "--yes"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    },
+    {
+      "sql": "cli_v4_duplicate_memory.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "memories",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "deleted_at"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,22 @@
+{
+  "default_mode": "live",
+  "modes": {
+    "live": {"external_argv": "optional", "database_url_argv": false, "help_flag": false},
+    "stub": {"external_argv": "required", "database_url_argv": false, "help_flag": false},
+    "test_hub": {"external_argv": "optional", "database_url_argv": true, "help_flag": false},
+    "help": {"external_argv": "forbidden", "database_url_argv": false, "help_flag": true}
+  },
+  "placeholders": {
+    "@root:home@": "home",
+    "@root:cwd@": "cwd",
+    "@run:database_url@": "database_url"
+  },
+  "reserved_ports": [60887, 60888, 60889, 60890, 60891, 60892],
+  "url_schemes": {
+    "http": "loopback",
+    "https": "loopback",
+    "postgres": "run_database",
+    "postgresql": "run_database"
+  },
+  "rows": {}
+}

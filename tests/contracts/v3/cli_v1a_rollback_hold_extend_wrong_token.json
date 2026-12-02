@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_hold_extend_wrong_token",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby rollback hold extend",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "hold",
+      "extend",
+      "--hold-token",
+      "cli-v1a-wrong-token",
+      "--until",
+      "2099-01-02T00:00:00+00:00"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: generation hold token does not match\n"
+  },
+  "mask": []
+}

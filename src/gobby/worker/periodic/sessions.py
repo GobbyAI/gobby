@@ -24,7 +24,7 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Protocol, cast
 
 import psycopg
@@ -60,12 +60,11 @@ class _Owner(Protocol):
     def bootstrap_config(self) -> BootstrapConfig: ...
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _Pass:
-    """One attempt's config capture and the error scopes that have failed in it."""
+    """One attempt's config capture."""
 
     active: DaemonConfig
-    failed_scopes: set[str] = field(default_factory=set)
 
 
 Callee = Callable[[SessionLifecycleManager, DaemonConfig], Awaitable[None]]
@@ -73,23 +72,25 @@ Callee = Callable[[SessionLifecycleManager, DaemonConfig], Awaitable[None]]
 
 @dataclass(frozen=True, slots=True)
 class _Step:
-    """One loop step: its callee, its error scope and whether a node skips it."""
+    """One loop step: its callee, its error scope, whether its failure skips the scope's
+    later steps, and whether a node skips it."""
 
     name: str
     callee: Callee
     scope: str
+    skip_rest_on_error: bool = True
     hub_only: bool = True
 
 
-# What the loop logs when an exception reaches each scope's ``try``. The prompt-file
+# What the loop logs when an exception reaches each group's scope ``try``. The prompt-file
 # cleanup has no ``try`` in the loop, so its exception ended the loop's task there.
 _SCOPE_MESSAGES = {
-    "expire-pass": "Error in expire loop",
-    "definition-purge": "Error purging soft-deleted definitions",
-    "dream-purge": "Error purging dream-hidden memories",
-    "prompt-files": "Error cleaning up prompt files",
-    "process-pass": "Error in process loop",
-    "graph-queue-pass": "Error in KG queue loop",
+    ("session-expire", "expire-pass"): "Error in expire loop",
+    ("session-expire", "definition-purge"): "Error purging soft-deleted definitions",
+    ("session-expire", "dream-purge"): "Error purging dream-hidden memories",
+    ("session-expire", "prompt-files"): "Error cleaning up prompt files",
+    ("session-process", "pass"): "Error in process loop",
+    ("session-kg", "pass"): "Error in KG queue loop",
 }
 
 
@@ -221,20 +222,39 @@ EXPIRE_STEPS = (
     _Step("compact-workflow-prune", _compact_workflow_prune, "expire-pass"),
     _Step("expired-session-state", _expired_session_state, "expire-pass"),
     _Step("expire-stale-sessions", _expire_stale_sessions, "expire-pass"),
-    _Step("retire-hook-effects", _retire_hook_effects, "expire-pass"),
+    _Step("retire-hook-effects", _retire_hook_effects, "expire-pass", skip_rest_on_error=False),
     _Step("prune-startup-marks", _prune_startup_marks, "expire-pass"),
     _Step("prune-thread-hosts", _prune_thread_hosts, "expire-pass"),
     _Step("expire-empty-sessions", _expire_empty_sessions, "expire-pass"),
     _Step("prune-empty-sessions", _prune_empty_sessions, "expire-pass"),
-    _Step("soft-deleted-definition-purge", _purge_soft_deleted_definitions, "definition-purge"),
-    _Step("dream-hidden-purge", _purge_dream_hidden, "dream-purge"),
-    _Step("dream-run-history-prune", _prune_dream_run_history, "dream-purge"),
-    _Step("prompt-file-cleanup", _cleanup_prompt_files, "prompt-files", hub_only=False),
+    _Step(
+        "soft-deleted-definition-purge",
+        _purge_soft_deleted_definitions,
+        "definition-purge",
+        skip_rest_on_error=False,
+    ),
+    _Step("dream-hidden-purge", _purge_dream_hidden, "dream-purge", skip_rest_on_error=False),
+    _Step(
+        "dream-run-history-prune", _prune_dream_run_history, "dream-purge", skip_rest_on_error=False
+    ),
+    _Step(
+        "prompt-file-cleanup",
+        _cleanup_prompt_files,
+        "prompt-files",
+        skip_rest_on_error=False,
+        hub_only=False,
+    ),
 )
 PROCESS_STEPS = (
-    _Step("transcript-processing", _process_transcripts, "process-pass", hub_only=False),
+    _Step(
+        "transcript-processing",
+        _process_transcripts,
+        "pass",
+        skip_rest_on_error=False,
+        hub_only=False,
+    ),
 )
-GRAPH_QUEUE_STEPS = (_Step("graph-queue", _process_graph_queue, "graph-queue-pass"),)
+GRAPH_QUEUE_STEPS = (_Step("graph-queue", _process_graph_queue, "pass", skip_rest_on_error=False),)
 
 
 def _attempt_pass(context: StepContext) -> _Pass:
@@ -244,17 +264,17 @@ def _attempt_pass(context: StepContext) -> _Pass:
 
 
 def _body(step: _Step, manager: SessionLifecycleManager, *, node: bool) -> StepBody:
-    """``step`` on ``manager``: nothing on a node when hub-only, nothing once its scope failed."""
+    """``step`` on ``manager``: nothing on a node when hub-only. The runtime skips the step
+    once its scope has failed."""
 
     async def run(context: StepContext) -> None:
         attempt = _attempt_pass(context)
-        if (node and step.hub_only) or step.scope in attempt.failed_scopes:
+        if node and step.hub_only:
             return
         try:
             await step.callee(manager, attempt.active)
         except Exception as e:
-            attempt.failed_scopes.add(step.scope)
-            logger.error("%s: %s", _SCOPE_MESSAGES[step.scope], e)
+            logger.error("%s: %s", _SCOPE_MESSAGES[(context.group, step.scope)], e)
             raise
 
     return run
@@ -277,7 +297,13 @@ def _group(
     return GroupDef(
         name=name,
         steps=tuple(
-            StepDef(name=step.name, body=_body(step, manager, node=node)) for step in steps
+            StepDef(
+                name=step.name,
+                body=_body(step, manager, node=node),
+                skip_rest_on_error=step.skip_rest_on_error,
+                error_scope=step.scope,
+            )
+            for step in steps
         ),
         first_run=Immediate(),
         capture=capture,

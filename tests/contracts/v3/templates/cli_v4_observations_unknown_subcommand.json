@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_observations_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby observations",
+  "invocation": {
+    "argv": [
+      "observations",
+      "synthetic-no-such-command"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_abort_no_active",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby merge abort",
+  "invocation": {
+    "argv": [
+      "merge",
+      "abort",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    }
+  ],
+  "mask": []
+}

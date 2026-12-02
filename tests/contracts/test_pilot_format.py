@@ -511,6 +511,8 @@ def test_loader_and_applier_agree_on_the_startup_key_set() -> None:
         landed
         | recorder_v3_startup.PILOT_STARTUP_KEYS
         | set(recorder_v3_startup.DAEMON_VARIABLE_KEYS)
+        # The recorder daemon applies these before the start; the applier refuses them.
+        | HARNESS_STARTUP_KEYS
         | run
         # The recorder daemon applies these before the start; the applier refuses them.
         | HARNESS_STARTUP_KEYS

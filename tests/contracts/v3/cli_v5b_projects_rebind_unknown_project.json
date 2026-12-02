@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_rebind_unknown_project",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby projects rebind",
+  "invocation": {
+    "argv": [
+      "projects",
+      "rebind",
+      "cli-v5b-absent-project"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "plan"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Project not found: cli-v5b-absent-project\n"
+  },
+  "mask": []
+}

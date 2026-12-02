@@ -194,13 +194,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
 - Lifecycle. Hooks run only for Native and Compare entries; a Proxy family runs
   none. They run in `start_rank` order, lower first, with registry order inside a
   rank. `start` runs once per process, before admission. `activate` runs once per
-  lease and may register jobs through its `Activation`. It runs before the supervised
-  lifetime has verified the lease (the entry heartbeat and the job admission come
-  after every `activate`), so only the jobs it stages are held back. Any other effect
-  of an `activate` hook that needs the lease's authority must carry its own fence:
+  lease, before the supervised lifetime's entry heartbeat. An `activate` effect
+  that needs the lease's authority must carry its own fence:
   stop on the context's lease state, or guard the effect in its own SQL. Heartbeats
-  verify that lease state only from the admission to the lifetime's last heartbeat
-  before its release. Before the admission, and through the teardown that follows a
+  verify that lease state only from the lifetime's entry heartbeat to its last heartbeat
+  before its release. Before the entry heartbeat, and through the teardown that follows a
   terminal restart (which keeps the lease), it can read Active with nothing verifying
   it. On every other exit the lifetime publishes Lost where its heartbeats end,
   before it waits to release, so the lease state does not read Active through that
@@ -217,30 +215,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   `activate_families` count from the moment the unwind begins (their
   `unwind_budget`), so a slow hook cannot spend the cleanup budget. `deactivate`
   must therefore be safe on a family whose `start` or `activate` stopped part way.
-- Jobs. `Activation::register_job(name, interval, run)` stages a periodic job for
-  the lease. Only a Native family may register one; Compare is refused with
-  `JobRefused::Compare`. Staging applies the job sink's own rule
-  (`JobSink::validate_job`; the daemon's sink refuses a zero interval, an empty
-  name, a name already held and any registration after it started), so the
-  family sees the refusal when it stages. Staged jobs reach the sink only when the activation pass succeeds, so a fatal failure leaves nothing
-  registered and a retry registers the same names cleanly. An ordinary failure
-  discards only that family's staged jobs. If the sink still refuses a job at
-  commit, that is an ordinary failure of its family, and the jobs that pass
-  registered for the family are removed (`JobSink::remove_job`). The lease's jobs
-  are admitted by the supervised lifetime: `BackendSupervisor::run_ending` calls
-  `LeaseScoped::admit` under the lease lock, right after its entry heartbeat
-  verified the lease, so its four early returns (a sticky refusal at entry, no PID
-  claim, standby, an error from `lock_lease` at entry) start no job, and neither
-  does an `admit` that fails. The lease's jobs end while it is still held
-  (`LeaseScoped::end`), on every exit of a lifetime that reached `supervise`: an
-  orderly end drains them before the lease is released, and a lost lease, which
-  cannot be held through a drain, cancels them at once. The job host is fenced by
-  the lease watch, so once the lease is no longer held the running job is cancelled
-  and no job starts again. Lease loss wins over shutdown: the fence is watched
-  through the drain grace, and a loss that is ready with the stop or arrives during
-  the drain aborts and joins the running job at once, and a job whose result is
-  ready in the same poll as the loss is logged as cancelled, not reported. The
-  lease keeps its heartbeat through the worker drain and the pre-release end, and
+- Supervision. The lease keeps its heartbeat through the worker drain and the pre-release end, and
   no further. A supervised heartbeat waits for the lease lock for at most
   `HEARTBEAT_LOCK_LIMIT` (6 s; the 120 s `lease_lock_limit` is the budget of a
   lifetime's entry and release only) and is polled beside everything else the
@@ -257,7 +232,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   can run 21 s past the last verified heartbeat before it is aborted, and longer by
   however long that one file read takes: nothing bounds it. The supervisor never
   drops a heartbeat in flight: the lifetime's `Pulse` owns it across select arms,
-  and `run_ending` awaits it before it takes the PID claim or releases. It never
+  and `run` awaits it before it takes the PID claim or releases. It never
   leaves one unpolled either. A heartbeat queued on the lease lock is handed the
   lock unpolled and would then hold it, with its own bounds stopped, until it is
   polled. So every await of the supervised lifetime is a `Pulse` method or a select
@@ -286,19 +261,30 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   of the lease lock (a guard issued by another lease is refused before acquiring and
   leaves this lease unchanged); a guard dropped any other way (stop, refusal, error) never
   reopens acquisition in this process. Inside one lifetime the watch leaves Active
-  at most once and never returns, so the job host needs no generation on its watch.
+  at most once and never returns.
   `fence()` is None unless the watch reads Active, and `heartbeat()` fails, keeping
   its session, on a lease published Lost. A lifetime is over, though still open,
-  once its `run_ending` has returned anything but RestartTerminals. From then on the
+  once its `run` has returned anything but RestartTerminals. From then on the
   watch does not read Active: `LeaseLoss::publish` is the one loss path, and it only
-  replaces Active. The lease watch fences the job host and nothing else: the terminal
-  host (with its own epoch authority) and token-event retention (elected by its own
-  advisory lock) start in `ActiveServices::start`, before the entry heartbeat, and
-  run until `ActiveServices::stop`. `run_ending` publishes Lost itself where its
+  replaces Active. The terminal host has its own epoch authority. Token-event
+  retention is elected by its own advisory lock. Both start in `ActiveServices::start`
+  before the entry heartbeat and run until `ActiveServices::stop`. `run` publishes Lost where its
   heartbeats end, after the pre-release end and before it waits for the lease lock
   to release, on every exit but RestartTerminals. Through that wait status reads
   standby and promote and recover answer the lifetime 409; the release then
   publishes Standby.
+- Periodic work. The Rust-runner branch owns one periodic driver per lease. It
+  binds active native owners listed in `periodic::natives::NATIVE_STEPS` before
+  admission. Add a constructor there at the step's group position in the loop
+  inventory and take any counter owned by the step. An entry whose `family` is set
+  binds only when that family's backend resolves Native in this process
+  (`BackendSupervisor::with_native_families`, from serve's activation plan); under
+  Proxy or Compare it stays unbound, admission leaves the step in the Python
+  segment, and Python stays its sole owner. An entry with `hub_only` binds only when
+  the lease is a hub; on a node the worker keeps it the same way. The generation's exchange
+  client drains before worker stop. OBS reads `Registry::statuses`, including the
+  per-segment bound on finish-time estimation. Node-mode timer work uses the
+  node `HeartbeatHost`.
 - Pool. A family queries through `FamilyContext::serve_pool`, the shared serve pool.
   Each native pool takes `POOL_SHARE` connections from the budget that
   `gobby_core::database_concurrency::pool_budget` resolves from the stored

@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_hold_set",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rollback hold set",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "hold",
+      "set",
+      "--task",
+      "#1",
+      "--session",
+      "cli-v1a-session",
+      "--until",
+      "2099-01-01T00:00:00+00:00"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby projects",
+  "invocation": {
+    "argv": [
+      "projects",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_test_types_help",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby test-types",
+  "invocation": {
+    "argv": [
+      "test-types",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby test-types [OPTIONS] COMMAND [ARGS]...\n\n  Audit Python test types.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  audit         Run the mypy ratchet over Python test files.\n  suppressions  Reject new, changed, or stale Python suppression sites.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

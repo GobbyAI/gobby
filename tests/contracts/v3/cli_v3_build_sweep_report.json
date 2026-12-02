@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_build_sweep_report",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby build-sweep",
+  "invocation": {
+    "argv": [
+      "build-sweep",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "[]\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -397,6 +397,19 @@ async def test_ready_op_with_failed_steps_leaves_the_flag_and_logs_the_failure(
     assert "hook_inbox_drain" in failures[0]
 
 
+async def test_ready_op_leaves_the_flag_false_when_the_periodic_monitor_is_not_admittable() -> None:
+    runner = _ready_runner(shutdown_in_progress=False)
+
+    reply = await _invoke(
+        runner,
+        "recovery.restart_recovery_ready",
+        {"failed_steps": ["periodic_monitor_not_admittable"]},
+    )
+
+    assert reply.get("result") is False, reply
+    assert runner.http_server.services.restart_recovery_ready is False
+
+
 def test_recovery_ops_take_keyword_only_params() -> None:
     public = {
         name: function

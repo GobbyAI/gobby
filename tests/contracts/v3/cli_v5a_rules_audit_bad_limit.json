@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_audit_bad_limit",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby rules audit",
+  "invocation": {
+    "argv": [
+      "rules",
+      "audit",
+      "-n",
+      "many"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby rules audit [OPTIONS]\nTry 'gobby rules audit --help' for help.\n\nError: Invalid value for '--limit' / '-n': 'many' is not a valid integer.\n"
+  },
+  "mask": []
+}

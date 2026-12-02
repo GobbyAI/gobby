@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_reject_unknown_token",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby pipelines reject",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "reject",
+      "cli-v5a-absent-token"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Pipeline reject failed in daemon: Invalid rejection token\n"
+  },
+  "mask": []
+}

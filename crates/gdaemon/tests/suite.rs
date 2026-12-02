@@ -8,6 +8,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+mod fixture_database;
+
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
 

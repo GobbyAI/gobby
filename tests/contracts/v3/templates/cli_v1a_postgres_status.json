@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_status",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby postgres status",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "status",
+      "--json"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_list",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby pipelines list",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "list",
+      "--tag",
+      "synthetic"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "GET",
+        "path": "/api/pipelines/definitions",
+        "credential": "operator"
+      }
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Found 1 pipeline(s):\n\n  cli-v5a-pipeline (1 steps) \n    Synthetic pipeline.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

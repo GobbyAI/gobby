@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_compact_apply_missing_summary",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks compact apply",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "compact",
+      "apply",
+      "--id",
+      "#4"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,6 +1,7 @@
 //! Full-daemon harness tests: this checkout's gdaemon
-//! and Python worker on a per-run database of the isolated test hub. Database-backed tests print
-//! the skip line and return when `DATABASE_URL` is unset.
+//! and Python worker on a per-run database of the isolated test hub. When `DATABASE_URL` is
+//! unset, older database-backed cases print a skip line and return. The `rust_runner_periodic`
+//! cases panic because they require the hub.
 
 use std::fs;
 #[cfg(unix)]
@@ -873,4 +874,346 @@ fn dormancy_v2_13_cases_replay_unchanged() {
         "the 13 cases replay in manifest order"
     );
     daemon.teardown().expect("teardown");
+}
+
+#[cfg(unix)]
+mod rust_runner_periodic {
+    use super::*;
+    use gobby_core::postgres::connect_readwrite_without_grant;
+    use gobby_daemon::periodic::{SegmentSpec, steps};
+
+    const WAIT: Duration = Duration::from_secs(60);
+    const CRON_STEP: &str = "cron_startup_reconcile";
+    const AGED: &str = "gobby_test_0_1_aged_38be174d";
+    const OBSERVER: &str = r#"
+import json
+import os
+import sys
+from pathlib import Path
+
+import gobby
+
+sys.path.insert(0, str(Path(gobby.__file__).resolve().parents[2]))
+from gobby.worker.periodic.runtime import AttemptRunner
+from tests.e2e.service_lifecycle_bootstrap import main
+
+home = Path(os.environ["GOBBY_HOME"])
+finish = AttemptRunner._finished
+
+def observed(self, state, segment, *args):
+    result = finish(self, state, segment, *args)
+    with (home / "periodic-results.jsonl").open("a") as log:
+        log.write(json.dumps({"group": state.definition.name, **result}) + "\n")
+    return result
+
+AttemptRunner._finished = observed
+main()
+"#;
+
+    fn isolated_hub() -> String {
+        test_hub().expect("DATABASE_URL is required for the periodic full-daemon tests")
+    }
+
+    fn rust_fixture() -> PathBuf {
+        Path::new(GDAEMON)
+            .parent()
+            .expect("gdaemon target directory")
+            .join("examples/rust_runner_serve_fixture")
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + WAIT;
+        while !condition() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+
+    fn start_periodic(
+        rust: bool,
+        seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
+    ) -> (FullDaemon, tempfile::TempDir) {
+        let hub = isolated_hub();
+        let script_dir = tempfile::tempdir().expect("observer directory");
+        let script = script_dir.path().join("periodic_observer.py");
+        fs::write(&script, OBSERVER).expect("write the periodic observer");
+        let serve = if rust { rust_fixture() } else { GDAEMON.into() };
+        let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+            .environment(move |key| {
+                if key == "DATABASE_URL" {
+                    Some(hub.clone())
+                } else {
+                    std::env::var(key).ok()
+                }
+            })
+            .serve_binary(&serve)
+            .backend_script(script.to_str().expect("UTF-8 test path"))
+            .ready_on_file("recovery-booted")
+            .ready_ceiling(WAIT)
+            .seed(move |context| {
+                let operator = python_seed(context)?;
+                fs::write(context.home.join("periodic-test-dsn"), context.database_url)
+                    .map_err(|error| error.to_string())?;
+                seed(context)?;
+                Ok(operator)
+            })
+            .start()
+            .expect("start the periodic full-daemon fixture");
+        (daemon, script_dir)
+    }
+
+    fn worker_home(daemon: &FullDaemon) -> PathBuf {
+        daemon.run_root().join("home")
+    }
+
+    fn test_db(daemon: &FullDaemon) -> postgres::Client {
+        let url = fs::read_to_string(worker_home(daemon).join("periodic-test-dsn")).unwrap();
+        connect_readwrite_without_grant(&url).expect("connect to the per-run test database")
+    }
+
+    fn admission_open(daemon: &FullDaemon) -> bool {
+        agent()
+            .get(&format!("{}/api/health", daemon.front_door()))
+            .set(
+                "Authorization",
+                &format!("Bearer {}", daemon.operator_key()),
+            )
+            .call()
+            .ok()
+            .and_then(|response| response.into_json::<Value>().ok())
+            .is_some_and(|body| body["gdaemon"]["admission"]["state"] == "open")
+    }
+
+    fn sweep_seed(context: &SeedContext<'_>, fresh: &str) -> Result<(), String> {
+        let mut db = connect_readwrite_without_grant(context.database_url)
+            .map_err(|error| error.to_string())?;
+        db.batch_execute(&format!("CREATE SCHEMA {AGED}; CREATE SCHEMA {fresh}"))
+            .map_err(|error| error.to_string())
+    }
+
+    fn schema_exists(db: &mut postgres::Client, name: &str) -> bool {
+        db.query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            &[&name],
+        )
+        .expect("query the seeded schema")
+        .get(0)
+    }
+
+    #[test]
+    fn rust_runner_periodic_rust_steps_match_the_loop_list() {
+        let inventory: Value = serde_json::from_str(include_str!(
+            "../../../tests/contracts/periodic/loop_list.json"
+        ))
+        .expect("parse the loop inventory");
+        let rows = inventory["groups"].as_array().unwrap();
+        let specs = steps::groups();
+        assert_eq!(specs.len(), rows.len());
+        for spec in specs {
+            let row = rows.iter().find(|row| row["group"] == spec.group).unwrap();
+            let expected: Vec<_> = row["segments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|segment| {
+                    let steps = segment["steps"].as_array().unwrap();
+                    let names = steps
+                        .iter()
+                        .map(|step| step["step"].as_str().unwrap().to_owned());
+                    match segment["kind"].as_str().unwrap() {
+                        "python" => SegmentSpec::Python {
+                            steps: names.collect(),
+                        },
+                        "native" => SegmentSpec::Native {
+                            step: names.into_iter().next().unwrap(),
+                            skip_rest_on_error: steps[0]["skip_rest_on_error"].as_bool().unwrap(),
+                            error_scope: steps[0]["error_scope"].as_str().unwrap().to_owned(),
+                        },
+                        kind => panic!("unknown periodic segment kind {kind}"),
+                    }
+                })
+                .collect();
+            assert_eq!(spec.segments, expected, "step table for {}", spec.group);
+        }
+    }
+
+    #[test]
+    fn rust_runner_periodic_admits_and_finishes_the_monitor_pass() {
+        let (daemon, _observer) = start_periodic(true, |_| Ok(()));
+        assert!(
+            wait_for(|| admission_open(&daemon)),
+            "the Rust generation opened"
+        );
+        let results = worker_home(&daemon).join("periodic-results.jsonl");
+        assert!(
+            wait_for(|| {
+                fs::read_to_string(&results)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .any(|reply| {
+                        reply["group"] == "agent-monitor"
+                            && reply["segment"] == 2
+                            && reply["ok"] == true
+                    })
+            }),
+            "the agent monitor made it through its native segment and finished its final sweep segment"
+        );
+        assert!(!daemon.teardown().unwrap().processes_alive_at_drop);
+    }
+
+    #[test]
+    fn rust_runner_periodic_real_cli_drops_only_the_aged_schema() {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let fresh = format!("gobby_test_{}_1_fresh_38be174d", epoch.as_secs());
+        let seed_name = fresh.clone();
+        let (daemon, _observer) =
+            start_periodic(true, move |context| sweep_seed(context, &seed_name));
+        assert!(
+            wait_for(|| admission_open(&daemon)),
+            "the generation opened for the sweep"
+        );
+        let mut db = test_db(&daemon);
+        assert!(
+            wait_for(|| !schema_exists(&mut db, AGED)),
+            "the real sweep CLI dropped the aged schema"
+        );
+        assert!(
+            schema_exists(&mut db, &fresh),
+            "the sweep kept the fresh schema"
+        );
+        drop(db);
+        assert!(!daemon.teardown().unwrap().processes_alive_at_drop);
+    }
+
+    const JOB: &str = "11900000-0000-4000-8000-000000000001";
+    const RUN: &str = "11900000-0000-4000-8000-000000000002";
+    const SESSION: &str = "11900000-0000-4000-8000-000000000003";
+    const TERMINAL: &str = "11900000-0000-4000-8000-000000000004";
+    const CANDIDATE: &str = "11900000-0000-4000-8000-000000000005";
+    const MANUAL_JOB: &str = "11900000-0000-4000-8000-000000000006";
+
+    fn seed_cron(db: &mut postgres::Client) {
+        db.batch_execute(&format!(
+            "INSERT INTO cron_jobs
+                (id, project_id, name, schedule_type, interval_seconds, action_type,
+                 action_config, enabled, next_run_at)
+             VALUES
+                ('{JOB}', '{PROJECT_ID}', 'synthetic restart', 'interval', 3600,
+                 'agent_spawn', '{{}}', true, now() + interval '1 day'),
+                ('{MANUAL_JOB}', '{PROJECT_ID}', 'synthetic manual', 'interval', 3600,
+                 'handler', '{{\"handler\": \"synthetic.manual\"}}', true, now() + interval '1 day');
+             INSERT INTO cron_runs (id, cron_job_id, machine_id, triggered_at, started_at, status)
+             VALUES ('{RUN}', '{JOB}', '{MACHINE_ID}', now(), now(), 'running');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ('{SESSION}', 'cron-{JOB}-{RUN}-agent-spawn', '{MACHINE_ID}',
+                     'cron', '{PROJECT_ID}', 'active');
+             INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id)
+             VALUES ('{TERMINAL}', 'native', 'gobby', 'pending', 'synthetic-spawn',
+                     '{MACHINE_ID}', '{PROJECT_ID}');
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt, status,
+                                     terminal_id)
+             VALUES ('{CANDIDATE}', '{MACHINE_ID}', '{SESSION}', 'claude', 'synthetic prompt',
+                     'running', '{TERMINAL}');"
+        ))
+        .expect("seed the cron run with its unique candidate");
+    }
+
+    fn manual_cron(daemon: &FullDaemon) -> (u16, Value) {
+        post_json(
+            &format!("{}/api/cron/jobs/{MANUAL_JOB}/run", daemon.front_door()),
+            Some(daemon.operator_key()),
+            &json!({}),
+        )
+        .expect("the manual cron request answered")
+    }
+
+    #[test]
+    fn rust_runner_periodic_cron_links_a_spawn_and_opens_manual_admission() {
+        let (daemon, _observer) = start_periodic(true, |context| {
+            let directives = json!({"hold": {"step": CRON_STEP}});
+            fs::write(
+                context.home.join("service-lifecycle.json"),
+                directives.to_string(),
+            )
+            .map_err(|error| error.to_string())
+        });
+        let home = worker_home(&daemon);
+        let held = home.join(format!("service-held-1-{CRON_STEP}"));
+        assert!(
+            wait_for(|| held.exists()),
+            "the order parked before cron reconciliation"
+        );
+        assert!(
+            wait_for(|| admission_open(&daemon)),
+            "the generation is open while cron is parked"
+        );
+        let mut db = test_db(&daemon);
+        seed_cron(&mut db);
+        let count = |db: &mut postgres::Client| -> i64 {
+            db.query_one("SELECT count(*) FROM cron_runs", &[])
+                .unwrap()
+                .get(0)
+        };
+        let before = count(&mut db);
+        let refused = manual_cron(&daemon);
+        let after = count(&mut db);
+        fs::write(home.join(format!("service-release-1-{CRON_STEP}")), "")
+            .expect("release the parked order");
+        assert_eq!(refused.0, 503, "manual request while parked: {refused:?}");
+        assert_eq!(refused.1["detail"]["code"], "cron_reconciliation_pending");
+        assert_eq!(refused.1["detail"]["retryable"], true);
+        assert_eq!(after, before, "refused manual request wrote no cron row");
+        let mut response = (0, Value::Null);
+        assert!(
+            wait_for(|| {
+                response = manual_cron(&daemon);
+                response.0 == 200
+            }),
+            "the manual request is admitted after reconciliation: {response:?}"
+        );
+        assert_eq!(response.1["run"]["cron_job_id"], MANUAL_JOB);
+        let linked: Option<String> = db
+            .query_one(
+                &format!("SELECT agent_run_id::text FROM cron_runs WHERE id = '{RUN}'"),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            linked.as_deref(),
+            Some(CANDIDATE),
+            "startup linked the verified spawn"
+        );
+        drop(db);
+        assert!(!daemon.teardown().unwrap().processes_alive_at_drop);
+    }
+
+    #[test]
+    fn rust_runner_periodic_default_runner_never_dispatches_a_segment() {
+        // test-quality: allow SLEEP_IN_TEST -- an absence over the monitor's first-run window
+        // has no event to wait on, so the test checks it for that wall-clock window
+        let (daemon, _observer) = start_periodic(false, |_| Ok(()));
+        let auth_status = format!("{}/api/auth/status", daemon.front_door());
+        assert!(
+            wait_for(|| get_status(&auth_status).ok() == Some(200)),
+            "the default runner serves requests"
+        );
+        // The monitor starts five seconds after admission when the Rust driver is present.
+        let results = worker_home(&daemon).join("periodic-results.jsonl");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            assert!(
+                !results.exists(),
+                "the default runner dispatched a periodic segment"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!daemon.teardown().unwrap().processes_alive_at_drop);
+    }
 }

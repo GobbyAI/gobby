@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_restore_missing_file",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory restore",
+  "invocation": {
+    "argv": [
+      "memory",
+      "restore",
+      "--input",
+      "@root:cwd@/synthetic-missing.jsonl"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

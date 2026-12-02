@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_build_sweep_apply_aged",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby build-sweep",
+  "invocation": {
+    "argv": [
+      "build-sweep",
+      "--apply",
+      "--json"
+    ],
+    "stdin": "",
+    "aged_build_cache": "cli-fixture-stale"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "[{\"action\": \"removed\", \"detail\": \"\", \"path\": \"@root:home@/cache/sandbox/cargo-target/cli-fixture-stale\", \"size_bytes\": 23}]\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "home",
+        "glob": "cache/sandbox/cargo-target/cli-fixture-stale/*"
+      },
+      "recorded": [
+        {
+          "change": "removed",
+          "path": "cache/sandbox/cargo-target/cli-fixture-stale/build.txt"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

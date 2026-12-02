@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_show_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory show",
+  "invocation": {
+    "argv": [
+      "memory",
+      "show",
+      "b4440000-0000-4000-8000-000000000001"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    }
+  ],
+  "mask": []
+}

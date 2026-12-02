@@ -1588,3 +1588,60 @@ fn state_services_builds_pools_through_build_set() {
         "state_services.rs still sizes a pool at 8"
     );
 }
+
+#[test]
+fn no_lease_scoped_job_can_be_registered() {
+    let surfaces = [
+        (
+            "family lifecycle",
+            production_text(include_str!("../../gcore/src/family/lifecycle.rs")),
+            [
+                "trait JobSink",
+                "fn register_job",
+                "StagedJob",
+                "JobRun",
+                "JobStatus",
+                "JobRefused",
+            ]
+            .as_slice(),
+        ),
+        (
+            "heartbeat host",
+            production_text(include_str!("../src/heartbeat.rs")),
+            [
+                "impl JobSink for HeartbeatHost",
+                "start_fenced",
+                "cancel_for_lost_lease",
+            ]
+            .as_slice(),
+        ),
+        (
+            "active services",
+            production_text(include_str!("../src/state_services.rs")),
+            ["HeartbeatHost", "jobs_ended", "end_jobs"].as_slice(),
+        ),
+        (
+            "backend supervisor",
+            production_text(include_str!("../src/lifecycle/backend.rs")),
+            ["LeaseScoped", "run_ending"].as_slice(),
+        ),
+        (
+            "backend monitor",
+            production_text(include_str!("../src/lifecycle/backend/monitor.rs")),
+            ["LeaseScoped"].as_slice(),
+        ),
+    ];
+    let present: Vec<_> = surfaces
+        .iter()
+        .flat_map(|(surface, source, names)| {
+            names
+                .iter()
+                .filter(|name| source.contains(*name))
+                .map(move |name| format!("{surface}: {name}"))
+        })
+        .collect();
+    assert!(
+        present.is_empty(),
+        "lease-scoped job registration surfaces remain: {present:?}"
+    );
+}

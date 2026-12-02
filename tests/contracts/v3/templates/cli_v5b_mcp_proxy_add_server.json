@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_add_server",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "daemon": "own",
+  "ledger_key": "CLI gobby mcp-proxy add-server",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "add-server",
+      "cli-v5b-added",
+      "-t",
+      "stdio",
+      "-c",
+      "cli-v5b-absent-command",
+      "--disabled"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "db_delta": [
+    {
+      "table": "mcp_servers",
+      "key": [
+        "name",
+        "project_id"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "transport",
+        "command",
+        "enabled",
+        "description"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

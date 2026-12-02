@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_validate_plan_fixture",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks expand validate-plan",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "validate-plan",
+      "cli-fixture-plan.md"
+    ],
+    "stdin": null,
+    "cwd": "plan"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_code_index.sql"
+    }
+  ],
+  "mask": []
+}

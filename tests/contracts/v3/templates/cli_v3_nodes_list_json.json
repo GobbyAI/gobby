@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_nodes_list_json",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby nodes list",
+  "invocation": {
+    "argv": [
+      "nodes",
+      "list",
+      "--node",
+      "21000000-0000-4000-8000-000000000002",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [{"sql": "cli_v3_reset.sql"}, {"sql": "cli_v3_node_identity.sql"}],
+  "mask": []
+}

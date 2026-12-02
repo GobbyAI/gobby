@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_call_tool",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby mcp-proxy call-tool",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "call-tool",
+      "cli-v5b-fixture",
+      "echo",
+      "-a",
+      "text=cli-v5b"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "mask": []
+}

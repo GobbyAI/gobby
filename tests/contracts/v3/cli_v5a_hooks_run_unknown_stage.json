@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_run_unknown_stage",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby hooks run",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "run",
+      "no-such-stage"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby hooks run [OPTIONS] {pre-commit|pre-push|pre-merge}\nTry 'gobby hooks run --help' for help.\n\nError: Invalid value for '{pre-commit|pre-push|pre-merge}': 'no-such-stage' is not one of 'pre-commit', 'pre-push', 'pre-merge'.\n"
+  },
+  "mask": []
+}

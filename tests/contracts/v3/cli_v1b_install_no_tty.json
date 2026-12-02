@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_install_no_tty",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby install",
+  "invocation": {
+    "argv": [
+      "install"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: `gobby install` requires interactive input, but stdin is not a TTY or reached EOF. Run `gobby install --no-interactive` for automation. To limit work to selected components, run `gobby install claude codex git-hooks`.\n"
+  },
+  "mask": []
+}

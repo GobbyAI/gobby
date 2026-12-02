@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_de_escalate_escalated",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks de-escalate",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "de-escalate",
+      "#5",
+      "--reason",
+      "Resolved"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "De-escalated task c2000000 (Resolved)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "seq_num"
+      ],
+      "columns": [
+        "seq_num",
+        "title",
+        "priority",
+        "task_type",
+        "state_bucket",
+        "labels"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "seq_num": 5
+            },
+            "column": "state_bucket",
+            "before": "escalated",
+            "after": "open"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

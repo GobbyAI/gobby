@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_expose_no_tailscale_state",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby ui expose",
+  "invocation": {
+    "argv": [
+      "ui",
+      "expose"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_reset.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: tailscale returned malformed JSON\n"
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "tailscale"
+        ]
+      },
+      "recorded": [
+        {
+          "tool": "tailscale",
+          "argv": [
+            "status",
+            "--json"
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

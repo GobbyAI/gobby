@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_webhooks_list_unknown_option",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby webhooks list",
+  "invocation": {
+    "argv": [
+      "webhooks",
+      "list",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby webhooks list [OPTIONS]\nTry 'gobby webhooks list --help' for help.\n\nError: No such option '--no-such-option'.\n"
+  },
+  "mask": []
+}

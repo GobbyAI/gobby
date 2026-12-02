@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_scoped_roles",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby postgres scoped-roles",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "scoped-roles",
+      "--json"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

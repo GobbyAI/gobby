@@ -71,6 +71,7 @@ EXPECTED_TARGETS = {
     CONTRACTS / "secret_dispositions.json",
     CONTRACTS / "pilot_policy.json",
     CONTRACTS / "pilot_normalizer_vectors.json",
+    CONTRACTS / "catalog",
     CONTRACTS / "code_index" / "reconcile_vectors.json",
     CONTRACTS / "comms" / "retention_vectors.json",
     CONTRACTS / "catalog",

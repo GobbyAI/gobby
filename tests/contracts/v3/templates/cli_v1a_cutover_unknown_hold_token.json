@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_cutover_unknown_hold_token",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby cutover",
+  "invocation": {
+    "argv": [
+      "cutover",
+      "--path",
+      ".",
+      "--hold-token",
+      "cli-v1a-unknown"
+    ],
+    "stdin": null,
+    "sandbox": "stub",
+    "cwd": "git"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "cargo"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

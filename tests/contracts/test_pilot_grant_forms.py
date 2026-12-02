@@ -82,7 +82,7 @@ CAPABILITY_ROUTES = [
 UNTARGETABLE_REQUESTS = {
     "no_request": None,
     "not_a_grant_route": {"method": "GET", "path": "/api/runtime/config"},
-    "capability_not_issued": {"method": "GET", "path": "/api/llm/vision/status"},
+    "capability_not_issued": {"method": "GET", "path": "/api/voice/status"},
 }
 # A broker operation no minted grant lists.
 EXTRA_OPERATION = BrokerOperation(name="synthetic_operation", method="POST", path="/synthetic")
@@ -339,8 +339,8 @@ def test_a_capability_change_that_withdraws_nothing_or_adds_one_is_refused(
     recorder_v3_credentials.credential_headers("grant", context=context)
     assert len(issued) == 1, f"the grant recipe minted {len(issued)} grants, not one"
     minted = issued[0]
-    issued_vision = minted.capabilities.vision_extract.mode
-    assert issued_vision == "unavailable", "the mock handshake issues the vision capability"
+    issued_audio = minted.capabilities.audio_transcribe.mode
+    assert issued_audio == "unavailable", "the mock handshake issues the audio capability"
 
     def changed(grant: GrantBundle, **capabilities: object) -> GrantBundle:
         return grant.model_copy(
@@ -350,8 +350,8 @@ def test_a_capability_change_that_withdraws_nothing_or_adds_one_is_refused(
     withdrawn = changed(minted, text_generate=AIUnavailableCapability())
     refused_changes = {
         "unchanged": minted,
-        "adds": changed(minted, vision_extract=AIDaemonCapability()),
-        "withdraws_and_adds": changed(withdrawn, vision_extract=AIDaemonCapability()),
+        "adds": changed(minted, audio_transcribe=AIDaemonCapability()),
+        "withdraws_and_adds": changed(withdrawn, audio_transcribe=AIDaemonCapability()),
         "adds_an_operation": changed(
             withdrawn,
             broker_operations=(*minted.capabilities.broker_operations, EXTRA_OPERATION),

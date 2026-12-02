@@ -1,0 +1,15 @@
+[
+  "launchctl",
+  "docker",
+  "brew",
+  "systemctl",
+  "tailscale",
+  "pg_ctl",
+  "initdb",
+  "psql",
+  "cargo",
+  "npm",
+  "security",
+  "lms",
+  "ollama"
+]

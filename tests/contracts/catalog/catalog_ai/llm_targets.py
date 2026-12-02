@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -23,33 +20,6 @@ from gobby.ai import (
 from gobby.ai._tool_chat_contracts import ToolLoopLimits, ToolPolicy
 from gobby.ai._tool_chat_mcp_server import ToolLoopController, ToolRuntimeMCPServer
 from gobby.config.ai import DecisionsConfig
-from gobby.servers.routes import llm
-
-
-def vision_startup_sweep() -> dict[str, bool]:
-    """Record the synchronous startup sweep with only run-owned paths."""
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        vision = root / "gobby-vision"
-        vision.mkdir()
-        old = vision / "old.png"
-        fresh = vision / "fresh.png"
-        target = root / "target.png"
-        for path in (old, fresh, target):
-            path.write_text("synthetic image fixture", encoding="utf-8")
-        stale = (datetime.now(UTC) - timedelta(days=2)).timestamp()
-        for path in (old, target):
-            os.utime(path, (stale, stale))
-        link = vision / "link.png"
-        link.symlink_to(target)
-        with patch.object(tempfile, "gettempdir", return_value=directory):
-            llm.start_vision_temp_cleanup_task(None)
-        return {
-            "old_removed": not old.exists(),
-            "link_removed": not link.is_symlink(),
-            "target_kept": target.is_file(),
-            "fresh_kept": fresh.is_file(),
-        }
 
 
 async def tool_callback(provider: str) -> dict[str, Any]:

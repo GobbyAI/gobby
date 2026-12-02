@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_list_bad_state",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks list",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "list",
+      "--state",
+      "synthetic-absent"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tasks list [OPTIONS]\nTry 'gobby tasks list --help' for help.\n\nError: Invalid value for '--state': 'synthetic-absent' is not one of 'blocked', 'closed', 'deferred', 'escalated', 'in_progress', 'needs_human', 'open'.\n"
+  },
+  "mask": []
+}

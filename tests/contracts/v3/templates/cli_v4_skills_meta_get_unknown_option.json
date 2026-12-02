@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_meta_get_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills meta get",
+  "invocation": {
+    "argv": [
+      "skills",
+      "meta",
+      "get",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

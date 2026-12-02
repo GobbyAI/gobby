@@ -40,6 +40,8 @@ from tests.contracts.recorder_v3_stores import (
 # The embedding dimension of every engine family's daemon; the edge answers vectors of this size.
 EDGE_EMBEDDING_DIM = 64
 STORE_CLEANUP_TIMEOUT_SECONDS = 10.0
+# Below the test stack Qdrant's idle close (about 4.8 s), so no request reuses a closed socket.
+STORE_CLEANUP_KEEPALIVE_SECONDS = 2.0
 logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _edge: LlmEdge | None = None
@@ -112,11 +114,19 @@ def apply_engines(
     return stores
 
 
+def store_cleanup_client(qdrant_url: str) -> httpx.Client:
+    """The HTTP client that removes a run's collections from the test stack's Qdrant."""
+    return httpx.Client(
+        base_url=qdrant_url,
+        timeout=STORE_CLEANUP_TIMEOUT_SECONDS,
+        limits=httpx.Limits(keepalive_expiry=STORE_CLEANUP_KEEPALIVE_SECONDS),
+        trust_env=False,
+    )
+
+
 def remove_collections(stores: RunStores) -> None:
     """Drop the run's Qdrant collections from the test stack, if present."""
-    with httpx.Client(
-        base_url=stores.qdrant_url, timeout=STORE_CLEANUP_TIMEOUT_SECONDS, trust_env=False
-    ) as client:
+    with store_cleanup_client(stores.qdrant_url) as client:
         listing = client.get("/collections").raise_for_status()
         listed = listing.json().get("result", {}).get("collections", [])
         names = {str(item.get("name")) for item in listed}

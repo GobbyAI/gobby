@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_close_already_closed",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks close",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "close",
+      "#4",
+      "--reason",
+      "completed"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Closed task #4 (completed)\n",
+    "stderr": ""
+  },
+  "mask": []
+}

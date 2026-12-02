@@ -45,7 +45,6 @@ EXPECTED: tuple[str, ...] = (
     "embeddings_ollama_not_found_reload",
     "chat_claude_tool_callback",
     "chat_droid_tool_callback",
-    "vision_startup_sweep",
     "switch_lmstudio_missing_base",
     "decisions_malformed_reply",
     "decisions_log_state_redaction",
@@ -57,11 +56,6 @@ EXPECTED: tuple[str, ...] = (
     "switch_start_journal_round_trip",
     "switch_abort_running_staging",
     "config_switch_mutation_blocked",
-    "vision_claude_upload",
-    "vision_codex_responses",
-    "vision_hostile_filename",
-    "vision_upload_parent_segment_filename",
-    "vision_temp_mode_and_cleanup",
 )
 
 

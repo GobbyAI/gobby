@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_mcp_unexpose_forget",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby ui mcp-unexpose",
+  "invocation": {
+    "argv": [
+      "ui",
+      "mcp-unexpose",
+      "--forget"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_mcp_exposed.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "MCP exposure intent forgotten; Tailscale Serve state was not changed.\nRestart the daemon ('gobby restart') to drop the /mcp Host allowance.\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "key": "mcp_exposure.mode"
+            },
+            "column": "value",
+            "change": "changed"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

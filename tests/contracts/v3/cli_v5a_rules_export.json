@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_export",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby rules export",
+  "invocation": {
+    "argv": [
+      "rules",
+      "export",
+      "-g",
+      "cli-v5a"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "rules:\n  cli-v5a-rule:\n    effects:\n    - reason: cli-v5a\n      type: block\n    event: stop\n    group: cli-v5a\n    when: 'False'\n    description: null\n    enabled: true\n    priority: 100\n    tags:\n    - synthetic\n    sources: null\n\n",
+    "stderr": ""
+  },
+  "mask": []
+}

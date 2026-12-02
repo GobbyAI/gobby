@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_list_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby worktrees list",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "list",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby worktrees list [OPTIONS]\nTry 'gobby worktrees list --help' for help.\n\nError: No such option '--synthetic-unknown'.\n"
+  },
+  "mask": []
+}

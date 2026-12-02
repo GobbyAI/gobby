@@ -29,7 +29,7 @@ Parity waivers in `docs/contracts/parity-waivers.json` cite a changed behaviour 
 row; the row status is unchanged and the note reads `Waived`. `native-extension` rows are
 additive surfaces with no Python counterpart; their readiness comes from native tests alone.
 
-Public surfaces and evidence gates: 1106. Unclassified: 0.
+Public surfaces and evidence gates: 1110. Unclassified: 0.
 
 | Public surface | Rust status | Notes |
 | --- | --- | --- |
@@ -402,7 +402,7 @@ Public surfaces and evidence gates: 1106. Unclassified: 0.
 | `HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}` | proxied | Blocked on #21560 Tasks family: implement native DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}; Python handler `src/gobby/servers/routes/tasks_dependency_routes.py:174`; Rust front-door dispatch currently proxies this family. |
 | `HTTP DELETE /api/variables/{ref}` | proxied | Blocked on #21567 Workflows, rules, pipelines, build, and validation: implement native DELETE /api/variables/{ref}; Python handler `src/gobby/servers/routes/variable_definitions.py:171`; Rust front-door dispatch currently proxies this family. |
 | `HTTP GET /api/admin/config` | proxied | Python `src/gobby/servers/routes/admin/_config.py::register_config_routes.<locals>.get_config (line 18)`; blocked on native Rust handler for `HTTP GET /api/admin/config`. Owner: #21568 Remaining route families. |
-| `HTTP GET /api/admin/cron/active-run-count` | proxied | No Python route serves this path, so the Python daemon answers 404; the cron family plan (section 3.3) names it, and `docs/port/plan-drift.md:90` records that #25029 builds `Runs::count_running` rather than this route. The 404 is recorded as `catalog_cron_http_active_run_count_absent`, by the port coordinator's ruling for the catalog recording chunk (#25943). Owner: #21582 Cron and scheduler route family under #21568 Remaining route families. |
+| `HTTP GET /api/admin/cron/active-run-count` | dropped by decision #25943 | No Python route serves this path, so the Python daemon answers 404; the cron family plan (section 3.3) names it, and `docs/port/plan-drift.md:90` records that #25029 builds `Runs::count_running` rather than this route. The 404 is recorded as `catalog_cron_http_active_run_count_absent`, by the port coordinator's ruling for the catalog recording chunk (#25943). Owner: #21582 Cron and scheduler route family under #21568 Remaining route families. |
 | `HTTP GET /api/admin/cron/protected-runs` | proxied | Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.protected_cron_runs (line 78)`; blocked on Rust protected-run restart-safety queries for `HTTP GET /api/admin/cron/protected-runs`. Owner: #21582 Cron and scheduler route family under #21568 Remaining route families. |
 | `HTTP GET /api/admin/metrics` | proxied | Python `src/gobby/servers/routes/admin/_health.py::register_health_routes.<locals>.get_metrics (line 779)`; blocked on native Rust handler for `HTTP GET /api/admin/metrics`. Owner: #21568 Remaining route families. |
 | `HTTP GET /api/admin/startup-progress` | proxied | Python `src/gobby/servers/routes/admin/_health.py::register_health_routes.<locals>.startup_progress (line 403)`; blocked on native Rust handler for `HTTP GET /api/admin/startup-progress`. Owner: #21568 Remaining route families. |

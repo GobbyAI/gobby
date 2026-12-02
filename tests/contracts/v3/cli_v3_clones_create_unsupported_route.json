@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_clones_create_unsupported_route",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a",
+    "known_bad_candidate:cli-clones-legacy-mcp-route"
+  ],
+  "ledger_key": "CLI gobby clones create",
+  "invocation": {
+    "argv": [
+      "clones",
+      "create",
+      "synthetic-branch",
+      "@root:cwd@/synthetic-clone",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "HTTP Error 404: {\"detail\":\"Not Found\"}\n"
+  },
+  "mask": []
+}

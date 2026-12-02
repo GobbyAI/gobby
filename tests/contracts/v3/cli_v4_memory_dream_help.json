@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_dream_help",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory dream",
+  "invocation": {
+    "argv": [
+      "memory",
+      "dream",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby memory dream [OPTIONS] [COMMAND] [ARGS]...\n\n  Start a memory dream sweep and watch it to a terminal status.\n\n  The daemon runs the sweep asynchronously: the CLI prints the run ID\n  immediately, polls the run every two seconds, and renders progress whenever\n  the durable checkpoint changes. --timeout bounds only the client-side wait;\n  stopping the wait (deadline or Ctrl-C) leaves the daemon run active and\n  prints the status command to resume observation.\n\nOptions:\n  --dry-run                       Build the dream plan without mutating\n                                  memories\n  --skip-consolidation            Skip consolidation planning and leave\n                                  candidates for review\n  --memory-type [fact|preference|pattern|context]\n                                  Limit the scan to a memory type\n  --full / --no-full              Ignore the redream cooldown and sweep every\n                                  active in-scope memory once  [default: no-\n                                  full]\n  --timeout FLOAT RANGE           Client-side polling deadline in seconds; 0\n                                  waits until the run is terminal  [default:\n                                  0.0; x>=0.0]\n  --help                          Show this message and exit.\n\nCommands:\n  revert  Revert a completed memory dream run.\n  status  Show a memory dream run.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

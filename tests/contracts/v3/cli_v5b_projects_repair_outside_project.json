@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_repair_outside_project",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby projects repair",
+  "invocation": {
+    "argv": [
+      "projects",
+      "repair"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "Run 'gobby init' to initialize a project here.\n",
+    "stderr": "No .gobby/project.json found in current directory.\n"
+  },
+  "mask": []
+}

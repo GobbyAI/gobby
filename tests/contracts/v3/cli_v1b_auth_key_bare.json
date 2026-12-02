@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_key_bare",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby auth key",
+  "invocation": {
+    "argv": [
+      "auth",
+      "key"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby auth key [OPTIONS] [COMMAND] [ARGS]...\n\n  Inspect and manage this node's API keys.\n\nOptions:\n  --show        Print the enrolled key's hint and id.\n  --rotate      Rotate the key; invalidates outstanding managed capability\n                tokens.\n  --mint LABEL  Mint an additional key, shown once, without changing\n                bootstrap.\n  --help        Show this message and exit.\n\nCommands:\n  list    List your keys, marking this bootstrap's current key.\n  revoke  Revoke one of your keys, except this bootstrap's current key.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

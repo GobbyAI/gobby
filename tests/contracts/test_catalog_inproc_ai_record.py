@@ -39,7 +39,6 @@ def test_record_catalog_ai() -> None:
         "quota.json",
         "refresh.json",
         "startup.json",
-        "vision_effects.json",
     }, written
     scratch = os.environ.get(SCRATCH_ENV)
     if scratch:

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_expose_bad_port",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby ui expose",
+  "invocation": {
+    "argv": [
+      "ui",
+      "expose",
+      "--port",
+      "0"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby ui expose [OPTIONS]\nTry 'gobby ui expose --help' for help.\n\nError: Invalid value for '--port': 0 is not in the range 1<=x<=65535.\n"
+  },
+  "mask": []
+}

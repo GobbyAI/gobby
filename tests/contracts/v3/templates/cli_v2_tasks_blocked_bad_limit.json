@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_blocked_bad_limit",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks blocked",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "blocked",
+      "--limit",
+      "synthetic-absent"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "mask": []
+}

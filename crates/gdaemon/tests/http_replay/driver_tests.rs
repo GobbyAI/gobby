@@ -25,6 +25,8 @@
 //! the case, the path and `uv sync --frozen`, never a bare I/O error; an entry point whose `#!`
 //! interpreter is absent names that interpreter, a bare-name interpreter included, and the Debug
 //! form the replay loops print carries the same hint. The replayed CLI sees `GOBBY_TEST_PROTECT=1`.
+//! Each of these names [`PROBE_DAEMON_URL`], because a CLI case runs its entry point only against a
+//! daemon its replay names.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -52,8 +54,8 @@ use super::corpus_pilot::V3_KEY_ORDER;
 use super::differential::{DifferentialError, Extras, run_leg};
 use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
-    Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
-    frame, no_waivers, observe, open_window, v3_case,
+    Case, DriverError, Observation, PROBE_RUN_DATABASE_URL, Replay, TEXT_FIN, Transports, classify,
+    expand_token, expanded, frame, no_waivers, observe, open_window, v3_case,
 };
 use crate::common::TIMEOUT;
 
@@ -63,6 +65,11 @@ const LATE_GAP: Duration = Duration::from_secs(1);
 
 /// The shape error of a WS replay whose client leg differs from the invocation frames.
 const CLIENT_LEG_REFUSAL: &str = "client leg changed the invocation frames";
+
+/// The daemon the entry-point tests name, so their CLI case runs its entry point instead of being
+/// answered from its recording. Nothing listens there, and the help case never dials it. Its port
+/// is not one the probes print, so the run's port alias leaves their output alone.
+const PROBE_DAEMON_URL: &str = "http://127.0.0.1:9";
 
 /// Flips the first byte of each client chunk: a rewrite that keeps the length of the bytes.
 fn flip_first_byte(bytes: &mut [u8]) {
@@ -183,6 +190,9 @@ async fn a_cli_case_observes_the_stdout_of_its_entry_point() {
     let dir = tempfile::tempdir().expect("probe dir");
     let mut transports = Transports::recorded();
     transports.gobby = probe_script(dir.path(), "probe output");
+    // A CLI case runs its entry point only against a named daemon; nothing listens at port 1.
+    transports.cli_daemon_url = Some("http://127.0.0.1:1".to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let observed = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -204,6 +214,8 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_the_case_and_the_path
     let absent = dir.path().join(".venv/bin/gobby");
     let mut transports = Transports::recorded();
     transports.gobby = absent.clone();
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -238,6 +250,8 @@ async fn an_entry_point_whose_interpreter_is_gone_is_a_typed_error_naming_the_in
     std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let mut transports = Transports::recorded();
     transports.gobby = entry;
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -266,6 +280,8 @@ async fn an_entry_point_whose_bare_name_interpreter_is_gone_names_that_interpret
     std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let mut transports = Transports::recorded();
     transports.gobby = entry;
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -293,6 +309,8 @@ async fn the_debug_form_of_a_missing_entry_point_carries_the_sync_hint() {
     let absent = dir.path().join(".venv/bin/gobby");
     let mut transports = Transports::recorded();
     transports.gobby = absent.clone();
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -321,6 +339,8 @@ async fn the_replayed_cli_runs_with_test_protection_set() {
     std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let mut transports = Transports::recorded();
     transports.gobby = entry;
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let observed = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -466,18 +486,27 @@ async fn a_client_frame_sent_long_after_the_reply_is_refused() {
 #[test]
 fn a_waiver_surface_of_another_kind_is_a_waiver_error() {
     // A WS case cited by an HTTP-shaped surface, and a CLI case cited by an HTTP-shaped surface.
-    for (file, key) in [
-        ("ws_terminal_list.json", "WS message terminal_list"),
-        ("cli_schema_help.json", "CLI gobby schema"),
+    // Each carries a native answer of its own kind's shape, which the loader requires.
+    for (file, key, native) in [
+        (
+            "ws_terminal_list.json",
+            "WS message terminal_list",
+            json!([]),
+        ),
+        (
+            "cli_schema_help.json",
+            "CLI gobby schema",
+            json!({"exit": 0, "stdout": "", "stderr": ""}),
+        ),
     ] {
         let (case, waivers) = cited(
             file,
             "probe.foreign.waived",
             "HTTP GET /api/terminals",
-            json!([]),
+            native.clone(),
             false,
         );
-        let observed = observation(json!([]));
+        let observed = observation(native);
         let error =
             classify(&case, &waivers, &observed, &open_window()).expect_err("foreign surface");
         assert!(

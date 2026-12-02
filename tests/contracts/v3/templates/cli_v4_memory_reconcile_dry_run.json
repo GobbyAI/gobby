@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_reconcile_dry_run",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory reconcile",
+  "invocation": {
+    "argv": [
+      "memory",
+      "reconcile",
+      "--dry-run"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    }
+  ],
+  "mask": []
+}

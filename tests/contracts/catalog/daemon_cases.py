@@ -197,6 +197,7 @@ def _fake(name: str, entry: Mapping[str, Any], trigger: StubTrigger | None) -> L
             headers=dict(reply.get("headers") or {}),
             hold=bool(reply.get("hold", False)),
             before_case=bool(reply.get("before_case", False)),
+            delay_ms=int(reply.get("delay_ms", 0)),
         )
         for reply in entry["replies"]
     ]

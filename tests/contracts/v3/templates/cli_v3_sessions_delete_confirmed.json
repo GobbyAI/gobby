@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_delete_confirmed",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby sessions delete",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "delete",
+      "a3110000-0000-4000-8000-000000000001",
+      "--yes"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {"sql": "cli_v3_session_delete.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "external_id",
+        "seq_num",
+        "status"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

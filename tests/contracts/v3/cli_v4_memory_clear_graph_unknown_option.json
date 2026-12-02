@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_clear_graph_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby memory clear-graph",
+  "invocation": {
+    "argv": [
+      "memory",
+      "clear-graph",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby memory clear-graph [OPTIONS]\nTry 'gobby memory clear-graph --help' for help.\n\nError: No such option '--synthetic-no-such-option'.\n"
+  },
+  "mask": []
+}

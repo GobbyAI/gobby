@@ -344,7 +344,7 @@
     "note": "Python handler `src/gobby/mcp_proxy/tools/hub.py:206` (`create_hub_registry::list_cross_project_tasks`); blocked on #21560 Tasks to port cross-project task queries. #21570 MCP front door flip must re-front this registry onto Rust."
   },
   "HTTP GET /api/admin/cron/active-run-count": {
-    "status": "proxied",
+    "status": "dropped by decision #25943",
     "note": "No Python route serves this path, so the Python daemon answers 404; the cron family plan (section 3.3) names it, and `docs/port/plan-drift.md:90` records that #25029 builds `Runs::count_running` rather than this route. The 404 is recorded as `catalog_cron_http_active_run_count_absent`, by the port coordinator's ruling for the catalog recording chunk (#25943). Owner: #21582 Cron and scheduler route family under #21568 Remaining route families."
   },
   "Cron display per-word override": {

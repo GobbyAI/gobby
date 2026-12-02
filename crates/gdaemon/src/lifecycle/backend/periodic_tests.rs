@@ -125,6 +125,7 @@ fn native_group() -> GroupSpec {
         segments: vec![SegmentSpec::Native {
             step: NATIVE_STEP.to_owned(),
             skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
         }],
         slots: Vec::new(),
         node_slots: None,
@@ -997,8 +998,8 @@ macro_rules! assert_withheld_exactly_its_groups {
         assert!(run.ready, "{failing:?}: spawn 1's order ran");
         assert_eq!(
             run.failed_steps,
-            Some(json!([failing.name()])),
-            "{failing:?}: the order failed exactly that slot"
+            Some(json!([failing.name(), "periodic_monitor_not_admittable"])),
+            "{failing:?}: readiness reports that slot and the missing monitor group"
         );
         assert_eq!(
             run.withheld_groups.len(),
@@ -1171,6 +1172,47 @@ async fn retire_arm_marks_recovery_pending_before_backoff_and_respawns() {
         "the replacement generation admitted every built op group: {:?}",
         started_groups(&home, 2)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retire_revokes_published_readiness_before_backoff() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path();
+    let mut groups = free_groups();
+    groups.push(
+        crate::periodic::steps::groups()
+            .into_iter()
+            .find(|group| group.slots.contains(&RecoverySlot::AgentLifecycleMonitor))
+            .expect("the registry declares a monitor group"),
+    );
+    let probe = LeaseProbe::new(groups);
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(home, &script, RunnerMode::Rust, &probe, Vec::new());
+    let (published, collector) = Published::collect(&supervisor);
+    let current = supervisor.exchange_watch();
+
+    supervise(&mut supervisor, async {
+        assert!(ready_ran(home, 1).await);
+        let ready = || current.borrow().is_some() && !recovery_pending();
+        assert!(
+            wait_until(ADMIT_WAIT, ready).await,
+            "the published row must be ready before generation 1 retires"
+        );
+        let client = current.borrow().clone().expect("generation 1 is attached");
+        assert_eq!(client.generation(), 1);
+        let request = client
+            .try_request(ambiguous_lend())
+            .expect("queue the lend");
+        assert_eq!(request.await.err(), Some(ExchangeError::Unknown));
+        assert!(ready_ran(home, 2).await, "Retire replaces generation 1");
+        let backoffs = published.backoffs_between_starts();
+        assert!(
+            !backoffs.is_empty() && backoffs.iter().all(|pending| *pending),
+            "backoff must be published with the row already pending: {backoffs:?}"
+        );
+    })
+    .await;
+    collector.abort();
 }
 
 /// What the supervisor showed a quiet window after a Retire naming a replaced generation.
@@ -1677,7 +1719,7 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home);
+    let (registry, deps) = super::daemon_lease(home, &BTreeSet::new());
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()
@@ -1764,4 +1806,110 @@ async fn a_missing_bootstrap_is_a_hub_that_admits_the_hub_only_groups() {
         "every hub-only group is admitted: {:?}",
         lease.admitted
     );
+}
+
+/// A family that only names itself, for the activation entries the native-family set reads.
+struct NamedFamily(&'static str);
+
+impl gobby_core::route_family::RouteFamily<()> for NamedFamily {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn router(&self) -> axum::Router<()> {
+        axum::Router::new()
+    }
+}
+
+static GATED_FAMILY: NamedFamily = NamedFamily("probe-gated-family");
+const UNGATED_STEP: &str = "probe-ungated-step";
+
+fn probe_native(_database_url: &str) -> std::io::Result<Arc<dyn NativeStep>> {
+    Ok(Arc::new(ProbeNative {
+        runs: Arc::default(),
+        stubborn: false,
+        ended: Arc::default(),
+    }))
+}
+
+/// The native group, gated on `GATED_FAMILY`, beside an ungated native group.
+fn gated_lease() -> (Registry, [crate::periodic::natives::NativeEntry; 2]) {
+    let mut ungated = native_group();
+    ungated.group = "probe-ungated".to_owned();
+    ungated.segments = vec![SegmentSpec::Native {
+        step: UNGATED_STEP.to_owned(),
+        skip_rest_on_error: false,
+        error_scope: "pass".to_owned(),
+    }];
+    let entries = [
+        crate::periodic::natives::NativeEntry {
+            step: NATIVE_STEP,
+            group: NATIVE_GROUP,
+            family: Some(GATED_FAMILY.0),
+            hub_only: false,
+            construct: probe_native,
+        },
+        crate::periodic::natives::NativeEntry {
+            step: UNGATED_STEP,
+            group: "probe-ungated",
+            family: None,
+            hub_only: false,
+            construct: probe_native,
+        },
+    ];
+    (Registry::new(vec![native_group(), ungated]), entries)
+}
+
+#[test]
+fn a_family_gated_native_binds_when_its_family_runs_native() {
+    let (registry, entries) = gated_lease();
+    let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+        family: &GATED_FAMILY,
+        backend: gobby_core::bootstrap::RouteBackend::Native,
+    }]);
+    super::bind_natives(&registry, &entries, "postgresql://unused", &families, true);
+    assert_eq!(
+        registry.bound_natives(),
+        [NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]
+    );
+}
+
+#[test]
+fn a_hub_only_native_binds_on_a_hub_and_stays_with_the_worker_on_a_node() {
+    for (hub, bound) in [
+        (true, vec![NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]),
+        (false, vec![UNGATED_STEP.to_owned()]),
+    ] {
+        let (registry, mut entries) = gated_lease();
+        entries[0].hub_only = true;
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &GATED_FAMILY,
+            backend: gobby_core::bootstrap::RouteBackend::Native,
+        }]);
+        super::bind_natives(&registry, &entries, "postgresql://unused", &families, hub);
+        assert_eq!(registry.bound_natives(), bound, "hub {hub}");
+    }
+}
+
+#[test]
+fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
+    for backend in [
+        gobby_core::bootstrap::RouteBackend::Proxy,
+        gobby_core::bootstrap::RouteBackend::Compare,
+    ] {
+        let (registry, entries) = gated_lease();
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &GATED_FAMILY,
+            backend,
+        }]);
+        super::bind_natives(&registry, &entries, "postgresql://unused", &families, true);
+        // Admission schedules only bound natives, so the worker keeps the gated step.
+        assert_eq!(
+            registry.bound_natives(),
+            [UNGATED_STEP.to_owned()],
+            "{backend:?}"
+        );
+    }
 }

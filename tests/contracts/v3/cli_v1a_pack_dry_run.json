@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_pack_dry_run",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby pack",
+  "invocation": {
+    "argv": [
+      "pack",
+      "--dry-run",
+      "--no-docker",
+      "--no-transcripts"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (@bytes:bootstrap@)\n  gobby/machine_id (36B)\n  gobby/.secret_kek (44B)\n  gobby/files/ (0B, 0 files)\n  gobby/postgres/gobby.dump (created during pack)\n  gobby/postgres/metadata.json (created during pack)\n  gobby/postgres/SHA256SUMS (created during pack)\n\nSkipped (not found): session_summaries/, services/, hooks/, certs/, scripts/\n\nEstimated size: @bytes:pack_total@ (before compression)\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_new_scaffold",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby skills new",
+  "invocation": {
+    "argv": [
+      "skills",
+      "new",
+      "synthetic-new-orchard",
+      "--description",
+      "Inspect a synthetic orchard."
+    ],
+    "stdin": null,
+    "sandbox": "live"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Created skill scaffold: synthetic-new-orchard/\n  - synthetic-new-orchard/SKILL.md\n  - synthetic-new-orchard/scripts/\n  - synthetic-new-orchard/assets/\n  - synthetic-new-orchard/references/\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": "synthetic-new-orchard/SKILL.md"
+      },
+      "recorded": [
+        {
+          "change": "created",
+          "path": "synthetic-new-orchard/SKILL.md"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

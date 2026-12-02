@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_restore_archived",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby sessions restore",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "restore",
+      "a3110000-0000-4000-8000-000000000016",
+      "--path",
+      "@root:home@/restored-archive.jsonl",
+      "--json"
+    ],
+    "stdin": "",
+    "transcript_archive": "cli-fixture-transcript"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_session_restore.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "[\n  {\n    \"session_id\": \"@uuid:1@\",\n    \"path\": \"@root:home@/restored-archive.jsonl\",\n    \"status\": \"restored\"\n  }\n]\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "home",
+        "glob": "restored-archive.jsonl"
+      },
+      "recorded": [
+        {
+          "change": "created",
+          "path": "restored-archive.jsonl"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

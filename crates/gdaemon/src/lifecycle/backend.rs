@@ -40,7 +40,7 @@ use handshake::HandshakeStep;
 use monitor::Pulse;
 
 pub use gobby_core::family::BackendStatus;
-pub use monitor::{HEARTBEAT_LOCK_LIMIT, LeaseScoped};
+pub use monitor::HEARTBEAT_LOCK_LIMIT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupervisorExit {
@@ -186,6 +186,7 @@ impl BackendSupervisor {
 
     /// Installs the recovery driver. A Python-mode supervisor never reaches it.
     pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
+        driver.monitor_readiness.set_runner_mode(self.mode);
         self.recovery = Some(driver);
         self
     }
@@ -272,18 +273,7 @@ impl BackendSupervisor {
 
     /// Run one ownership lifetime. Refused instances never acquire or spawn again.
     /// Dropping/cancelling this future kills its child and closes the liveness writer.
-    pub async fn run(&mut self, shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
-        self.run_ending(shutdown, &mut ()).await
-    }
-
-    /// [`BackendSupervisor::run`], admitting `scoped` at the lifetime's start and ending it on
-    /// the lifetime's exit (None for an error) while the lease is still held, so lease-scoped
-    /// work ends before release.
-    pub async fn run_ending(
-        &mut self,
-        mut shutdown: watch::Receiver<bool>,
-        scoped: &mut impl LeaseScoped,
-    ) -> Result<SupervisorExit> {
+    pub async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
         if matches!(*self.state.borrow(), BackendStatus::Refused { .. }) {
             return Ok(SupervisorExit::Refused);
         }
@@ -304,26 +294,22 @@ impl BackendSupervisor {
                 return standby;
             }
             let loss = guard.loss();
-            scoped.admit()?;
             self.start_lease_work()?;
             drop(guard);
             self.loss = Some(loss);
         } else {
-            scoped.admit()?;
             self.start_lease_work()?;
         }
         let result = {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
-            // Clear the worker's readiness before awaiting lease-scoped teardown.
+            // Clear the worker's readiness before draining the lease's periodic and exchange work.
             if let Some(driver) = self.recovery_driver() {
                 driver.note_child_exited(&**shared());
             }
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
-            // The drivers drain and join before the scoped end.
             let exit = result.as_ref().ok().copied();
             pulse.through(exit, self.end_lease_work(exit)).await;
-            pulse.through(exit, scoped.end(exit)).await;
             // No heartbeat is left in flight past this point, on any exit.
             if let Err(error) = pulse.settle().await {
                 tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
@@ -668,7 +654,7 @@ impl BackendSupervisor {
         // The generation stays Open through the worker's grace, so the Stop hooks it sends then
         // are forwarded; Python closes its own admission inside that grace. Admission closes at
         // the worker's observed exit inside the grace, otherwise once it is reaped. A drain that
-        // fails returns to run_ending, whose note_child_exited closes it.
+        // fails returns to run, whose note_child_exited closes it.
         // The worker gets no frame once its stop begins; its link stays open through the grace.
         self.stop_generation_frames();
         let pid = backend.child.id();

@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_rebind_unknown_project",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby projects rebind",
+  "invocation": {
+    "argv": [
+      "projects",
+      "rebind",
+      "cli-v5b-absent-project"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "plan"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

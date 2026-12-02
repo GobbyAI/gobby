@@ -1,0 +1,2 @@
+UPDATE worktrees SET agent_session_id = NULL
+WHERE id = 'a3110000-0000-4000-8000-000000000003';

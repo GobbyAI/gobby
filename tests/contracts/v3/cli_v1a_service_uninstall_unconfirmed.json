@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_uninstall_unconfirmed",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby service uninstall",
+  "invocation": {
+    "argv": [
+      "service",
+      "uninstall"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Remove OS service configuration? [y/N]: ",
+    "stderr": "Aborted!\n"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "launchctl",
+          "systemctl"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

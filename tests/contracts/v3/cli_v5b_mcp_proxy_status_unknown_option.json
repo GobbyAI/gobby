@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_status_unknown_option",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy status",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "status",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby mcp-proxy status [OPTIONS]\nTry 'gobby mcp-proxy status --help' for help.\n\nError: No such option '--no-such-option'.\n"
+  },
+  "mask": []
+}

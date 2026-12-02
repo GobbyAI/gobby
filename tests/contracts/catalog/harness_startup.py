@@ -8,12 +8,14 @@ applier's input.
   strings, or ``null`` to answer any call. ``stdio`` is a dialogue of ``{match, id?, write}``
   steps held over stdin and stdout after the reply's output (``fakes.stubs``).
 - ``loopback_fakes``: ``{<name>: {port?, replies: [{method, path, status?, body?, headers?,
-  hold?, before_case?}]}}``. Each fake is started on loopback, and ``@loopback:<name>@`` in a
+  hold?, before_case?, delay_ms?}]}}``. Each fake is started on loopback, and ``@loopback:<name>@`` in a
   startup ``config`` value is replaced by that fake's base URL. A ``port`` binds that fixed port;
   omitted, the port is ephemeral. A ``hold`` of ``true`` keeps that reply back until the case
   ends, so a case on the daemon lists the fake in a ``provider_loopback`` side effect. A
   ``before_case`` of ``true`` serves that reply only to seed calls: the case boundary restarts
-  the route's sequence without it.
+  the route's sequence without it. A ``delay_ms`` (0 to ``MAX_FAKE_REPLY_DELAY_MS``) paces the
+  reply: it is written no sooner than that long after its request arrived, so a state the daemon
+  holds while it waits on the fake outlasts a CLI's poll interval and every run observes it.
 - ``qdrant``: ``{collections?, aliases?}``. The harness seeds a disposable Qdrant before
   starting the daemon behind a holdable proxy. Collections map names to vector dimensions,
   and aliases map names to declared collections. The container is removed when the daemon's
@@ -45,7 +47,11 @@ SWITCH_GRAPH_STATES = ("staged", "promoted")
 _STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code", "stdio"})
 _FAKE_KEYS = frozenset({"port", "replies", "down_until_stub"})
 _RESERVED_LOOPBACK_PORTS = FORBIDDEN_PORTS | {11434, 26379}
-_FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold", "before_case"})
+_FAKE_REPLY_KEYS = frozenset(
+    {"method", "path", "status", "body", "headers", "hold", "before_case", "delay_ms"}
+)
+# The longest pace a fake reply may carry, as fake_reply_pacing_vectors.json bounds it.
+MAX_FAKE_REPLY_DELAY_MS = 60000
 
 
 def _is_int(value: Any) -> bool:
@@ -170,6 +176,11 @@ def _fake_reply_problem(reply: Any) -> str | None:
         return "a fake reply hold is a boolean"
     if not isinstance(reply.get("before_case", False), bool):
         return "a fake reply before_case is a boolean"
+    delay_ms = reply.get("delay_ms", 0)
+    if not _is_int(delay_ms) or not 0 <= delay_ms <= MAX_FAKE_REPLY_DELAY_MS:
+        return (
+            f"a fake reply delay_ms is a non-negative integer of at most {MAX_FAKE_REPLY_DELAY_MS}"
+        )
     headers = reply.get("headers", {})
     if not isinstance(headers, dict) or not all(
         isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
