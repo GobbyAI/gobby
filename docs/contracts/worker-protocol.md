@@ -293,7 +293,11 @@ and it fails only the call that hit it.
   have exactly the keys the op declares; any other key set is `invalid_request`.
 - The op table `OPS` is built from one `DomainOp(...)` line per op. Names are unique. R0
   registered no op. R3 registers the recovery ops of `gobby.worker.recovery` (see Recovery
-  ops below).
+  ops below). R4 registers `cron.startup_reconcile` and the periodic ops `periodic.schedule`,
+  `periodic.start` and `periodic.poll` of `gobby.worker.periodic`. R5 registers the service ops
+  of `gobby.worker.services`, the `services.start.*` ops and the two `services.communications_*`
+  ops (see Start ops below). R6 registers the lifecycle ops of `gobby.worker.lifecycle_ops` (see
+  Lifecycle ops below).
 - Resolution is lazy: the `"module:qualname"` path is resolved on first invoke, so importing
   `ops.py` loads no module an op names.
 - Each parameter has a decoder: `Str`, `Int`, `Bool`, `Optional`, `IsoDatetime`,
@@ -524,6 +528,147 @@ order. Each stands for a step that construction runs in the full runner.
   false still reaches the agent-run op. The iteration sends no wake op, so it neither sets nor
   releases a turn-end hold and it changes no degraded mark. An error from any call is returned
   to the caller, and it fails no slot. No production caller schedules the iteration at this head.
+
+### Lifecycle ops
+
+The lifecycle ops live in `src/gobby/worker/lifecycle_ops.py` and are registered in
+`src/gobby/worker/ops.py` with no prefix: `restart_notice`, `restart_start_proof` and
+`admit_managed_activation`. Only Rust mode calls them. gdaemon serves the admin lifecycle rows
+itself only in Rust mode (`crates/gdaemon/src/admin_lifecycle/mod.rs`), and in Python mode the
+rows stay Python's. The op module imports every domain module at call time. The worker decoders
+have no float spec, so a budget in seconds travels as decimal text.
+
+The Rust client. Each call goes through `WorkerOps::invoke` in
+`crates/gdaemon/src/lifecycle/worker_ops.rs`, the typed client of the attached generation. A call
+is one lent sequence on R4's exchange. The exchange queues at most 4 requests (`QUEUE_DEPTH` in
+`crates/gdaemon/src/lifecycle/worker_exchange.rs`) and writes one frame at a time, so a lifecycle
+op waits behind any frame in flight, the periodic ops included. The frame is written by
+`perform_recovery_invoke`, which sets no reply deadline of its own. The caller's deadline bounds
+the call. The call checks its generation's stop flag before it is queued and again at dispatch,
+with no await between that check and the write, so no call dispatched after a stop began writes a
+frame. A call produces a reply or one of these `OpError` values:
+
+| Outcome | When |
+|---|---|
+| `NotServing` | no generation is attached, or the worker answered `not_ready` |
+| `UnknownCommand` | the worker answered `unknown_command` |
+| `OpFailed(message)` | the op raised an `Exception`, so the reply is `op_failed` with its message |
+| `Unwritten` | no frame was written: the queue was full, or the deadline passed or the caller went away before dispatch |
+| `Deadline` | the frame was written and the deadline passed first; the call sends one `Retire` for its generation, and the supervisor replaces the worker |
+| `Channel` | the stop flag was set, the exchange is closed or lost, or any other refusal |
+
+A written call is never resent. Only an `Unwritten` call, which reached nothing on the worker, may
+be made again, and only the start proof makes it again. A lost reply is `Channel`, as in Unknown
+outcome below.
+
+The shutdown race. Each op races its work against the worker's shutdown request
+(`shutdown_requested_event` in `src/gobby/worker/stop.py`), the event that the armed SIGTERM
+handler sets. Once the request is set, the op cancels its work and answers `{"aborted": true}`, so a
+SIGTERM frees the frame lock at once and Python's shutdown keeps its whole budget. The request wins
+even over work that finished in the same loop tick. No Rust binding accepts `{"aborted": true}` as
+an answer.
+
+`restart_notice` sends DAEMON BACK.
+
+- Params: `notice`, a `Literal` that admits only `"back"`, and `timeout_seconds`, a `Str` holding
+  decimal seconds. gdaemon sends `{"notice": "back", "timeout_seconds": "5"}`.
+- Python: a `timeout_seconds` that is not a finite positive number raises `ValueError`, so the
+  call is `op_failed`. The budget is capped at 4.5 seconds (`NOTICE_CAP_SECONDS`). The op sends
+  `BACK_NOTICE` through `send_daemon_notice` (`src/gobby/sessions/daemon_notices.py`) under that
+  budget. A failed send is logged at warning and never raised. The reply is `null`, or
+  `{"aborted": true}`.
+- Rust: `WorkerNotices` in `crates/gdaemon/src/admin_lifecycle/bindings.rs`. The wait is the
+  earlier of the caller's deadline and 5 seconds (`NOTICE` in
+  `crates/gdaemon/src/lifecycle/stop/budget.rs`, Python's `NOTICE_TIMEOUT_SECONDS`). A HOLD notice
+  sends nothing, because Python's own shutdown sends HOLD inside W2
+  (`send_hold_notice_if_restarting`). An aborted reply logs `BACK notice aborted`, and any
+  `OpError` logs `BACK notice failed`, both at warn on the `gobby.lifecycle` target. Neither is
+  raised. A `Deadline` still retires the worker, as for every op.
+- When: after a Rust-mode start whose recovery order failed no slot, gdaemon runs the recovery
+  driver's after-healthy hooks (`run_after_healthy`) and then sends BACK on a client pinned to that
+  generation (`crates/gdaemon/src/lifecycle/backend/handshake.rs:226-241`). A failed hook is logged
+  at warn as `after_healthy hook failed` on the `gobby.lifecycle` target, and BACK is still sent. A
+  backend without a recovery driver has no recovery order and sends no BACK. As in Python mode
+  (`_init_subsystems` in `src/gobby/runner_lifecycle.py`), every healthy start sends it, not only a
+  restart.
+
+`restart_start_proof` begins or polls Python's restart start proof. Both actions return at once.
+
+- Params: `action`, a `Literal` that admits `"begin"` or `"poll"`, and `proof_id`, a `Str`. Both
+  actions take `proof_id`. gdaemon sends `""` with `begin`.
+- `begin`: cancels and drops every earlier proof, then starts a proof task that first joins every
+  earlier proof task still live. So at most one probe runs, and no probe thread outlives the task
+  that a newer begin waits on. The reply is `{"proof_id": <32 hex characters>}`. Once the shutdown
+  request is set, the reply is `{"aborted": true}`.
+- The proof task runs `_restart_start_refusal` (`src/gobby/servers/routes/admin/_lifecycle.py`)
+  through `run_cancellable_probe` under `RESTART_START_PROOF_TIMEOUT_SECONDS`, 60 seconds. A
+  timeout is the refusal `start proof did not finish within 60s`. The shutdown request cancels
+  the probe and joins it.
+- `poll`: an unknown `proof_id` raises `ValueError("unknown proof_id")`. Once the shutdown request
+  is set, the reply is `{"aborted": true}`. While the proof runs, the reply is `{"done": false}`.
+  Once it settles, the reply is `{"done": true, "refusal": <string or null>}`, and the id is
+  forgotten. A raise inside the proof escapes from its poll as `op_failed`.
+- Rust: `WorkerStartProof` in `crates/gdaemon/src/admin_lifecycle/bindings.rs`. The whole proof is
+  bounded at 62 seconds (`PROOF_BOUND`: Python's 60-second probe and its reply). Each begin and
+  each poll waits 1 second (`PROOF_CALL`), cut at that bound, and the polls are 250 milliseconds
+  apart (`PROOF_POLL`). An `Unwritten` call is made again at the next 250-millisecond tick until
+  the bound. The answer:
+  - `{"done": true, "refusal": null}` passes.
+  - `{"done": true, "refusal": <text>}` is the refusal `<text>`.
+  - A begin reply without a string `proof_id`, or a poll reply of any other shape, aborted
+    included, is `PortUnavailable`.
+  - `NotServing` is `PortUnavailable`.
+  - `OpFailed(message)` is the refusal `message`.
+  - `UnknownCommand` is the refusal `start proof is unavailable: unknown_command`.
+  - `Unwritten` at the 62-second bound is the refusal `start proof did not finish within 60s`.
+  - `Deadline` is the refusal
+    `start proof call was written and missed its 1s wait; the worker is retired`.
+  - `Channel` is the refusal
+    `start proof is unavailable: the worker channel is closed or stopping`.
+- A failed call logs `start proof call failed` at warn with the call (`begin` or `poll`) and the
+  error. Every proof ends by logging `start proof finished` at info on the `gobby.daemon` target,
+  with `elapsed_ms`, `retries` and `passed`.
+- The restart row (`restart` in `crates/gdaemon/src/admin_lifecycle/handlers.rs`) runs the proof
+  before it reserves the stop. A refusal is answered 409
+  `{"status": "start_refused", "message": <refusal>}`, and `PortUnavailable` the typed 503. Either
+  way nothing is stopped.
+
+`admit_managed_activation` runs Python's managed-activation admission for one restart-intent
+request.
+
+- Params: `method`, `raw_path`, `query_string`, `body` (base64), `headers` (the JSON text of a
+  list of `[name, value]` pairs), all `Str`, and `budget_ms`, an `Int`. gdaemon sends 4500.
+- Rust builds the request in `managed_params` (`crates/gdaemon/src/admin_lifecycle/bindings.rs`):
+  the three signed headers when the request is signed, `authorization: Bearer <token>` when a
+  managed bearer is present, and the five identity headers (`MANAGED_IDENTITY_HEADERS` in
+  `crates/gdaemon/src/admin_lifecycle/admission.rs`). Header values and the raw query travel as
+  latin-1 text. The body is read only for a signed request, up to 1 MiB. A bearer request sends
+  an empty body.
+- Python: a `budget_ms` of 0 or less raises `ValueError`. The budget is `budget_ms`, capped at 4.5
+  seconds (`ADMISSION_CAP_SECONDS`). The body must be strict base64. The headers are filtered: the
+  three signed headers, an `Authorization` bearer whose token carries the managed agent-token
+  version prefix, and the five identity headers are kept, and anything else, a cookie or a
+  break-glass header included, is dropped. The op then takes the middleware's decision: the
+  signed verifier (`admit_signed_request`) when the route takes a signed request and the signed
+  headers are present, and `authenticate` otherwise. A refused decision replies
+  `{"admitted": false, "status": <its status, or 401>, "body": {"error": <message>}}`, with `code`
+  added to the body when the decision has one. An allowed decision then runs the restart route's
+  `_managed_activation_refusal(..., "restart")`. A refusal there replies
+  `{"admitted": false, "status": 403, "body": {"detail": <refusal>}}`. Otherwise the reply is
+  `{"admitted": true}`. The budget's `TimeoutError` escapes, so the call is `op_failed`. Once the
+  shutdown request is set, the reply is `{"aborted": true}`.
+- Rust: `WorkerManagedActivation` in `crates/gdaemon/src/admin_lifecycle/bindings.rs`, with a
+  5-second wait (`MANAGED_WAIT`). Only the exact reply `{"admitted": true}` admits. A refusal is
+  read only in its exact shape: `admitted` false, `status` a 4xx or 5xx code, `body` an object, and
+  no other key. The row answers that status and body. Any other reply and every `OpError` is
+  `PortUnavailable`, which the row answers with the typed 503. The binding fails closed and never
+  admits on an answer it cannot read.
+- When: `admit` in `crates/gdaemon/src/admin_lifecycle/admission.rs` calls it for a request that
+  carries the signed restart headers, and for a managed agent bearer with no matching break-glass
+  credential. A bearer is taken only on a restart-intent request (`/api/admin/restart`, or
+  `/api/admin/shutdown` with `restart_supervisor=true`) that carries exactly one `Authorization`
+  header. Any other bearer request is refused before the op is called (`presence_refusal`,
+  `crates/gdaemon/src/admin_lifecycle/admission.rs:57-67`).
 
 ## Service start list
 
@@ -780,9 +925,11 @@ before it writes that reply (`src/gobby/worker/facade.py`). `_Serving.arm` in
 A stop has two triggers:
 
 - SIGTERM, or SIGINT. The handler sets the event.
-- An HTTP stop. `POST /api/admin/shutdown` writes the `http_shutdown` intent record and calls
-  `request_shutdown`. The stop task checks the flag every 0.5 seconds. It sets the event when it
-  sees the flag.
+- An HTTP stop, in Python mode. `POST /api/admin/shutdown` writes the `http_shutdown` intent
+  record and calls `request_shutdown`. The stop task checks the flag every 0.5 seconds. It sets
+  the event when it sees the flag. In Rust mode gdaemon serves the admin lifecycle rows itself,
+  writes the intent record at W1 and sends SIGTERM at W2 (see Rust-mode stop below), so the
+  worker's trigger is always the signal.
 
 The stop task then runs these steps in order:
 
@@ -818,37 +965,162 @@ gdaemon sends no frame after it observes a stop:
   The announced stop is the worker's `shutdown_intent_active.json` marker, read on the lease
   heartbeat. The heartbeat runs once a second by default (`heartbeat_interval` in
   `crates/gdaemon/src/lifecycle/backend.rs`).
-- The shutdown drain stops the exchange first, before it sends SIGTERM.
+- The Python-mode shutdown drain stops the exchange first, before it sends SIGTERM. A Rust-mode
+  stop sets the generation's stop flag when it is reserved, before its marker and its SIGTERM,
+  and drains the exchange after the worker wait (see Rust-mode stop below).
 - A frame that gdaemon sends before it reads the announced stop can reach a worker that has begun
   to stop. That worker answers `worker_unusable`.
 
-### Drain
+### Rust-mode stop
 
-gdaemon's drain is `BackendChild::drain` in `crates/gdaemon/src/lifecycle/backend/child.rs`. The
-supervisor runs it at shutdown and on lease loss.
+A Rust-mode stop is one committed stop that gdaemon's stop driver runs: `stop_worker` in
+`crates/gdaemon/src/lifecycle/backend/stop.rs`. The admin lifecycle rows commit one
+(`crates/gdaemon/src/admin_lifecycle/handlers.rs`), and so does a SIGTERM, SIGINT or SIGHUP to
+gdaemon (`crates/gdaemon/src/serve/doors.rs`). SIGHUP stops gdaemon only in Rust mode. They all
+share one reservation, `StopControl` in `crates/gdaemon/src/lifecycle/stop/control.rs`. `begin`
+reserves the stop at t0 and sets the attached generation's stop flag. While one stop holds the
+reservation, another `begin` gets `StopBusy`, which an admin row answers with the 503
+`shutdown_in_progress`. `hand_off` commits the stop with one synchronous send and publishes its
+budget. A signal's t0 is its arrival.
 
-- The drain sends SIGTERM to the worker's process group, when gdaemon owns that group. It then
-  waits for the worker to exit, up to `drain_timeout`. That is 17 seconds by default, set in
-  `crates/gdaemon/src/lifecycle/backend.rs`. The drain returns when the worker exits. When gdaemon
-  does not own the group, the drain sends no signal and waits for the exit with no deadline.
-- A worker still alive at the deadline is killed with its group and reaped. The reap is bounded
-  at 5 seconds. A process that the worker left in the group is killed at once when the worker exits.
-- In the shutdown drain, admission stays `Open` through the worker's own grace, so Stop hooks that
-  arrive during the grace are forwarded. After the Stop-hook grace, Python closes its HTTP
-  admission. The close is
-  `_close_http_admission` in `src/gobby/runner_lifecycle_shutdown.py`, and it sets
-  `http_admission_closed`. The worker's middleware in `src/gobby/servers/middleware/auth.py` reads
-  that flag and refuses requests from then on. A lease-loss drain resets admission before it sends
-  SIGTERM.
-- The shutdown drain (`drain_for_shutdown`) logs `stop drain: worker drained` at info on the
-  `gobby.lifecycle` target after the worker is reaped. The fields are `pid`, `generation` (the wire
-  generation), `code`, `signal` and `leader_killed`. It then resets admission. A lease-loss drain
-  resets admission before it drains and logs no such line. Neither does the drain that follows an
-  expired `exit_grace`.
-- A worker that announces its own stop has `exit_grace` to exit before gdaemon drains it. The default
-  is 60 seconds, set in `crates/gdaemon/src/lifecycle/backend.rs`.
-- An exit that no drain caused resets admission when gdaemon observes it. A restart intent respawns
-  the worker as a new round.
+The driver runs six phases. Each logs `stop phase <name>` at info on the `gobby.daemon` target
+when it ends (`phase` in `crates/gdaemon/src/lifecycle/stop/mod.rs`). The budget is
+`crates/gdaemon/src/lifecycle/stop/budget.rs`. Every deadline is measured from t0.
+
+1. W0, `admission_closed`. The driver takes the generation's exchange driver (`take_for_stop`).
+   The stop flag has been set since `begin`, so no new frame reaches the worker. A frame already
+   dispatched keeps running. A stop that will exit starts cutting the lease's periodic work here,
+   before the marker. This phase closes the frame fence. Front-door admission is a separate gate,
+   and it is reset only after W3.
+2. W1, `marker_written`. An HTTP stop writes Python's two marker files,
+   `shutdown_intent_active.json` and `shutdown_source.json` (`publish_intent` in
+   `crates/gdaemon/src/lifecycle/shutdown_intent.rs`), in a blocking task bounded at 0.4 seconds
+   (`MARKER_IO`). The bound ends at t0 + 0.4 s, or 0.4 seconds after a driver that started later
+   than that. A write that fails or misses the bound is logged at warn, and the stop goes on. A
+   signal stop writes no marker. The line is logged either way.
+3. W2, `worker_terminated`. SIGTERM goes to the worker's process group whatever W1's outcome.
+   The marker slot then closes, so a writer that is still running publishes nothing. The driver
+   waits for the group leader, without reaping it, until the worker deadline. That is 28 seconds
+   from SIGTERM (`WORKER_WAIT`: 1 second of entry slack, then Python's 27-second worst case,
+   `DRAIN_TIMEOUT`). SIGTERM counts as sent no later than t0 + 0.5 s (`MARKER_IO` plus the
+   0.1-second `SIGNAL_DISPATCH`), so the deadline is at most t0 + 28.5 s. Python's whole shutdown
+   runs inside this phase (see Stop path above, and Stop order in
+   `docs/contracts/runner-lifecycle.md`). The exchange driver keeps running through the wait, so a
+   call in flight gets the worker's reply. When the wait ends, the exchange answers each queued
+   request `Closed` and cuts the call in flight at the worker deadline at the latest (`drain_by`
+   in `crates/gdaemon/src/lifecycle/worker_exchange.rs`).
+4. W3, `worker_reaped`. The group is swept before the leader is reaped. When the leader exited
+   in time, the rest of its group gets up to 1.5 seconds (`GROUP_EXIT_WAIT`, cut at the worker
+   deadline) to leave on its own, and the members still alive then are killed. A leader alive at
+   the deadline is killed with its group at once. The reap and the stderr settle end by the reap
+   end, 0.5 seconds after the worker deadline (`KILL_REAP`). The driver then logs
+   `stop drain: worker drained` at info on the `gobby.lifecycle` target, with the fields `pid`,
+   `generation` (the wire generation), `code`, `signal` and `leader_killed`. It notes the child's
+   exit to the recovery driver, which resets front-door admission, and ends the generation
+   (`crates/gdaemon/src/lifecycle/backend/stop.rs:189-207`).
+5. W4, `handoff_released`. A restart releases its handoff guard, bounded at 0.25 seconds
+   (`T3_GUARD`) and at the teardown end. A stop that exits parks its guard for T3. The line is
+   logged whether or not the stop holds a guard.
+6. W5, `marker_read`. If the HTTP stop's marker writer is still inside its renames, the driver
+   waits for it until the reap end. A writer still there at that point ends the stop with an exit
+   and no respawn (`stop marker still pending; not respawning`), before this phase is logged.
+   Otherwise the driver reads the marker as the base loop does after any exit. An HTTP stop
+   follows its committed intent. A restart finishes its generation, releases the reservation and
+   respawns the worker. A stop exits. A marker that disagrees with the committed intent is logged
+   at warn and changes nothing. A signal stop always exits. A marker it reads supplies only
+   whether terminals are drained.
+
+A failed SIGTERM or a failed reap ends the driver with an error before W4. Teardown follows, and
+any guard is parked for T3.
+
+A stop that exits is followed by gdaemon's teardown, after the worker is gone:
+
+| Phase | Line | Bound | Where |
+|---|---|---|---|
+| T1 | `jobs_ended` | 0.25 s (`T1_JOBS`) | `settle_pulse`, `crates/gdaemon/src/lifecycle/backend/teardown.rs` |
+| T2 | `lease_released` | 1 s (`T2_LEASE`) | `release_lease`, `crates/gdaemon/src/lifecycle/backend/teardown.rs` |
+| T3 | `handoff_released` | 0.25 s (`T3_GUARD`) | `release_parked_handoff_guard`, `crates/gdaemon/src/lifecycle/backend/stop.rs` |
+| T4 | `services_stopped` | 1 s (`T4_SERVICES`) | `crates/gdaemon/src/state.rs` |
+| T5 | `front_door_closed` | the teardown end | `by_teardown`, `crates/gdaemon/src/serve/ending.rs` |
+| T6 | `exited`, or `reexec` | the teardown end | `end_runtime` and `log_end`, `crates/gdaemon/src/serve/ending.rs` |
+
+- T1 to T4 each get their allocation from the moment they start, cut at the teardown end,
+  t0 + 31.5 s (`TEARDOWN_END`). The four allocations sum to 2.5 seconds (`TEARDOWN`).
+- T5 and T6 have no allocation of their own. The doors, the runtime owner and the runtime's
+  blocking tasks are bounded only by the teardown end. Doors that miss it log
+  `stop exceeded its budget` at error, and serve returns an error.
+- T6 logs `reexec` when the process re-executes. That happens only after a restart committed
+  while no spawn can follow, in a childless lifetime or a gated start, with no marker pending
+  (`end_without_worker` in `crates/gdaemon/src/lifecycle/backend/stop.rs:288-301`), and only when
+  no shutdown signal reached gdaemon before its end (`ServeExit::of` in
+  `crates/gdaemon/src/serve.rs:129-134`). A restart committed during a crash backoff respawns the
+  worker instead. Otherwise T6 logs `exited`.
+- The teardown end is 0.5 seconds (`RUST_MARGIN`) inside the CLI's 32-second SIGKILL
+  escalation (`DAEMON_STOP_ESCALATION_SECONDS` in `src/gobby/shutdown_budget.py`). The
+  allocations sum to it: 0.4 + 0.1 + 1 + 27 + 0.5 + 2.5 = 31.5 seconds.
+  `crates/gdaemon/src/lifecycle/stop/budget/tests.rs` pins the sum and reads the Python
+  constants at test time.
+- Teardown lines are logged only while a committed stop's budget is published. A restart that
+  respawned has finished its generation, so it logs no T line.
+
+A stop committed with no worker alive, during a crash backoff, a childless lifetime or a gated
+start, runs
+`stop_without_worker` (`crates/gdaemon/src/lifecycle/backend/stop.rs:241-286`). It writes the W1
+marker under the same bound and slot, then releases or parks the handoff guard, then follows its
+intent. It logs no W line. A writer still inside its renames when the slot closes gets 50
+milliseconds (`SLOT_SETTLE`) to finish. A writer still there after that means the file system
+stalled, and that stop does not respawn. A restart with no marker pending respawns the worker when
+a spawn can follow, during a crash backoff (`run_stop_without_worker` in
+`crates/gdaemon/src/lifecycle/backend/monitor.rs:281-293`). When no spawn can follow, in a
+childless lifetime or a gated start, it asks the process to re-execute (`end_without_worker`). Any
+other stop exits.
+
+Through W2 the stop leaves front-door admission as it was, so a round that is `Open` forwards the
+Stop hooks that arrive during the worker's grace. Only the reset after the reap at W3 changes it
+(`note_child_exited`, `crates/gdaemon/src/lifecycle/backend/stop.rs:201-203`). After the
+Stop-hook grace, which a stop runs and a restart skips (`_run_graceful_shutdown_sequence` in
+`src/gobby/runner_lifecycle_shutdown.py:583-589`), Python closes its HTTP admission. The close is
+`_close_http_admission` in `src/gobby/runner_lifecycle_shutdown.py`, and it sets
+`http_admission_closed`. The worker's middleware in `src/gobby/servers/middleware/auth.py` reads
+that flag and refuses requests from then on.
+
+### Python-mode drain
+
+Python mode keeps the drain it had before R6. It has no stop driver, gdaemon writes no marker,
+and no stop phase line is logged.
+
+- `drain_for_shutdown` in `crates/gdaemon/src/lifecycle/backend.rs` runs when gdaemon sees a
+  shutdown signal. It stops the exchange first. Then `BackendChild::drain` in
+  `crates/gdaemon/src/lifecycle/backend/child.rs` sends SIGTERM to the worker's process group, when
+  gdaemon owns that group, and sleeps the whole `drain_timeout`, even when the runner exits sooner.
+  `drain_timeout` is 17 seconds by default, set in `crates/gdaemon/src/lifecycle/backend.rs`. Then
+  it sends SIGKILL to the group and reaps the leader, with the reap bounded at 5 seconds. When
+  gdaemon does not own the group, the drain sends no signal and waits for the exit with no
+  deadline.
+- The drain logs `stop drain: worker drained` at info on the `gobby.lifecycle` target after the
+  reap, with the same fields as a Rust-mode stop. A Python-mode runner has no wire generation
+  (`worker_generation` returns `None`, `crates/gdaemon/src/lifecycle/backend/child.rs:223-226`), so
+  the line records no `generation` field.
+
+### Drains outside a stop
+
+- Lease loss. In Rust mode, `drain_after_lease_loss` resets admission, stops the exchange and
+  sends SIGTERM. It then drains as W2 and W3 do from that SIGTERM: a 28-second wait, then the
+  sweep and the reap within 0.5 seconds. Python mode resets admission, ends the generation and
+  runs the 17-second drain. Neither logs `stop drain: worker drained`.
+- Retire. A Retire for the attached generation, sent when a written op call missed its deadline,
+  takes the stop reservation. An admin stop that races it gets `StopBusy`. The Retire sends
+  SIGTERM at once, drains as W2 and W3 do, and then releases the reservation. When a stop already
+  holds the reservation, that stop's driver ends the worker instead.
+- Announced exit. A worker that announces its own stop has `exit_grace` to exit before gdaemon
+  drains it. The default is 60 seconds, set in `crates/gdaemon/src/lifecycle/backend.rs`. After
+  the grace, Rust mode drains with `drain_until`: 28 seconds from SIGTERM, then the sweep and the
+  0.5-second reap. Python mode drains with the 17-second drain.
+- The `worker_terminated` and `worker_reaped` lines come from `end_worker`. A Retire's drain, a
+  Rust-mode lease-loss drain and an aborted start's drain run it too, so those two lines also
+  appear outside a committed stop. `drain_until` logs neither.
+- An exit that no drain caused resets admission when gdaemon observes it. A restart intent
+  respawns the worker as a new round.
 
 ## Caller-ownership facts
 

@@ -702,6 +702,7 @@ class _PythonModeRunner:
     def __init__(self, bootstrap: BootstrapConfig) -> None:
         self.bootstrap_config = bootstrap
         self.http_server = SimpleNamespace(services=None)
+        self.websocket_server = SimpleNamespace(workspace_ops=None)
         self._shutdown_requested = False
         self.request_shutdown = MagicMock(name="request_shutdown")
 

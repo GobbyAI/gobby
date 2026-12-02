@@ -12,6 +12,7 @@ use gobby_daemon::{
             crash_delay,
         },
         pid_file::{Role, claim_pid_file},
+        worker_handshake::RunnerMode,
     },
 };
 use gobby_terminals::write_api::WriteRefused;
@@ -733,6 +734,62 @@ async fn lease_loss_drains_the_backend_before_releasing_pid() -> Result<()> {
         let mut standby = db.lease("after-loss")?;
         assert!(standby.try_acquire().await?);
         assert!(claim_pid_file(&home.path().join("gobby.pid"), Role::Maintenance)?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+/// A Rust-mode worker that never answers its handshake and exits at SIGTERM. A lease loss during
+/// the handshake drains it with the Rust-mode drain, which ends at the worker's exit; Python's
+/// drain would sleep its whole 17 s `drain_timeout` first.
+#[tokio::test]
+async fn lease_loss_drain_uses_the_rust_mode_drain() -> Result<()> {
+    const SILENT_TERM_EXITS: &str =
+        r#"trap 'exit 0' TERM; echo $$ > "$GOBBY_HOME/ready"; while :; do sleep 0.05; done"#;
+    database_case(async |db| {
+        let home = TempDir::new()?;
+        let mut lease = db.lease("rust-loss-owner")?;
+        ensure!(lease.try_acquire().await?);
+        let application = lease.application_name().to_string();
+        let claim =
+            claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("claim")?;
+        let argv = serde_json::to_string(&["/bin/sh", "-c", SILENT_TERM_EXITS])?;
+        let mut config = BackendConfig::from_command_json(home.path(), Some(&argv))?;
+        config.heartbeat_interval = Duration::from_millis(100);
+        ensure!(config.drain_timeout == Duration::from_secs(17));
+        let mut supervisor = BackendSupervisor::with_runner(
+            Some(Arc::new(NamedLock::new(lease))),
+            claim,
+            config,
+            RunnerMode::Rust,
+        );
+        let (_tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { supervisor.run(rx).await });
+        let _abort = AbortOnDrop(task.abort_handle());
+        let pid: i32 = wait_for_file(&home.path().join("ready"))
+            .await?
+            .trim()
+            .parse()?;
+        let lost = Instant::now();
+        let rows = db
+            .admin
+            .query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1",
+                &[&application],
+            )
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            timeout(Duration::from_secs(30), task).await???,
+            SupervisorExit::LeaseLost
+        );
+        let elapsed = lost.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the lease-loss drain took {elapsed:?}; the Rust-mode drain ends at the worker's exit"
+        );
+        // SAFETY: signal zero probes only the known isolated backend PID.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         Ok(())
     })
     .await
