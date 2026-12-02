@@ -634,6 +634,10 @@ def isolated_daemon(
             )
             # Served before the start, so the daemon's first key-set fetch reads this run's.
             issued_tokens, issued_keys = serve_issued_keys(present_edge)
+        # Every startup writer has run, so the run's own stores are fixed now: a store issued
+        # later belongs to another run, and none of this run's spawns may reach it.
+        own_stores = stores_issued_since(stores_before, recorder_v3_engines.issued_stores())
+        issued = issued_vector_urls(own_stores, (*loopback_urls, vectors.base_url))
         # The seeding pool is closed before the start: a daemon a replay module shares across
         # its tests holds no pool of this process open past the test that started it.
         database.close()
@@ -648,10 +652,8 @@ def isolated_daemon(
         env.update(daemon_variables(startup))
 
         def launch() -> AbstractContextManager[e2e.DaemonInstance | None]:
-            # Every startup writer, and before a restart every case seed, has run: the URL this
-            # spawn will resolve is in the rows now, so each spawn reads it first.
-            own_stores = stores_issued_since(stores_before, recorder_v3_engines.issued_stores())
-            issued = issued_vector_urls(own_stores, (*loopback_urls, vectors.base_url))
+            # Before a restart every case seed has run too: the URL this spawn will resolve is
+            # in the rows now, so each spawn reads it first.
             reader = PostgresHubDatabase(database_url)
             try:
                 refuse_unissued_vector_url(effective_vector_url(reader), issued)
