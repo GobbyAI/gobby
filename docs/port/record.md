@@ -6264,6 +6264,9 @@ The exception covers the deletions and the rewrites they required, with no other
 - The accepted handoffs in the R4 coordinator's `cross-chunk.md` assign the approval-timeout overwrite to PIPE-2, the clone check-then-delete window to AG-4, the cron write path and timeout to CRON, and the orphan pending run to AG-2.
 - R6's ordered stop drains the exchange client before worker stop. The production code uses the worker link's existing Unix boundary. Linux and Windows remain unproven pending the post-port smoke test.
 - R4 follows [fix forward, parallel sessions, and per-commit verification](rulings.md), rulings 36–38, recorded by #26118 at `5d5022f240`.
+- Known difference in the agent monitor. A failed credential rotation or fenced-run reclassify no longer ends the iteration, so the monitor pass still runs. Closed-team teardown then still runs in the same pass, where Python's reconcile callback skips it until the next pass. Teardown keeps no state between passes and catches its own errors.
+- The coverage test's allow-list for `mcp-oauth-keepalive` and `code-index-maintenance` is the designed mechanism. Those groups change no tables, so their cases count calls per iteration (`tests/contracts/test_periodic_families.py` docstring), and the allow-list names those test functions.
+- The step-table tests in Rust and Python and the default-runner test are characterization tests, so they were never red. Both table tests compare each step's iteration-ending flag. A listed `skip_rest_on_error` ends the iteration only when every later step in the group shares the step's `error_scope`.
 <!-- gport:end found:R4 -->
 
 ### R5

@@ -197,8 +197,8 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   lease, before the supervised lifetime's entry heartbeat. An `activate` effect
   that needs the lease's authority must carry its own fence:
   stop on the context's lease state, or guard the effect in its own SQL. Heartbeats
-  verify that lease state only from the admission to the lifetime's last heartbeat
-  before its release. Before the admission, and through the teardown that follows a
+  verify that lease state only from the lifetime's entry heartbeat to its last heartbeat
+  before its release. Before the entry heartbeat, and through the teardown that follows a
   terminal restart (which keeps the lease), it can read Active with nothing verifying
   it. On every other exit the lifetime publishes Lost where its heartbeats end,
   before it waits to release, so the lease state does not read Active through that
