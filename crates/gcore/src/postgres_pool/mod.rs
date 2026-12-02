@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use deadpool_postgres::{Hook, HookError, ManagerConfig, RecyclingMethod, Runtime};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::Client;
 
 const RUNTIME_ROLE: &str = "gobby_daemon_runtime";
@@ -71,6 +72,8 @@ pub enum PoolError {
 /// A bounded pool whose every checkout runs as `gobby_daemon_runtime` in UTC.
 pub struct Pool {
     inner: deadpool_postgres::Pool,
+    project_fence_slots: Arc<Semaphore>,
+    tls: Option<postgres_openssl::MakeTlsConnector>,
     acquire_timeout: Duration,
     endpoint: String,
     #[cfg(test)]
@@ -102,11 +105,13 @@ impl Pool {
         }
         let target =
             config::ConnectTarget::parse(database_url, name).map_err(PoolError::InvalidConfig)?;
-        let manager = target
-            .manager(ManagerConfig {
+        let tls = target.connector().map_err(PoolError::InvalidConfig)?;
+        let manager = target.manager(
+            ManagerConfig {
                 recycling_method: RecyclingMethod::Fast,
-            })
-            .map_err(PoolError::InvalidConfig)?;
+            },
+            tls.clone(),
+        );
         let create = SessionHook::new(name);
         let recycle = SessionHook::new(name);
         #[cfg(test)]
@@ -126,6 +131,8 @@ impl Pool {
             .map_err(|error| PoolError::InvalidConfig(error.into()))?;
         Ok(Self {
             inner,
+            project_fence_slots: Arc::new(Semaphore::new(settings.max_size - 1)),
+            tls,
             acquire_timeout: settings.acquire_timeout,
             endpoint: target.endpoint,
             #[cfg(test)]
@@ -140,6 +147,38 @@ impl Pool {
     /// Pool size and idle connections, for observation.
     pub fn status(&self) -> deadpool_postgres::Status {
         self.inner.status()
+    }
+
+    pub(crate) fn acquire_timeout(&self) -> Duration {
+        self.acquire_timeout
+    }
+
+    pub(crate) async fn cancel_project_fence_query(&self, token: tokio_postgres::CancelToken) {
+        // A CancelRequest is a separate protocol connection, with the same TLS
+        // policy as the original connection. The server deadline is the fallback.
+        let _ = tokio::time::timeout(self.acquire_timeout, async {
+            match &self.tls {
+                Some(tls) => token.cancel_query(tls.clone()).await,
+                None => token.cancel_query(tokio_postgres::NoTls).await,
+            }
+        })
+        .await;
+    }
+
+    /// Reserve a fence slot before checkout, leaving capacity for ordinary work.
+    pub(crate) async fn project_fence_session(
+        &self,
+    ) -> Result<(DedicatedSession, OwnedSemaphorePermit), PoolError> {
+        tokio::time::timeout(self.acquire_timeout, async {
+            let slot = Arc::clone(&self.project_fence_slots)
+                .acquire_owned()
+                .await
+                .map_err(|_| PoolError::Closed)?;
+            let session = self.dedicated_session().await?;
+            Ok((session, slot))
+        })
+        .await
+        .map_err(|_| PoolError::AcquireTimeout)?
     }
 
     /// Check out a verified connection within `acquire_timeout`. Expiry, or

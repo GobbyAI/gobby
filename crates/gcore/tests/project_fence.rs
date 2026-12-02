@@ -2,10 +2,11 @@
 
 use std::{sync::Arc, time::Duration};
 
+use anyhow::Context;
 use gobby_core::{
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
-    project_fence::ProjectWriteFence,
+    project_fence::{ProjectFenceError, ProjectWriteFence},
     schema::SchemaRunner,
 };
 use gobby_test_support::{
@@ -112,5 +113,100 @@ async fn small_pool_progress_is_bounded() -> anyhow::Result<()> {
         matches!(probe, Ok(1)),
         "nested ownership must preserve an ordinary query slot: {probe:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_purge_admission_releases_global_gate_and_pool_slot() -> anyhow::Result<()> {
+    let Some((database, project_id)) = tokio::task::spawn_blocking(fixture).await?? else {
+        return Ok(());
+    };
+    let shared_pool = pool(&database)?;
+    let holder = shared_pool.dedicated_session().await?;
+    let key = format!("gobby:project-write-fence:v1:project:{project_id}");
+    holder
+        .query(
+            "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))",
+            &[&key],
+        )
+        .await?;
+
+    let observer = ProjectWriteFence::new(pool(&database)?);
+    let purge_pool = Arc::clone(&shared_pool);
+    let mut purge = tokio::spawn(async move {
+        ProjectWriteFence::new(purge_pool)
+            // Keep the server's drain budget longer than the recovery probe so
+            // the probe cannot pass on the server deadline alone.
+            .exclusive(project_id, CHECKOUT_BUDGET * 2, async {})
+            .await
+    });
+    let acquire_global = tokio::time::timeout(CHECKOUT_BUDGET, async {
+        loop {
+            let rows = holder.query(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                 WHERE locktype = 'advisory' AND NOT granted \
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+                &[],
+            ).await?;
+            if rows[0].try_get(0)? {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let seen = tokio::select! {
+        completed = &mut purge => anyhow::bail!("purge completed while target gate was held: {completed:?}"),
+        seen = acquire_global => seen,
+    };
+
+    purge.abort();
+    assert!(matches!(purge.await, Err(error) if error.is_cancelled()));
+    seen??;
+    wait_for_global_admission(&observer)
+        .await
+        .context("cancelled purge kept the global gate blocked by the live project writer")?;
+    drop(holder);
+    let fence = ProjectWriteFence::new(shared_pool);
+    fence.global_writer(async {}).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_out_purge_releases_global_gate_before_the_project_writer_finishes()
+-> anyhow::Result<()> {
+    let Some((database, project_id)) = tokio::task::spawn_blocking(fixture).await?? else {
+        return Ok(());
+    };
+    let shared_pool = pool(&database)?;
+    let holder = shared_pool.dedicated_session().await?;
+    let key = format!("gobby:project-write-fence:v1:project:{project_id}");
+    holder
+        .query(
+            "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))",
+            &[&key],
+        )
+        .await?;
+
+    let purge = ProjectWriteFence::new(shared_pool);
+    let result = purge.exclusive(project_id, CHECKOUT_BUDGET, async {}).await;
+    assert!(matches!(result, Err(ProjectFenceError::DrainTimeout(id)) if id == project_id));
+    let observer = ProjectWriteFence::new(pool(&database)?);
+    wait_for_global_admission(&observer)
+        .await
+        .context("timed-out purge kept the global gate blocked by the live project writer")?;
+    drop(holder);
+    Ok(())
+}
+
+async fn wait_for_global_admission(fence: &ProjectWriteFence) -> anyhow::Result<()> {
+    tokio::time::timeout(CHECKOUT_BUDGET, async {
+        loop {
+            match fence.global_writer(async {}).await {
+                Err(ProjectFenceError::Busy) => tokio::task::yield_now().await,
+                result => return result,
+            }
+        }
+    })
+    .await??;
     Ok(())
 }

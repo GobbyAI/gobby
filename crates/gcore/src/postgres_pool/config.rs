@@ -50,23 +50,27 @@ impl ConnectTarget {
         })
     }
 
-    /// A connection manager using the connector `postgres.rs::connect_for_mode`
-    /// picks for the same mode.
-    pub(super) fn manager(&self, manager_config: ManagerConfig) -> anyhow::Result<Manager> {
-        let config = self.config.clone();
+    /// The connector `postgres.rs::connect_for_mode` picks for this TLS mode.
+    pub(super) fn connector(&self) -> anyhow::Result<Option<postgres_openssl::MakeTlsConnector>> {
         let tls_mode = match self.mode {
-            RequestedSslMode::Disable => {
-                return Ok(Manager::from_config(config, NoTls, manager_config));
-            }
+            RequestedSslMode::Disable => return Ok(None),
             RequestedSslMode::Prefer | RequestedSslMode::Require => TlsConnectorMode::Unverified,
             RequestedSslMode::VerifyCa => TlsConnectorMode::VerifyCa,
             RequestedSslMode::VerifyFull => TlsConnectorMode::VerifyFull,
         };
-        Ok(Manager::from_config(
-            config,
-            tls_connector(tls_mode)?,
-            manager_config,
-        ))
+        tls_connector(tls_mode).map(Some)
+    }
+
+    pub(super) fn manager(
+        &self,
+        manager_config: ManagerConfig,
+        tls: Option<postgres_openssl::MakeTlsConnector>,
+    ) -> Manager {
+        let config = self.config.clone();
+        match tls {
+            Some(tls) => Manager::from_config(config, tls, manager_config),
+            None => Manager::from_config(config, NoTls, manager_config),
+        }
     }
 }
 
