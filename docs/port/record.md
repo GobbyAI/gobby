@@ -4003,6 +4003,8 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:MCP-CRATE -->
+- D31 drops the historical #23275 → #24359 edge. #24092 delivered D2.5 in Stage 1 through the self-signed TLS hub/node pair test. The remaining deferred authorization work is CIMD-only (#24360, post-1.0). MUX-1 owns external MCP transports and their OAuth. #24359 stays with S4-RELEASE.
+- D14 supersedes #24356's per-family wrapper deletion. The retained `tests/mcp_proxy/test_gmcp_contracts.py` matches the landed tmux purge and needs no assertion changes. S3-DELETE owns wrapper deletion. D65 keeps the tool-timeout setting and the native override/cache behavior is tested.
 <!-- gport:end debt:MCP-CRATE -->
 
 ### RULE-1A: RULE-1A: rule definitions, storage and the bundled regex rewrite
@@ -6836,6 +6838,13 @@ The exception covers the deletions and the rewrites they required, with no other
 ### MCP-CRATE
 
 <!-- gport:kept found:MCP-CRATE -->
+- Python's wrapper omits client cancellation. The native call guard carries the original effective caller and call UUID to the cancel route. Cancellation checks gate later sends and the recovery handshake. Loopback tests cover caller binding, wrong or absent scope, and refused or slow cancel routes. The wire test verifies the quiet queue before cancellation, an unrelated response and clean EOF. The virtual-time guard test verifies heartbeat shutdown after cancellation.
+- Managed expiry recovery now performs one serialized handshake after the normal managed 401 resend proves expiry. It rechecks cancellation and retries the original request once. A restart hold does not renew the recovery allowance. The handshake reads the machine ID without creating a file and sends an empty ID when absent. DNS failure is `ConnectError`, write-phase timeout uses `ReadTimeout`, and remaining transport failures use the accepted generic `TransportError` label. The `ConnectTimeout` classifier is unit-tested. A portable wire reproduction remains unproven.
+- The v3 harness previously admitted neither MCP stdio differential replay nor a bound stdio corpus case. It now replays bound and unbound rows through the candidate gmcp and checks the actual response against the recording. Two exact differences were approved. rmcp emits the default `"resultType":"complete"` that Python omits. For the exact unbound error, gmcp gives current shared-host Codex thread-binding guidance. Other changes still produce a mismatch.
+- Scoped Nextest setup builds checkout-local gmcp for the affected gdaemon replay cases and `gobby-client::suite` launcher tests. CI profile replay passed with the override unset. The supplied candidate override is confined to an absolute existing file outside the managed install directory for daemon replay.
+- Two approved registration deviations were needed. `gobby-mcp` adds a v4 edge to the already resolved UUID package. `gclient` adds an exact first-argument `mcp-server` dispatch and a small launcher module before normal startup. The dedicated launcher setup filter shares the existing test prerequisite. At the upstream re-pin, V1A's verb dispatcher had yet to land in the entry point.
+- Native help exits 0 on stdout and invalid arguments exit 2 on stderr. The accepted clap wording differs from Click. `--version` deliberately reaches gmcp and exits 0 on stdout, where Click exits 2. A missing helper exits 1 with an explanatory stderr message. macOS proves Unix process replacement, stream inheritance and child status. Bound stdio parent binding is supported on macOS and Linux. Linux runtime and Windows runtime and crate compilation remain unverified here. The Windows Rust targets are installed, but the launcher and gmcp depend on ring, and this macOS checkout has no Windows C toolchain and SDK configured. Windows remains outside the bound replay fixture.
+- The native launcher, stdio replay and cancellation are built on checkout artifacts. The default proxy replay passes before activation. CP-WAVE3-CUT promotes gmcp with its version bump, S3-NAME switches the public CLI, and V1B owns the installer entries.
 <!-- gport:end found:MCP-CRATE -->
 
 ### RULE-1A
