@@ -1,0 +1,84 @@
+//! Agent definition files as JSON, read like `utils/strict_yaml.py`'s `load_strict_yaml`.
+//!
+//! Duplicate keys refuse the file. A merge key (`<<`) applies PyYAML's precedence: explicit
+//! keys win, then earlier merge sources, and merged keys come first in the result.
+//! Tags, non-string keys and non-finite floats refuse the file, since a stored body is JSON.
+//!
+//! D18 known-bad row (map-v2.md:2780): files are read as YAML 1.2, where PyYAML reads 1.1, so
+//! `yes`/`no`/`on`/`off`, sexagesimal and dated scalars stay strings natively. yaml_serde also
+//! reads a value under an unknown `!!` tag untagged, where PyYAML's safe loader refuses it.
+
+use serde_json::{Map, Number, Value};
+use serde_yaml::Value as Yaml;
+
+pub(super) fn decode(text: &str) -> Result<Value, String> {
+    let document: Yaml = serde_yaml::from_str(text).map_err(|error| error.to_string())?;
+    json(document)
+}
+
+fn json(node: Yaml) -> Result<Value, String> {
+    Ok(match node {
+        Yaml::Null => Value::Null,
+        Yaml::Bool(flag) => Value::Bool(flag),
+        Yaml::Number(number) => number_json(&number)?,
+        Yaml::String(text) => Value::String(text),
+        Yaml::Sequence(items) => {
+            Value::Array(items.into_iter().map(json).collect::<Result<_, _>>()?)
+        }
+        Yaml::Mapping(mapping) => Value::Object(mapping_json(mapping)?),
+        Yaml::Tagged(tagged) => return Err(format!("unsupported YAML tag {}", tagged.tag)),
+    })
+}
+
+fn number_json(number: &serde_yaml::Number) -> Result<Value, String> {
+    if let Some(int) = number.as_i64() {
+        return Ok(Value::from(int));
+    }
+    if let Some(int) = number.as_u64() {
+        return Ok(Value::from(int));
+    }
+    number
+        .as_f64()
+        .and_then(Number::from_f64)
+        .map(Value::Number)
+        .ok_or_else(|| "non-finite YAML number".to_owned())
+}
+
+fn mapping_json(mapping: serde_yaml::Mapping) -> Result<Map<String, Value>, String> {
+    let mut merged: Vec<(String, Value)> = Vec::new();
+    let mut explicit: Vec<(String, Value)> = Vec::with_capacity(mapping.len());
+    for (key, value) in mapping {
+        match key {
+            Yaml::String(key) if key == "<<" => merged.extend(merge_sources(value)?),
+            Yaml::String(key) => explicit.push((key, json(value)?)),
+            _ => return Err("mapping keys must be strings".to_owned()),
+        }
+    }
+    let mut out = Map::new();
+    for (key, value) in merged.into_iter().chain(explicit) {
+        out.insert(key, value);
+    }
+    Ok(out)
+}
+
+/// PyYAML `flatten_mapping`: a sequence of sources is applied last-to-first, so earlier
+/// sources override later ones.
+fn merge_sources(value: Yaml) -> Result<Vec<(String, Value)>, String> {
+    let sources = match value {
+        Yaml::Mapping(mapping) => vec![mapping],
+        Yaml::Sequence(items) => items
+            .into_iter()
+            .rev()
+            .map(|item| match item {
+                Yaml::Mapping(mapping) => Ok(mapping),
+                _ => Err("merge sources must be mappings".to_owned()),
+            })
+            .collect::<Result<_, _>>()?,
+        _ => return Err("merge sources must be mappings".to_owned()),
+    };
+    let mut pairs = Vec::new();
+    for source in sources {
+        pairs.extend(mapping_json(source)?);
+    }
+    Ok(pairs)
+}
