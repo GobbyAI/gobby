@@ -1,9 +1,11 @@
+#![cfg(unix)]
+
 use crate::common::gw2_harness::{GatewayHarness, HarnessOptions};
 
-#[tokio::test]
-async fn lists_tools_from_a_seeded_stdio_server() {
-    let harness = GatewayHarness::start(HarnessOptions::default()).await;
-    let (status, body) = harness.get("/api/mcp/fixture-echo/tools").await;
+#[test]
+fn lists_tools_from_a_seeded_stdio_server() {
+    let harness = GatewayHarness::start(HarnessOptions::default());
+    let (status, body) = harness.get("/api/mcp/fixture-echo/tools");
 
     assert_eq!(status, 200, "fixture tools request returned {body}");
     assert_eq!(body["success"], true, "fixture tool listing failed: {body}");
@@ -15,4 +17,5 @@ async fn lists_tools_from_a_seeded_stdio_server() {
         .collect();
     names.sort_unstable();
     assert_eq!(names, ["echo_payload", "repeat_payload"]);
+    harness.teardown();
 }
