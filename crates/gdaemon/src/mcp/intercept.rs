@@ -275,9 +275,27 @@ impl Call<'_> {
             arguments: guard.arguments.clone(),
         };
         self.table.check(&ticket).ok()?;
+        let (server, tool) = (call.server.clone(), call.tool.clone());
         let call = match policy_pass(self.tools.table(), &*policy, &context, call).await {
             Ok(call) => call,
-            Err(payload) => return answer(call_tool::shape(payload, None)),
+            Err(payload) => {
+                // An invalid-call answer's lease derives from the policy's reply, so it is
+                // written only while that decision's generation stands and the session lives.
+                if let Some(leases) = self.tools.leases()
+                    && latches_schema_lease(&payload)
+                {
+                    let fenced = if admits_effect(&*policy, &context) {
+                        self.table.fence(&ticket).await.ok()
+                    } else {
+                        None
+                    };
+                    match fenced {
+                        Some(_effect) => leases.record(&context.session_id, &server, &tool).await,
+                        None => leases.skip(&server, &tool),
+                    }
+                }
+                return answer(call_tool::shape(payload, None));
+            }
         };
         if let Some(refusal) = &guard.refusal {
             return failure(refusal.clone());
@@ -302,6 +320,9 @@ impl Call<'_> {
         let Ok(effect) = self.table.fence(&ticket).await else {
             return Some(session_not_found());
         };
+        if !admits_effect(&*policy, &context) {
+            return failure("policy evaluation unavailable".into());
+        }
         let result = match dispatch(
             self.tools,
             &context,
@@ -338,17 +359,30 @@ impl Call<'_> {
     }
 }
 
+/// Whether the decision `policy` stamped on `context` still authorizes an effect. A context
+/// no stamping policy decided is admitted.
+pub(super) fn admits_effect(policy: &dyn PreDispatch, context: &CallContext) -> bool {
+    context
+        .policy_stamp
+        .get()
+        .is_none_or(|stamp| policy.admits_effect(stamp))
+}
+
 /// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch,
-/// or the payload that answers instead. A Rewrite resolves the route once more through
-/// `table` and is dispatched only when its target is Native; the policy is never asked
-/// again.
+/// or the payload that answers instead. The deadline is one absolute instant, set once on
+/// the context before the pass, so the policy hands the same instant to its own transport.
+/// A Rewrite resolves the route once more through `table` and is dispatched only when its
+/// target is Native; the policy is never asked again.
 pub(super) async fn policy_pass(
     table: &BackendTable,
     policy: &dyn PreDispatch,
     context: &CallContext,
     call: CanonicalCall,
 ) -> Result<CanonicalCall, Value> {
-    let decided = tokio::time::timeout(policy.deadline(), policy.before(context, &call)).await;
+    let not_after = *context
+        .policy_not_after
+        .get_or_init(|| tokio::time::Instant::now() + policy.deadline());
+    let decided = tokio::time::timeout_at(not_after, policy.before(context, &call)).await;
     match decided {
         Ok(Ok(PolicyOutcome::Allow)) => Ok(call),
         Ok(Ok(PolicyOutcome::Deny(payload))) => Err(payload),

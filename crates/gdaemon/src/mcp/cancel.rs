@@ -440,11 +440,25 @@ impl CallEntry {
         };
         let canonical = match &policy {
             Some(policy) => {
+                let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
                 match intercept::policy_pass(self.tools.table(), &**policy, &context, canonical)
                     .await
                 {
                     Ok(canonical) => canonical,
-                    Err(payload) => return Some(payload),
+                    Err(payload) => {
+                        // An invalid-call answer's lease derives from the policy's reply, so
+                        // it is written only while that decision's generation stands.
+                        if let Some(leases) = self.tools.leases()
+                            && intercept::latches_schema_lease(&payload)
+                        {
+                            if intercept::admits_effect(&**policy, &context) {
+                                leases.record(&context.session_id, &server, &tool).await;
+                            } else {
+                                leases.skip(&server, &tool);
+                            }
+                        }
+                        return Some(payload);
+                    }
                 }
             }
             None => canonical,
@@ -453,6 +467,13 @@ impl CallEntry {
             Ok(running) => running,
             Err(refused) => return Some(refused.payload(&canonical.server, &canonical.tool)),
         };
+        // A decision made under a generation since replaced authorizes no effect.
+        if policy
+            .as_ref()
+            .is_some_and(|policy| !intercept::admits_effect(&**policy, &context))
+        {
+            return Some(super::call_tool::failure("policy evaluation unavailable"));
+        }
         if policy.is_none() {
             return Some(self.upstream.send(call.inbound, &context, &canonical).await);
         }

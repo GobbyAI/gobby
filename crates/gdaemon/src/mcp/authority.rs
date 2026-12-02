@@ -309,10 +309,6 @@ pub struct ScopeMismatch;
 
 impl AuthorizedScope {
     /// The scope of one authorized call.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first caller in the preflight commit")
-    )]
     pub(crate) fn new(
         authority: EffectAuthority,
         session_id: Option<String>,

@@ -653,7 +653,10 @@ async fn each_op_reply_maps_to_its_answer_and_only_an_allow_dispatches() {
             gateway.leases(),
             worker.script.frame_count(),
         ));
-        wanted.push((label, Some(answer), dispatches, 0, 0, 1));
+        // Only the invalid call's argument refusal, which carries a schema, latches the
+        // tool's schema lease; no other answer writes one.
+        let leases = usize::from(label == "invalid");
+        wanted.push((label, Some(answer), dispatches, 0, leases, 1));
     }
     assert_eq!(observed, wanted);
 }
