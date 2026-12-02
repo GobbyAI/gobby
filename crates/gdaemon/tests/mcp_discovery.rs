@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::fixture_database::migrated_database;
 use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Method, Response};
@@ -29,7 +30,6 @@ use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, Too
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
@@ -43,7 +43,7 @@ use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::{EffectBarrier, OwnerKey, SessionTable};
 use gobby_daemon::mcp::surface::GatewayMount;
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -1217,12 +1217,8 @@ fn lease_database() -> RunDatabase {
     let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
+    let run = migrated_database(&guard).expect("start a migrated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    SchemaRunner::new(&mut client, "public")
-        .expect("a schema runner")
-        .apply()
-        .expect("apply the schema");
     let user = "4c000000-0000-4000-8000-000000000001";
     let machine = "4c000000-0000-4000-8000-000000000002";
     client

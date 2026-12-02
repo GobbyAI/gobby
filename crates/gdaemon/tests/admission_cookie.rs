@@ -18,15 +18,15 @@ mod class_b_door;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::fixture_database::migrated_database;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use gobby_core::admission::{Admission, Caller, Refusal};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::admission::cookie::{
     BROWSER_COOKIE_PREFIX, SessionCookieVerifier, class_a_candidate, session_cookie, token_hash,
 };
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use sha2::{Digest, Sha256};
 
@@ -242,12 +242,8 @@ pub(super) fn run_database() -> Option<(RunDatabase, postgres::Client)> {
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
+    let run = migrated_database(&guard).expect("start a migrated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    SchemaRunner::new(&mut client, "public")
-        .expect("a schema runner")
-        .apply()
-        .expect("apply the schema");
     client
         .execute(
             "INSERT INTO users (id, email, name, password_hash) \

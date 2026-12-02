@@ -17,33 +17,12 @@ use gobby_daemon::startup::hub::{
     ConnectError, HubConnector, HubOutcome, PgHubConnector, STARTUP_RETRY_DELAYS, VERIFY_REFUSED,
     VerifyRefusal, connect_with_retry, verify_database_identity,
 };
-use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::database::RunDatabase;
 
-/// A fresh run database on the test hub, or `None` after printing a skip line.
-fn run_database() -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
-    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
-        .expect("DATABASE_URL names the isolated test hub");
-    Some(start_run_database(&guard).expect("start a run database"))
-}
+use crate::fixture_database::{empty_database as run_database, ready_database};
 
 fn head() -> i32 {
     SchemaIdentityContract::embedded().latest_version
-}
-
-/// The run database applied to the embedded head, as the schema commands apply it.
-fn applied_to_head(run: &RunDatabase) -> Result<()> {
-    let mut client = connect_readwrite_without_grant(run.url())?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
-    Ok(())
 }
 
 /// The run database holding the baseline only, so every migration is pending. The statements and
@@ -350,10 +329,9 @@ fn pending_migration_is_applied_then_verified() -> Result<()> {
 
 #[test]
 fn hub_ahead_by_destructive_receipt_is_refused_with_its_text() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    applied_to_head(&run)?;
     let ahead = head() + 1;
     {
         let mut client = connect_readwrite_without_grant(run.url())?;
@@ -383,10 +361,9 @@ fn hub_ahead_by_destructive_receipt_is_refused_with_its_text() -> Result<()> {
 
 #[test]
 fn verify_drift_at_head_is_refused_with_the_fixed_reason() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    applied_to_head(&run)?;
     execute(
         &run,
         "UPDATE schema_migrations SET checksum = 'drifted' WHERE version = $1",
@@ -417,10 +394,9 @@ fn verify_drift_at_head_is_refused_with_the_fixed_reason() -> Result<()> {
 
 #[test]
 fn apply_time_error_on_a_pending_hub_exits() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    applied_to_head(&run)?;
     execute(
         &run,
         "DELETE FROM schema_migrations WHERE version = $1",
@@ -459,10 +435,9 @@ fn apply_time_error_on_a_pending_hub_exits() -> Result<()> {
 
 #[test]
 fn verify_details_keep_todays_texts() -> Result<()> {
-    let Some(behind) = run_database() else {
+    let Some(behind) = ready_database() else {
         return Ok(());
     };
-    applied_to_head(&behind)?;
     execute(
         &behind,
         "DELETE FROM schema_migrations WHERE version = $1",
@@ -477,10 +452,9 @@ fn verify_details_keep_todays_texts() -> Result<()> {
         )
     );
 
-    let Some(drifted) = run_database() else {
+    let Some(drifted) = ready_database() else {
         return Ok(());
     };
-    applied_to_head(&drifted)?;
     execute(
         &drifted,
         "UPDATE schema_migrations SET checksum = 'drifted' WHERE version = $1",
