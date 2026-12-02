@@ -63,16 +63,9 @@ impl<C> WorkerHandle<C> {
             .map(ExchangeClient::generation)
     }
 
-    /// The exchange published now, if any, and a receiver that sees every later publish.
-    fn client(
-        &self,
-    ) -> (
-        Option<ExchangeClient<C>>,
-        watch::Receiver<Option<ExchangeClient<C>>>,
-    ) {
-        let mut published = self.current.clone();
-        let client = published.borrow_and_update().clone();
-        (client, published)
+    /// A receiver of the published exchange that sees every later publish.
+    fn published(&self) -> watch::Receiver<Option<ExchangeClient<C>>> {
+        self.current.clone()
     }
 }
 
@@ -285,23 +278,40 @@ impl From<PreflightError> for PolicyError {
 /// `not_after`. Answers the reply and the generation of the exchange that carried it.
 ///
 /// A full queue is retried at the busy backoff until `not_after`, as the periodic driver
-/// retries one. The wait is fenced: once another generation is published, or the exchange
-/// closes its admission, the request is queued nowhere and the call is unavailable.
+/// retries one. The wait is fenced: once another generation is published, or none, or the
+/// exchange closes its admission, the request is queued nowhere and the call is unavailable.
+///
+/// Each attempt reads the published generation and queues under one borrow of the watch.
+/// A publish takes the watch's write lock, so it lands wholly before an attempt (which then
+/// sees it and queues nothing) or wholly after one (whose request was queued while its
+/// generation was still the published one). The borrow is released before every await.
 async fn invoke<C: WorkerChannel + Send + 'static>(
     worker: &WorkerHandle<C>,
     request: Json,
     not_after: Instant,
 ) -> Result<(Json, u64), PreflightError> {
-    let (client, mut published) = worker.client();
-    let client = client.ok_or(PreflightError::Unavailable)?;
+    let mut published = worker.published();
+    let generation = published
+        .borrow_and_update()
+        .as_ref()
+        .map(ExchangeClient::generation)
+        .ok_or(PreflightError::Unavailable)?;
     let params = json!({"request": request});
     let mut backoff = Backoff::new();
     let reply = loop {
-        let queued = client.try_request(Request::Invoke {
-            op: POLICY_OP.to_owned(),
-            params: params.clone(),
-            not_after: Some(not_after),
-        });
+        let queued = {
+            let current = published.borrow_and_update();
+            match current.as_ref() {
+                Some(client) if client.generation() == generation => {
+                    client.try_request(Request::Invoke {
+                        op: POLICY_OP.to_owned(),
+                        params: params.clone(),
+                        not_after: Some(not_after),
+                    })
+                }
+                _ => return Err(PreflightError::Unavailable),
+            }
+        };
         match queued {
             Ok(reply) => break reply,
             Err(ExchangeError::Busy) => {}
@@ -316,13 +326,12 @@ async fn invoke<C: WorkerChannel + Send + 'static>(
                 }
             }
         }
-        let current = published.borrow().as_ref().map(ExchangeClient::generation);
-        if Instant::now() >= not_after || current != Some(client.generation()) {
+        if Instant::now() >= not_after {
             return Err(PreflightError::Unavailable);
         }
     };
     match reply.await {
-        Ok(delivered) => Ok((delivered.reply, client.generation())),
+        Ok(delivered) => Ok((delivered.reply, generation)),
         Err(ExchangeError::Unsendable(reason)) => {
             tracing::warn!(reason = %reason, "preflight request not sent");
             Err(PreflightError::TooLarge)
