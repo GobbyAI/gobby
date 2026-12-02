@@ -40,8 +40,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
 
+use super::authority::{AuthorizedScope, DaemonOwnedAuthority, DispatchedPair, EffectAuthority};
+use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};
 use super::intercept::{self, Invoked, NativeTools};
+use super::preflight::Served;
 use super::routing::Dispatch;
 
 /// The request header naming a call's client-chosen id.
@@ -430,6 +433,7 @@ impl CallEntry {
             .resolve(call.inbound, call.session_ref, call.project)
             .await?;
         let canonical = call.call;
+        let caller = canonical.clone();
         let policy = match self
             .tools
             .table()
@@ -477,30 +481,18 @@ impl CallEntry {
         if policy.is_none() {
             return Some(self.upstream.send(call.inbound, &context, &canonical).await);
         }
-        let tool_context = ToolContext {
-            session_id: Some(context.session_id.clone()),
-            project_id: context.project_id.clone(),
-            ..ToolContext::default()
-        };
-        let result = match intercept::invoke(
-            self.tools.registry(),
-            &canonical.server,
-            &canonical.tool,
-            tool_context,
-            Value::Object(canonical.arguments.clone()),
-            self.metrics_pool.as_deref(),
-        )
-        .await
-        {
-            Invoked::Dispatched(result) => {
-                self.tools
-                    .post_dispatch()
-                    .after(&context, &canonical, &result)
-                    .await;
-                result
-            }
-            Invoked::Refused(refusal) => refusal,
-        };
+        let result = self
+            .native(
+                &context,
+                NativeLeg {
+                    served: Served::RestCall,
+                    caller: &caller,
+                    call: &canonical,
+                    enforce: true,
+                    offload: true,
+                },
+            )
+            .await;
         if let Some(leases) = self.tools.leases()
             && intercept::latches_schema_lease(&result)
         {
@@ -510,6 +502,116 @@ impl CallEntry {
         }
         Some(result)
     }
+
+    /// The result of `call`, made in process by daemon-owned execution.
+    ///
+    /// The call carries its authority, so its authorized scope is built here from that
+    /// authority and the step's session and project; no policy pass runs, nothing is
+    /// registered for cancel, the result is never offloaded and no schema lease is written.
+    /// Only a Native tool is served in process.
+    pub async fn call_in_process(&self, call: InProcessCall<'_>) -> Value {
+        let canonical = call.call;
+        if !matches!(
+            self.tools
+                .table()
+                .dispatch(&canonical.server, &canonical.tool),
+            Dispatch::Native(_)
+        ) {
+            return super::call_tool::failure(format!(
+                "{}:{} is not served in process",
+                canonical.server, canonical.tool
+            ));
+        }
+        let (session, project) = (
+            call.session_id.map(str::to_owned),
+            call.project_id.map(str::to_owned),
+        );
+        let authority = EffectAuthority::daemon_owned(call.authority);
+        let context = CallContext::new(session.clone().unwrap_or_default(), project.clone())
+            .with_authority(authority.clone());
+        // The authorized scope of an in-process call.
+        let scope = AuthorizedScope::new(authority, session, project, None);
+        if context.authorized_scope.set(scope).is_err() {
+            return super::call_tool::failure("the in-process call has no single scope");
+        }
+        let _running = match self.cancel.admit(None, None) {
+            Ok(running) => running,
+            Err(refused) => return refused.payload(&canonical.server, &canonical.tool),
+        };
+        self.native(
+            &context,
+            NativeLeg {
+                served: Served::InProcess,
+                caller: &canonical,
+                call: &canonical,
+                enforce: false,
+                offload: false,
+            },
+        )
+        .await
+    }
+
+    /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
+    /// post-dispatch hook runs only for a call past Python's own argument check.
+    async fn native(&self, context: &CallContext, leg: NativeLeg<'_>) -> Value {
+        let (session_id, project_id) =
+            (Some(context.session_id.clone()), context.project_id.clone());
+        let tool_context = ToolContext {
+            session_id: session_id.clone(),
+            project_id: project_id.clone(),
+            ..ToolContext::default()
+        };
+        match intercept::invoke(
+            self.tools.registry(),
+            &leg.call.server,
+            &leg.call.tool,
+            tool_context,
+            Value::Object(leg.call.arguments.clone()),
+            self.metrics_pool.as_deref(),
+        )
+        .await
+        {
+            Invoked::Dispatched(result) => {
+                let finish = Finish {
+                    served: leg.served,
+                    context,
+                    caller: leg.caller,
+                    fin: leg.call,
+                    dispatched_pair: DispatchedPair {
+                        session_id: session_id.as_deref(),
+                        project_id: project_id.as_deref(),
+                    },
+                    enforce: leg.enforce,
+                    offload: leg.offload,
+                    cli_internal: false,
+                    intent: None,
+                };
+                completion::finish(&**self.tools.post_dispatch(), finish, result).await
+            }
+            Invoked::Refused(refusal) => refusal,
+        }
+    }
+}
+
+/// One call daemon-owned execution makes in process.
+pub struct InProcessCall<'a> {
+    /// The daemon-owned authority the call runs under.
+    pub authority: DaemonOwnedAuthority,
+    /// The step's session.
+    pub session_id: Option<&'a str>,
+    /// The step's project.
+    pub project_id: Option<&'a str>,
+    /// The call.
+    pub call: CanonicalCall,
+}
+
+/// How a call entry dispatches one Native call.
+struct NativeLeg<'a> {
+    served: Served,
+    caller: &'a CanonicalCall,
+    call: &'a CanonicalCall,
+    enforce: bool,
+    offload: bool,
 }
 
 #[cfg(test)]

@@ -1,0 +1,132 @@
+//! The completion pipeline: what a dispatched call's result goes through before the
+//! gateway shapes it for the client, in D99's order.
+//!
+//! 1. The dispatched pair is checked against the call's authorized scope; a dispatch that
+//!    ran with another session or project answers `DISPATCH_SCOPE_MISMATCH` and nothing
+//!    below runs.
+//! 2. When the call took the policy pass, the worker op's after phase runs with the scope's
+//!    pair and authority. Its failure keeps the result.
+//! 3. The result is classified; a failed result is never offloaded.
+//! 4. When the served kind offloads, a large result is stored in the dispatch project and
+//!    replaced by its retrieval envelope.
+//!
+//! The schema-lease latch runs after this, at the call entry, on what completion answered.
+
+use std::sync::Arc;
+
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use serde_json::Value;
+
+use super::authority::{AuthorizedScope, DispatchedPair};
+use super::dispatch::{CallContext, CanonicalCall, PostDispatch};
+use super::preflight::{Served, WorkerHandle};
+use crate::lifecycle::worker_channel::WorkerLink;
+use crate::lifecycle::worker_handshake::WorkerChannel;
+
+/// The error code of a dispatch that ran with a pair other than the authorized one.
+pub const DISPATCH_SCOPE_MISMATCH: &str = "DISPATCH_SCOPE_MISMATCH";
+
+/// One dispatched call as completion sees it.
+pub struct CompletionInput<'a> {
+    /// How the call reached the gateway.
+    pub served: Served,
+    /// The call's context.
+    pub context: &'a CallContext,
+    /// The call as the caller made it.
+    pub caller: &'a CanonicalCall,
+    /// The call as it was dispatched.
+    pub fin: &'a CanonicalCall,
+    /// The call's one authority and authorized pair.
+    pub scope: &'a AuthorizedScope,
+    /// The session and project the dispatch actually ran with.
+    pub dispatched_pair: DispatchedPair<'a>,
+    /// Whether the call reached its handler.
+    pub dispatched: bool,
+    /// Whether the call took the policy pass, so its after phase runs.
+    pub enforce: bool,
+    /// Whether a large result is offloaded.
+    pub offload: bool,
+    /// Whether the call carries the CLI-internal marker.
+    pub cli_internal: bool,
+    /// The caller's stated intent, which selects the envelope's matches.
+    pub intent: Option<&'a str>,
+    /// The dispatched result.
+    pub result: Value,
+}
+
+/// The completion pipeline as the gateway's post-dispatch hook: the after phase over the
+/// worker exchange, and the offload store over the hub pool.
+pub struct Completion<C = WorkerLink> {
+    #[expect(
+        dead_code,
+        reason = "the after phase reads it once completion is implemented"
+    )]
+    worker: WorkerHandle<C>,
+    #[expect(
+        dead_code,
+        reason = "the offload store reads it once completion is implemented"
+    )]
+    pool: Arc<Pool>,
+}
+
+impl<C> Completion<C> {
+    /// Completion sending after phases on the exchange `worker` publishes and storing
+    /// offloaded results through `pool`.
+    pub fn new(worker: WorkerHandle<C>, pool: Arc<Pool>) -> Self {
+        Self { worker, pool }
+    }
+}
+
+impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+        _result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
+        Box::pin(async move { input.result })
+    }
+}
+
+/// How a call entry completes one dispatched Native call.
+pub struct Finish<'a> {
+    pub served: Served,
+    pub context: &'a CallContext,
+    pub caller: &'a CanonicalCall,
+    pub fin: &'a CanonicalCall,
+    /// The session and project the handler was given.
+    pub dispatched_pair: DispatchedPair<'a>,
+    pub enforce: bool,
+    pub offload: bool,
+    pub cli_internal: bool,
+    pub intent: Option<&'a str>,
+}
+
+/// What `hook` makes of `result`: the full completion when the call carries an authorized
+/// scope, else the hook's observation of the unchanged result.
+pub async fn finish(hook: &dyn PostDispatch, finish: Finish<'_>, result: Value) -> Value {
+    let Some(scope) = finish.context.authorized_scope.get() else {
+        hook.after(finish.context, finish.fin, &result).await;
+        return result;
+    };
+    hook.complete(CompletionInput {
+        served: finish.served,
+        context: finish.context,
+        caller: finish.caller,
+        fin: finish.fin,
+        scope,
+        dispatched_pair: finish.dispatched_pair,
+        dispatched: true,
+        enforce: finish.enforce,
+        offload: finish.offload,
+        cli_internal: finish.cli_internal,
+        intent: finish.intent,
+        result,
+    })
+    .await
+}

@@ -100,6 +100,9 @@ mod mcp_cancel;
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
+#[path = "mcp_completion.rs"]
+mod mcp_completion;
+
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
 mod mcp_discovery;
