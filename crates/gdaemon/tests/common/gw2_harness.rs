@@ -30,6 +30,10 @@ pub const SEED_MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
 const MOUNT_VARIABLE: &str = "GOBBY_FIXTURE_NATIVE_MOUNT";
 /// The worker bootstrap that records every policy op and before-tool pass.
 pub const POLICY_PROBE_BOOTSTRAP: &str = "tests/fixtures/gw2_policy_probe_bootstrap.py";
+/// The file that bootstrap writes once a periodic op reaches a ready worker. The daemon sends
+/// periodic ops only on the worker exchange it has published, so a policy pass can be
+/// evaluated.
+const WORKER_ATTACHED: &str = "gw2-worker-attached";
 /// How long the backend may take to become ready after the front door is.
 const BACKEND_READY: Duration = Duration::from_secs(240);
 /// The protocol version the harness's `/mcp` client speaks.
@@ -98,6 +102,11 @@ impl GatewayHarness {
             });
         if let Some(backend_script) = options.backend_script {
             builder = builder.backend_script(backend_script);
+        }
+        // The front door answers its readiness probe before the worker exchange is published,
+        // and a call made in that gap answers "policy evaluation unavailable".
+        if options.backend_script == Some(POLICY_PROBE_BOOTSTRAP) {
+            builder = builder.ready_on_file(WORKER_ATTACHED);
         }
         let daemon = match builder.start() {
             Ok(daemon) => daemon,

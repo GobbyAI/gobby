@@ -19,6 +19,11 @@ and the compatibility endpoint's dispatch project, and appends one JSON line per
 It also gives the tests what they need to drive the backend directly and to observe it:
 
 - the per-boot front-door secret, written to ``<home>/gw2-front-door-secret``;
+- ``<home>/gw2-worker-attached``, written when the first ``periodic.*`` op reaches a ready
+  worker. The daemon runs the worker's start list over the handshake link, then publishes the
+  worker exchange, and only then does its periodic driver send ops on that exchange. So the
+  file means a call's policy pass can be evaluated. The front door answers its readiness
+  probe long before that, so the harness waits for this file instead;
 - a synthetic internal registry, ``fixture-probes``, whose tools report the daemon-execution
   flag and the bound caller, and run the machine-ownership check;
 - a synthetic repairer for the ``fixture-repaired`` server: Python's real schema repair
@@ -55,6 +60,7 @@ REPAIR_SPEC = REPO / "tests" / "fixtures" / "gw2_repair_spec.json"
 REPLACE_PAYLOAD = "replace the target after the allow"
 HOLD_PAYLOAD = "hold the op until the worker is replaced"
 HELD = "gw2-op-held"
+ATTACHED = "gw2-worker-attached"
 # Shorter than the gateway's preflight deadline, longer than a worker replacement takes.
 HOLD_SECONDS = 20
 
@@ -145,6 +151,20 @@ def install(home: Path) -> None:
     from gobby.servers import http
     from gobby.servers.routes.mcp.endpoints import compat
     from gobby.worker import mcp_policy
+    from gobby.worker.facade import WorkerFacade
+
+    original_invoke = WorkerFacade._invoke
+
+    @functools.wraps(original_invoke)
+    async def marking_invoke(self: Any, request: Any) -> Any:
+        attached = home / ATTACHED
+        op = request.body.get("op") if isinstance(request.body, dict) else None
+        periodic = isinstance(op, str) and op.startswith("periodic.")
+        if periodic and self._driver.ready and not attached.exists():
+            attached.touch()
+        return await original_invoke(self, request)
+
+    patch.object(WorkerFacade, "_invoke", marking_invoke).start()
 
     original_op = mcp_policy.mcp_tool_policy
 
