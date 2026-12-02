@@ -8,8 +8,8 @@ use gobby_daemon::{
     lease::{ActiveDaemonLease, LeaseMode, NamedLock},
     lifecycle::{
         backend::{
-            BackendConfig, BackendStatus, BackendSupervisor, HEARTBEAT_LOCK_LIMIT, LeaseScoped,
-            SupervisorExit, crash_delay,
+            BackendConfig, BackendStatus, BackendSupervisor, HEARTBEAT_LOCK_LIMIT, SupervisorExit,
+            crash_delay,
         },
         pid_file::{Role, claim_pid_file},
     },
@@ -37,7 +37,7 @@ use super::lease::{LIFETIME_OPEN, hub_lock};
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
-use gobby_core::family::lifecycle::{Activation, HookError, JobRun, StopFailure, StopMode};
+use gobby_core::family::lifecycle::{Activation, HookError, StopFailure, StopMode};
 use gobby_core::family::{ConfigEpoch, Extensions, FramePublisher, PublishRefused};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::family_start::{ConfigEpochSource, PrepareInputs, prepare};
@@ -738,36 +738,6 @@ async fn lease_loss_drains_the_backend_before_releasing_pid() -> Result<()> {
     .await
 }
 
-/// Lease-scoped work that counts its admissions and records the exit each end was given.
-#[derive(Clone, Default)]
-struct CountsScope {
-    admitted: Arc<std::sync::atomic::AtomicUsize>,
-    ended: Arc<Mutex<Vec<Option<SupervisorExit>>>>,
-}
-
-impl CountsScope {
-    fn admitted(&self) -> usize {
-        self.admitted.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn ended(&self) -> Vec<Option<SupervisorExit>> {
-        self.ended.lock().expect("the end record").clone()
-    }
-}
-
-impl LeaseScoped for CountsScope {
-    fn admit(&mut self) -> Result<()> {
-        self.admitted
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn end(&mut self, exit: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
-        self.ended.lock().expect("the end record").push(exit);
-        std::future::ready(())
-    }
-}
-
 /// A supervisor built without a backend child, on an acquired lease, whose configured command
 /// is the stand-in that leaves `backend-started` in the home if it is ever spawned.
 struct ChildlessRun {
@@ -804,10 +774,9 @@ async fn supervisor_without_child_holds_the_lease_and_spawns_nothing() -> Result
         let run = childless(db, "no-child-owner").await?;
         let marker = run.home.path().join("backend-started");
         let mut status = run.supervisor.subscribe();
-        let scope = CountsScope::default();
-        let (mut supervisor, mut scoped) = (run.supervisor, scope.clone());
+        let mut supervisor = run.supervisor;
         let (stop, rx) = watch::channel(false);
-        let task = tokio::spawn(async move { supervisor.run_ending(rx, &mut scoped).await });
+        let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
 
         let seen = wait_for_status(&mut status, |current| {
@@ -834,15 +803,12 @@ async fn supervisor_without_child_holds_the_lease_and_spawns_nothing() -> Result
             LeaseState::Active,
             "the lease is held"
         );
-        assert_eq!(scope.admitted(), 1, "the scoped work was admitted once");
-        assert_eq!(scope.ended(), Vec::new(), "the scoped work has not ended");
 
         stop.send(true)?;
         assert_eq!(
             timeout(Duration::from_secs(10), task).await???,
             SupervisorExit::Stopped
         );
-        assert_eq!(scope.ended(), vec![Some(SupervisorExit::Stopped)]);
         let mut after = db.lease("after-no-child")?;
         assert!(after.try_acquire().await?, "the lease was released at stop");
         assert!(
@@ -860,10 +826,9 @@ async fn supervisor_without_child_ends_at_lease_loss() -> Result<()> {
         let run = childless(db, "no-child-loss-owner").await?;
         let marker = run.home.path().join("backend-started");
         let mut status = run.supervisor.subscribe();
-        let scope = CountsScope::default();
-        let (mut supervisor, mut scoped) = (run.supervisor, scope.clone());
+        let mut supervisor = run.supervisor;
         let (_stop, rx) = watch::channel(false);
-        let task = tokio::spawn(async move { supervisor.run_ending(rx, &mut scoped).await });
+        let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
 
         let seen = wait_for_status(&mut status, |current| {
@@ -890,7 +855,6 @@ async fn supervisor_without_child_ends_at_lease_loss() -> Result<()> {
             timeout(Duration::from_secs(10), task).await???,
             SupervisorExit::LeaseLost
         );
-        assert_eq!(scope.ended(), vec![Some(SupervisorExit::LeaseLost)]);
         assert_eq!(*status.borrow(), BackendStatus::Stopped);
         assert!(!marker.exists(), "a backend child was spawned");
         Ok(())
@@ -1436,641 +1400,9 @@ impl ConfigEpochSource for NoStoredEpoch {
     }
 }
 
-/// Records the lease state at the moment a family job's run is dropped.
-struct LeaseAtJobEnd {
-    lease: watch::Receiver<LeaseState>,
-    seen: Arc<Mutex<Option<LeaseState>>>,
-}
-
-impl Drop for LeaseAtJobEnd {
-    fn drop(&mut self) {
-        let state = *self.lease.borrow();
-        *self
-            .seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
-    }
-}
-
-/// A family whose activation registers one job that never finishes on its own.
-struct HoldsAJob {
-    lease: watch::Receiver<LeaseState>,
-    running: Arc<Notify>,
-    seen: Arc<Mutex<Option<LeaseState>>>,
-}
-
-impl RouteFamily<FrontDoorState> for HoldsAJob {
-    fn name(&self) -> &'static str {
-        "fixture_holds_a_job"
-    }
-
-    fn prefixes(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn router(&self) -> axum::Router<FrontDoorState> {
-        axum::Router::new()
-    }
-
-    fn activate<'a>(
-        &'a self,
-        activation: &'a mut Activation<'_>,
-    ) -> BoxFut<'a, Result<(), HookError>> {
-        let lease = self.lease.clone();
-        let running = Arc::clone(&self.running);
-        let seen = Arc::clone(&self.seen);
-        let job: JobRun = Arc::new(move || {
-            let guard = LeaseAtJobEnd {
-                lease: lease.clone(),
-                seen: Arc::clone(&seen),
-            };
-            let running = Arc::clone(&running);
-            Box::pin(async move {
-                let _guard = guard;
-                running.notify_one();
-                std::future::pending::<()>().await;
-                Ok(())
-            })
-        });
-        let registered =
-            activation.register_job("fixture_holds_a_job.work", Duration::from_secs(1), job);
-        Box::pin(async move {
-            registered.map_err(|refused| HookError::Ordinary {
-                message: format!("the fixture job was refused: {refused:?}"),
-            })
-        })
-    }
-}
-
 const READY_UNTIL_EOF: &str = "import os,pathlib; (pathlib.Path(os.environ['GOBBY_HOME'])/'ready').write_text('ready'); open(int(os.environ['GOBBY_SUPERVISOR_FD']),'rb').read()";
-
-#[tokio::test]
-async fn an_orderly_stop_drains_the_family_jobs_before_the_lease_is_released() -> Result<()> {
-    database_case(async |db| {
-        let home = TempDir::new()?;
-        let lease = db.lease("jobs-owner")?;
-        let lease_state = lease.subscribe();
-        let lease = Arc::new(NamedLock::new(lease));
-        let claim =
-            claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
-        let argv = backend_argv(READY_UNTIL_EOF)?;
-        let mut config = backend_config(home.path(), &argv)?;
-        config
-            .environment
-            .insert("HOME".into(), home.path().as_os_str().to_owned());
-        config.drain_timeout = TERM_GRACE;
-        config.heartbeat_interval = Duration::from_millis(100);
-        let write_token = config.write_token.clone();
-        let supervisor = BackendSupervisor::with_lease(Some(Arc::clone(&lease)), claim, config);
-        let state = RuntimeState {
-            mode: RunMode::Hub,
-            lease: Some(lease),
-            lease_state: Some(lease_state.clone()),
-            backend: supervisor.subscribe(),
-            backend_wait: supervisor.subscribe_wait(),
-            write_token,
-            terminal_route: Default::default(),
-        };
-        let running = Arc::new(Notify::new());
-        let seen: Arc<Mutex<Option<LeaseState>>> = Arc::default();
-        let family: &'static HoldsAJob = Box::leak(Box::new(HoldsAJob {
-            lease: lease_state.clone(),
-            running: Arc::clone(&running),
-            seen: Arc::clone(&seen),
-        }));
-        let families = prepare(PrepareInputs {
-            serve_pool: None,
-            home: home.path().to_owned(),
-            routes: BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]),
-            publisher: Arc::new(NoFrames),
-            backend: None,
-            lease: Some(lease_state),
-            epoch_source: Arc::new(NoStoredEpoch),
-            cpu_count: 8,
-            families: vec![family],
-            extensions: Extensions::new(),
-            startup: None,
-        })
-        .await
-        .map_err(|failure| anyhow::anyhow!("{}: {}", failure.family, failure.message))?;
-        let bootstrap = HubDatabaseBootstrap {
-            mode: RunMode::Hub,
-            hub_daemon_url: None,
-            hub_cert: None,
-            database_url: None,
-            api_key: None,
-            daemon_url: None,
-            bind_host: "127.0.0.1".into(),
-            daemon_port: 0,
-            websocket_port: 0,
-            front_door: Default::default(),
-        };
-        let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        let owner_home = home.path().to_owned();
-        let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            state
-                .run(
-                    supervisor, shutdown, bootstrap, terminals, owner_home, families,
-                )
-                .await
-        });
-        let _abort = AbortOnDrop(task.abort_handle());
-
-        timeout(Duration::from_secs(30), running.notified())
-            .await
-            .context("the family job never ran")?;
-        stop.send(true)?;
-        timeout(Duration::from_secs(30), task).await???;
-
-        let at_job_end = *seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(
-            at_job_end,
-            Some(LeaseState::Active),
-            "the family job was still running when the lease was released"
-        );
-        Ok(())
-    })
-    .await
-}
-
-/// The lease state and the moment a timed family job's first run was dropped.
-#[derive(Default)]
-struct JobEnd {
-    first: Mutex<Option<(LeaseState, Instant)>>,
-    signal: Notify,
-}
-
-impl JobEnd {
-    /// Waits for the first run's end.
-    async fn wait(&self) -> (LeaseState, Instant) {
-        loop {
-            let ended = self.signal.notified();
-            if let Some(end) = *self
-                .first
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-            {
-                return end;
-            }
-            ended.await;
-        }
-    }
-}
-
-/// Records the first end of a timed family job's run.
-struct FirstJobEnd {
-    lease: watch::Receiver<LeaseState>,
-    ended: Arc<JobEnd>,
-}
-
-impl Drop for FirstJobEnd {
-    fn drop(&mut self) {
-        let state = *self.lease.borrow();
-        self.ended
-            .first
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_insert((state, Instant::now()));
-        self.ended.signal.notify_one();
-    }
-}
-
-/// A family whose activation registers one job that never finishes on its own, signalling
-/// each start and timing the first end.
-struct TimesAJob {
-    lease: watch::Receiver<LeaseState>,
-    running: Arc<Notify>,
-    ended: Arc<JobEnd>,
-}
-
-impl RouteFamily<FrontDoorState> for TimesAJob {
-    fn name(&self) -> &'static str {
-        "fixture_times_a_job"
-    }
-
-    fn prefixes(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn router(&self) -> axum::Router<FrontDoorState> {
-        axum::Router::new()
-    }
-
-    fn activate<'a>(
-        &'a self,
-        activation: &'a mut Activation<'_>,
-    ) -> BoxFut<'a, Result<(), HookError>> {
-        let lease = self.lease.clone();
-        let running = Arc::clone(&self.running);
-        let ended = Arc::clone(&self.ended);
-        let job: JobRun = Arc::new(move || {
-            let guard = FirstJobEnd {
-                lease: lease.clone(),
-                ended: Arc::clone(&ended),
-            };
-            let running = Arc::clone(&running);
-            Box::pin(async move {
-                let _guard = guard;
-                running.notify_one();
-                std::future::pending::<()>().await;
-                Ok(())
-            })
-        });
-        let registered =
-            activation.register_job("fixture_times_a_job.work", Duration::from_secs(1), job);
-        Box::pin(async move {
-            registered.map_err(|refused| HookError::Ordinary {
-                message: format!("the fixture job was refused: {refused:?}"),
-            })
-        })
-    }
-}
-
-#[tokio::test]
-async fn a_lost_lease_cancels_the_family_jobs_before_the_lease_is_released() -> Result<()> {
-    database_case(async |db| {
-        let home = TempDir::new()?;
-        let lease = db.lease("lost-jobs-owner")?;
-        let application = lease.application_name().to_string();
-        let observer = lease.subscribe();
-        let lease = Arc::new(NamedLock::new(lease));
-        let claim =
-            claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
-        let argv = backend_argv(READY_UNTIL_EOF)?;
-        let mut config = backend_config(home.path(), &argv)?;
-        config
-            .environment
-            .insert("HOME".into(), home.path().as_os_str().to_owned());
-        config.drain_timeout = TERM_GRACE;
-        config.heartbeat_interval = Duration::from_millis(100);
-        let write_token = config.write_token.clone();
-        let supervisor = BackendSupervisor::with_lease(Some(Arc::clone(&lease)), claim, config);
-        let mut statuses = supervisor.subscribe();
-        // The runtime is given no lease watch, so its job host is unfenced: the exit hook of
-        // the supervised lifetime is then the only thing that can end the job before release.
-        let state = RuntimeState {
-            mode: RunMode::Hub,
-            lease: Some(lease),
-            lease_state: None,
-            backend: supervisor.subscribe(),
-            backend_wait: supervisor.subscribe_wait(),
-            write_token,
-            terminal_route: Default::default(),
-        };
-        let running = Arc::new(Notify::new());
-        let ended: Arc<JobEnd> = Arc::default();
-        let family: &'static TimesAJob = Box::leak(Box::new(TimesAJob {
-            lease: observer.clone(),
-            running: Arc::clone(&running),
-            ended: Arc::clone(&ended),
-        }));
-        let families = prepare(PrepareInputs {
-            serve_pool: None,
-            home: home.path().to_owned(),
-            routes: BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]),
-            publisher: Arc::new(NoFrames),
-            backend: None,
-            lease: Some(observer),
-            epoch_source: Arc::new(NoStoredEpoch),
-            cpu_count: 8,
-            families: vec![family],
-            extensions: Extensions::new(),
-            startup: None,
-        })
-        .await
-        .map_err(|failure| anyhow::anyhow!("{}: {}", failure.family, failure.message))?;
-        let bootstrap = HubDatabaseBootstrap {
-            mode: RunMode::Hub,
-            hub_daemon_url: None,
-            hub_cert: None,
-            database_url: None,
-            api_key: None,
-            daemon_url: None,
-            bind_host: "127.0.0.1".into(),
-            daemon_port: 0,
-            websocket_port: 0,
-            front_door: Default::default(),
-        };
-        let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        let owner_home = home.path().to_owned();
-        let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            state
-                .run(
-                    supervisor, shutdown, bootstrap, terminals, owner_home, families,
-                )
-                .await
-        });
-        let _abort = AbortOnDrop(task.abort_handle());
-
-        timeout(Duration::from_secs(30), running.notified())
-            .await
-            .context("the family job never ran")?;
-        wait_for_file(&home.path().join("ready")).await?;
-        // The supervisor publishes Stopped just before it returns LeaseLost to the hook.
-        let stopped = tokio::spawn(async move {
-            statuses
-                .wait_for(|status| *status == BackendStatus::Stopped)
-                .await
-                .map(|_| Instant::now())
-        });
-        let rows = db
-            .admin
-            .query(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1",
-                &[&application],
-            )
-            .await?;
-        assert_eq!(rows.len(), 1, "the lease session was not terminated");
-        // A peer takes the freed lease, so the runtime stays in standby after the loss.
-        let _peer = take_freed_lease(db, "lost-jobs-peer").await?;
-        let stopped_at = timeout(Duration::from_secs(30), stopped)
-            .await
-            .context("the supervisor never stopped the backend")???;
-        let (at_job_end, ended_at) = timeout(Duration::from_secs(30), ended.wait())
-            .await
-            .context("the family job never ended after the lease was lost")?;
-        // Longer than the job's interval, so a job scheduled after the loss would have run.
-        let started_after_loss = timeout(Duration::from_millis(2500), running.notified())
-            .await
-            .is_ok();
-        stop.send(true)?;
-        timeout(Duration::from_secs(30), task).await???;
-
-        assert_eq!(
-            at_job_end,
-            LeaseState::Lost,
-            "the family job was still running when the lost lease was released"
-        );
-        let grace = ended_at.saturating_duration_since(stopped_at);
-        assert!(
-            grace < gobby_daemon::heartbeat::SHUTDOWN_GRACE / 2,
-            "the family job ended {grace:?} after the lease-lost exit; it must be cancelled at once, not drained"
-        );
-        assert!(
-            !started_after_loss,
-            "a family job started after the lease was lost"
-        );
-        Ok(())
-    })
-    .await
-}
-
-/// Writes the backend's PID once it is ready, then waits for the supervisor's EOF; the
-/// shutdown drain's SIGTERM ends it.
-const PID_UNTIL_EOF: &str = "import os,pathlib; (pathlib.Path(os.environ['GOBBY_HOME'])/'ready').write_text(str(os.getpid())); open(int(os.environ['GOBBY_SUPERVISOR_FD']),'rb').read()";
-
-#[tokio::test]
-async fn a_lease_whose_session_ends_during_the_shutdown_drain_is_seen_as_lost_and_aborts_the_draining_job()
--> Result<()> {
-    database_case(async |db| {
-        let home = TempDir::new()?;
-        let lease = db.lease("drain-loss-owner")?;
-        let application = lease.application_name().to_string();
-        let observer = lease.subscribe();
-        let lease = Arc::new(NamedLock::new(lease));
-        let claim =
-            claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
-        let argv = backend_argv(PID_UNTIL_EOF)?;
-        let mut config = backend_config(home.path(), &argv)?;
-        config
-            .environment
-            .insert("HOME".into(), home.path().as_os_str().to_owned());
-        config.drain_timeout = TERM_GRACE;
-        config.heartbeat_interval = Duration::from_millis(100);
-        let write_token = config.write_token.clone();
-        let supervisor = BackendSupervisor::with_lease(Some(Arc::clone(&lease)), claim, config);
-        // The job host is fenced by the lease watch, so a published loss aborts its job.
-        let state = RuntimeState {
-            mode: RunMode::Hub,
-            lease: Some(lease),
-            lease_state: Some(observer.clone()),
-            backend: supervisor.subscribe(),
-            backend_wait: supervisor.subscribe_wait(),
-            write_token,
-            terminal_route: Default::default(),
-        };
-        let running = Arc::new(Notify::new());
-        let ended: Arc<JobEnd> = Arc::default();
-        let family: &'static TimesAJob = Box::leak(Box::new(TimesAJob {
-            lease: observer.clone(),
-            running: Arc::clone(&running),
-            ended: Arc::clone(&ended),
-        }));
-        let families = prepare(PrepareInputs {
-            serve_pool: None,
-            home: home.path().to_owned(),
-            routes: BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]),
-            publisher: Arc::new(NoFrames),
-            backend: None,
-            lease: Some(observer),
-            epoch_source: Arc::new(NoStoredEpoch),
-            cpu_count: 8,
-            families: vec![family],
-            extensions: Extensions::new(),
-            startup: None,
-        })
-        .await
-        .map_err(|failure| anyhow::anyhow!("{}: {}", failure.family, failure.message))?;
-        let bootstrap = HubDatabaseBootstrap {
-            mode: RunMode::Hub,
-            hub_daemon_url: None,
-            hub_cert: None,
-            database_url: None,
-            api_key: None,
-            daemon_url: None,
-            bind_host: "127.0.0.1".into(),
-            daemon_port: 0,
-            websocket_port: 0,
-            front_door: Default::default(),
-        };
-        let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        let owner_home = home.path().to_owned();
-        let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            state
-                .run(
-                    supervisor, shutdown, bootstrap, terminals, owner_home, families,
-                )
-                .await
-        });
-        let _abort = AbortOnDrop(task.abort_handle());
-
-        timeout(Duration::from_secs(30), running.notified())
-            .await
-            .context("the family job never ran")?;
-        let pid: i32 = wait_for_file(&home.path().join("ready")).await?.parse()?;
-        stop.send(true)?;
-        // The worker drain reaps the backend just before the exit hook drains the jobs, so
-        // the session ends after the heartbeat loop has been left, with the job still running.
-        timeout(Duration::from_secs(30), async {
-            let mut poll = tokio::time::interval(Duration::from_millis(10));
-            loop {
-                // SAFETY: signal zero observes only the PID written by this test's backend.
-                if unsafe { libc::kill(pid, 0) } != 0 {
-                    break;
-                }
-                poll.tick().await;
-            }
-        })
-        .await
-        .context("the shutdown drain never reaped the backend")?;
-        let terminated_at = Instant::now();
-        let rows = db
-            .admin
-            .query(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1",
-                &[&application],
-            )
-            .await?;
-        assert_eq!(rows.len(), 1, "the lease session was not terminated");
-        let (at_job_end, ended_at) = timeout(Duration::from_secs(30), ended.wait())
-            .await
-            .context("the family job never ended after the lease session was terminated")?;
-
-        assert_eq!(
-            at_job_end,
-            LeaseState::Lost,
-            "the lease watch did not reach Lost before the draining job ended"
-        );
-        let grace = ended_at.saturating_duration_since(terminated_at);
-        assert!(
-            grace < gobby_daemon::heartbeat::SHUTDOWN_GRACE / 2,
-            "the draining job ended {grace:?} after the lease session ended; it must be aborted at once, not drained"
-        );
-        timeout(Duration::from_secs(30), task).await???;
-        Ok(())
-    })
-    .await
-}
-
-/// A pre-release heartbeat that fails without a failed lease query (here the lease lock held past
-/// the supervisor's bound) publishes no loss of its own; the monitor must still fail closed.
-#[tokio::test]
-async fn a_pre_release_heartbeat_error_that_publishes_no_loss_is_seen_as_lost_and_aborts_the_draining_job()
--> Result<()> {
-    database_case(async |db| {
-        let home = TempDir::new()?;
-        let lease = db.lease("drain-lock-owner")?;
-        let observer = lease.subscribe();
-        let lease = Arc::new(NamedLock::new(lease));
-        let claim =
-            claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
-        let argv = backend_argv(PID_UNTIL_EOF)?;
-        let mut config = backend_config(home.path(), &argv)?;
-        config
-            .environment
-            .insert("HOME".into(), home.path().as_os_str().to_owned());
-        config.drain_timeout = TERM_GRACE;
-        config.heartbeat_interval = Duration::from_millis(100);
-        config.lease_lock_limit = Duration::from_millis(500);
-        let write_token = config.write_token.clone();
-        let supervisor = BackendSupervisor::with_lease(Some(Arc::clone(&lease)), claim, config);
-        // The job host is fenced by the lease watch, so a published loss aborts its job.
-        let state = RuntimeState {
-            mode: RunMode::Hub,
-            lease: Some(Arc::clone(&lease)),
-            lease_state: Some(observer.clone()),
-            backend: supervisor.subscribe(),
-            backend_wait: supervisor.subscribe_wait(),
-            write_token,
-            terminal_route: Default::default(),
-        };
-        let running = Arc::new(Notify::new());
-        let ended: Arc<JobEnd> = Arc::default();
-        let family: &'static TimesAJob = Box::leak(Box::new(TimesAJob {
-            lease: observer.clone(),
-            running: Arc::clone(&running),
-            ended: Arc::clone(&ended),
-        }));
-        let families = prepare(PrepareInputs {
-            serve_pool: None,
-            home: home.path().to_owned(),
-            routes: BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]),
-            publisher: Arc::new(NoFrames),
-            backend: None,
-            lease: Some(observer),
-            epoch_source: Arc::new(NoStoredEpoch),
-            cpu_count: 8,
-            families: vec![family],
-            extensions: Extensions::new(),
-            startup: None,
-        })
-        .await
-        .map_err(|failure| anyhow::anyhow!("{}: {}", failure.family, failure.message))?;
-        let bootstrap = HubDatabaseBootstrap {
-            mode: RunMode::Hub,
-            hub_daemon_url: None,
-            hub_cert: None,
-            database_url: None,
-            api_key: None,
-            daemon_url: None,
-            bind_host: "127.0.0.1".into(),
-            daemon_port: 0,
-            websocket_port: 0,
-            front_door: Default::default(),
-        };
-        let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        let owner_home = home.path().to_owned();
-        let (stop, shutdown) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            state
-                .run(
-                    supervisor, shutdown, bootstrap, terminals, owner_home, families,
-                )
-                .await
-        });
-        let _abort = AbortOnDrop(task.abort_handle());
-
-        timeout(Duration::from_secs(30), running.notified())
-            .await
-            .context("the family job never ran")?;
-        let pid: i32 = wait_for_file(&home.path().join("ready")).await?.parse()?;
-        stop.send(true)?;
-        timeout(Duration::from_secs(30), async {
-            let mut poll = tokio::time::interval(Duration::from_millis(10));
-            loop {
-                // SAFETY: signal zero observes only the PID written by this test's backend.
-                if unsafe { libc::kill(pid, 0) } != 0 {
-                    break;
-                }
-                poll.tick().await;
-            }
-        })
-        .await
-        .context("the shutdown drain never reaped the backend")?;
-        // The PostgreSQL session stays healthy: only the lock wait of the next pre-release
-        // heartbeat fails, at its bound, while the exit hook drains the job.
-        let held = lease.lock_as("test lease holder").await;
-        let held_at = Instant::now();
-        let (at_job_end, ended_at) = timeout(Duration::from_secs(30), ended.wait())
-            .await
-            .context("the family job never ended while the lease lock was held")?;
-        // Release waits on the same lock, so it is freed once the job has ended.
-        drop(held);
-
-        assert_eq!(
-            at_job_end,
-            LeaseState::Lost,
-            "the lease watch did not reach Lost after the pre-release heartbeat failed"
-        );
-        let grace = ended_at.saturating_duration_since(held_at);
-        assert!(
-            grace < gobby_daemon::heartbeat::SHUTDOWN_GRACE / 2,
-            "the draining job ended {grace:?} after the lease lock was held; it must be aborted once the heartbeat fails, not drained"
-        );
-        timeout(Duration::from_secs(30), task).await???;
-        Ok(())
-    })
-    .await
-}
-
 /// A loss the pre-release monitor publishes without the lease lock leaves the session open. The
-/// next lifetime's acquisition must not reuse that authority under a Lost watch, or the fenced
-/// job host would run no job for the whole lifetime: it acquires afresh and publishes Active.
+/// next lifetime acquires afresh and publishes Active.
 #[tokio::test]
 async fn authority_published_lost_without_the_lock_is_acquired_afresh() -> Result<()> {
     database_case(async |db| {
@@ -2174,14 +1506,13 @@ pub(super) async fn lease_admin(
 }
 
 /// A family whose hooks report and can pause. `activate` signals `activating`, waits for
-/// `proceed` when given, and registers a job that signals `running` and never ends on its own.
+/// `proceed` when given.
 /// `deactivate` records the lease state it first ran under, signals `deactivating`, and waits
 /// for `resume` when given.
 struct PausesHooks {
     lease: watch::Receiver<LeaseState>,
     activating: Arc<Notify>,
     proceed: Option<Arc<Notify>>,
-    running: Arc<Notify>,
     at_deactivate: Arc<Mutex<Option<LeaseState>>>,
     deactivating: Arc<Notify>,
     resume: Option<Arc<Notify>>,
@@ -2194,7 +1525,6 @@ impl PausesHooks {
             lease,
             activating: Arc::new(Notify::new()),
             proceed: None,
-            running: Arc::new(Notify::new()),
             at_deactivate: Arc::default(),
             deactivating: Arc::new(Notify::new()),
             resume: None,
@@ -2217,7 +1547,7 @@ impl RouteFamily<FrontDoorState> for PausesHooks {
 
     fn activate<'a>(
         &'a self,
-        activation: &'a mut Activation<'_>,
+        _activation: &'a mut Activation<'_>,
     ) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
             // `notify_one` stores a permit, so a test that waits later still sees the signal.
@@ -2225,20 +1555,7 @@ impl RouteFamily<FrontDoorState> for PausesHooks {
             if let Some(proceed) = &self.proceed {
                 proceed.notified().await;
             }
-            let running = Arc::clone(&self.running);
-            let job: JobRun = Arc::new(move || {
-                let running = Arc::clone(&running);
-                Box::pin(async move {
-                    running.notify_one();
-                    std::future::pending::<()>().await;
-                    Ok(())
-                })
-            });
-            activation
-                .register_job("fixture_pauses_hooks.work", Duration::from_secs(1), job)
-                .map_err(|refused| HookError::Ordinary {
-                    message: format!("the fixture job was refused: {refused:?}"),
-                })
+            Ok(())
         })
     }
 
@@ -2269,7 +1586,7 @@ struct Runtime {
     home: TempDir,
 }
 
-/// Starts `RuntimeState::run` with a fenced job host, one family built from the lease's watch,
+/// Starts `RuntimeState::run` with one family built from the lease's watch,
 /// a 100 ms heartbeat and a `TERM_GRACE` drain unless `tune` changes them.
 async fn start_runtime(
     db: &TestDb,
@@ -2372,20 +1689,12 @@ open(int(os.environ['GOBBY_SUPERVISOR_FD']),'rb').read()
 #[tokio::test]
 async fn a_promote_while_a_lost_lease_drains_is_refused_and_installs_no_epoch() -> Result<()> {
     database_case(async |db| {
-        let running = Arc::new(Notify::new());
-        let family_running = Arc::clone(&running);
         let runtime = start_runtime(
             db,
             "drain-promote-owner",
             IGNORE_TERM,
             |config| config.drain_timeout = Duration::from_secs(5),
-            move |lease| {
-                Box::leak(Box::new(TimesAJob {
-                    lease,
-                    running: family_running,
-                    ended: Arc::default(),
-                }))
-            },
+            |lease| Box::leak(Box::new(PausesHooks::new(lease))),
         )
         .await?;
         let _abort = AbortOnDrop(runtime.task.abort_handle());
@@ -2661,23 +1970,6 @@ async fn lease_session_activity(db: &TestDb, application: &str) -> Result<(Strin
     ensure!(rows.len() == 1, "the lease session is not listed once");
     Ok((rows[0].try_get(0)?, rows[0].try_get(1)?))
 }
-
-/// Lease-scoped work whose admission ends the lifetime: `admit` records that it ran and fails.
-struct StopsAtAdmission {
-    admitted: bool,
-}
-
-impl LeaseScoped for StopsAtAdmission {
-    fn admit(&mut self) -> Result<()> {
-        self.admitted = true;
-        Err(anyhow::anyhow!("stopped at admission"))
-    }
-
-    fn end(&mut self, _: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
-    }
-}
-
 /// Waits for the paused activation, ends the lease session under it, waits until the lease
 /// sees its socket closed, and returns a peer that holds the freed lease. The peer keeps the
 /// run loop in standby afterwards, so no second activation pauses.
@@ -2748,74 +2040,14 @@ async fn a_lease_session_that_ends_during_activation_leaves_no_active_watch_at_t
 }
 
 #[tokio::test]
-async fn no_family_job_is_admitted_on_a_lease_that_ended_during_activation() -> Result<()> {
-    database_case(async |db| {
-        let (activating, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let (running, deactivating) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let at_deactivate: Arc<Mutex<Option<LeaseState>>> = Arc::default();
-        let (hook_activating, hook_proceed) = (Arc::clone(&activating), Arc::clone(&proceed));
-        let (hook_running, hook_deactivating) = (Arc::clone(&running), Arc::clone(&deactivating));
-        let hook_seen = Arc::clone(&at_deactivate);
-        let runtime = start_runtime(
-            db,
-            "admission-owner",
-            READY_UNTIL_EOF,
-            |_| {},
-            move |lease| {
-                Box::leak(Box::new(PausesHooks {
-                    activating: hook_activating,
-                    proceed: Some(hook_proceed),
-                    running: hook_running,
-                    at_deactivate: hook_seen,
-                    deactivating: hook_deactivating,
-                    ..PausesHooks::new(lease)
-                }))
-            },
-        )
-        .await?;
-        let _abort = AbortOnDrop(runtime.task.abort_handle());
-        let mut peer = end_the_session_during_activation(db, &runtime, &activating).await?;
-        let held = runtime.lease.lock_as("test lease holder").await;
-        proceed.notify_one();
-        let ran = timeout(
-            gobby_daemon::heartbeat::BASE_CADENCE + Duration::from_secs(3),
-            running.notified(),
-        )
-        .await
-        .is_ok();
-
-        assert!(
-            !ran,
-            "a family job ran on a lease whose session ended during activation"
-        );
-        drop(held);
-        timeout(Duration::from_secs(30), deactivating.notified())
-            .await
-            .context("the families were never deactivated")?;
-        let seen = *at_deactivate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_ne!(
-            seen,
-            Some(LeaseState::Active),
-            "the families were deactivated under an Active watch on a dead lease"
-        );
-        runtime.stop.send(true)?;
-        timeout(Duration::from_secs(30), runtime.task).await???;
-        peer.release().await
-    })
-    .await
-}
-
-#[tokio::test]
 async fn a_lease_lock_error_at_the_lifetime_start_leaves_no_active_watch_at_the_stop() -> Result<()>
 {
     database_case(async |db| {
         let (activating, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let (running, deactivating) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let deactivating = Arc::new(Notify::new());
         let at_deactivate: Arc<Mutex<Option<LeaseState>>> = Arc::default();
         let (hook_activating, hook_proceed) = (Arc::clone(&activating), Arc::clone(&proceed));
-        let (hook_running, hook_deactivating) = (Arc::clone(&running), Arc::clone(&deactivating));
+        let hook_deactivating = Arc::clone(&deactivating);
         let hook_seen = Arc::clone(&at_deactivate);
         let runtime = start_runtime(
             db,
@@ -2826,7 +2058,6 @@ async fn a_lease_lock_error_at_the_lifetime_start_leaves_no_active_watch_at_the_
                 Box::leak(Box::new(PausesHooks {
                     activating: hook_activating,
                     proceed: Some(hook_proceed),
-                    running: hook_running,
                     at_deactivate: hook_seen,
                     deactivating: hook_deactivating,
                     ..PausesHooks::new(lease)
@@ -2855,10 +2086,6 @@ async fn a_lease_lock_error_at_the_lifetime_start_leaves_no_active_watch_at_the_
             "a lease lock error at the lifetime start left the watch Active through the stop"
         );
         assert!(
-            running.notified().now_or_never().is_none(),
-            "a family job ran in a lifetime whose start failed"
-        );
-        assert!(
             joined.is_err(),
             "the runtime did not fail on the lease lock error: {joined:?}"
         );
@@ -2868,7 +2095,7 @@ async fn a_lease_lock_error_at_the_lifetime_start_leaves_no_active_watch_at_the_
 }
 
 #[tokio::test]
-async fn the_supervised_lifetime_admits_only_after_a_heartbeat_on_the_lease_session() -> Result<()>
+async fn the_supervised_lifetime_spawns_only_after_a_heartbeat_on_the_lease_session() -> Result<()>
 {
     database_case(async |db| {
         let home = TempDir::new()?;
@@ -2883,52 +2110,32 @@ async fn the_supervised_lifetime_admits_only_after_a_heartbeat_on_the_lease_sess
         let lease = Arc::new(NamedLock::new(lease));
         let claim =
             claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
-        let argv = backend_argv(
-            "import os,pathlib; (pathlib.Path(os.environ['GOBBY_HOME'])/'starts').write_text('a')",
-        )?;
-        let mut config = backend_config(home.path(), &argv)?;
+        let mut config = backend_config(home.path(), &backend_argv(READY_UNTIL_EOF)?)?;
         config
             .environment
             .insert("HOME".into(), home.path().as_os_str().to_owned());
-        config.heartbeat_interval = Duration::from_millis(100);
-        let mut supervisor = BackendSupervisor::with_lease(Some(Arc::clone(&lease)), claim, config);
-        let (_stop, rx) = watch::channel(false);
-        let mut scoped = StopsAtAdmission { admitted: false };
-        let result = timeout(
-            Duration::from_secs(10),
-            supervisor.run_ending(rx, &mut scoped),
-        )
-        .await
-        .context("the lifetime did not end at its admission")?;
+        config.heartbeat_interval = Duration::from_secs(3600);
+        let mut supervisor = BackendSupervisor::with_lease(Some(lease), claim, config);
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { supervisor.run(rx).await });
+        let _abort = AbortOnDrop(task.abort_handle());
+        wait_for_file(&home.path().join("ready")).await?;
         let (after, changed_after) = lease_session_activity(db, &application).await?;
 
-        match &result {
-            Err(error) => assert!(
-                format!("{error:#}").contains("stopped at admission"),
-                "the lifetime failed for another reason: {error:#}"
-            ),
-            Ok(exit) => panic!("the lifetime did not end at its admission: {exit:?}"),
-        }
-        assert!(scoped.admitted, "the lifetime never admitted its work");
         assert_eq!(
             after, "SELECT 1",
-            "the lifetime admitted its work with no heartbeat on the lease session"
+            "the worker was spawned with no heartbeat on the lease session"
         );
         assert!(
             changed_after > changed_before,
-            "the lease session did not run a statement before the admission"
+            "the lease session did not run a statement before spawn"
         );
-        assert!(
-            !home.path().join("starts").exists(),
-            "a worker was spawned although the admission failed"
-        );
-        let mut held = lease.lock_as("test").await;
+        stop.send(true)?;
         assert_eq!(
-            held.fence().map(|fence| fence.epoch),
-            Some(1),
-            "the failed admission released or discarded the lease session"
+            timeout(Duration::from_secs(30), task).await???,
+            SupervisorExit::Stopped
         );
-        held.release().await
+        Ok(())
     })
     .await
 }
@@ -3025,27 +2232,6 @@ fn exit_read_hold() -> (watch::Sender<bool>, Arc<Notify>, ExitReadHold) {
         parked: Arc::clone(&parked),
     };
     (held, parked, hold)
-}
-
-/// Lease-scoped work whose end signals `ending` and then waits for `proceed`.
-struct PausesAtEnd {
-    ending: Arc<Notify>,
-    proceed: Arc<Notify>,
-}
-
-impl LeaseScoped for PausesAtEnd {
-    fn admit(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    fn end(&mut self, _: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
-        let (ending, proceed) = (Arc::clone(&self.ending), Arc::clone(&self.proceed));
-        // `notify_one` stores a permit, so neither side can miss the other.
-        async move {
-            ending.notify_one();
-            proceed.notified().await;
-        }
-    }
 }
 
 /// Whether the process `pid` is gone within `bound`, probed every 10 ms.
@@ -3252,25 +2438,16 @@ async fn a_lease_is_published_lost_before_its_release_waits_on_the_lease_lock() 
         .await?;
         let mut status = run.supervisor.subscribe();
         let mut supervisor = run.supervisor;
-        let (ending, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let mut scoped = PausesAtEnd {
-            ending: Arc::clone(&ending),
-            proceed: Arc::clone(&proceed),
-        };
         let (stop, rx) = watch::channel(false);
-        let task = tokio::spawn(async move { supervisor.run_ending(rx, &mut scoped).await });
+        let task = tokio::spawn(async move { supervisor.run(rx).await });
         let _abort = AbortOnDrop(task.abort_handle());
         wait_for_file(&run.home.path().join("ready")).await?;
-        stop.send(true)?;
-        timeout(Duration::from_secs(30), ending.notified())
-            .await
-            .context("the lifetime never reached its pre-release end")?;
         let held = run.lease.lock_as("test lease holder").await;
         ensure!(
             *run.observer.borrow() == LeaseState::Active,
-            "the lease was not Active at the pre-release end"
+            "the lease was not Active before stop"
         );
-        proceed.notify_one();
+        stop.send(true)?;
 
         let lost = lease_within(&mut run.observer, Duration::from_secs(3), LeaseState::Lost).await;
         assert!(

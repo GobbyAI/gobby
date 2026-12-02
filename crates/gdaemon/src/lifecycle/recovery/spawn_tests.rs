@@ -28,9 +28,8 @@ use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_test_support::database::start_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 use tokio_postgres::NoTls;
 
 use super::RECOVERY_ORDER;
@@ -38,9 +37,7 @@ use super::driver::RecoveryDriver;
 use super::tests::{Completions, capturing};
 use crate::front_door::FrontDoorState;
 use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
-use crate::lifecycle::backend::{
-    BackendConfig, BackendStatus, BackendSupervisor, LeaseScoped, SupervisorExit,
-};
+use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -1065,25 +1062,6 @@ async fn a_dead_worker_reports_recovery_pending_during_its_backoff() {
     );
 }
 
-struct PausesAtEnd {
-    ending: Arc<Notify>,
-    proceed: Arc<Notify>,
-}
-
-impl LeaseScoped for PausesAtEnd {
-    fn admit(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    fn end(&mut self, _: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
-        let (ending, proceed) = (Arc::clone(&self.ending), Arc::clone(&self.proceed));
-        async move {
-            ending.notify_one();
-            proceed.notified().await;
-        }
-    }
-}
-
 #[tokio::test]
 async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
     let url = match database_url_for_tests() {
@@ -1128,13 +1106,8 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
         Vec::new(),
     );
     let mut supervisor =
-        BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Rust)
+        BackendSupervisor::with_runner(Some(Arc::clone(&lease)), claim, config, RunnerMode::Rust)
             .with_recovery(Arc::new(driver));
-    let (ending, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let mut scoped = PausesAtEnd {
-        ending: Arc::clone(&ending),
-        proceed: Arc::clone(&proceed),
-    };
     let (_stop, stop_rx) = watch::channel(false);
     let observe = async {
         ensure!(
@@ -1144,18 +1117,16 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
             .await,
             "the worker's recovery order must mark the row ready"
         );
+        let held = lease.lock_as("test holds final release").await;
         loss.publish();
-        timeout(Duration::from_secs(30), ending.notified())
-            .await
-            .context("the lifetime never reached lease-scoped teardown")?;
-        assert!(
-            recovery_pending(),
-            "the startup row still reports ready while lease-scoped teardown is held"
+        ensure!(
+            wait_until(SPAWN_WAIT, recovery_pending).await,
+            "the startup row is still ready while the final release is held"
         );
-        proceed.notify_one();
+        drop(held);
         Ok(())
     };
-    let (exit, ()) = tokio::try_join!(supervisor.run_ending(stop_rx, &mut scoped), observe)?;
+    let (exit, ()) = tokio::try_join!(supervisor.run(stop_rx), observe)?;
     assert_eq!(exit, SupervisorExit::LeaseLost);
     assert!(recovery_pending(), "the row stays pending after teardown");
     Ok(())
