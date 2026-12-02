@@ -11,6 +11,7 @@
 //! in is handed to completion, which checks it against the authorized scope.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::request::Parts;
 use gobby_core::tool_results::envelope::ResultForm;
@@ -237,6 +238,8 @@ pub(super) struct McpLeg<'a> {
     pub(super) proxy: ProxyCall<'a>,
     pub(super) caller: &'a CanonicalCall,
     pub(super) intent: Option<&'a str>,
+    /// How long the wrapper waits for the endpoint, when the call is guarded.
+    pub(super) limit: Option<Duration>,
 }
 
 /// What a Proxy dispatch on `/mcp` answers.
@@ -247,15 +250,27 @@ pub(super) enum McpAnswer {
     ToolResult(Value),
 }
 
-/// Dispatches `leg` through `backend` and completes a dispatched result through `hook`: the
-/// pair the endpoint ran in is checked against the scope, then the after phase and offload.
-pub(super) async fn dispatch_mcp(
+/// Dispatches `leg` through `backend`, holding `effect` until the endpoint has answered, and
+/// completes a dispatched result through `hook`: the pair the endpoint ran in is checked
+/// against the scope, then the after phase and offload.
+///
+/// Only the wait for the endpoint is bounded by the wrapper's limit. `None` means the limit
+/// passed first: nothing was completed, and the effect is released. Once a reply is in
+/// hand, completion runs to its end, so no after frame or result write follows an answer.
+pub(super) async fn dispatch_mcp<E>(
     backend: &ProxyBackend,
     hook: &dyn PostDispatch,
     leg: McpLeg<'_>,
-) -> McpAnswer {
+    effect: E,
+) -> Option<McpAnswer> {
     let (context, call) = (leg.proxy.context, leg.proxy.call);
-    match backend.call(leg.proxy).await {
+    let sent = backend.call(leg.proxy);
+    let replied = match leg.limit {
+        Some(limit) => tokio::time::timeout(limit, sent).await.ok()?,
+        None => sent.await,
+    };
+    drop(effect);
+    Some(match replied {
         Ok(Proxied::Answered(answer)) => McpAnswer::Shaped(answer),
         Ok(Proxied::Dispatched(dispatched)) => {
             let Dispatched {
@@ -298,5 +313,5 @@ pub(super) async fn dispatch_mcp(
             }
         }
         Err(error) => McpAnswer::Shaped(error_answer(call, &error)),
-    }
+    })
 }

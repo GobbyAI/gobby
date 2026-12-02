@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,6 +91,8 @@ struct Log {
     sends: Mutex<Vec<Value>>,
     handed: Mutex<Vec<Handed>>,
     leases: AtomicUsize,
+    /// How long the scripted worker takes to answer an after phase, in milliseconds.
+    after_delay_ms: AtomicU64,
 }
 
 impl Log {
@@ -138,6 +140,8 @@ impl WorkerChannel for Scripted {
                 .pop_front()
                 .ok_or(ChannelError)?
         } else {
+            let delay = self.log.after_delay_ms.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
             json!({"after_ran": true, "after_error": null, "tracked": true, "refused": null})
         };
         Ok(json!({
@@ -178,6 +182,8 @@ enum Ep {
     Echo(Value, fn(&mut Value)),
     /// Answers exactly this reply.
     Reply(Value),
+    /// As [`Ep::Echo`] with this result and no tweak, after this long.
+    Slow(Duration, Value),
     /// Reads the request and closes without answering.
     Lost,
 }
@@ -225,6 +231,10 @@ async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr 
                         reply
                     }
                     Some(Ep::Reply(reply)) => reply,
+                    Some(Ep::Slow(delay, result)) => {
+                        tokio::time::sleep(delay).await;
+                        echoed(&request, result)
+                    }
                     Some(Ep::Lost) | None => return,
                 };
                 let bytes = reply.to_string();
@@ -939,6 +949,58 @@ fn a_lost_reply_answers_that_the_call_may_have_run_with_no_after_phase() {
         assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
     });
     assert!(hub.stored().is_empty());
+}
+
+/// The first wait tool the wrapper contract names: a call the wrapper guards with a limit.
+fn wait_tool() -> String {
+    let contract: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../gmcp/contracts/mcp_wrapper.v1.json"
+    )))
+    .expect("the wrapper contract");
+    contract["wait_tool_names"][0]
+        .as_str()
+        .expect("a wait tool name")
+        .to_owned()
+}
+
+/// The wrapper's limit bounds only the wait for the endpoint. A guarded call whose endpoint
+/// answers within the limit completes in full even when its after phase outlasts it: the
+/// caller gets the result, never a timeout while an after frame it started still runs. An
+/// endpoint that answers after the limit is answered as a timeout (the wrapper's, or the
+/// compat client's own deadline at the same instant), and no after frame follows it.
+#[test]
+fn the_wrapper_limit_bounds_the_endpoint_wait_and_never_cuts_off_completion() {
+    // The limit is the 0.1 s timeout plus the wrapper's 5 s grace.
+    let past_the_limit = Duration::from_secs(7);
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let wait = wait_tool();
+        let arguments = json!({"timeout": 0.1});
+
+        let completes = Fixture::new(&hub, true).await;
+        completes.decide(ticketed(REMOTE, &wait, arguments.clone()));
+        completes.endpoint(Ep::Echo(json!({"success": true, "done": true}), untouched));
+        let delay = u64::try_from(past_the_limit.as_millis()).expect("a short delay");
+        completes.log.after_delay_ms.store(delay, Ordering::SeqCst);
+        let (_, result) = completes.call(REMOTE, &wait, arguments.clone(), None).await;
+        assert_eq!(parsed(&result), json!({"done": true}), "{result}");
+        assert_eq!(
+            completes.log.events(),
+            ["op before", "endpoint", "op after"]
+        );
+
+        let times_out = Fixture::new(&hub, true).await;
+        times_out.decide(ticketed(REMOTE, &wait, arguments.clone()));
+        times_out.endpoint(Ep::Slow(past_the_limit, json!({"success": true})));
+        let (_, result) = times_out.call(REMOTE, &wait, arguments, None).await;
+        let timed_out = parsed(&result)["mcp_wrapper_timeout"] == true
+            || text(&result) == "Error: the call may have run; its reply was lost";
+        assert!(timed_out, "{result}");
+        // The endpoint's late reply arrives with nobody waiting; nothing completes it.
+        tokio::time::sleep(past_the_limit).await;
+        assert_eq!(times_out.log.events(), ["op before", "endpoint"]);
+    });
 }
 
 fn as_tool_result(reply: &mut Value) {

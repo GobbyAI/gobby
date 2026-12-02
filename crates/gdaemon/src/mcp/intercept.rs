@@ -366,13 +366,10 @@ impl Call<'_> {
                     },
                     caller: &caller,
                     intent: read.intent.as_deref(),
+                    limit: guard.limit(),
                 };
-                let _effect = (effect, running);
-                let proxied = proxy_backend::dispatch_mcp(proxy, hook, leg);
-                let answered = match guard.limit() {
-                    Some(limit) => tokio::time::timeout(limit, proxied).await.ok(),
-                    None => Some(proxied.await),
-                };
+                let answered =
+                    proxy_backend::dispatch_mcp(proxy, hook, leg, (effect, running)).await;
                 match answered {
                     Some(McpAnswer::Shaped(result)) => result,
                     Some(McpAnswer::ToolResult(result)) => {
