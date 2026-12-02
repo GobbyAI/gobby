@@ -5,8 +5,15 @@
 //! (src/gobby/storage/interactive_credentials.py:431).
 //!
 //! Errors name what was refused, never a value: the URL carries the bootstrap password.
+//!
+//! The URL is split the way libpq's `conninfo_uri_parse_options` (fe-connect.c) splits it, byte
+//! for byte, not by a generic URL parser: libpq keeps a port's text as written, reads a
+//! comma-separated host list with a port element per host, and has no fragment. Only the URL form
+//! is read, since the bootstrap accepts only `postgresql://` and `postgres://` database URLs
+//! (src/gobby/config/bootstrap.py, `_validate_managed_database_url`).
 
-use url::Url;
+/// The URI prefixes libpq recognizes, compared case-sensitively as `uri_prefix_length` does.
+const URI_PREFIXES: [&str; 2] = ["postgresql://", "postgres://"];
 
 /// libpq's connection keywords in its option table order (`PQconndefaults`), which is the order
 /// `conninfo_to_dict` returns them in. Taken from libpq 18.0 as psycopg 3.3.4 (binary) bundles it.
@@ -67,7 +74,7 @@ const LIBPQ_KEYWORDS: [&str; 50] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConninfoError {
     NotAUrl,
-    Scheme,
+    Ipv6Host,
     PercentEncoding,
     QueryParameter,
     UnknownKeyword,
@@ -82,39 +89,71 @@ pub(crate) struct Conninfo {
 }
 
 impl Conninfo {
-    /// `conninfo_to_dict(url)`: the URL's user, password, host, port, database and query
+    /// `conninfo_to_dict(url)`: the URL's user, password, hosts, ports, database and query
     /// parameters as libpq reads them, in libpq's keyword order. A query parameter overrides the
     /// URL part of the same keyword; `ssl=true` reads as `sslmode=require`, as in libpq.
     pub(crate) fn from_url(database_url: &str) -> Result<Self, ConninfoError> {
-        let url = Url::parse(database_url).map_err(|_| ConninfoError::NotAUrl)?;
-        if !matches!(url.scheme(), "postgresql" | "postgres") {
-            return Err(ConninfoError::Scheme);
-        }
+        let rest = URI_PREFIXES
+            .iter()
+            .find_map(|prefix| database_url.strip_prefix(prefix))
+            .ok_or(ConninfoError::NotAUrl)?;
         let mut parsed = Self::default();
-        if !url.username().is_empty() {
-            parsed.set("user", percent_decode(url.username())?);
+
+        // Credentials: present when an `@` comes before the first `/`.
+        let rest = match rest.find(['@', '/']) {
+            Some(at) if rest.as_bytes()[at] == b'@' => {
+                let credentials = &rest[..at];
+                let (user, password) = match credentials.split_once(':') {
+                    Some((user, password)) => (user, Some(password)),
+                    None => (credentials, None),
+                };
+                if !user.is_empty() {
+                    parsed.set("user", percent_decode(user)?);
+                }
+                if let Some(password) = password.filter(|password| !password.is_empty()) {
+                    parsed.set("password", percent_decode(password)?);
+                }
+                &rest[at + 1..]
+            }
+            _ => rest,
+        };
+
+        // Hosts and ports: one element of each per comma, joined back with commas.
+        let Authority {
+            hosts,
+            ports,
+            terminator,
+            tail,
+        } = split_authority(rest)?;
+        if !hosts.is_empty() {
+            parsed.set("host", percent_decode(&hosts)?);
         }
-        if let Some(password) = url.password().filter(|password| !password.is_empty()) {
-            parsed.set("password", percent_decode(password)?);
+        if !ports.is_empty() {
+            parsed.set("port", percent_decode(&ports)?);
         }
-        if let Some(host) = url.host_str().filter(|host| !host.is_empty()) {
-            let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-                Some(address) => address.to_owned(),
-                None => percent_decode(host)?,
-            };
-            parsed.set("host", host);
-        }
-        if let Some(port) = url.port() {
-            parsed.set("port", port.to_string());
-        }
-        let path = url.path().strip_prefix('/').unwrap_or(url.path());
-        if !path.is_empty() {
-            parsed.set("dbname", percent_decode(path)?);
-        }
-        for parameter in query_parameters(url.query().unwrap_or_default())? {
+
+        // The database name runs from the `/` to the first `?`; then the query.
+        let query = match terminator {
+            Some(b'/') => {
+                let (dbname, query) = match tail.split_once('?') {
+                    Some((dbname, query)) => (dbname, Some(query)),
+                    None => (tail, None),
+                };
+                if !dbname.is_empty() {
+                    parsed.set("dbname", percent_decode(dbname)?);
+                }
+                query
+            }
+            Some(_) => Some(tail),
+            None => None,
+        };
+        for parameter in query_parameters(query.unwrap_or_default())? {
             let (key, value) = parameter
                 .split_once('=')
                 .ok_or(ConninfoError::QueryParameter)?;
+            if value.contains('=') {
+                return Err(ConninfoError::QueryParameter);
+            }
             let (key, value) = (percent_decode(key)?, percent_decode(value)?);
             if key == "ssl" {
                 if value != "true" {
@@ -167,6 +206,78 @@ impl Conninfo {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// What libpq reads from a URL's authority.
+struct Authority<'a> {
+    /// The hosts, still percent-encoded, joined with commas.
+    hosts: String,
+    /// One port element per host, still percent-encoded, joined with commas.
+    ports: String,
+    /// The byte that ended the authority: `/`, `?`, or none at the end.
+    terminator: Option<u8>,
+    /// The text after the terminator.
+    tail: &'a str,
+}
+
+/// The authority as libpq splits it. A bracketed IPv6 host loses its brackets, must not be
+/// empty, and must be followed by `:`, `/`, `?`, `,` or the end.
+fn split_authority(text: &str) -> Result<Authority<'_>, ConninfoError> {
+    let bytes = text.as_bytes();
+    let (mut hosts, mut ports) = (String::new(), String::new());
+    let mut index = 0;
+    loop {
+        if bytes.get(index) == Some(&b'[') {
+            let start = index + 1;
+            let close = text[start..]
+                .find(']')
+                .map(|offset| start + offset)
+                .ok_or(ConninfoError::Ipv6Host)?;
+            if close == start {
+                return Err(ConninfoError::Ipv6Host);
+            }
+            hosts.push_str(&text[start..close]);
+            index = close + 1;
+            if !matches!(bytes.get(index), None | Some(b':' | b'/' | b'?' | b',')) {
+                return Err(ConninfoError::Ipv6Host);
+            }
+        } else {
+            let end = element_end(text, index, b":/?,");
+            hosts.push_str(&text[index..end]);
+            index = end;
+        }
+        if bytes.get(index) == Some(&b':') {
+            let end = element_end(text, index + 1, b"/?,");
+            ports.push_str(&text[index + 1..end]);
+            index = end;
+        }
+        if bytes.get(index) != Some(&b',') {
+            break;
+        }
+        hosts.push(',');
+        ports.push(',');
+        index += 1;
+    }
+    let terminator = bytes.get(index).copied();
+    let tail = if terminator.is_some() {
+        &text[index + 1..]
+    } else {
+        ""
+    };
+    Ok(Authority {
+        hosts,
+        ports,
+        terminator,
+        tail,
+    })
+}
+
+/// The index of the first of `stops` at or after `from`, or the end of `text`.
+fn element_end(text: &str, from: usize, stops: &[u8]) -> usize {
+    text.as_bytes()[from..]
+        .iter()
+        .position(|byte| stops.contains(byte))
+        .map_or(text.len(), |offset| from + offset)
 }
 
 /// The `key=value` parameters of a URL query as libpq splits them: an empty query has none, one

@@ -151,6 +151,150 @@ const VECTORS: &[(&str, &str, &str, &str)] = &[
         "pw",
         "user=r dbname=db host=h options=-ctimezone=UTC password=pw",
     ),
+    // The authority as libpq reads it: the port's text is kept as written, and a host list keeps
+    // one host and one port element per comma, empty elements included.
+    (
+        "postgresql://localhost:05432/db",
+        "r",
+        "pw",
+        "dbname=db host=localhost port=05432 options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h:port/db",
+        "r",
+        "pw",
+        "dbname=db host=h port=port options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h:99999/db",
+        "r",
+        "pw",
+        "dbname=db host=h port=99999 options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h1:5432,h2:5433/db",
+        "r",
+        "pw",
+        "dbname=db host=h1,h2 port=5432,5433 options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://u:pw@h1:5432,h2:5433/db?sslmode=disable",
+        "r",
+        "pw",
+        "user=r password=pw dbname=db host=h1,h2 port=5432,5433 options=-ctimezone=UTC \
+         sslmode=disable",
+    ),
+    (
+        "postgresql://h1,h2/db",
+        "r",
+        "pw",
+        "dbname=db host=h1,h2 port=, options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h1:5432,h2/db",
+        "r",
+        "pw",
+        "dbname=db host=h1,h2 port=5432, options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h1,h2:5433/db",
+        "r",
+        "pw",
+        "dbname=db host=h1,h2 port=,5433 options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h1:,h2:5433/db",
+        "r",
+        "pw",
+        "dbname=db host=h1,h2 port=,5433 options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h1,,h2/db",
+        "r",
+        "pw",
+        "dbname=db host=h1,,h2 port=,, options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://,h2/db",
+        "r",
+        "pw",
+        "dbname=db host=,h2 port=, options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h1:5432,/db",
+        "r",
+        "pw",
+        "dbname=db host=h1, port=5432, options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://[::1]:5432,[fe80::1]:5433/db",
+        "r",
+        "pw",
+        "dbname=db host=::1,fe80::1 port=5432,5433 options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://[::1],h2:5433/db",
+        "r",
+        "pw",
+        "dbname=db host=::1,h2 port=,5433 options=-ctimezone=UTC user=r password=pw",
+    ),
+    // The joined host list is percent-decoded as one value, so an encoded comma becomes a
+    // separator.
+    (
+        "postgresql://h%2C1:5432/db",
+        "r",
+        "pw",
+        "dbname=db host=h,1 port=5432 options=-ctimezone=UTC user=r password=pw",
+    ),
+    // libpq has no fragment: `#` belongs to the database name.
+    (
+        "postgresql://h/db#frag",
+        "r",
+        "pw",
+        "dbname=db#frag host=h options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h:5432?dbname=x",
+        "r",
+        "pw",
+        "dbname=x host=h port=5432 options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://h?dbname=x",
+        "r",
+        "pw",
+        "dbname=x host=h options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://",
+        "r",
+        "pw",
+        "options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql:///db",
+        "r",
+        "pw",
+        "dbname=db options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgres://h/db",
+        "r",
+        "pw",
+        "dbname=db host=h options=-ctimezone=UTC user=r password=pw",
+    ),
+    (
+        "postgresql://u@h/db",
+        "r",
+        "pw",
+        "user=r dbname=db host=h options=-ctimezone=UTC password=pw",
+    ),
+    (
+        "postgresql://h/d%20b",
+        "r",
+        "pw",
+        "dbname='d b' host=h options=-ctimezone=UTC user=r password=pw",
+    ),
 ];
 
 #[test]
@@ -182,6 +326,11 @@ fn interactive_dsn_refuses_what_libpq_refuses() {
         "postgresql://h/db?application_name=%00",
         "postgresql://h/db?&sslmode=disable",
         "postgresql://h/db?sslmode=disable&&keepalives=1",
+        "postgresql://h/db?application_name=a=b",
+        "POSTGRESQL://h/db",
+        "postgresql://[::1/db",
+        "postgresql://[]/db",
+        "postgresql://[::1]x/db",
         "not a url",
     ] {
         assert!(
