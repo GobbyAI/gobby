@@ -13,8 +13,10 @@
 //! every field `Connection` names (from the trailers too). It then carries only the verified
 //! credential's own set: an API key's identity headers and the front-door proof, the class A
 //! cookie, or a bearer with the owner, project and session headers agent admission checked
-//! beside it. A request to the compatibility endpoint also carries the internal-call proof;
-//! no other path does, and no forwarded request carries the caller-class header.
+//! beside it. A request to the compatibility endpoint also carries the internal-call proof
+//! and the inbound request's own session selectors and project headers, which select the
+//! call's scope there as on Python's route; no other path does, and no forwarded request
+//! carries the caller-class header.
 //!
 //! `X-Gobby-CLI-Internal` and `X-Gobby-Runtime-Grant` stay forwardable. Neither is a
 //! credential the front door verifies: family code sets the CLI-internal marker on purpose,
@@ -28,6 +30,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, HttpBody as _};
 use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE};
@@ -139,6 +142,13 @@ impl InternalCaller {
         Self { state }
     }
 
+    /// The same caller with every connect to the backend bounded by `timeout`. A connect
+    /// past it is unavailable, as a refused one is.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.state.client = self.state.client.with_connect_timeout(timeout);
+        self
+    }
+
     /// The family context extensions holding the service as an `Arc<dyn InternalCall>`:
     /// the backend at `target`, over a proxy client built for the daemon's start `form`,
     /// proving the front door with `auth`'s secret.
@@ -155,9 +165,11 @@ impl InternalCaller {
         extensions
     }
 
-    /// The outgoing request for `outbound` carrying only `credential`'s set.
+    /// The outgoing request for `outbound` carrying only `credential`'s set, plus, to the
+    /// compatibility endpoint, the `inbound` request's scope headers.
     fn request(
         &self,
+        inbound: &HeaderMap,
         credential: &VerifiedCredential,
         outbound: OutboundRequest,
     ) -> Result<Request<Body>, InternalCallError> {
@@ -194,6 +206,7 @@ impl InternalCaller {
             }
         }
         if is_compat_path(&path) {
+            carry_scope_headers(inbound, &mut headers);
             self.state.auth.stamp_internal_call(&mut headers);
         }
         let target = match query {
@@ -293,9 +306,24 @@ impl InternalCall for InternalCaller {
             {
                 return Err(InternalCallError::DaemonOwnedUnsupported);
             }
-            let request = self.request(credential, outbound)?;
+            let request = self.request(&inbound.headers, credential, outbound)?;
             self.send(request).await
         })
+    }
+}
+
+/// Carries the inbound request's session selectors and project headers into `headers`,
+/// since the compatibility endpoint selects a call's scope from them as Python's own
+/// route does. A header the credential already bound keeps its bound values.
+fn carry_scope_headers(inbound: &HeaderMap, headers: &mut HeaderMap) {
+    for name in SESSION_SELECTOR_HEADERS.into_iter().chain(PROJECT_HEADERS) {
+        let name = header_name(name);
+        if headers.contains_key(&name) {
+            continue;
+        }
+        for value in inbound.get_all(&name) {
+            headers.append(name.clone(), value.clone());
+        }
     }
 }
 
