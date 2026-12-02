@@ -97,6 +97,7 @@ const SIGNING_KEY: [u8; 32] = [13; 32];
 const FORGING_KEY: [u8; 32] = [14; 32];
 /// A loopback peer, which break-glass needs.
 const PEER: &str = "127.0.0.1:4000";
+const COMPAT_PREFIX: &str = "/api/internal/mcp-compat/";
 const CONTEXT_PATH: &str = "/api/internal/mcp-compat/tools/context";
 const MIB: usize = 1024 * 1024;
 
@@ -226,6 +227,8 @@ enum Ctx {
     Session(Option<&'static str>),
     /// Python's own refusal, raised through the endpoint.
     Status(u16, Value),
+    /// `status` and `body` as they stand, after `delay`.
+    Raw(Duration, u16, Value),
 }
 
 /// What the endpoint's call route answers.
@@ -237,9 +240,14 @@ enum Ep {
     Tool(Value),
 }
 
+#[derive(Default)]
 struct Script {
     contexts: Mutex<VecDeque<Ctx>>,
     calls: Mutex<VecDeque<Ep>>,
+    /// What the endpoint's other routes (list and schema) answer, in order.
+    compat: Mutex<VecDeque<(u16, Value)>>,
+    /// What Python's own routes answer, by method and target; any other answers as relayed.
+    routes: Mutex<BTreeMap<String, (u16, Value)>>,
 }
 
 fn dispatched(request: &Value, project: &str, result_type: &str, result: Value) -> Value {
@@ -269,7 +277,14 @@ fn answer(status: u16, body: &Value) -> hyper::Response<Full<Bytes>> {
         .expect("a reply")
 }
 
-fn reply(log: &Log, script: &Script, method: &Method, target: &str, body: &[u8]) -> (u16, Value) {
+/// The stand-in's answer to one request: its status, its body, and how long it waits first.
+fn reply(
+    log: &Log,
+    script: &Script,
+    method: &Method,
+    target: &str,
+    body: &[u8],
+) -> (u16, Value, Duration) {
     let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     if target == CONTEXT_PATH {
         log.note("context".into());
@@ -286,8 +301,10 @@ fn reply(log: &Log, script: &Script, method: &Method, target: &str, body: &[u8])
                     "compat": 1, "session_id": session, "project_id": CALLER_PROJECT,
                     "dispatch_project_id": DISPATCH_PROJECT,
                 }),
+                Duration::ZERO,
             ),
-            Ctx::Status(status, body) => (status, body),
+            Ctx::Status(status, body) => (status, body, Duration::ZERO),
+            Ctx::Raw(delay, status, body) => (status, body, delay),
         };
     }
     if target == COMPAT_CALL_PATH {
@@ -297,14 +314,24 @@ fn reply(log: &Log, script: &Script, method: &Method, target: &str, body: &[u8])
             .expect("the send log")
             .push(request.clone());
         let step = script.calls.lock().expect("the call script").pop_front();
+        let now = Duration::ZERO;
         return match step {
-            Some(Ep::Echo(project, result)) => (200, dispatched(&request, project, "dict", result)),
+            Some(Ep::Echo(project, result)) => {
+                (200, dispatched(&request, project, "dict", result), now)
+            }
             Some(Ep::Tool(result)) => (
                 200,
                 dispatched(&request, DISPATCH_PROJECT, "call_tool_result", result),
+                now,
             ),
-            None => (500, json!({"error": "unscripted"})),
+            None => (500, json!({"error": "unscripted"}), now),
         };
+    }
+    if target.starts_with(COMPAT_PREFIX) {
+        log.note(format!("compat {target}"));
+        let step = script.compat.lock().expect("the compat script").pop_front();
+        let (status, body) = step.unwrap_or((500, json!({"error": "unscripted"})));
+        return (status, body, Duration::ZERO);
     }
     log.note(format!("relay {method} {target}"));
     log.relays.lock().expect("the relay log").push((
@@ -312,7 +339,15 @@ fn reply(log: &Log, script: &Script, method: &Method, target: &str, body: &[u8])
         target.to_owned(),
         String::from_utf8_lossy(body).into_owned(),
     ));
-    (200, json!({"relayed": format!("{method} {target}")}))
+    let routed = script
+        .routes
+        .lock()
+        .expect("the route script")
+        .get(&format!("{method} {target}"))
+        .cloned();
+    let (status, body) =
+        routed.unwrap_or_else(|| (200, json!({"relayed": format!("{method} {target}")})));
+    (status, body, Duration::ZERO)
 }
 
 async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
@@ -334,7 +369,9 @@ async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
                             .map(|body| body.to_bytes())
                             .unwrap_or_default();
                         let target = parts.uri.to_string();
-                        let (status, body) = reply(&log, &script, &parts.method, &target, &body);
+                        let (status, body, delay) =
+                            reply(&log, &script, &parts.method, &target, &body);
+                        tokio::time::sleep(delay).await;
                         Ok::<_, Infallible>(answer(status, &body))
                     }
                 });
@@ -584,6 +621,20 @@ impl Fixture {
     }
 
     async fn mounted(hub: &Hub, mount: GatewayMount) -> Self {
+        Self::built(hub, mount, None).await
+    }
+
+    /// The native mount with the endpoint client's `slack` over a call's tool timeout and
+    /// `route` deadline scaled down from 5 s and 30 s.
+    async fn scaled(hub: &Hub, slack: Duration, route: Duration) -> Self {
+        Self::built(hub, GatewayMount::Native, Some((slack, route))).await
+    }
+
+    async fn built(
+        hub: &Hub,
+        mount: GatewayMount,
+        deadlines: Option<(Duration, Duration)>,
+    ) -> Self {
         let log = Arc::new(Log::default());
         let worker = Worker {
             log: Arc::clone(&log),
@@ -599,10 +650,7 @@ impl Fixture {
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound");
-        let script = Arc::new(Script {
-            contexts: Mutex::default(),
-            calls: Mutex::default(),
-        });
+        let script = Arc::new(Script::default());
         let address = python(Arc::clone(&log), Arc::clone(&script)).await;
         let secret = AuthState::new("compat-boot-secret".into(), None, Default::default())
             .expect("the endpoint client's auth");
@@ -615,6 +663,10 @@ impl Fixture {
             64 * MIB,
             2,
         );
+        let client = match deadlines {
+            Some((slack, route)) => client.with_deadlines(slack, route),
+            None => client,
+        };
         let tools = NativeTools::new(
             registry,
             table,
@@ -1047,6 +1099,91 @@ fn a_pass_running_native_call_with_no_session_relays_whole() {
         assert_eq!(
             fixture.log.events(),
             ["context", "relay POST /api/mcp/tools/call"]
+        );
+    });
+}
+
+/// The front door's typed 503 while the backend it relays to at `python` is down.
+fn backend_unavailable(python: SocketAddr) -> Reply {
+    Reply {
+        status: 503,
+        body: json!({"status": "unavailable", "backend": {"state": "down", "target": python.to_string()}}),
+    }
+}
+
+/// A caller context that never arrives in time, or arrives malformed, answers the typed
+/// unavailable on the call routes and the schema route: nothing relays, nothing is sent,
+/// no op runs, and no call counter moves.
+#[test]
+fn a_failed_caller_context_answers_the_typed_unavailable_and_never_relays() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let route = Duration::from_millis(300);
+        let fixture = Fixture::scaled(&hub, Duration::from_millis(100), route).await;
+        let late = || Ctx::Raw(route * 4, 200, json!({"compat": 1, "session_id": null}));
+        let malformed = || Ctx::Raw(Duration::ZERO, 200, json!({"compat": 1, "session_id": 7}));
+        let schema = json!({"server_name": NATIVE, "tool_name": "native_tool"});
+        let requests = [
+            (
+                late(),
+                Req::call(NATIVE, "native_tool", json!({})).wrapped(),
+            ),
+            (malformed(), Req::call(NATIVE, "native_tool", json!({}))),
+            (
+                late(),
+                Req::per_tool(REMOTE, "remote_tool", json!({})).wrapped(),
+            ),
+            (
+                malformed(),
+                Req::per_tool(REMOTE, "remote_tool", json!({})).agent(),
+            ),
+            (late(), Req::post("/api/mcp/tools/schema", &schema)),
+            (
+                malformed(),
+                Req::post("/api/mcp/tools/schema", &schema).wrapped(),
+            ),
+        ];
+        let start = counters();
+        let mut observed = Vec::new();
+        for (step, request) in requests {
+            fixture.context(step);
+            observed.push(fixture.send(&request).await);
+        }
+        let moved: Vec<u64> = counters().iter().zip(start).map(|(e, s)| e - s).collect();
+        assert_eq!(observed, vec![backend_unavailable(fixture.python); 6]);
+        assert_eq!(moved, [0, 0, 0]);
+        assert_eq!(fixture.log.events(), vec!["context"; 6]);
+    });
+}
+
+/// A pass-running Proxy call whose caller context has no session is not relayed: it takes
+/// the Proxy path, its op is asked with no session, and the endpoint is sent the decision.
+#[test]
+fn a_pass_running_proxy_call_with_no_session_takes_the_endpoint_path() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.context(Ctx::Session(None));
+        let mut decided = ticketed(REMOTE, "remote_tool", json!({"q": 1}));
+        decided["effective_session_id"] = Value::Null;
+        fixture.decide(decided);
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true, "n": 2})));
+        let reply = fixture
+            .send(&Req::call(REMOTE, "remote_tool", json!({"q": 1})).wrapped())
+            .await;
+        assert_eq!(reply, ok(json!({"success": true, "n": 2})));
+        assert_eq!(
+            fixture.log.events(),
+            ["context", "op before", "endpoint", "op after"]
+        );
+        let op = &fixture.log.ops()[0];
+        assert_eq!(
+            (op.get("session_id"), &op["project_id"]),
+            (None, &json!(CALLER_PROJECT))
+        );
+        assert_eq!(
+            fixture.log.sends()[0]["decided"],
+            json!({"session_id": null, "project_id": CALLER_PROJECT})
         );
     });
 }
