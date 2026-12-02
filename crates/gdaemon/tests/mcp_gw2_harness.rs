@@ -167,6 +167,32 @@ fn a_proxied_fixture_call_on_the_native_mount_runs_one_resolving_op_and_no_endpo
     harness.teardown();
 }
 
+/// The daemon's own `/mcp` binding completes a call through the worker: after the call is
+/// answered, its op runs once more in the after phase.
+#[test]
+fn a_call_on_the_native_mount_runs_its_after_op_through_the_daemon_binding() {
+    let harness = native_harness();
+    let mcp = harness.mcp_session();
+    let mark = harness.policy_log().len();
+    let called = call_tool(
+        &harness,
+        &mcp,
+        json!({
+            "server_name": "fixture-echo",
+            "tool_name": "echo_payload",
+            "arguments": {"payload": "completed by the daemon"},
+            "session_id": OWN_SESSION,
+        }),
+    );
+    assert_eq!(called["isError"], false, "the call answered {called}");
+    let phases: Vec<Value> = events(&harness.policy_log(), mark, "op")
+        .into_iter()
+        .map(|op| op["phase"].clone())
+        .collect();
+    assert_eq!(phases, ["before", "after"]);
+    harness.teardown();
+}
+
 #[test]
 fn a_proxied_failure_then_success_opens_one_tool_error_and_resolves_it() {
     let harness = native_harness();
