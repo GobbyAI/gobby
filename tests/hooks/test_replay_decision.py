@@ -13,6 +13,21 @@ from gobby.storage.sessions import SessionManager
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("hook_type", ["PreModelRequest", "PostModelRequest"])
+def test_codex_model_diagnostics_drain_without_replay(hook_type: str) -> None:
+    from gobby.hooks.replay_decision import decide_replay
+
+    decision = decide_replay(
+        SimpleNamespace(),
+        "diagnostic",
+        {"source": "codex", "hook_type": hook_type, "response_capability": "hook-response.v1"},
+        age_seconds=0.0,
+        processed=False,
+        live=True,
+    )
+    assert decision.disposition == "unlink"
+
+
 @pytest.mark.parametrize("capable", [False, True])
 def test_failed_session_lookup_retains(monkeypatch: pytest.MonkeyPatch, capable: bool) -> None:
     from gobby.hooks.replay_decision import decide_replay
