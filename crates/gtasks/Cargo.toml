@@ -1,0 +1,37 @@
+[package]
+name = "gobby-tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon task reads and route family"
+autotests = false
+
+[lib]
+name = "gobby_tasks"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+gobby-core = { path = "../gcore", features = ["postgres-pool", "search"] }
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+uuid = "1"
+
+[dev-dependencies]
+anyhow = "1"
+gobby-test-support = { path = "../gtest-support" }
+tokio = { version = "1", features = ["rt"] }
+
+[[test]]
+name = "refs"
+path = "tests/refs.rs"
+
+[[test]]
+name = "reads"
+path = "tests/reads.rs"

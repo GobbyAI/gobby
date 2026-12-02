@@ -313,10 +313,8 @@ impl CallerSessions for FixtureSessions {
     ) -> BoxFut<'a, Option<CallContext>> {
         Box::pin(async move {
             self.shared.resolve.pass().await;
-            (reference == CALLER_REF).then(|| CallContext {
-                session_id: CALLER_SESSION.into(),
-                project_id: Some(CALLER_PROJECT.into()),
-            })
+            (reference == CALLER_REF)
+                .then(|| CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into())))
         })
     }
 }

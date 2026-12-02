@@ -73,7 +73,7 @@ test-group = 'gdaemon-native-ws'
 [[profile.default.overrides]]
 # Applying the schema writes the shared hub roles (pg_authid), which the catalog
 # lock test takes NOWAIT, so every schema-applying test runs in this group.
-filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract))'
+filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract) | (binary(suite) & test(/^tool_results_store::/)))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]

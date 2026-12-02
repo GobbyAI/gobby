@@ -13,8 +13,9 @@
 //! - neither its body nor a JSON-object string the wrapper parses writes an integer
 //!   literal Python reads exactly and serde_json holds as a float (`-0`, or one beyond
 //!   64 bits);
-//! - the inner server:tool (for `list_tools`, the server) is compiled Native, and the
-//!   caller session the call names resolves;
+//! - the inner server:tool (for `list_tools`, the server) is compiled Native, or, for
+//!   `call_tool` with a Proxy backend bound, any other backend, and the caller session the
+//!   call names resolves;
 //! - the liveness probe of the session passes.
 //!
 //! The checks up to the caller session are reads; the probe is the first upstream effect.
@@ -42,11 +43,14 @@ use gobby_core::admission::Admission;
 use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
 use super::argument_check;
+use super::authority::DispatchedPair;
 use super::call_tool::{self, ClientGuard};
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
+use super::completion::{self, Finish};
 use super::discovery;
 use super::dispatch::{
     CallContext, CanonicalCall, NoPostDispatch, PolicyError, PolicyOutcome, PostDispatch,
@@ -56,6 +60,8 @@ use super::error_code;
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::leases::Leases;
 use super::metrics::Recorder;
+use super::preflight::Served;
+use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyBackend, ProxyCall};
 use super::py_text;
 use super::routing::{BackendTable, Dispatch};
 use super::runtime::NativeRuntime;
@@ -86,6 +92,7 @@ pub struct NativeTools {
     sessions: Arc<dyn CallerSessions>,
     post_dispatch: Arc<dyn PostDispatch>,
     leases: Option<Arc<Leases>>,
+    proxy: Option<Arc<ProxyBackend>>,
 }
 
 impl NativeTools {
@@ -102,7 +109,20 @@ impl NativeTools {
             sessions,
             post_dispatch: Arc::new(NoPostDispatch),
             leases: None,
+            proxy: None,
         }
+    }
+
+    /// These tools with every call whose decided target is not Native dispatched by
+    /// `backend`. Without one, such a call relays whole.
+    pub fn with_proxy(mut self, backend: Arc<ProxyBackend>) -> Self {
+        self.proxy = Some(backend);
+        self
+    }
+
+    /// The Proxy backend, when one is bound.
+    pub fn proxy(&self) -> Option<&Arc<ProxyBackend>> {
+        self.proxy.as_ref()
     }
 
     /// These tools with `hook` called once after every native dispatch.
@@ -244,8 +264,11 @@ impl Call<'_> {
         parameters: &Map<String, Value>,
     ) -> Option<Response<Body>> {
         let read = call_tool::read_wrapper(parameters)?;
-        let Dispatch::Native(policy) = self.tools.table().dispatch(&read.server, &read.tool) else {
-            return None;
+        // A Native entry passes its own policy; any other passes the Proxy backend's
+        // resolving policy, and relays whole when no Proxy backend is bound.
+        let policy = match self.tools.table().dispatch(&read.server, &read.tool) {
+            Dispatch::Native(policy) => policy,
+            Dispatch::Proxy => Arc::clone(self.tools.proxy()?.policy()),
         };
         let reference = read.session_id.as_deref()?;
         let context = self
@@ -275,9 +298,33 @@ impl Call<'_> {
             arguments: guard.arguments.clone(),
         };
         self.table.check(&ticket).ok()?;
-        let call = match policy_pass(self.tools.table(), &*policy, &context, call).await {
-            Ok(call) => call,
-            Err(payload) => return answer(call_tool::shape(payload, None)),
+        let (server, tool) = (call.server.clone(), call.tool.clone());
+        let caller = call.clone();
+        let proxy = self.tools.proxy();
+        let routed = policy_route(
+            self.tools.table(),
+            &*policy,
+            &context,
+            call,
+            proxy.is_some(),
+        );
+        let (call, target) = match routed.await {
+            Ok(decided) => decided,
+            Err(payload) => {
+                // An invalid-call answer's lease derives from the policy's reply, so it is
+                // written only while that decision's generation stands and the session lives.
+                if let Some(leases) = self.tools.leases()
+                    && latches_schema_lease(&payload)
+                {
+                    match self.table.fence(&ticket).await {
+                        Ok(_effect) if admits_effect(&*policy, &context) => {
+                            leases.record(&context.session_id, &server, &tool).await;
+                        }
+                        _ => leases.skip(&server, &tool),
+                    }
+                }
+                return answer(call_tool::shape(payload, None));
+            }
         };
         if let Some(refusal) = &guard.refusal {
             return failure(refusal.clone());
@@ -302,25 +349,71 @@ impl Call<'_> {
         let Ok(effect) = self.table.fence(&ticket).await else {
             return Some(session_not_found());
         };
-        let result = match dispatch(
-            self.tools,
-            &context,
-            &call,
-            read.intent,
-            &guard,
-            (effect, running),
-            self.metrics_pool,
-        )
-        .await
-        {
-            Invoked::Dispatched(result) => {
-                self.tools
-                    .post_dispatch()
-                    .after(&context, &call, &result)
-                    .await;
-                result
+        if !admits_effect(&*policy, &context) {
+            return failure("policy evaluation unavailable".into());
+        }
+        let hook = &**self.tools.post_dispatch();
+        let result = match (target, proxy) {
+            (Target::Proxy, Some(proxy)) => {
+                let leg = McpLeg {
+                    proxy: ProxyCall {
+                        inbound: self.parts,
+                        context: &context,
+                        call: &call,
+                        session_ref: reference,
+                        project_ref: read.project_id.as_deref(),
+                        timeout: guard.timeout,
+                    },
+                    caller: &caller,
+                    intent: read.intent.as_deref(),
+                    limit: guard.limit(),
+                };
+                let answered =
+                    proxy_backend::dispatch_mcp(proxy, hook, leg, (effect, running)).await;
+                match answered {
+                    Some(McpAnswer::Shaped(result)) => result,
+                    Some(McpAnswer::ToolResult(result)) => {
+                        return Some(sse(id, self.session, result));
+                    }
+                    None => {
+                        let timeout = guard.timeout.unwrap_or_default();
+                        call_tool::wrapper_timeout(&guard.tool, timeout)
+                    }
+                }
             }
-            Invoked::Refused(refusal) => refusal,
+            _ => {
+                let pair = handler_pair(&context);
+                let dispatched = dispatch(
+                    self.tools,
+                    pair.clone(),
+                    &call,
+                    read.intent.clone(),
+                    &guard,
+                    (effect, running),
+                    self.metrics_pool,
+                );
+                match dispatched.await {
+                    Invoked::Dispatched(result) => {
+                        let finish = Finish {
+                            served: Served::Mcp,
+                            context: &context,
+                            caller: &caller,
+                            fin: &call,
+                            dispatched_pair: DispatchedPair {
+                                session_id: pair.0.as_deref(),
+                                project_id: pair.1.as_deref(),
+                            },
+                            enforce: true,
+                            offload: true,
+                            cli_internal: false,
+                            intent: read.intent.as_deref(),
+                            form: ResultForm::Plain,
+                        };
+                        completion::finish(hook, finish, result).await
+                    }
+                    Invoked::Refused(refusal) => refusal,
+                }
+            }
         };
         if let Some(leases) = self.tools.leases()
             && latches_schema_lease(&result)
@@ -338,37 +431,90 @@ impl Call<'_> {
     }
 }
 
+/// Whether the decision `policy` stamped on `context` still authorizes an effect. A context
+/// no stamping policy decided is admitted.
+pub(super) fn admits_effect(policy: &dyn PreDispatch, context: &CallContext) -> bool {
+    context
+        .policy_stamp
+        .get()
+        .is_none_or(|stamp| policy.admits_effect(stamp))
+}
+
+/// The backend a decided call is dispatched by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    /// In process, through the composed registry.
+    Native,
+    /// Through the compatibility endpoint.
+    Proxy,
+}
+
 /// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch,
-/// or the payload that answers instead. A Rewrite resolves the route once more through
-/// `table` and is dispatched only when its target is Native; the policy is never asked
-/// again.
+/// or the payload that answers instead. A Rewrite whose target is not Native fails closed.
 pub(super) async fn policy_pass(
     table: &BackendTable,
     policy: &dyn PreDispatch,
     context: &CallContext,
     call: CanonicalCall,
 ) -> Result<CanonicalCall, Value> {
-    let decided = tokio::time::timeout(policy.deadline(), policy.before(context, &call)).await;
+    policy_route(table, policy, context, call, false)
+        .await
+        .map(|(call, _)| call)
+}
+
+/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch
+/// and its backend, or the payload that answers instead. The deadline is one absolute
+/// instant, set once on the context before the pass, so the policy hands the same instant
+/// to its own transport. The decided names are routed through `table` once more and the
+/// policy is never asked again: a Native target is dispatched natively, with a Rewrite's
+/// arguments merged over the call's; any other target is dispatched with exactly the
+/// decided arguments through the Proxy backend when `proxy` is bound, and fails closed
+/// otherwise.
+pub(super) async fn policy_route(
+    table: &BackendTable,
+    policy: &dyn PreDispatch,
+    context: &CallContext,
+    call: CanonicalCall,
+    proxy: bool,
+) -> Result<(CanonicalCall, Target), Value> {
+    let not_after = *context
+        .policy_not_after
+        .get_or_init(|| tokio::time::Instant::now() + policy.deadline());
+    let decided = tokio::time::timeout_at(not_after, policy.before(context, &call)).await;
+    let native =
+        |server: &str, tool: &str| matches!(table.dispatch(server, tool), Dispatch::Native(_));
     match decided {
-        Ok(Ok(PolicyOutcome::Allow)) => Ok(call),
+        Ok(Ok(PolicyOutcome::Allow)) if native(&call.server, &call.tool) => {
+            Ok((call, Target::Native))
+        }
+        Ok(Ok(PolicyOutcome::Allow)) => Ok((call, Target::Proxy)),
         Ok(Ok(PolicyOutcome::Deny(payload))) => Err(payload),
         Ok(Ok(PolicyOutcome::Rewrite {
             server,
             tool,
             arguments,
         })) => {
-            if !matches!(table.dispatch(&server, &tool), Dispatch::Native(_)) {
+            if native(&server, &tool) {
+                let mut merged = call.arguments;
+                merged.extend(arguments);
+                let call = CanonicalCall {
+                    server,
+                    tool,
+                    arguments: merged,
+                };
+                return Ok((call, Target::Native));
+            }
+            if !proxy {
                 return Err(call_tool::failure(format!(
                     "policy rewrote the call to {server}:{tool}, which is not served natively"
                 )));
             }
-            let mut merged = call.arguments;
-            merged.extend(arguments);
-            Ok(CanonicalCall {
+            let call = CanonicalCall {
                 server,
                 tool,
-                arguments: merged,
-            })
+                arguments,
+            };
+            Ok((call, Target::Proxy))
         }
         Ok(Err(PolicyError::Refused)) => Err(call_tool::failure("policy evaluation refused")),
         Ok(Err(PolicyError::Unavailable)) | Err(_) => {
@@ -395,13 +541,25 @@ pub(super) fn latches_schema_lease(result: &Value) -> bool {
         && result.get("schema").is_some_and(Value::is_object)
 }
 
-/// Dispatches `call` in `context`, holding the session `effect` and the cancel registration
-/// while the tool runs. A guarded call is awaited for its timeout plus the wrapper's grace,
+/// The session and project a Native handler is given: the authorized scope's session and
+/// dispatch project when the policy authorized one, else the caller context's pair.
+fn handler_pair(context: &CallContext) -> (Option<String>, Option<String>) {
+    match context.authorized_scope.get() {
+        Some(scope) => (
+            scope.session_id().map(str::to_owned),
+            scope.dispatch_project_id().map(str::to_owned),
+        ),
+        None => (Some(context.session_id.clone()), context.project_id.clone()),
+    }
+}
+
+/// Dispatches `call` with the handler pair, holding the session `effect` and the cancel
+/// registration while the tool runs. A guarded call is awaited for its timeout plus the wrapper's grace,
 /// after which the wrapper's timeout payload answers and the call keeps running, still
 /// holding both; any other call is awaited in place.
 async fn dispatch(
     tools: &Arc<NativeTools>,
-    context: &CallContext,
+    (session_id, project_id): (Option<String>, Option<String>),
     call: &CanonicalCall,
     intent: Option<String>,
     guard: &ClientGuard,
@@ -409,8 +567,8 @@ async fn dispatch(
     metrics_pool: Option<&Arc<Pool>>,
 ) -> Invoked {
     let tool_context = ToolContext {
-        session_id: Some(context.session_id.clone()),
-        project_id: context.project_id.clone(),
+        session_id,
+        project_id,
         intent,
         ..ToolContext::default()
     };

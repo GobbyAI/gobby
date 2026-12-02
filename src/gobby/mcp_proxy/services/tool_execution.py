@@ -20,7 +20,10 @@ from gobby.mcp_proxy.services.server_resolution import (
     caller_project_id,
     resolve_server,
 )
-from gobby.mcp_proxy.tools.internal import normalize_internal_success_result
+from gobby.mcp_proxy.tools.internal import (
+    InternalToolRegistry,
+    normalize_internal_success_result,
+)
 from gobby.prompts.rendering import (
     clean_untrusted_value,
     log_invisible_counts,
@@ -603,6 +606,7 @@ async def _execute_tool_dispatch(
     dispatch_id: str | None = None,
     completion_input: dict[str, Any] | None = None,
     connect_failure: MCPConnectFailed | None = None,
+    registry: InternalToolRegistry | None = None,
 ) -> Any:
     completion_event = None
     if emit_after_workflow and effective_session_id:
@@ -627,6 +631,7 @@ async def _execute_tool_dispatch(
         timeout=timeout,
         dispatch_id=dispatch_id,
         connect_failure=connect_failure,
+        registry=registry,
     )
     result = await maybe_repair_output(
         service=service,
@@ -707,8 +712,10 @@ async def _execute_tool(
     timeout: float | None,
     dispatch_id: str | None = None,
     connect_failure: MCPConnectFailed | None = None,
+    registry: InternalToolRegistry | None = None,
 ) -> Any:
-    is_internal = bool(
+    # A caller that already checked the registry object passes it; others look it up by name.
+    is_internal = registry is not None or bool(
         service._internal_manager and service._internal_manager.is_internal(server_name)
     )
     try:
@@ -716,7 +723,8 @@ async def _execute_tool(
             start_time = time.perf_counter()
             success = False
             try:
-                registry = service._internal_manager.get_registry(server_name)
+                if registry is None:
+                    registry = service._internal_manager.get_registry(server_name)
                 if registry:
                     _inject_agent_parent_session_argument(
                         server_name,

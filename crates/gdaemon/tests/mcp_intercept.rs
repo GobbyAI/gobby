@@ -311,12 +311,8 @@ impl CallerSessions for FixtureSessions {
     ) -> BoxFut<'a, Option<CallContext>> {
         Box::pin(async move {
             let known = reference == CALLER_REF || reference == CALLER_SESSION;
-            (known && project.is_none_or(|project| project == CALLER_PROJECT)).then(|| {
-                CallContext {
-                    session_id: CALLER_SESSION.into(),
-                    project_id: Some(CALLER_PROJECT.into()),
-                }
-            })
+            (known && project.is_none_or(|project| project == CALLER_PROJECT))
+                .then(|| CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into())))
         })
     }
 }
@@ -1238,10 +1234,7 @@ fn object(value: Value) -> Map<String, Value> {
 /// The context every served call is seeded with: the resolved caller session and its
 /// project.
 fn caller() -> CallContext {
-    CallContext {
-        session_id: CALLER_SESSION.into(),
-        project_id: Some(CALLER_PROJECT.into()),
-    }
+    CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into()))
 }
 
 fn dispatched(tool: &str, arguments: Value) -> Dispatched {
