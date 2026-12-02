@@ -19,7 +19,7 @@ postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep
 falkor = ["dep:redis"]
 qdrant = ["dep:reqwest", "dep:urlencoding"]
 indexing = ["dep:ignore"]
-search = []
+search = ["dep:icu_casemap"]
 # Enables the in-memory graph analytics module; no optional dependency is needed.
 graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
@@ -28,6 +28,7 @@ route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai"]
 
 [dependencies]
+icu_casemap = { version = "~2.1", optional = true }
 anyhow = "1"
 crc32fast = "1"
 dirs = "6"
@@ -91,6 +92,11 @@ gobby-test-support = { path = "../gtest-support" }
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
+
+[[test]]
+name = "keyword_backend"
+path = "tests/keyword_backend.rs"
+required-features = ["search"]
 
 [[test]]
 name = "catalog_manifest_freshness"

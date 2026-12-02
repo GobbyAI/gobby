@@ -90,11 +90,20 @@ mod logging;
 #[path = "loopback_network.rs"]
 mod loopback_network;
 
+#[path = "mcp_caller_equivalence.rs"]
+mod mcp_caller_equivalence;
+
 #[path = "mcp_caller_sessions.rs"]
 mod mcp_caller_sessions;
 
 #[path = "mcp_cancel.rs"]
 mod mcp_cancel;
+
+#[path = "mcp_compat_client.rs"]
+mod mcp_compat_client;
+
+#[path = "mcp_completion.rs"]
+mod mcp_completion;
 
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
@@ -106,6 +115,9 @@ mod mcp_gateway;
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 
+#[path = "mcp_gw2_harness.rs"]
+mod mcp_gw2_harness;
+
 #[path = "mcp_hosts.rs"]
 mod mcp_hosts;
 
@@ -116,6 +128,17 @@ mod mcp_intercept;
 #[path = "mcp_mount.rs"]
 #[cfg(unix)]
 mod mcp_mount;
+
+#[cfg(unix)]
+#[path = "mcp_policy_bind.rs"]
+mod mcp_policy_bind;
+
+#[path = "mcp_preflight.rs"]
+mod mcp_preflight;
+
+#[cfg(unix)]
+#[path = "mcp_proxy_compat.rs"]
+mod mcp_proxy_compat;
 
 #[path = "mcp_routing.rs"]
 mod mcp_routing;

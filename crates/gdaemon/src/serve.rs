@@ -48,6 +48,11 @@ use crate::lifecycle::backend::BackendConfig;
 use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
+#[cfg(unix)]
+use crate::mcp::{
+    self, caller_sessions::HubCallerSessions, intercept::NativeTools, preflight::WorkerHandle,
+    routing::BackendTable, surface::GatewayMount,
+};
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
 #[cfg(unix)]
@@ -138,6 +143,22 @@ where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
 {
+    run_form_with_runner_and_mount(form, runner, GatewayMount::default(), probes)
+}
+
+/// `gdaemon serve` as [`run_form_with_runner`], with the `/mcp` gateway under `mount`.
+/// Production passes the compiled default; isolated harnesses select the native mount.
+#[cfg(unix)]
+pub fn run_form_with_runner_and_mount<P, F>(
+    form: StartForm,
+    runner: RunnerMode,
+    mount: GatewayMount,
+    probes: F,
+) -> Result<()>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use rand::RngCore;
     crate::startup::progress::shared();
@@ -171,8 +192,11 @@ where
         let ports = backend_ports(bootstrap.daemon_port, bootstrap.websocket_port)?;
         let home = path.parent().context("bootstrap has no parent directory")?;
         // The one family list of the process: routes, activation and start all read it.
-        let families: &'static [&'static dyn RouteFamily<FrontDoorState>] =
-            Box::leak(selectable(pool.as_ref(), home).into_boxed_slice());
+        let families: &'static [&'static dyn RouteFamily<FrontDoorState>] = Box::leak(
+            mount
+                .families(&selectable(pool.as_ref(), home))
+                .into_boxed_slice(),
+        );
         for name in unimplemented_families(families, &bootstrap.front_door.routes) {
             tracing::warn!(
                 target: TARGET,
@@ -312,6 +336,32 @@ where
             Arc::clone(&auth),
             form,
         );
+        let registry = gobby_core::mcp::ToolRegistry::new(Vec::new())?;
+        let compiled = BackendTable::compiled_default(&registry);
+        let table = BackendTable::new(
+            compiled.entries().map(|(key, backend)| (key.clone(), backend)),
+            mcp::serve_policy(WorkerHandle::new(supervisor.exchange_watch())),
+        )?;
+        let tools = NativeTools::new(
+            registry,
+            table,
+            Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
+        )
+        .with_leases(mcp::runtime::shared_hub_leases(Arc::clone(&pool)))
+        .with_post_dispatch(mcp::serve_completion(
+            WorkerHandle::new(supervisor.exchange_watch()),
+            Arc::clone(&pool),
+        ))
+        .with_proxy(mcp::serve_proxy(
+            WorkerHandle::new(supervisor.exchange_watch()),
+            mcp::serve_compat_client(
+                SocketAddr::from(([127, 0, 0, 1], backend_http)),
+                Arc::clone(&auth),
+                form,
+            ),
+        ));
+        extensions.insert(tools);
+        extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
@@ -534,6 +584,37 @@ where
     drop(runtime);
     exit_on_readiness_failure(&result);
     result
+}
+
+#[cfg(unix)]
+struct McpBindHost(String, GatewayMount);
+
+#[cfg(unix)]
+pub(crate) async fn install_mcp_runtime(
+    mut parts: gobby_core::family::ContextParts,
+) -> gobby_core::family::ContextParts {
+    // Start with the prepared handles. The final context also owns the runtime itself.
+    let ctx = FamilyContext::new(gobby_core::family::ContextParts {
+        publisher: Arc::clone(&parts.publisher),
+        backend: parts.backend.clone(),
+        lease: parts.lease.clone(),
+        budget: parts.budget.clone(),
+        serve_pool: parts.serve_pool.clone(),
+        config: parts.config.clone(),
+        home: parts.home.clone(),
+        degraded: Default::default(),
+        config_publisher: Arc::clone(&parts.config_publisher),
+        startup: parts.startup.clone(),
+        extensions: parts.extensions.clone(),
+    });
+    if let Some(host) = ctx.extension::<McpBindHost>()
+        && host.1 == GatewayMount::Native
+    {
+        let runtime =
+            mcp::runtime::start(&ctx, &host.0, host.1, mcp::runtime::tailscale_node_name()).await;
+        parts.extensions.insert(runtime);
+    }
+    parts
 }
 
 /// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on

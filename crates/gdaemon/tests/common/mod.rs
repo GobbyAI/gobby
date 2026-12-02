@@ -497,3 +497,4 @@ pub fn head_has(head: &str, line: &str) -> bool {
 pub mod channel;
 
 pub mod fixture_isolation;
+pub mod gw2_harness;

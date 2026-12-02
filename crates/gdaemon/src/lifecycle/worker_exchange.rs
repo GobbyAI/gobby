@@ -205,6 +205,11 @@ impl<C> ExchangeClient<C> {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+
+    /// Whether this client's exchange still admits requests.
+    pub fn is_open(&self) -> bool {
+        read(&self.state) == ExchangeState::Open
+    }
 }
 
 impl<C: WorkerChannel + Send + 'static> ExchangeClient<C> {

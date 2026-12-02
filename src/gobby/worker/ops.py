@@ -3,12 +3,14 @@
 Each served op has one ``DomainOp(...)`` entry in ``_REGISTRATIONS``, among them the
 recovery ops of ``gobby.worker.recovery`` and the periodic ops.
 
-Caller ownership. A worker op binds no caller and no daemon-owned
-execution. ``require_machine_owned`` returns at once because no caller scope is bound
-(``gobby.hub.caller_scope``), and ``is_daemon_execution`` reads False
-(``gobby.utils.session_context``). A native route that exposes a worker op checks machine
-ownership itself before it calls the op. The ``daemon_execution`` recipient exemption
-cannot fire from a worker op.
+Caller ownership. The facade binds no caller and no daemon-owned
+execution for an op. Unless the op binds a caller itself, ``require_machine_owned``
+returns at once because no caller scope is bound (``gobby.hub.caller_scope``), and
+``is_daemon_execution`` reads False (``gobby.utils.session_context``). A native route that
+exposes such an op checks machine ownership itself before it calls the op. The
+``daemon_execution`` recipient exemption cannot fire from a worker op.
+``mcp_tool_policy`` binds the scope user its request's typed ``authority`` carries for
+each phase, so machine ownership is checked under that user.
 
 Resolution is lazy. Importing this module imports no module that an op names, so a
 registration names its function as a ``"module:qualname"`` string.
@@ -23,7 +25,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Optional, Spec, Str, StrArray
+from gobby.worker.decode import Bool, Int, JsonObject, Optional, Spec, Str, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -50,6 +52,11 @@ def _build(ops: tuple[DomainOp, ...]) -> Mapping[str, DomainOp]:
 
 _REGISTRATIONS: tuple[DomainOp, ...] = (
     # One DomainOp(name=..., func="module:qualname", params={...}) line per op.
+    DomainOp(
+        name="mcp_tool_policy",
+        func="gobby.worker.mcp_policy:mcp_tool_policy",
+        params={"request": JsonObject()},
+    ),
     DomainOp(
         name="recovery.hook_inbox_drain",
         func="gobby.worker.recovery:hook_inbox_drain",
