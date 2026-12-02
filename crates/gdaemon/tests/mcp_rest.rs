@@ -316,8 +316,13 @@ fn reply(
     body: &[u8],
 ) -> (u16, Value, Duration) {
     let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    if target == CONTEXT_PATH {
-        log.note("context".into());
+    // A compatibility request notes the inbound query it carries, if any.
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, format!("?{query}")),
+        None => (target, String::new()),
+    };
+    if path == CONTEXT_PATH {
+        log.note(format!("context{query}"));
         log.contexts.lock().expect("the context log").push(request);
         let step = script
             .contexts
@@ -337,8 +342,8 @@ fn reply(
             Ctx::Raw(delay, status, body) => (status, body, delay),
         };
     }
-    if target == COMPAT_CALL_PATH {
-        log.note("endpoint".into());
+    if path == COMPAT_CALL_PATH {
+        log.note(format!("endpoint{query}"));
         log.sends
             .lock()
             .expect("the send log")
@@ -2402,17 +2407,137 @@ fn an_unexpected_endpoint_failure_answers_500_internal_server_error() {
     });
 }
 
-/// Python's call route answers a caller's server that it neither resolves nor holds as
-/// internal with its 200 "Unknown MCP server" body, moving only the total
-/// (`execution.py:630-645`). Python's own namespace is such a server. Rust reads that from
-/// the undispatched `SERVER_NOT_FOUND` naming the caller's own server, on the endpoint's
-/// answer and on the op's unresolved answer alike. Every other `SERVER_NOT_FOUND` stays the
-/// failed result it is, counted as failed:
-/// - the per-tool route has no such check (`execution.py:747-771`);
+/// The caller context Python derives for a call, carrying its server checks: the call
+/// route's at the caller's scope, resolved to `route` or unknown for `None`, and the
+/// service's at the dispatch project, `unresolved` when it misses.
+fn checked(route: Option<&str>, unresolved: Value) -> Ctx {
+    Ctx::Raw(
+        Duration::ZERO,
+        200,
+        json!({
+            "compat": 1, "session_id": CALLER_SESSION, "project_id": CALLER_PROJECT,
+            "dispatch_project_id": DISPATCH_PROJECT,
+            "server_resolution": {"route": route, "unresolved": unresolved},
+        }),
+    )
+}
+
+/// Python's call route checks the caller's server before anything else runs
+/// (`execution.py:628-650`), and its service checks it again at the dispatch project before
+/// any enforcement (`tool_execution.py:421-432`). The gateway answers both from the context
+/// reply's checks, with the inbound query carried to the endpoint, before any op phase or
+/// dispatch, marked or not:
+/// - a server the route's scope does not resolve answers Python's 200 "Unknown MCP server"
+///   body, moving only the total;
+/// - a server the dispatch project does not resolve answers the service's undispatched
+///   `SERVER_NOT_FOUND` as the route shapes a failure, counted as failed.
+///
+/// A resolved name is the one dispatched. Native registry servers are the gateway's own, and
+/// the per-tool route has no such check (`execution.py:747-771`).
+#[test]
+fn the_call_route_answers_pythons_server_checks_before_any_pass() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let missing = "fixture-rest-missing";
+        let scoped = json!({
+            "success": false,
+            "error": format!("Server '{missing}' not found in project scope {DISPATCH_PROJECT}"),
+            "error_code": "SERVER_NOT_FOUND", "server_name": missing, "tool_name": "probe",
+        });
+        let global = |server: &str| {
+            Req::post(
+                &format!("{CALL_PATH}?scope=global"),
+                &json!({"server_name": server, "tool_name": "probe", "arguments": {}}),
+            )
+        };
+        for _ in 0..2 {
+            fixture.context(checked(None, Value::Null));
+        }
+        for _ in 0..2 {
+            fixture.context(checked(Some(missing), scoped.clone()));
+        }
+        let (refused, counted) = moved(async {
+            let mut replies = Vec::new();
+            for request in [
+                global(missing),
+                global(missing).wrapped(),
+                Req::call(missing, "probe", json!({})),
+                Req::call(missing, "probe", json!({})).wrapped(),
+            ] {
+                replies.push(fixture.send(&request).await);
+            }
+            replies
+        })
+        .await;
+        let unknown =
+            ok(json!({"success": false, "error": format!("Unknown MCP server: '{missing}'")}));
+        assert_eq!(
+            refused,
+            [unknown.clone(), unknown, ok(scoped.clone()), ok(scoped)]
+        );
+        assert_eq!(counted, [4, 0, 2]);
+        assert_eq!(
+            fixture.log.events(),
+            [
+                "context?scope=global",
+                "context?scope=global",
+                "context",
+                "context"
+            ]
+        );
+        fixture.context(checked(Some(REMOTE), Value::Null));
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true})));
+        fixture.context(checked(None, Value::Null));
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true})));
+        let passed = [
+            Req::post(
+                &format!("{CALL_PATH}?scope=global"),
+                &json!({
+                    "server_name": "FIXTURE-REST-REMOTE", "tool_name": "remote_tool",
+                    "arguments": {},
+                }),
+            ),
+            Req::call(NATIVE, "native_tool", json!({})),
+            Req::per_tool(REMOTE, "remote_tool", json!({})),
+        ];
+        let mut replies = Vec::new();
+        for request in &passed {
+            replies.push(fixture.send(request).await);
+        }
+        let done = ok(json!({"success": true}));
+        assert_eq!(
+            replies,
+            [done.clone(), ok(json!({"success": true, "echo": {}})), done]
+        );
+        let sent: Vec<Value> = fixture
+            .log
+            .sends()
+            .iter()
+            .map(|send| send["server_name"].clone())
+            .collect();
+        assert_eq!(sent, [json!(REMOTE), json!(REMOTE)]);
+        assert_eq!(fixture.log.phases(), Vec::<String>::new());
+        assert_eq!(
+            fixture.log.events()[4..],
+            [
+                "context?scope=global",
+                "endpoint?scope=global",
+                "context",
+                "native native_tool",
+                "endpoint"
+            ]
+        );
+    });
+}
+
+/// Every `SERVER_NOT_FOUND` the endpoint or the op answers is the failed result it is,
+/// counted as failed:
+/// - the per-tool route has no route check (`execution.py:747-771`);
 /// - a decision rewritten to a server that does not resolve names that server;
 /// - a dispatched tool may answer the same code itself.
 #[test]
-fn an_unknown_server_answers_pythons_unknown_server_body_and_counts_only_the_total() {
+fn a_server_not_found_answer_stays_a_failed_result() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         let fixture = Fixture::new(&hub).await;
@@ -2433,31 +2558,8 @@ fn an_unknown_server_answers_pythons_unknown_server_body_and_counts_only_the_tot
              — use list_mcp_servers() to discover server names)"
                 .into(),
         );
-        fixture.endpoint(undispatched(missing, "probe", scoped.clone()));
-        fixture.endpoint(undispatched(NAMESPACE, "probe", namespace.clone()));
         let mut unresolved = allow(missing, "probe", json!({}), json!({}));
         unresolved["unresolved"] = scoped.clone();
-        fixture.decide(unresolved.clone());
-        let (replies, counted) = moved(async {
-            let mut replies = Vec::new();
-            for request in [
-                Req::call(missing, "probe", json!({})),
-                Req::call(NAMESPACE, "probe", json!({})),
-                Req::call(missing, "probe", json!({})).wrapped(),
-            ] {
-                replies.push(fixture.send(&request).await);
-            }
-            replies
-        })
-        .await;
-        let unknown = |server: &str| {
-            ok(json!({"success": false, "error": format!("Unknown MCP server: '{server}'")}))
-        };
-        assert_eq!(
-            replies,
-            [unknown(missing), unknown(NAMESPACE), unknown(missing)]
-        );
-        assert_eq!(counted, [3, 0, 0]);
         fixture.endpoint(undispatched(NAMESPACE, "probe", namespace.clone()));
         fixture.decide(unresolved);
         fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, scoped.clone()));
@@ -2477,16 +2579,7 @@ fn an_unknown_server_answers_pythons_unknown_server_body_and_counts_only_the_tot
         assert_eq!(counted, [3, 0, 3]);
         assert_eq!(
             fixture.log.events(),
-            [
-                "endpoint",
-                "endpoint",
-                "context",
-                "op before",
-                "endpoint",
-                "context",
-                "op before",
-                "endpoint"
-            ]
+            ["endpoint", "context", "op before", "context", "endpoint"]
         );
     });
 }
