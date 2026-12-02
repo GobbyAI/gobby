@@ -25,11 +25,15 @@ It also gives the tests what they need to drive the backend directly and to obse
   against ``tests/fixtures/gw2_repair_spec.json``;
 - a target replacement: a before op for ``echo_payload`` whose payload is
   :data:`REPLACE_PAYLOAD` removes the decided server and adds it again under the same name
-  after the allow is issued and before it is answered.
+  after the allow is issued and before it is answered;
+- a held allow: a before op whose payload is :data:`HOLD_PAYLOAD` writes the worker's process
+  id to ``<home>/gw2-op-held`` once the allow is decided, then waits before answering, so the
+  test can replace the worker while it holds the decision.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import functools
 import json
@@ -49,6 +53,10 @@ PROBES = "fixture-probes"
 REPAIRED = "fixture-repaired"
 REPAIR_SPEC = REPO / "tests" / "fixtures" / "gw2_repair_spec.json"
 REPLACE_PAYLOAD = "replace the target after the allow"
+HOLD_PAYLOAD = "hold the op until the worker is replaced"
+HELD = "gw2-op-held"
+# Shorter than the gateway's preflight deadline, longer than a worker replacement takes.
+HOLD_SECONDS = 20
 
 _IN_OP: contextvars.ContextVar[bool] = contextvars.ContextVar("gw2_in_op", default=False)
 
@@ -166,6 +174,14 @@ def install(home: Path) -> None:
         ):
             await _replace_target(str(reply["server_name"]), reply.get("dispatch_project_id"))
             _append(home, {"event": "replaced", "server_name": reply["server_name"]})
+        if (
+            reply.get("decision") == "allow"
+            and isinstance(arguments, dict)
+            and arguments.get("payload") == HOLD_PAYLOAD
+        ):
+            # The allow is decided; the test replaces this worker before it is answered.
+            (home / HELD).write_text(str(os.getpid()), encoding="utf-8")
+            await asyncio.sleep(HOLD_SECONDS)
         _append(
             home,
             {

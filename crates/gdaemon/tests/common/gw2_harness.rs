@@ -244,6 +244,55 @@ impl GatewayHarness {
             .collect()
     }
 
+    /// Kills the worker the policy probe bootstrap reported holding a decided allow, with its
+    /// process group, and waits for gdaemon to launch the next worker generation. Answers the
+    /// held worker's process id and its replacement's.
+    pub fn replace_held_worker(&self) -> (u32, u32) {
+        let held = self.daemon.home().join("home").join("gw2-op-held");
+        let deadline = Instant::now() + BACKEND_READY;
+        let old: u32 = loop {
+            if let Some(pid) = fs::read_to_string(&held)
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the bootstrap held no op");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            self.daemon.current_worker_pid(),
+            Some(old),
+            "the held op runs in the worker"
+        );
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{old}")])
+            .status()
+            .expect("run kill");
+        assert!(killed.success(), "kill the held worker's group");
+        loop {
+            match self.daemon.current_worker_pid() {
+                Some(new) if new != old => return (old, new),
+                _ => {
+                    assert!(Instant::now() < deadline, "gdaemon launched no new worker");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    /// The HTTP status and body a `/mcp` `tools/call` of `name` answers.
+    pub fn mcp_tool_answer(&self, session: &str, name: &str, arguments: Value) -> (u16, String) {
+        let (status, _, body) = self.mcp_post(
+            Some(session),
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }),
+        );
+        (status, body)
+    }
+
     /// The run database's URL.
     pub fn database_url(&self) -> &str {
         &self.database_url

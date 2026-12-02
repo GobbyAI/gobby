@@ -38,6 +38,10 @@ const PROBES: &str = "fixture-probes";
 const REPAIRED: &str = "fixture-repaired";
 /// The payload for which the bootstrap replaces the decided server after the allow.
 const REPLACE_PAYLOAD: &str = "replace the target after the allow";
+/// A session id no row carries.
+const UNKNOWN_SESSION: &str = "4a000000-0000-4000-8000-0000000000f0";
+/// The payload whose decided allow the bootstrap holds until the test replaces the worker.
+const HOLD_PAYLOAD: &str = "hold the op until the worker is replaced";
 
 #[test]
 fn lists_tools_from_a_seeded_stdio_server() {
@@ -494,6 +498,103 @@ fn a_target_replaced_between_the_allow_and_the_send_answers_prepared_target_chan
     assert!(
         text(&answered).contains("changed after its decision"),
         "the call answered PREPARED_TARGET_CHANGED's refusal: {answered}"
+    );
+    harness.teardown();
+}
+
+/// A `call_tool` whose caller `session_id` resolves to no session answers Python's caller
+/// refusal text, with no op frame, no endpoint send and no handler call.
+#[test]
+fn a_caller_session_that_resolves_to_nothing_is_refused_with_pythons_text() {
+    let harness = native_harness();
+    let mcp = harness.mcp_session();
+    let mark = harness.policy_log().len();
+    let answered = call_tool(
+        &harness,
+        &mcp,
+        json!({
+            "server_name": "fixture-echo",
+            "tool_name": "echo_payload",
+            "arguments": {"payload": "nobody"},
+            "session_id": UNKNOWN_SESSION,
+        }),
+    );
+    assert_eq!(
+        answered,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": format!(
+                    "Error: session_id '{UNKNOWN_SESSION}' not found. Use a session UUID, \
+                     <project>#N, or local #N reference."
+                ),
+            }],
+            "isError": true,
+        })
+    );
+    let log = harness.policy_log();
+    assert!(
+        log[mark..].is_empty(),
+        "no op, endpoint send or handler call: {log:?}"
+    );
+    harness.teardown();
+}
+
+/// A real worker replacement after the op decided an allow and before the gateway acted on
+/// it: the worker holding the decided allow is killed and gdaemon launches the next
+/// generation. The caller gets no effect, and nothing reaches the endpoint or a handler.
+#[test]
+fn a_worker_replaced_while_it_holds_a_decided_allow_sends_nothing() {
+    let harness = native_harness();
+    let mcp = harness.mcp_session();
+    let mark = harness.policy_log().len();
+    let ((status, body), (old, new)) = std::thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            harness.mcp_tool_answer(
+                &mcp,
+                "call_tool",
+                json!({
+                    "server_name": "fixture-echo",
+                    "tool_name": "echo_payload",
+                    "arguments": {"payload": HOLD_PAYLOAD},
+                    "session_id": OWN_SESSION,
+                }),
+            )
+        });
+        let replaced = harness.replace_held_worker();
+        (call.join().expect("the held call answers"), replaced)
+    });
+    assert_ne!(old, new);
+    let answered: Value = body
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .and_then(|data| serde_json::from_str(data.trim()).ok())
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        (status, answered["result"].clone()),
+        (
+            200,
+            json!({
+                "content": [{"type": "text", "text": "Error: policy evaluation unavailable"}],
+                "isError": true,
+            })
+        ),
+        "the caller got the gateway's fail-closed answer: {body}"
+    );
+    let log = harness.policy_log();
+    assert_eq!(
+        before_ops(&log, mark).len(),
+        1,
+        "one op decided the call: {log:?}"
+    );
+    assert!(
+        events(&log, mark, "op_reply").is_empty(),
+        "the held worker never answered: {log:?}"
+    );
+    assert!(
+        events(&log, mark, "endpoint_project").is_empty()
+            && events(&log, mark, "dispatch").is_empty(),
+        "nothing reached the endpoint or a handler: {log:?}"
     );
     harness.teardown();
 }

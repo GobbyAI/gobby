@@ -769,8 +769,8 @@ fn a_call_outside_the_interception_conditions_relays_whole() {
 }
 
 /// After the op, a session that died answers the SDK's 404 and a replaced worker
-/// generation answers "policy evaluation unavailable"; neither sends anything to the
-/// endpoint or runs an after phase.
+/// generation answers "policy evaluation unavailable", on the Proxy leg and on the Native
+/// leg; none runs a handler, sends anything to the endpoint or runs an after phase.
 #[test]
 fn a_dead_session_or_a_replaced_generation_after_the_op_sends_nothing() {
     let hub = Hub::start();
@@ -791,6 +791,16 @@ fn a_dead_session_or_a_replaced_generation_after_the_op_sends_nothing() {
             (200, "Error: policy evaluation unavailable".to_owned())
         );
         assert_eq!(stale.log.events(), ["op before"]);
+
+        let native = Fixture::new(&hub, true).await;
+        native.decide(allow(NATIVE, "rust_only_tool", json!({}), json!({})));
+        let _replacement = native.replace_in_gap();
+        let (status, result) = native.call(NATIVE, "rust_only_tool", json!({}), None).await;
+        assert_eq!(
+            (status, text(&result)),
+            (200, "Error: policy evaluation unavailable".to_owned())
+        );
+        assert_eq!(native.log.events(), ["op before"]);
     });
 }
 
