@@ -2,13 +2,30 @@
 
 The full-daemon harness runs this script in the backend argv in place of
 ``readiness_bootstrap.py``, which it then runs unchanged. Before the runner starts it wraps the
-worker's ``mcp_tool_policy`` op and the proxy service's before-tool pass, and appends one JSON
-line per event to ``<home>/gw2-policy.jsonl``:
+worker's ``mcp_tool_policy`` op, the proxy service's before-tool pass, the external dispatch
+and the compatibility endpoint's dispatch project, and appends one JSON line per event to
+``<home>/gw2-policy.jsonl``:
 
 - ``{"event": "op", "phase", "resolve", "server_name", "tool_name"}`` when the op is invoked;
+- ``{"event": "op_reply", "phase", "decision", "server_name", "tool_name",
+  "dispatch_project_id", "ticketed"}`` when it answers;
 - ``{"event": "pass", "in_op"}`` when a before-tool pass runs, with ``in_op`` true only for a
   pass the op itself runs, so any other pass (for example one Python's own ``/mcp`` or the
-  compatibility endpoint runs) is visible as ``in_op`` false.
+  compatibility endpoint runs) is visible as ``in_op`` false;
+- ``{"event": "dispatch", "server_id", "tool_name"}`` when an external tool is called;
+- ``{"event": "endpoint_project", "project_id"}`` when the compatibility endpoint derives the
+  project a call dispatches in.
+
+It also gives the tests what they need to drive the backend directly and to observe it:
+
+- the per-boot front-door secret, written to ``<home>/gw2-front-door-secret``;
+- a synthetic internal registry, ``fixture-probes``, whose tools report the daemon-execution
+  flag and the bound caller, and run the machine-ownership check;
+- a synthetic repairer for the ``fixture-repaired`` server: Python's real schema repair
+  against ``tests/fixtures/gw2_repair_spec.json``;
+- a target replacement: a before op for ``echo_payload`` whose payload is
+  :data:`REPLACE_PAYLOAD` removes the decided server and adds it again under the same name
+  after the allow is issued and before it is answered.
 """
 
 from __future__ import annotations
@@ -18,12 +35,20 @@ import functools
 import json
 import os
 import sys
+import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 LOG = "gw2-policy.jsonl"
+PROOF_FILE = "gw2-front-door-secret"
+PROBES = "fixture-probes"
+REPAIRED = "fixture-repaired"
+REPAIR_SPEC = REPO / "tests" / "fixtures" / "gw2_repair_spec.json"
+REPLACE_PAYLOAD = "replace the target after the allow"
 
 _IN_OP: contextvars.ContextVar[bool] = contextvars.ContextVar("gw2_in_op", default=False)
 
@@ -33,9 +58,84 @@ def _append(home: Path, record: dict[str, Any]) -> None:
         log.write(json.dumps(record) + "\n")
 
 
+def _caller() -> dict[str, Any]:
+    from gobby.hub.caller_scope import current_caller
+    from gobby.utils.session_context import is_daemon_execution
+
+    scope = current_caller()
+    return {
+        "daemon_execution": is_daemon_execution(),
+        "caller_bound": scope is not None,
+        "caller_user": None if scope is None else scope.user_id,
+    }
+
+
+def _probe_registry() -> Any:
+    from gobby.hub.caller_scope import require_machine_owned
+    from gobby.hub.node_client import NodeCommandError
+    from gobby.mcp_proxy.tools.internal import InternalToolRegistry
+
+    registry = InternalToolRegistry(PROBES, "Synthetic probes for the gateway harness")
+
+    def daemon_execution_probe() -> dict[str, Any]:
+        return _caller()
+
+    def machine_owned_probe(machine_id: str) -> dict[str, Any]:
+        seen = _caller()
+        try:
+            require_machine_owned(machine_id)
+        except NodeCommandError as exc:
+            return {**seen, "allowed": False, "code": exc.code}
+        return {**seen, "allowed": True, "code": None}
+
+    registry.register(
+        "daemon_execution_probe",
+        "Report the daemon-execution flag and the bound caller.",
+        {"type": "object", "properties": {}},
+        daemon_execution_probe,
+    )
+    registry.register(
+        "machine_owned_probe",
+        "Run the machine-ownership check for one machine.",
+        {
+            "type": "object",
+            "properties": {"machine_id": {"type": "string"}},
+            "required": ["machine_id"],
+        },
+        machine_owned_probe,
+    )
+    return registry
+
+
+async def _replace_target(server_name: str, project_id: Any) -> None:
+    """Remove the decided server and add it again under the same name, with a new id."""
+    from gobby.mcp_proxy.services.server_resolution import resolve_server
+    from gobby.worker import mcp_policy
+
+    service: Any = mcp_policy._context().service
+    config = resolve_server(service, server_name, project_id=project_id)
+    if config is None:
+        raise RuntimeError(f"no {server_name} to replace")
+    manager = service._mcp_manager
+    await manager.remove_server(config.id)
+    added = await manager.add_server(replace(config))
+    if added.get("id") == config.id:
+        raise RuntimeError("the replacement kept the decided id")
+
+
 def install(home: Path) -> None:
-    """Wrap the op and the before-tool pass so each call is recorded."""
+    """Wrap the op, the before-tool pass and the dispatch, and add the synthetic probes."""
+    from gobby.mcp_proxy import registries
+    from gobby.mcp_proxy.manager import MCPClientManager
+    from gobby.mcp_proxy.services import tool_execution
+    from gobby.mcp_proxy.services.output_repair import (
+        get_schema_index,
+        maybe_repair_output,
+        repair_call_result,
+    )
     from gobby.mcp_proxy.services.tool_proxy import ToolProxyService
+    from gobby.servers import http
+    from gobby.servers.routes.mcp.endpoints import compat
     from gobby.worker import mcp_policy
 
     original_op = mcp_policy.mcp_tool_policy
@@ -54,9 +154,31 @@ def install(home: Path) -> None:
         )
         token = _IN_OP.set(True)
         try:
-            return await original_op(request)
+            reply = await original_op(request)
         finally:
             _IN_OP.reset(token)
+        arguments = request.get("arguments")
+        if (
+            reply.get("decision") == "allow"
+            and reply.get("tool_name") == "echo_payload"
+            and isinstance(arguments, dict)
+            and arguments.get("payload") == REPLACE_PAYLOAD
+        ):
+            await _replace_target(str(reply["server_name"]), reply.get("dispatch_project_id"))
+            _append(home, {"event": "replaced", "server_name": reply["server_name"]})
+        _append(
+            home,
+            {
+                "event": "op_reply",
+                "phase": request.get("phase"),
+                "decision": reply.get("decision"),
+                "server_name": reply.get("server_name"),
+                "tool_name": reply.get("tool_name"),
+                "dispatch_project_id": reply.get("dispatch_project_id"),
+                "ticketed": "ticket" in reply,
+            },
+        )
+        return reply
 
     patch.object(mcp_policy, "mcp_tool_policy", recorded_op).start()
 
@@ -69,12 +191,86 @@ def install(home: Path) -> None:
 
     patch.object(ToolProxyService, "_apply_before_tool_enforcement", recorded_pass).start()
 
+    original_call = MCPClientManager.call_tool
+
+    @functools.wraps(original_call)
+    async def recorded_call(
+        self: Any, server_id: str, tool_name: str, *args: Any, **kw: Any
+    ) -> Any:
+        _append(home, {"event": "dispatch", "server_id": server_id, "tool_name": tool_name})
+        return await original_call(self, server_id, tool_name, *args, **kw)
+
+    patch.object(MCPClientManager, "call_tool", recorded_call).start()
+
+    original_project = compat._dispatch_project
+
+    @functools.wraps(original_project)
+    async def recorded_project(service: Any, caller: Any) -> str:
+        project = await original_project(service, caller)
+        _append(home, {"event": "endpoint_project", "project_id": project})
+        return project
+
+    patch.object(compat, "_dispatch_project", recorded_project).start()
+
+    original_setup = registries.setup_internal_registries
+
+    @functools.wraps(original_setup)
+    def with_probes(*args: Any, **kwargs: Any) -> Any:
+        manager = original_setup(*args, **kwargs)
+        manager.add_registry(_probe_registry())
+        return manager
+
+    patch.object(http, "setup_internal_registries", with_probes).start()
+
+    original_repair = maybe_repair_output
+
+    async def repairing(
+        *,
+        service: Any,
+        server_name: str,
+        tool_name: str,
+        result: Any,
+        project_id: str | None,
+        dispatch_id: str | None = None,
+    ) -> Any:
+        if server_name != REPAIRED:
+            return await original_repair(
+                service=service,
+                server_name=server_name,
+                tool_name=tool_name,
+                result=result,
+                project_id=project_id,
+                dispatch_id=dispatch_id,
+            )
+        index = await get_schema_index(str(REPAIR_SPEC))
+        if index is None or tool_name not in index.tools:
+            return result
+        repaired, _deviations = repair_call_result(
+            result, index.tools[tool_name], index, null_policy="drop"
+        )
+        return repaired
+
+    patch.object(tool_execution, "maybe_repair_output", repairing).start()
+
+
+def _publish_secret(home: Path) -> None:
+    """Write the per-boot front-door secret once the runner has read it."""
+    from gobby import runner_backend
+
+    while (secret := runner_backend.front_door_secret()) is None:
+        time.sleep(0.1)
+    descriptor = os.open(home / PROOF_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(secret)
+
 
 def main() -> None:
     if os.environ.get("GOBBY_TEST_PROTECT") != "1":
         raise RuntimeError("The policy probe bootstrap requires an isolated test process")
     sys.path.insert(0, str(REPO))
-    install(Path(os.environ["GOBBY_HOME"]))
+    home = Path(os.environ["GOBBY_HOME"])
+    install(home)
+    threading.Thread(target=_publish_secret, args=(home,), daemon=True).start()
     from tests.e2e import readiness_bootstrap
 
     readiness_bootstrap.main()

@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -244,6 +244,56 @@ impl GatewayHarness {
             .collect()
     }
 
+    /// The run database's URL.
+    pub fn database_url(&self) -> &str {
+        &self.database_url
+    }
+
+    /// The operator key the seed installed.
+    pub fn operator_key(&self) -> String {
+        self.daemon.operator_key().to_owned()
+    }
+
+    /// The per-boot front-door secret the policy probe bootstrap published, waiting for it
+    /// for at most [`BACKEND_READY`].
+    pub fn front_door_secret(&self) -> String {
+        let path = self
+            .daemon
+            .home()
+            .join("home")
+            .join("gw2-front-door-secret");
+        let deadline = Instant::now() + BACKEND_READY;
+        loop {
+            match fs::read_to_string(&path) {
+                Ok(secret) if !secret.is_empty() => return secret,
+                _ if Instant::now() >= deadline => panic!("the bootstrap published no secret"),
+                _ => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
+    }
+
+    /// The loopback address the Python backend serves behind the front door.
+    pub fn backend_address(&self) -> SocketAddr {
+        let front_door = self.daemon.front_door();
+        let port: u16 = front_door
+            .trim_end_matches('/')
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse().ok())
+            .expect("the front door names its port");
+        let (http, _) = gobby_core::bootstrap::backend_ports(port, port)
+            .expect("the backend ports fit after the offset");
+        SocketAddr::from(([127, 0, 0, 1], http))
+    }
+
+    /// Runs `statement` on the run database and answers how many rows it changed.
+    pub fn execute(&self, statement: &str, params: &[&(dyn postgres::types::ToSql + Sync)]) -> u64 {
+        connect(&self.database_url)
+            .expect("connect to the run database")
+            .execute(statement, params)
+            .expect("write the run database")
+    }
+
     /// Runs `statement` on the run database and answers its rows.
     pub fn query(
         &self,
@@ -272,19 +322,47 @@ pub fn seed_session(
     machine_id: &str,
     project_id: &str,
 ) -> Result<(), String> {
+    seed_session_from(context, session_id, machine_id, project_id, "codex")
+}
+
+/// Seeds one active session row `session_id` from `source` on `machine_id` in `project_id`.
+pub fn seed_session_from(
+    context: &SeedContext<'_>,
+    session_id: &str,
+    machine_id: &str,
+    project_id: &str,
+    source: &str,
+) -> Result<(), String> {
     connect(context.database_url)?
         .execute(
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
-             VALUES ($1::text::uuid, $2, $3::text::uuid, 'codex', $4::text::uuid, 'active')",
+             VALUES ($1::text::uuid, $2, $3::text::uuid, $4, $5::text::uuid, 'active')",
             &[
                 &session_id,
                 &format!("external-{session_id}"),
                 &machine_id,
+                &source,
                 &project_id,
             ],
         )
         .map(drop)
         .map_err(|error| format!("seed the session row: {error}"))
+}
+
+/// Seeds one project row `project_id` named `name`.
+pub fn seed_project(context: &SeedContext<'_>, project_id: &str, name: &str) -> Result<(), String> {
+    connect(context.database_url)?
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+            &[&project_id, &name],
+        )
+        .map(drop)
+        .map_err(|error| format!("seed the project row: {error}"))
+}
+
+/// Seeds one more global stdio server named `name` running the echo fixture.
+pub fn seed_echo_server(context: &SeedContext<'_>, name: &str) -> Result<(), String> {
+    seed_stdio_named(context, name)
 }
 
 fn connect(url: &str) -> Result<postgres::Client, String> {
@@ -347,6 +425,10 @@ fn dechunk(mut body: &[u8]) -> Vec<u8> {
 }
 
 fn seed_stdio_server(context: &SeedContext<'_>) -> Result<(), String> {
+    seed_stdio_named(context, FIXTURE_NAME)
+}
+
+fn seed_stdio_named(context: &SeedContext<'_>, name: &str) -> Result<(), String> {
     let mut db = connect(context.database_url)?;
     let script = context
         .repo_root
@@ -357,13 +439,7 @@ fn seed_stdio_server(context: &SeedContext<'_>) -> Result<(), String> {
     db.execute(
         "INSERT INTO mcp_servers (id, name, project_id, transport, command, args)
          VALUES ($1::text::uuid, $2, $3::text::uuid, 'stdio', $4, $5::text::jsonb)",
-        &[
-            &id,
-            &FIXTURE_NAME,
-            &GLOBAL_PROJECT_ID,
-            &command.as_ref(),
-            &args,
-        ],
+        &[&id, &name, &GLOBAL_PROJECT_ID, &command.as_ref(), &args],
     )
     .map_err(|error| format!("seed the stdio fixture: {error}"))?;
     Ok(())

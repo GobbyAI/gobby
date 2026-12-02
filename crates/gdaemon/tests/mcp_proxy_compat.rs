@@ -917,9 +917,9 @@ fn a_lost_reply_answers_that_the_call_may_have_run_with_no_after_phase() {
 }
 
 /// A 17 MiB result runs once, is too large for the after phase, which is skipped, and
-/// still goes through offload, which answers its too-large envelope.
+/// answers offload's too-large envelope: nothing is stored and nothing is tracked.
 #[test]
-fn an_oversized_result_runs_once_skips_the_after_phase_and_still_offloads() {
+fn an_oversized_result_runs_once_skips_the_after_phase_and_answers_the_too_large_envelope() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         let fixture = Fixture::new(&hub, true).await;
@@ -930,14 +930,52 @@ fn an_oversized_result_runs_once_skips_the_after_phase_and_still_offloads() {
         ));
         let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
         let envelope = parsed(&result);
+        let mut keys: Vec<&str> = envelope
+            .as_object()
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
         assert_eq!(
-            (envelope["reason"].clone(), envelope["offloaded"].clone()),
-            (json!("too_large"), json!(false)),
+            keys,
+            [
+                "content_kind",
+                "guidance",
+                "offloaded",
+                "reason",
+                "retrieval_available",
+                "server_name",
+                "stored",
+                "stored_chars",
+                "tool_name",
+                "total_chars",
+            ],
             "{}",
             text(&result).chars().take(400).collect::<String>()
         );
+        assert_eq!(
+            [
+                &envelope["reason"],
+                &envelope["offloaded"],
+                &envelope["stored"],
+                &envelope["stored_chars"],
+                &envelope["retrieval_available"],
+                &envelope["server_name"],
+                &envelope["tool_name"],
+            ],
+            [
+                &json!("too_large"),
+                &json!(false),
+                &json!(false),
+                &json!(0),
+                &json!(false),
+                &json!(REMOTE),
+                &json!("remote_tool"),
+            ]
+        );
+        // One handler run and no after phase, so the tracker wrote nothing.
         assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
     });
+    assert!(hub.stored().is_empty());
 }
 
 /// The endpoint's own too-large reply answers that the call ran and its result exceeded
