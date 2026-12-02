@@ -441,7 +441,7 @@ impl BackendSupervisor {
             if let Some(stop) = gate_stop {
                 let mut pulse = Pulse::new(self);
                 let exit = self.end_without_worker(stop, &mut pulse).await;
-                self.settle_pulse(&mut pulse).await;
+                self.settle_pulse(&mut pulse, None).await;
                 Ok(exit)
             } else {
                 result
@@ -458,9 +458,10 @@ impl BackendSupervisor {
                 driver.note_child_exited(&**shared());
             }
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
-            pulse.through(exit, self.end_lease_work(exit)).await;
-            // No heartbeat is left in flight past this point, on any exit.
-            self.settle_pulse(&mut pulse).await;
+            let cut_end = pulse.through(exit, self.end_lease_work(exit)).await;
+            // No heartbeat is left in flight past this point, on any exit; a cut's T1 end
+            // bounds the settle as it bounded the join.
+            self.settle_pulse(&mut pulse, cut_end).await;
             result
         };
         if let Some(driver) = self.recovery_driver() {

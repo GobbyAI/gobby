@@ -393,12 +393,13 @@ impl BackendSupervisor {
     /// Ends this lease's work while the lease is still held (`exit` is None for an error). On
     /// a lost lease it retires the link and aborts both drivers, joined within 5 s; on any
     /// other end it drains and joins them within 35 s. The current-client watch reads `None`
-    /// afterwards.
+    /// afterwards. After a stop's cut it returns that cut's T1 end, which the heartbeat settle
+    /// shares, so a late cut's settle leaves T2 to T4 their time too (J18).
     ///
     /// It takes `&self`, not `&mut self`: it runs as `pulse.through(exit,
     /// self.end_lease_work(exit))`, so the lease keeps its heartbeat through the end, and the
     /// heartbeat pulse holds a shared borrow of the supervisor for that whole call.
-    pub async fn end_lease_work(&self, exit: Option<SupervisorExit>) {
+    pub async fn end_lease_work(&self, exit: Option<SupervisorExit>) -> Option<Instant> {
         let exchange = lock(&self.lease_work.attached).take();
         let driver = lock(&self.lease_work.driver).take();
         let cut = lock(&self.lease_work.cut).take();
@@ -422,7 +423,7 @@ impl BackendSupervisor {
                     }
                 },
             );
-            return;
+            return Some(join_end);
         }
         // The two ends run together, so the whole end keeps the one bound.
         if exit == Some(SupervisorExit::LeaseLost) {
@@ -452,6 +453,7 @@ impl BackendSupervisor {
                 },
             );
         }
+        None
     }
 
     /// The current generation's exchange client: `Some` from that generation's `Ready` arm,
