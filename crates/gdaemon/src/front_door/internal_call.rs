@@ -29,6 +29,7 @@ use axum::body::{Body, HttpBody as _};
 use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE};
 use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Request, Response, Uri};
+use gobby_core::admission::grant::GrantBearer;
 use gobby_core::admission::{Admission, Caller, InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{Extensions as ContextExtensions, IDENTITY_ENTRY_HEADERS};
 use gobby_core::route_family::BoxFut;
@@ -93,23 +94,37 @@ impl VerifiedCredential {
                 .map(|ResolvedKey(identity)| Self::ApiKey(identity.clone())),
             Caller::Browser { .. } => class_a_candidate(headers).map(Self::BrowserCookie),
             Caller::BrowserConfined(_) => session_cookie(headers).map(Self::BrowserConfinedCookie),
-            Caller::Agent(_) => {
-                let authorization = headers.get(AUTHORIZATION)?.clone();
-                let mut bound = HeaderMap::new();
-                for name in BOUND_SELECTOR_HEADERS.iter().chain(&PROJECT_HEADERS) {
-                    for value in headers.get_all(*name) {
-                        bound.append(header_name(name), value.clone());
-                    }
-                }
-                Some(Self::Bearer {
-                    authorization,
-                    bound,
-                })
-            }
-            // Stub: a runtime-grant caller forwards no credential yet.
-            Caller::RuntimeGrant(_) => None,
+            Caller::Agent(_) => Self::bearer(headers),
+            // A runtime-grant caller forwards the credential that presented its grant: an
+            // agent bearer as a bearer and a front-door identity as its key. Break-glass and
+            // a cookie operator carry none.
+            Caller::RuntimeGrant(caller) => match &caller.bearer {
+                GrantBearer::Agent(_) => Self::bearer(headers),
+                GrantBearer::Operator {
+                    key_id: Some(_), ..
+                } => extensions
+                    .get::<ResolvedKey>()
+                    .map(|ResolvedKey(identity)| Self::ApiKey(identity.clone())),
+                GrantBearer::Operator { key_id: None, .. } | GrantBearer::BreakGlass => None,
+            },
             Caller::BreakGlass | Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
         }
+    }
+
+    /// The verified bearer: the whole `Authorization` value and the owner, project and
+    /// session headers agent admission checked beside it.
+    fn bearer(headers: &HeaderMap) -> Option<Self> {
+        let authorization = headers.get(AUTHORIZATION)?.clone();
+        let mut bound = HeaderMap::new();
+        for name in BOUND_SELECTOR_HEADERS.iter().chain(&PROJECT_HEADERS) {
+            for value in headers.get_all(*name) {
+                bound.append(header_name(name), value.clone());
+            }
+        }
+        Some(Self::Bearer {
+            authorization,
+            bound,
+        })
     }
 }
 

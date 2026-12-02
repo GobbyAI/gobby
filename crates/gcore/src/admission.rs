@@ -475,8 +475,16 @@ impl Caller {
             Some(Self::Agent(_)) => LauncherScope::Bound {
                 user_id: machine_owner_user_id,
             },
-            // Stub: a runtime-grant launcher binds no scope yet.
-            Some(Self::RuntimeGrant(_)) => LauncherScope::Unbound,
+            // A runtime-grant caller launches as the credential that presented its grant.
+            Some(Self::RuntimeGrant(caller)) => match &caller.bearer {
+                grant::GrantBearer::Operator { user_id, .. } => LauncherScope::Bound {
+                    user_id: user_id.clone(),
+                },
+                grant::GrantBearer::BreakGlass => LauncherScope::Unbound,
+                grant::GrantBearer::Agent(_) => LauncherScope::Bound {
+                    user_id: machine_owner_user_id,
+                },
+            },
             Some(Self::DaemonOwned { launcher, .. }) => launcher.clone(),
         };
         Self::DaemonOwned {
