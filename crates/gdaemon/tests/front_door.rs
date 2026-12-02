@@ -2336,6 +2336,20 @@ fn forwarding_door(
     routes: &[(&str, RouteBackend)],
     client: proxy::ProxyClient,
 ) -> FrontDoor {
+    forwarding_door_with_context(
+        target,
+        routes,
+        client,
+        gobby_core::family::FamilyContext::unconfigured(),
+    )
+}
+
+pub(super) fn forwarding_door_with_context(
+    target: SocketAddr,
+    routes: &[(&str, RouteBackend)],
+    client: proxy::ProxyClient,
+    context: gobby_core::family::FamilyContext,
+) -> FrontDoor {
     let resolver: Arc<dyn KeyResolver> = Arc::new(FixedResolver {
         calls: Mutex::new(Vec::new()),
         identity: Some(KeyIdentity {
@@ -2353,6 +2367,7 @@ fn forwarding_door(
         ),
     );
     state.client = client;
+    state.context = Arc::new(context);
     let routes: BTreeMap<String, RouteBackend> = routes
         .iter()
         .map(|(name, backend)| ((*name).to_owned(), *backend))
@@ -2362,7 +2377,7 @@ fn forwarding_door(
 }
 
 /// An authenticated GET of `path`, asking to upgrade to WebSocket when `upgrade`.
-fn forwarding_request(path: &str, upgrade: bool) -> Request<Body> {
+pub(super) fn forwarding_request(path: &str, upgrade: bool) -> Request<Body> {
     let mut request = Request::get(path).header("authorization", format!("Bearer {TEST_API_KEY}"));
     if upgrade {
         request = request
@@ -2375,7 +2390,7 @@ fn forwarding_request(path: &str, upgrade: bool) -> Request<Body> {
 }
 
 /// The status, headers and collected body `door` answers `request` with.
-async fn door_answer(
+pub(super) async fn door_answer(
     door: &FrontDoor,
     request: Request<Body>,
 ) -> (StatusCode, hyper::HeaderMap, Bytes) {
@@ -2474,6 +2489,44 @@ async fn worker_door_still_forwards_on_every_path() {
             case.dials
         );
     }
+}
+
+#[tokio::test]
+async fn code_index_search_uses_proxy_default_and_native_opt_in() {
+    let (target, _) = common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let route =
+        "/api/code-index/graph/search?project_id=00000000-0000-0000-0000-000000000001&q=symbol";
+    let proxy_default = forwarding_door(target, &[], proxy::client());
+    let (status, _, body) = door_answer(&proxy_default, forwarding_request(route, false)).await;
+    assert_eq!(
+        (status, body.as_ref()),
+        (StatusCode::OK, b"recorded".as_slice())
+    );
+
+    let native = forwarding_door(
+        target,
+        &[("code_index", RouteBackend::Native)],
+        proxy::client(),
+    );
+    let (status, _, body) = door_answer(&native, forwarding_request(route, false)).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "native search needs active state"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("native body"),
+        serde_json::json!({"detail":"Code indexer not available"})
+    );
+    let (status, _, body) = door_answer(
+        &native,
+        forwarding_request("/api/code-index/unlisted", false),
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_ref()),
+        (StatusCode::OK, b"recorded".as_slice())
+    );
 }
 
 /// The text of the item `signature` opens in `source`, through the first closing brace at
