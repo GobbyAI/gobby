@@ -266,15 +266,10 @@ the switch, not the session. Claude blocks the switch when a `PreModelSwitch` ho
 so the installed 120-second timeout sits outside ghook's 30-second transport
 window: a slow daemon fails open and `/model` proceeds.
 
-Codex `PreModelRequest` and `PostModelRequest` are fire-and-forget
-(`--enqueue-only`). Both record the request's `model` on the session; a native
-subagent's request never overwrites its parent's model. A Codex `before_model` never
-reopens a turn. `PostModelRequest`'s `token_usage` is one attempt's usage, retries
-included, while the session's usage columns are absolute totals the transcript ledger
-owns, so it is not written. A `failed` or `cancelled` `status` is logged with its
-`turn_id` and `error`; the watchdog raises the terminal provider error from the
-transcript, since Codex may retry. Codex treats both outputs as diagnostic only, so
-the adapter returns `{}`.
+The default Codex install reads per-turn model names and token totals from the
+transcript. It omits the diagnostic-only `PreModelRequest` and `PostModelRequest`
+hooks, so model attempts create no inbox traffic. The watchdog reads terminal
+provider errors from the transcript.
 
 Codex `PreToolUse` and `Stop` responses use `systemMessage` for context; Codex
 does not accept `additionalContext` for those hooks.
