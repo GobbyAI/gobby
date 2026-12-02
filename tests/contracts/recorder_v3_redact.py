@@ -442,10 +442,25 @@ def _read_bytes(path: Path) -> bytes | None:
 
 
 def seed_from_run_home(registry: SecretRegistry, *, run_home: Path, database_url: str) -> None:
-    """Register the run's database URL and every secret its run home holds before the start."""
+    """Register the run's database URL, every secret its run home holds, and an operator's
+    FalkorDB password override, which the engines write into the run's secrets, before the
+    start. The public test-stack default password is not a secret and is not registered.
+
+    An override under the minimum length is too short to replace by substring, so it is
+    confined with no declared place: a recording that holds it anywhere is refused."""
     from gobby.utils.local_token import derive_managed_signing_key
+    from tests.contracts.recorder_v3_stores import (
+        FALKOR_TEST_PASSWORD_DEFAULT,
+        falkor_test_password,
+    )
 
     registry.register(database_url, "database_url")
+    falkor_password = falkor_test_password()
+    if falkor_password != FALKOR_TEST_PASSWORD_DEFAULT:
+        if len(falkor_password) < MIN_SECRET_CHARS:
+            registry.confine(falkor_password, "falkordb_password")
+        else:
+            registry.register(falkor_password, "falkordb_password")
     bootstrap = run_home / BOOTSTRAP_NAME
     if bootstrap.is_file():
         loaded = yaml.safe_load(bootstrap.read_text()) or {}

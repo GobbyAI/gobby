@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_list_check_keys_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-review-learning:list_check_keys",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "list_check_keys",
+    "arguments": {
+      "lesson_domain": "code",
+      "lesson_type": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "mask": []
+}

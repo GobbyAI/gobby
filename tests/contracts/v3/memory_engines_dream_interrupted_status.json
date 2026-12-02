@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_dream_interrupted_status",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:797471ed5753ddc33e4a8fea36b42c0ee048d2be"
+  ],
+  "ledger_key": "HTTP GET /memory/dream/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/memory/dream/a1e00000-0000-4000-8000-000000000700",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_engines_dream_interrupted_status.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "run": {
+        "id": "a1e00000-0000-4000-8000-000000000700",
+        "project_id": "e2729aae-6988-589c-a5d8-d2db26b96d69",
+        "status": "interrupted",
+        "dry_run": false,
+        "options": {
+          "dry_run": false,
+          "full_sweep": false,
+          "global_only": false,
+          "include_global": null,
+          "memory_type": null,
+          "project_id": "e2729aae-6988-589c-a5d8-d2db26b96d69",
+          "skip_consolidation": false
+        },
+        "plan": null,
+        "summary": null,
+        "checkpoint": null,
+        "error": "Interrupted: daemon restarted while the dream run was in progress",
+        "started_at": "2026-01-01T00:00:00Z",
+        "completed_at": "2026-01-01T00:00:00Z",
+        "reverted_at": null,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z"
+      }
+    }
+  },
+  "mask": []
+}

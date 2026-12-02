@@ -1,0 +1,69 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_demote_memory_from_global_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp_global",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:demote_memory_from_global",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "demote_memory_from_global",
+    "arguments": {
+      "memory_id": "b8ccbbb6-3554-5d99-8392-7db388716e0e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_demote_memory_from_global_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memory": {
+        "id": "b8ccbbb6-3554-5d99-8392-7db388716e0e",
+        "memory_type": "fact",
+        "content": "Corpus memory for the memory_mcp_demote_memory_from_global_ok case.",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "project_id": "6a04c00a-e9d6-5916-889b-d9fad00351e6",
+        "is_global": false,
+        "source_type": "user",
+        "source_session_id": null,
+        "rationale": "Recorded by the memory corpus.",
+        "source_task_id": null,
+        "created_by_agent": null,
+        "access_count": 0,
+        "last_accessed_at": null,
+        "surfaced_count": 0,
+        "last_surfaced_at": null,
+        "graph_processed": true,
+        "graph_attempts": 0,
+        "graph_status": "completed",
+        "vector_needs_reindex": false,
+        "tags": [],
+        "deleted_at": null,
+        "dream_action": null,
+        "last_dreamed_at": null,
+        "dream_due_version": 0
+      }
+    }
+  },
+  "mask": []
+}

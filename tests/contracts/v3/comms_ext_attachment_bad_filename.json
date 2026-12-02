@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_attachment_bad_filename",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:17b8ea0e0734ae705da886d2110fb7e95084f342"
+  ],
+  "ledger_key": "HTTP POST /api/comms/attachment",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/attachment",
+    "query": {},
+    "headers": {},
+    "body": {
+      "channel_name": "corpus-slack",
+      "filename": "../corpus-errors.txt",
+      "content": "corpus attachment line one\n",
+      "caption": "corpus caption"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "filename must be a bare .txt or .log name"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com",
+          "upload.corpus.test"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

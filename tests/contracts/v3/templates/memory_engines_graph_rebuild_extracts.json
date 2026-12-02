@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_graph_rebuild_extracts",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/memories/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/rebuild",
+    "query": {"project_id": "29be1895-0851-50fa-b65e-af3730f8ca97"},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "memory_engines_graph_queue_settled.sql"},
+    {"sql": "memory_engines_graph_rebuild_extracts.sql"}
+  ],
+  "side_effects": [
+    {"channel": "llm_edge", "match": {"script": "memory_engines_graph.json"}}
+  ],
+  "mask": []
+}

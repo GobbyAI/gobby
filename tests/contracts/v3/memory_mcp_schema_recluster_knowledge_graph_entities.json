@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_recluster_knowledge_graph_entities",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "recluster_knowledge_graph_entities",
+      "project_id": "48b277c4-2a23-51f0-b57b-c534cbd223bf"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"recluster_knowledge_graph_entities\",\n    \"description\": \"Run offline HDBSCAN clustering over knowledge-graph entity embeddings and persist _Entity.cluster_id labels.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"project_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "recluster_knowledge_graph_entities",
+          "description": "Run offline HDBSCAN clustering over knowledge-graph entity embeddings and persist _Entity.cluster_id labels.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

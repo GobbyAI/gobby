@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 from starlette.middleware import Middleware
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -416,6 +416,13 @@ class _FakeExternalSession:
 
     def __init__(self, probes: Probes) -> None:
         self.probes = probes
+
+    async def list_tools(self) -> ListToolsResult:
+        # Pre-dispatch schema validation lists the server's tools before every call.
+        schema = {"type": "object", "properties": {}}
+        return ListToolsResult(
+            tools=[Tool(name=name, inputSchema=schema) for name in ("ListSales", "fetch")]
+        )
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> CallToolResult:
         self.probes.external.append(tool_name)

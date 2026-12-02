@@ -41,7 +41,14 @@ pub enum Normalizer {
     Alias,
     /// A replay home prefix inside a string, replaced by `@run@`.
     RunHome,
+    /// A string whose decimal seconds figures each become `@secs@`, keeping its words.
+    SecondsText,
 }
+
+/// The token a `seconds_text` figure becomes (Python `SECONDS_TOKEN`).
+const SECONDS_TOKEN: &str = "@secs@";
+/// A decimal seconds figure standing alone as a word (Python `_SECONDS_FIGURE`).
+const SECONDS_FIGURE: &str = r"(?<![0-9A-Za-z_.])[0-9]+\.[0-9]+s(?![0-9A-Za-z_])";
 
 /// The run window that a `timestamp` value must lie within.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +99,10 @@ pub enum NormalizeError {
     AliasUuid { pointer: String },
     /// A run_home value is not a string at this pointer.
     RunHomeNotString { pointer: String },
+    /// A seconds_text value is not a string at this pointer.
+    SecondsNotString { pointer: String },
+    /// A seconds_text value holds no seconds figure and no `@secs@` token at this pointer.
+    NoSecondsFigure { pointer: String },
     /// A side-effect entry's recorded value is not a list of captures.
     NotAList { pointer: String },
     /// A pattern value is not a string at this pointer.
@@ -162,6 +173,12 @@ impl fmt::Display for NormalizeError {
             NormalizeError::RunHomeNotString { pointer } => {
                 write!(f, "run_home needs a string at {pointer}")
             }
+            NormalizeError::SecondsNotString { pointer } => {
+                write!(f, "seconds_text needs a string at {pointer}")
+            }
+            NormalizeError::NoSecondsFigure { pointer } => {
+                write!(f, "seconds_text finds no seconds figure at {pointer}")
+            }
             NormalizeError::NotAList { pointer } => write!(f, "{pointer} must be a list"),
             NormalizeError::PatternNotString { pointer } => {
                 write!(f, "pattern needs a string at {pointer}")
@@ -190,6 +207,7 @@ pub fn parse_name(name: &str) -> Result<Normalizer, NormalizeError> {
         "seq_rank" => Ok(Normalizer::SeqRank),
         "alias" => Ok(Normalizer::Alias),
         "run_home" => Ok(Normalizer::RunHome),
+        "seconds_text" => Ok(Normalizer::SecondsText),
         "set" => Err(NormalizeError::PerTableSet),
         other => Err(NormalizeError::UnknownName(other.to_owned())),
     }
@@ -409,6 +427,19 @@ fn apply_rules(
                 }
                 _ => return Err(NormalizeError::AliasNotString { pointer: where_ }),
             },
+            Normalizer::SecondsText => {
+                let Value::String(text) = value else {
+                    return Err(NormalizeError::SecondsNotString { pointer: where_ });
+                };
+                let figure =
+                    fancy_regex::Regex::new(SECONDS_FIGURE).expect("the seconds figure compiles");
+                let found = figure.is_match(text).unwrap_or(false);
+                if !found && !text.contains(SECONDS_TOKEN) {
+                    return Err(NormalizeError::NoSecondsFigure { pointer: where_ });
+                }
+                let replaced = figure.replace_all(text, SECONDS_TOKEN).into_owned();
+                writes.push((pointer.clone(), json!(replaced)));
+            }
             Normalizer::Timestamp | Normalizer::TsRank => {
                 let parsed = timestamp_at(value, &where_, window)?;
                 if let Some(after) = &spec.after {

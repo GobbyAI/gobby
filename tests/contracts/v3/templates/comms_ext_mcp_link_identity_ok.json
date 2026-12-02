@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_link_identity_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-communications:link_identity",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "link_identity",
+    "arguments": {
+      "channel": "corpus-slack",
+      "external_user_id": "U0CORPUS0101",
+      "session_id": "@session_id:seat@"
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "seat", "agent": "synthetic-comms-seat", "fixed_session": true}},
+    {"sql": "comms_ext_mcp_link_identity_ok.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "comms_identities",
+      "key": ["id"],
+      "columns": ["id", "channel_id", "external_user_id", "session_id"],
+      "order": "set"
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

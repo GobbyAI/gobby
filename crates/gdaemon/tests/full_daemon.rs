@@ -604,8 +604,21 @@ fn live_groups(groups: &[u32]) -> Vec<u32> {
     live
 }
 
+/// The members of the process groups among `groups` that run a multiprocessing resource
+/// tracker. A hard kill reaches such a tracker before it can unlink its owner's named
+/// semaphores, so each one leaks them.
+fn resource_trackers_in(groups: &[u32]) -> Vec<u32> {
+    process_rows()
+        .into_iter()
+        .filter(|(_, _, pgid, _)| groups.contains(pgid))
+        .map(|(pid, ..)| pid)
+        .filter(|&pid| command_line(pid).contains("multiprocessing.resource_tracker"))
+        .collect()
+}
+
 /// A hard-killed daemon (default gdaemon, Python mode) relaunches on the same home and run
 /// database: the operator key minted before the kill still authenticates, and the worker is new.
+/// Before any derivation the daemon owns no resource tracker, so the kill leaks no semaphore.
 #[test]
 fn a_hard_killed_daemon_relaunches_on_the_same_home_and_database() {
     let Some(_url) = test_hub() else { return };
@@ -618,6 +631,11 @@ fn a_hard_killed_daemon_relaunches_on_the_same_home_and_database() {
     );
     let first_daemon = daemon.daemon_pid();
     let first_worker = daemon.worker_pid().expect("readiness recorded the worker");
+    assert_eq!(
+        resource_trackers_in(&[first_daemon, first_worker]),
+        Vec::<u32>::new(),
+        "a ready daemon that has derived nothing owns no resource tracker"
+    );
 
     daemon.kill_hard().expect("the hard kill completes");
     assert_eq!(

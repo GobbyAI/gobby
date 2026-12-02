@@ -1,0 +1,12 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_attach_to_session_missing",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "WS message attach_to_session",
+  "invocation": {"frames": ["{\"type\": \"attach_to_session\"}"]},
+  "normalizers": {"/response/0/client_id": "uuid_ordinal"},
+  "mask": []
+}

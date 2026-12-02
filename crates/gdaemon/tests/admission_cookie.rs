@@ -231,7 +231,7 @@ async fn an_unreachable_hub_is_refused_with_a_503_and_never_admitted() {
 }
 
 /// A fresh run database with the schema applied, or `None` after printing a skip line.
-fn run_database() -> Option<(RunDatabase, postgres::Client)> {
+pub(super) fn run_database() -> Option<(RunDatabase, postgres::Client)> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => {

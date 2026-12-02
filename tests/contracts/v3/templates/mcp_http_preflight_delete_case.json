@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "mcp_http_preflight_delete_case",
+  "kind": "http",
+  "family": "mcp_cors",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP OPTIONS /mcp",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/mcp",
+    "query": {},
+    "headers": {"Origin": "http://localhost:5173", "Access-Control-Request-Method": "DELETE"},
+    "body": null
+  },
+  "cors_headers": true,
+  "mask": []
+}

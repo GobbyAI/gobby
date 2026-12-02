@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "memory_dream_status_prompt_override",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompt_overrides",
+  "tags": [
+    "debt:memory.http-dream-status.unsupported-prompt-syntax"
+  ],
+  "ledger_key": "HTTP GET /memory/dream/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/memory/dream/0d2c524f-9877-577e-80f2-7a6926524664",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_dream_status_prompt_override.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/memory/dream",
+        "credential": "operator",
+        "body": {
+          "project_id": "e5bab395-9c52-53e9-ab58-93818b5a123d",
+          "dry_run": false
+        },
+        "status": 202,
+        "settle": "memory_dream_status_prompt_override_run_settled.sql"
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_prompt_override_dream_http.json"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/run/summary/report_path",
+    "/response/body/run/summary/reconcile",
+    "/response/body/run/completed_at",
+    "/response/body/run/updated_at"
+  ]
+}

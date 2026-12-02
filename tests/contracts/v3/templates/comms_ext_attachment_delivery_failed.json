@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_attachment_delivery_failed",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/comms/attachment",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/attachment",
+    "query": {},
+    "headers": {},
+    "body": {
+      "channel_name": "corpus-telegram",
+      "filename": "corpus-errors.txt",
+      "content": "corpus attachment line one\n",
+      "caption": "corpus caption"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": ["id"],
+      "columns": ["id", "channel_id", "direction", "content", "content_type", "platform_message_id", "status", "error"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

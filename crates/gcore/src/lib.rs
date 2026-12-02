@@ -42,9 +42,11 @@ pub mod progress;
 pub mod project_metadata;
 pub mod session_credential;
 pub mod startup_step;
+pub mod tailscale;
 pub mod telemetry;
 pub mod token_budget;
 pub mod tool_error_text;
+pub mod tool_outcomes;
 pub mod tool_results;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
@@ -66,6 +68,8 @@ pub mod postgres;
 
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
+#[cfg(feature = "postgres-pool")]
+pub mod session_variables;
 
 #[cfg(feature = "postgres")]
 pub mod schema;
@@ -100,3 +104,5 @@ pub mod route_family;
 
 #[cfg(test)]
 pub(crate) mod test_http;
+#[cfg(test)]
+pub(crate) mod test_log;

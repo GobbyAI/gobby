@@ -14,14 +14,19 @@
 mod adapters;
 mod backend;
 mod compare;
-mod corpus;
+pub(crate) mod corpus;
 mod corpus_pilot;
 mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
+#[cfg(test)]
+mod edge_capture_tests;
 mod large_body;
-mod normalize;
+pub(crate) mod mcp_session;
+#[cfg(test)]
+mod mcp_session_tests;
+pub(crate) mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
 mod platform_http;
@@ -29,6 +34,7 @@ mod secret_places;
 #[cfg(test)]
 mod secret_places_tests;
 mod side_effects;
+mod signed_headers;
 mod soak;
 mod summary;
 
@@ -37,7 +43,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
+pub(crate) use backend::{AgentBearer, Backends, Door, Presents, start_door_task};
+use backend::{Leg, WsHop, start_ws_hop};
 use compare::{first_difference, normalized_document, recorded_document};
 use corpus::{
     Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects, under_response,
@@ -45,7 +52,6 @@ use corpus::{
 use db_delta::{DeltaError, Row, table_delta};
 use differential::{DifferentialError, Observation, Verdict, compare_legs};
 use gobby_core::bootstrap::RouteBackend;
-use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest, is_native_extension};
 use normalize::{NormalizeError, PATTERN, PATTERN_TOKEN, Window, normalize_document};
 use serde_json::{Map, Value, json};
@@ -168,6 +174,18 @@ pub async fn observe(
     window: &Window,
     transports: &Transports,
 ) -> Result<Observation, DriverError> {
+    observe_on(case, home, window, transports, &Door::compiled()).await
+}
+
+/// [`observe`] with every front door an HTTP or MCP case enters through built as `door` says:
+/// its route families and its family context. WS and CLI cases take their own transports.
+pub async fn observe_on(
+    case: &Case,
+    home: &Path,
+    window: &Window,
+    transports: &Transports,
+    door: &Door,
+) -> Result<Observation, DriverError> {
     let backend = transports.http_backend;
     match case.kind {
         Kind::Http => {
@@ -176,18 +194,24 @@ pub async fn observe(
                 .clone()
                 .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
             let recording = with_pattern_samples(case, recorded_response(case)?);
-            observe_request(case, &request, recording, home, window, backend).await
+            observe_request(case, &request, recording, home, window, backend, door).await
         }
-        Kind::Mcp => {
-            let request = mcp_request(case)?;
-            // The MCP recording is the JSON-RPC body alone, served with a 200 JSON answer.
-            let recording = json!({
-                "status": 200,
-                "headers": {"content-type": "application/json"},
-                "body": with_pattern_samples(case, recorded_response(case)?),
-            });
-            observe_request(case, &request, recording, home, window, backend).await
-        }
+        Kind::Mcp => match mcp_session::transport(case) {
+            Some("http") => {
+                mcp_session::mcp_session_observe(case, home, window, backend, door).await
+            }
+            Some("stdio") => Err(DriverError::Differential(mcp_session::unsupported(case))),
+            _ => {
+                let request = mcp_request(case)?;
+                // The MCP recording is the JSON-RPC body alone, served with a 200 JSON answer.
+                let recording = json!({
+                    "status": 200,
+                    "headers": {"content-type": "application/json"},
+                    "body": with_pattern_samples(case, recorded_response(case)?),
+                });
+                observe_request(case, &request, recording, home, window, backend, door).await
+            }
+        },
         Kind::Ws => observe_ws(case, window, transports).await,
         Kind::Cli => observe_cli(case, home, &transports.gobby),
     }
@@ -324,8 +348,14 @@ async fn observe_request(
     home: &Path,
     window: &Window,
     backend: Option<std::net::SocketAddr>,
+    door: &Door,
 ) -> Result<Observation, DriverError> {
-    let (request, recording, lengths) = large_body::expanded_exchange(request, recording);
+    let (mut request, recording, lengths) = large_body::expanded_exchange(request, recording);
+    if case.target != "backend"
+        && let Some(bearer) = door.bearer()
+    {
+        request["headers"]["authorization"] = Value::String(bearer);
+    }
     let request = &request;
     let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
     let (target, recorded) = if let Some(backend) = backend {
@@ -342,7 +372,7 @@ async fn observe_request(
         target
     } else {
         let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
-        let (addr, task) = start_listener_task(FAMILIES, &backends, target, home).await;
+        let (addr, task) = start_door_task(door, &backends, target, home).await;
         leg.0.push(task);
         addr
     };
@@ -775,7 +805,7 @@ fn v2_manifest() -> PathBuf {
     contracts_dir().join("http/manifest.json")
 }
 
-fn v3_manifest() -> PathBuf {
+pub(crate) fn v3_manifest() -> PathBuf {
     contracts_dir().join("v3/manifest.json")
 }
 
@@ -791,14 +821,14 @@ fn manifest_len(path: &Path) -> usize {
 }
 
 /// A window that holds every timestamp of the recorded corpus.
-fn open_window() -> Window {
+pub(crate) fn open_window() -> Window {
     Window {
         start: OffsetDateTime::UNIX_EPOCH,
         end: OffsetDateTime::from_unix_timestamp(4_102_444_800).expect("year 2100"),
     }
 }
 
-fn no_waivers() -> WaiverManifest {
+pub(crate) fn no_waivers() -> WaiverManifest {
     WaiverManifest::embedded().expect("embedded waiver manifest")
 }
 
@@ -867,19 +897,55 @@ async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
 async fn v3_cases_proxy_self_replay() {
     let cases = corpus::load_manifest(&v3_manifest()).expect("v3 manifest");
     let listed = manifest_len(&v3_manifest());
+    // The stdio MCP cases are not replayed yet: the driver refuses them rather than replay them
+    // over another transport, whatever family recorded them, until it drives the stdio
+    // transport itself. Adding or removing one moves this list and its count, and the change
+    // that moves it names who replays the case it adds.
+    const STDIO_NOT_YET_REPLAYED: [&str; 10] = [
+        "mcp_stdio_gobby_list_tools",
+        "projects_stdio_init_project",
+        "projects_stdio_init_project_named",
+        "mux_stdio_list_mcp_servers",
+        "mux_stdio_add_mcp_server",
+        "mux_stdio_add_mcp_server_unbound",
+        "mux_stdio_remove_mcp_server",
+        "mux_stdio_remove_mcp_server_unbound",
+        "mux_stdio_import_mcp_server",
+        "mux_stdio_import_mcp_server_unbound",
+    ];
     let home = tempfile::tempdir().expect("home");
     let mut replayed = 0;
+    let mut stdio = Vec::new();
     for case in &cases {
-        let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
-            .await
-            .expect("observe");
+        let observed = observe(case, home.path(), &open_window(), &Transports::recorded()).await;
+        if case.kind == Kind::Mcp && mcp_session::transport(case) == Some("stdio") {
+            assert!(
+                matches!(
+                    &observed,
+                    Err(DriverError::Differential(
+                        DifferentialError::Unsupported { .. }
+                    ))
+                ),
+                "{} is refused as unsupported: {observed:?}",
+                case.name
+            );
+            stdio.push(case.name.as_str());
+            continue;
+        }
+        let observed = observed.expect("observe");
         let replay = classify(case, &no_waivers(), &observed, &open_window()).expect("classify");
         assert_eq!(replay, Replay::Match, "{} (proxy self-replay)", case.name);
         replayed += 1;
     }
     assert_eq!(
-        replayed, listed,
-        "every manifest case replays through the driver"
+        stdio, STDIO_NOT_YET_REPLAYED,
+        "the stdio cases not yet replayed are the pinned set"
+    );
+    assert_eq!(stdio.len(), 10, "ten stdio cases are not yet replayed");
+    assert_eq!(
+        replayed + stdio.len(),
+        listed,
+        "every manifest case replays through the driver or is a pinned stdio case"
     );
 }
 

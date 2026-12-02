@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_list_tools_review_learning",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "project_id": "ef7907b0-cada-58ae-a460-08227f41c24c"
+    }
+  },
+  "mask": []
+}

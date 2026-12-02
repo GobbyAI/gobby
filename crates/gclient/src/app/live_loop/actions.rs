@@ -259,7 +259,7 @@ pub(super) async fn handle_live_action(
                 if chrome.prefs.confirm_close {
                     chrome.dialog = Some(Dialog::ConfirmClose {
                         target: CloseTarget::Terminal(pane_id),
-                        title: workspace.pane(pane_id).display_name().to_owned(),
+                        title: workspace.pane(pane_id).display_name().into_owned(),
                         scope: CloseScope::Panes(1),
                     });
                     chrome.mode = Mode::ConfirmClose;
@@ -273,7 +273,7 @@ pub(super) async fn handle_live_action(
                 if let Some(pane_id) = chrome.focused_pane() {
                     chrome.dialog = Some(Dialog::ConfirmClose {
                         target: CloseTarget::Pane(pane_id),
-                        title: workspace.pane(pane_id).display_name().to_owned(),
+                        title: workspace.pane(pane_id).display_name().into_owned(),
                         scope: CloseScope::Panes(1),
                     });
                     chrome.mode = Mode::ConfirmClose;
@@ -350,11 +350,8 @@ pub(super) async fn handle_live_action(
                 } else {
                     RenameKind::Terminal
                 };
-                let title = crate::ui::pane_chrome::pane_identity(
-                    workspace,
-                    chrome,
-                    workspace.pane(pane_id),
-                );
+                let title =
+                    crate::ui::pane_chrome::pane_rename_title(workspace, workspace.pane(pane_id));
                 open_live_rename(chrome, kind, title);
             }
         }

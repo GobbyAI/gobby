@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_prompt_override",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompt_overrides",
+  "tags": [
+    "debt:memory.http-graph-rebuild.unsupported-prompt-syntax"
+  ],
+  "ledger_key": "HTTP POST /api/memories/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/rebuild",
+    "query": {
+      "project_id": "8747a76b-df61-5c29-a3f3-023d320a399f"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_engines_graph_queue_settled.sql"
+    },
+    {
+      "sql": "memory_graph_rebuild_prompt_override.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_prompt_override_graph.json"
+      }
+    }
+  ],
+  "mask": []
+}

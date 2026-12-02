@@ -124,6 +124,7 @@ class IndexingService:
         kg_service: KnowledgeGraphService | None,
         crossref_service: CrossrefService,
         kg_rebuilder: Callable[[str | None], Awaitable[dict[str, Any]]],
+        kg_clearer: Callable[[str | None], Awaitable[dict[str, Any] | None]],
         reconcile_memory: Callable[[str], Awaitable[bool]] | None = None,
         rebuild_crossrefs: Callable[..., Awaitable[int]] | None = None,
         cleanup_rowless: Callable[[str], Awaitable[None]] | None = None,
@@ -135,6 +136,7 @@ class IndexingService:
         self._kg_service = kg_service
         self._crossref_service = crossref_service
         self._kg_rebuilder = kg_rebuilder
+        self._kg_clearer = kg_clearer
         self._reconcile_memory = reconcile_memory
         self._rebuild_crossrefs = rebuild_crossrefs
         self._cleanup_rowless = cleanup_rowless
@@ -639,7 +641,11 @@ class IndexingService:
         report: dict[str, Any] = {}
 
         if self._kg_service:
-            report["graph_cleared"] = await self._kg_service.clear_graph(project_id=project_id)
+            # The graph clear requeues the memories it deletes, so the background
+            # queue restores them even when the later rebuild never runs.
+            cleared = await self._kg_clearer(project_id)
+            if cleared is not None:
+                report["graph_cleared"] = cleared
 
         if self._vector_store:
             try:

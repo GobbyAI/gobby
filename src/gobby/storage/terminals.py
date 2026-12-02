@@ -68,6 +68,7 @@ from gobby.storage.terminal_settlement import (
 from gobby.storage.terminal_settlement import (
     UnresolvedWriteCapacityError as UnresolvedWriteCapacityError,
 )
+from gobby.storage.workspace_pane_labels import clear_pane_label
 from gobby.terminal_ownership import TERMINAL_OWNER_STATUSES, recorded_process_is_alive
 from gobby.utils.datetime import normalize_datetime_model
 from gobby.utils.machine_id import require_machine_id
@@ -490,38 +491,41 @@ class TerminalManager(TerminalReapQueryMixin, TerminalSettlementMixin):
             if holder.status in TERMINAL_OWNER_STATUSES and recorded_process_is_alive(holder):
                 return None
             previous_session_id = holder.id
-        row = self.db.fetchone(
-            f"""
-            UPDATE terminals t
-            SET session_id = s.id, updated_at = now()
-            FROM sessions s
-            WHERE t.id = %s AND s.id = %s
-              AND t.agent_run_id IS NULL
-              AND t.project_id = %s
-              AND t.state IN ('pending', 'live')
-              AND s.session_type = 'terminal'
-              AND (t.session_id IS NOT DISTINCT FROM %s OR t.session_id = s.id)
-            RETURNING {terminal_columns("t")}
-            """,
-            (
-                terminal_id,
-                str(UUID(session_id)),
-                str(UUID(project_id)),
-                previous_session_id,
-            ),
-        )
-        if row is None:
-            return None
-        self.db.execute(
-            """
-            UPDATE terminals
-            SET session_id = NULL, updated_at = now()
-            WHERE session_id = %s AND id <> %s
-              AND ownership = 'gobby' AND agent_run_id IS NULL
-              AND state NOT IN ('pending', 'live')
-            """,
-            (str(UUID(session_id)), terminal_id),
-        )
+        session_id = str(UUID(session_id))
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                f"""
+                WITH prior AS (
+                    SELECT id, last_bound_session_id FROM terminals WHERE id = %s FOR UPDATE
+                )
+                UPDATE terminals t
+                SET session_id = s.id, last_bound_session_id = s.id, updated_at = now()
+                FROM sessions s, prior
+                WHERE t.id = prior.id AND s.id = %s
+                  AND t.agent_run_id IS NULL
+                  AND t.project_id = %s
+                  AND t.state IN ('pending', 'live')
+                  AND s.session_type = 'terminal'
+                  AND (t.session_id IS NOT DISTINCT FROM %s OR t.session_id = s.id)
+                RETURNING {terminal_columns("t")},
+                          prior.last_bound_session_id::text AS prior_session_id
+                """,
+                (terminal_id, session_id, str(UUID(project_id)), previous_session_id),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["prior_session_id"] is not None and row["prior_session_id"] != session_id:
+                clear_pane_label(self.db, terminal_id)
+            conn.execute(
+                """
+                UPDATE terminals
+                SET session_id = NULL, updated_at = now()
+                WHERE session_id = %s AND id <> %s
+                  AND ownership = 'gobby' AND agent_run_id IS NULL
+                  AND state NOT IN ('pending', 'live')
+                """,
+                (session_id, terminal_id),
+            )
         return Terminal.from_row(row)
 
     def release_session(self, terminal_id: str, session_id: str) -> Terminal | None:

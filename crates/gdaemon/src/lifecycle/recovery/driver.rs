@@ -6,8 +6,15 @@
 //! the barrier's provenance and its one completeness value. A crash-class call error or a
 //! native fatal error ends the order at once; an incomplete barrier ends the attempt only
 //! after every slot was processed.
+//!
+//! The barrier's two slots live in `barrier`, and the cron slot in `cron_slot`.
 
-use std::collections::HashSet;
+mod barrier;
+mod cron_slot;
+
+pub use barrier::reclassify_fenced_runs;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,11 +33,11 @@ use serde_json::{Value, json};
 
 use super::SlotSpec;
 use super::carry::{
-    CallClass, StepRecords, agent_run_params, barrier_complete_params, classification_params,
-    classify, decode_drain, decode_outcome, decode_ready, decode_records, hold_params,
-    queued_hold_params, session_params,
+    CallClass, StepRecords, agent_run_params, barrier_complete_params, classify, decode_ready,
+    decode_records, hold_params, queued_hold_params, session_params,
 };
 use crate::front_door::FrontDoorState;
+use crate::front_door::worker_admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
 use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
@@ -45,6 +52,7 @@ const OP_PREFIX: &str = "recovery.";
 
 /// Runs the recovery order for each spawn of one supervisor process.
 pub struct RecoveryDriver {
+    admission: Option<AdmissionWriter>,
     /// The compiled order.
     order: &'static [SlotSpec],
     /// The frozen native registrations.
@@ -71,6 +79,8 @@ pub struct RecoveryDriver {
     current_horizon: AtomicI64,
     /// The lease lifetimes released in this process.
     lifetimes_released: AtomicU64,
+    /// The runs a slot's step held instead of settling, by slot, with the spawn that held them.
+    held: Mutex<(u64, BTreeMap<RecoverySlot, Vec<String>>)>,
 }
 
 /// One spawn's number, kind and restart horizon, captured before the spawn.
@@ -262,6 +272,18 @@ fn reports_records(slot: RecoverySlot) -> bool {
     )
 }
 
+/// The slots whose start work no longer runs at recovery time: the periodic driver runs their
+/// recurring work after admission. With no native step registered, each succeeds with no call,
+/// so the groups it gates are admitted.
+pub(crate) fn has_no_work(slot: RecoverySlot) -> bool {
+    matches!(
+        slot,
+        RecoverySlot::CoreServices
+            | RecoverySlot::SystemAutomationStart
+            | RecoverySlot::NodeMachineLocalLifecycle
+    )
+}
+
 /// The row name of a reported record: the public name it is, or whose per-project form
 /// `<name> (<project>)` it is. Any other name is unnamed.
 fn row_name(name: &str) -> &'static str {
@@ -332,6 +354,7 @@ impl RecoveryDriver {
         start_horizon_ms: i64,
     ) -> Self {
         Self {
+            admission: None,
             order,
             native,
             entries,
@@ -349,6 +372,30 @@ impl RecoveryDriver {
             completion_sent: AtomicBool::new(false),
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetimes_released: AtomicU64::new(0),
+            held: Mutex::new((0, BTreeMap::new())),
+        }
+    }
+
+    pub fn with_admission(mut self, writer: AdmissionWriter) -> Self {
+        self.admission = Some(writer);
+        self
+    }
+
+    pub(crate) fn admission_for_round(&self) -> Option<(AdmissionHandle, u64)> {
+        self.admission
+            .as_ref()
+            .map(|writer| (writer.handle(), self.round().n))
+    }
+
+    pub(crate) fn listener_bound(&self) {
+        if let Some(writer) = &self.admission {
+            writer.bound(self.round().n);
+        }
+    }
+
+    pub(crate) fn reset_admission(&self) {
+        if let Some(writer) = &self.admission {
+            writer.reset(self.round().n);
         }
     }
 
@@ -372,6 +419,7 @@ impl RecoveryDriver {
             },
         };
         *self.round.lock().unwrap_or_else(PoisonError::into_inner) = round;
+        self.reset_admission();
         self.progress.begin_attempt(round.n);
         round
     }
@@ -381,9 +429,38 @@ impl RecoveryDriver {
         *self.round.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The slots the stored round's spawn has succeeded so far; empty when the published
+    /// progress belongs to another spawn.
+    pub fn succeeded(&self) -> BTreeSet<RecoverySlot> {
+        let reached = self.progress.current();
+        if reached.spawn != self.round().n {
+            return BTreeSet::new();
+        }
+        reached.succeeded.into_iter().collect()
+    }
+
     /// The resolved restart horizon of the running spawn.
     pub fn current_horizon(&self) -> i64 {
         self.current_horizon.load(Ordering::SeqCst)
+    }
+
+    /// The runs each slot of the stored round's spawn held instead of settling, as status
+    /// lines; empty when no slot of that spawn held a run.
+    pub fn held(&self) -> BTreeMap<RecoverySlot, Vec<String>> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.0 != self.round().n {
+            return BTreeMap::new();
+        }
+        held.1.clone()
+    }
+
+    /// Records the runs `slot` held in spawn `n`, replacing what an earlier spawn recorded.
+    fn record_held(&self, n: u64, slot: RecoverySlot, lines: Vec<String>) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.0 != n {
+            *held = (n, BTreeMap::new());
+        }
+        held.1.insert(slot, lines);
     }
 
     /// Counts a spawned child; the stored round is not touched.
@@ -393,7 +470,16 @@ impl RecoveryDriver {
 
     /// The child's exit was observed: the row goes back to pending before any backoff.
     pub fn note_child_exited(&self, row: &dyn RecoveryRow) {
+        self.reset_admission();
         row.pending();
+    }
+
+    /// The stored round's worker was reaped: an exit status was read for it. A caller that
+    /// only dropped the child, without reaping it, never calls this.
+    pub(crate) fn note_worker_reaped(&self) {
+        if let Some(writer) = &self.admission {
+            writer.worker_exited(self.round().n);
+        }
     }
 
     /// A supervisor lease lifetime ended, so its worker's recovery row goes back to pending
@@ -558,11 +644,16 @@ impl RecoveryDriver {
                     self.classification_slot(entry, channel, session, &mut order)
                         .await?;
                 }
+                RecoverySlot::CronScheduler => {
+                    self.cron_slot(entry, channel, session, &mut order).await?;
+                }
                 RecoverySlot::RecoveryReady => {
                     self.ready_slot(entry, channel, session, &mut order, row)
                         .await?;
                 }
-                _ if self.already_done(slot) => self.progress.succeed(order.n, slot),
+                _ if self.already_done(slot) => {
+                    self.succeed_slot(order.n, slot, channel, session).await;
+                }
                 _ => {
                     let params = order.carried_params(slot);
                     let ran = self
@@ -571,7 +662,7 @@ impl RecoveryDriver {
                     match ran {
                         Ran::Native(StepOutput::Done) => {
                             self.remember(slot);
-                            self.progress.succeed(order.n, slot);
+                            self.succeed_slot(order.n, slot, channel, session).await;
                         }
                         Ran::Python(value) => {
                             if reports_records(slot) {
@@ -580,7 +671,7 @@ impl RecoveryDriver {
                                     .map_err(|violation| undecodable(op, violation))?;
                                 record_on_row(row, &records);
                             }
-                            self.progress.succeed(order.n, slot);
+                            self.succeed_slot(order.n, slot, channel, session).await;
                         }
                         Ran::Native(_) => self.fail(&mut order, slot, WRONG_OUTPUT),
                         Ran::Failed(reason) => self.fail(&mut order, slot, &reason),
@@ -600,6 +691,11 @@ impl RecoveryDriver {
                 cause: RecoveryFailure::BarrierIncomplete,
             });
         }
+        if let Some(writer) = &self.admission
+            && writer.handle().snapshot().state == (AdmissionState::Sealed { complete: true })
+        {
+            tracing::error!(target: "gobby.lifecycle", generation = order.n, "worker admission sealed: no recovery hold slot succeeded");
+        }
         Ok(OrderReport {
             failed: order.failed,
         })
@@ -609,6 +705,32 @@ impl RecoveryDriver {
     fn mode_skips(&self, entry: &SlotSpec) -> bool {
         let node = self.mode == RunMode::Node;
         (entry.hub_only && node) || (entry.node_only && !node)
+    }
+
+    async fn succeed_slot<C: WorkerChannel>(
+        &self,
+        generation: u64,
+        slot: RecoverySlot,
+        channel: &mut C,
+        session: &mut WorkerSession,
+    ) {
+        self.progress.succeed(generation, slot);
+        let opened = self
+            .admission
+            .as_ref()
+            .is_some_and(|writer| writer.slot_ok(generation, slot));
+        if opened
+            && self.mode != RunMode::Node
+            && let Err(error) = perform_recovery_invoke(
+                channel,
+                session,
+                "services.communications_inbound_open",
+                json!({}),
+            )
+            .await
+        {
+            tracing::error!(target: "gobby.lifecycle", generation, error = %describe(&error), "worker communications inbound activation failed");
+        }
     }
 
     /// Logs a failed slot of spawn `n` and records it as passed and failed.
@@ -627,100 +749,6 @@ impl RecoveryDriver {
         if !order.failed.contains(&slot) {
             order.failed.push(slot);
         }
-    }
-
-    /// The drain slot: its fields are kept for the classification.
-    async fn drain_slot<C: WorkerChannel>(
-        &self,
-        entry: &SlotSpec,
-        channel: &mut C,
-        session: &mut WorkerSession,
-        order: &mut OrderState,
-    ) -> Result<(), WorkerStartError> {
-        let slot = entry.slot;
-        let params = json!({ "restart_horizon_ms": order.horizon });
-        match self
-            .run_slot(entry, channel, session, order.input(), params)
-            .await?
-        {
-            Ran::Native(StepOutput::Drain(drain)) => {
-                order.drain = Some(drain);
-                self.progress.succeed(order.n, slot);
-            }
-            Ran::Python(value) => {
-                let op = entry.python_op.unwrap_or(slot.name());
-                let drain = decode_drain(&value).map_err(|violation| undecodable(op, violation))?;
-                order.drain = Some(drain);
-                self.progress.succeed(order.n, slot);
-            }
-            Ran::Native(_) => self.fail(order, slot, WRONG_OUTPUT),
-            Ran::Failed(reason) => self.fail(order, slot, &reason),
-            Ran::Skipped => self.progress.publish(order.n, slot),
-        }
-        Ok(())
-    }
-
-    /// The classification slot: it runs only on the drain's fields, and its processing sets
-    /// the carry and the barrier's degraded mark.
-    async fn classification_slot<C: WorkerChannel>(
-        &self,
-        entry: &SlotSpec,
-        channel: &mut C,
-        session: &mut WorkerSession,
-        order: &mut OrderState,
-    ) -> Result<(), WorkerStartError> {
-        let slot = entry.slot;
-        let ran = match order.drain.as_ref() {
-            Some(drain) => {
-                let params = classification_params(drain);
-                self.run_slot(entry, channel, session, order.input(), params)
-                    .await?
-            }
-            None => Ran::Skipped,
-        };
-        let carry = match ran {
-            Ran::Native(StepOutput::Outcome(outcome)) => Some(Carry::returned(outcome)),
-            Ran::Python(value) => {
-                let op = entry.python_op.unwrap_or(slot.name());
-                let outcome =
-                    decode_outcome(&value).map_err(|violation| undecodable(op, violation))?;
-                Some(Carry::returned(outcome))
-            }
-            Ran::Native(_) => {
-                self.fail(order, slot, WRONG_OUTPUT);
-                None
-            }
-            Ran::Failed(reason) => {
-                self.fail(order, slot, &reason);
-                None
-            }
-            Ran::Skipped => {
-                self.progress.publish(order.n, slot);
-                None
-            }
-        };
-        let carry = match carry {
-            Some(carry) if carry.complete => {
-                self.progress.succeed(order.n, slot);
-                carry
-            }
-            Some(carry) => {
-                self.fail(
-                    order,
-                    slot,
-                    "the hook replay barrier is incomplete: an unresolved lookup failed",
-                );
-                carry
-            }
-            None => Carry::failed(),
-        };
-        if carry.complete {
-            self.ctx.degraded().clear(BARRIER_DEGRADED);
-        } else {
-            self.ctx.degraded().mark(BARRIER_DEGRADED);
-        }
-        order.carry = Some(carry);
-        Ok(())
     }
 
     /// The readiness slot: the row is marked ready only when the op set the flag and no slot
@@ -809,7 +837,11 @@ impl RecoveryDriver {
             };
         }
         let Some(op) = entry.python_op else {
-            return Ok(Ran::Skipped);
+            return Ok(if has_no_work(slot) {
+                Ran::Native(StepOutput::Done)
+            } else {
+                Ran::Skipped
+            });
         };
         match perform_recovery_invoke(channel, session, op, params).await {
             Ok(value) => Ok(Ran::Python(value)),
@@ -819,50 +851,4 @@ impl RecoveryDriver {
             },
         }
     }
-}
-
-/// Runs one periodic reconciliation pass over the worker's fenced runs.
-pub async fn reclassify_fenced_runs<C: WorkerChannel>(
-    driver: &RecoveryDriver,
-    channel: &mut C,
-    session: &mut WorkerSession,
-) -> Result<u64, WorkerCallError> {
-    let fenced =
-        perform_recovery_invoke(channel, session, "recovery.fenced_run_ids", json!({})).await?;
-    let run_ids: Vec<String> = serde_json::from_value(fenced)
-        .map_err(|_| WorkerCallError::Protocol(ProtocolViolation::Malformed))?;
-    if run_ids.is_empty() {
-        return Ok(0);
-    }
-
-    let drain = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.hook_inbox_drain",
-        json!({ "restart_horizon_ms": driver.current_horizon() }),
-    )
-    .await?;
-    let drain = decode_drain(&drain).map_err(WorkerCallError::Protocol)?;
-    let outcome = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.hook_barrier_classification",
-        classification_params(&drain),
-    )
-    .await?;
-    let outcome = decode_outcome(&outcome).map_err(WorkerCallError::Protocol)?;
-    if !outcome.settled {
-        return Ok(0);
-    }
-
-    let reconciled = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.agent_run_reconciliation",
-        json!({ "run_ids": run_ids, "excluded_run_ids": [] }),
-    )
-    .await?;
-    reconciled
-        .as_u64()
-        .ok_or(WorkerCallError::Protocol(ProtocolViolation::Malformed))
 }

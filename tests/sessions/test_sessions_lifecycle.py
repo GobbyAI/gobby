@@ -721,7 +721,7 @@ class TestSessionLifecycleManager:
             message_count=3,
             turn_count=3,
             tool_call_count=0,
-            last_assistant_content="Third",
+            refreshed_assistant_content="Third",
         )
         assert session.turn_count == 3
         mock_generate.assert_awaited_once_with(
@@ -820,7 +820,7 @@ class TestSessionLifecycleManager:
             "message_count": 1,
             "turn_count": 1,
             "tool_call_count": 0,
-            "last_assistant_content": content,
+            "refreshed_assistant_content": content,
         }
 
     @pytest.mark.asyncio
@@ -892,14 +892,14 @@ class TestSessionLifecycleManager:
             message_count=4,
             turn_count=2,
             tool_call_count=1,
-            last_assistant_content="Done",
+            refreshed_assistant_content="Done",
         )
         stats_payload = manager.session_manager.update_stats.call_args.kwargs
         assert stats_payload == {
             "message_count": 4,
             "turn_count": 2,
             "tool_call_count": 1,
-            "last_assistant_content": "Done",
+            "refreshed_assistant_content": "Done",
         }
 
     @pytest.mark.asyncio
@@ -931,7 +931,7 @@ class TestSessionLifecycleManager:
                     "message_count": 3,
                     "turn_count": 1,
                     "tool_call_count": 4,
-                    "last_assistant_content": None,
+                    "refreshed_assistant_content": None,
                 },
             )
         ]
@@ -1128,6 +1128,9 @@ class TestSessionLifecycleManager:
                 assert limit == 3
                 return self.pending
 
+            def is_graph_pending(self, memory_id: str) -> bool:
+                return memory_id == "mem-1"
+
             def mark_graph_processed(self, memory_id: str) -> None:
                 self.marked.append(memory_id)
 
@@ -1158,6 +1161,7 @@ class TestSessionLifecycleManager:
         assert memory_manager.marked == ["mem-1"]
         assert [call[0] for call in memory_manager.run_db_calls] == [
             memory_manager.get_pending_graph_memories,
+            memory_manager.is_graph_pending,
             memory_manager.mark_graph_processed,
         ]
         to_thread.assert_not_awaited()
@@ -1202,6 +1206,9 @@ class TestSessionLifecycleManager:
 
             def get_pending_graph_memories(self, limit: int = 20) -> list[SimpleNamespace]:
                 return [self.memory]
+
+            def is_graph_pending(self, memory_id: str) -> bool:
+                return memory_id == "mem-failure"
 
             def mark_graph_processed(self, memory_id: str) -> None:
                 raise AssertionError("failed extraction must not be completed")

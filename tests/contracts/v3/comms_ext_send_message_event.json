@@ -1,0 +1,146 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_send_message_event",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:17b8ea0e0734ae705da886d2110fb7e95084f342"
+  ],
+  "ledger_key": "HTTP POST /api/comms/send",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/send",
+    "query": {},
+    "headers": {},
+    "body": {
+      "channel_name": "corpus-slack",
+      "content": "corpus event message"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "@uuid:1@",
+      "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+      "direction": "outbound",
+      "content": "corpus event message",
+      "created_at": "@ts:1@",
+      "identity_id": null,
+      "content_type": "text",
+      "platform_message_id": "1700000000.000100",
+      "platform_thread_id": null,
+      "session_id": null,
+      "status": "sent",
+      "error": null,
+      "metadata_json": {
+        "platform_destination": "C0CORPUS0001"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+            "direction": "outbound",
+            "content": "corpus event message",
+            "content_type": "text",
+            "platform_message_id": "1700000000.000100",
+            "status": "sent"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      },
+      "recorded": [
+        {
+          "host": "slack.com",
+          "method": "POST",
+          "path": "/api/chat.postMessage",
+          "semantic": {
+            "destination": "C0CORPUS0001",
+            "text": "corpus event message",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        }
+      ]
+    },
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "communications_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/message/id": "uuid_ordinal",
+        "/message/created_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "communications_event",
+          "event": "comms.message_sent",
+          "timestamp": "@ts:2@",
+          "message": {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+            "direction": "outbound",
+            "content": "corpus event message",
+            "created_at": "@ts:1@",
+            "identity_id": null,
+            "content_type": "text",
+            "platform_message_id": "1700000000.000100",
+            "platform_thread_id": null,
+            "session_id": null,
+            "status": "sent",
+            "error": null,
+            "metadata_json": {
+              "platform_destination": "C0CORPUS0001"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank"
+  },
+  "mask": []
+}

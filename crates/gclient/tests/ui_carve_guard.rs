@@ -205,7 +205,7 @@ fn carve_matches_upstream_map_and_renders_data() {
     let side = screen(&terminal);
     // The sidebar stacks its bands and lists the attention entry under the
     // agents band with its three-line row.
-    for needle in [" Machines", " Projects", " Agents", "default"] {
+    for needle in [" Machines", " Projects", " Agents", " ⍾ term-alpha"] {
         assert!(side.contains(needle), "sidebar lacks {needle:?}:\n{side}");
     }
 

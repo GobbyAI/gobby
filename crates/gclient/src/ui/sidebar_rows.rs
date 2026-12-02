@@ -15,8 +15,9 @@ use crate::app::sidebar_model::ProjectEntry;
 use crate::theme::Palette;
 use crate::ui::chrome::{terminal_address, Chrome, RowState, WorkspaceView};
 use crate::ui::settings::TitleScrolling;
+use crate::ui::sidebar::agents::agent_name_parts;
 use crate::ui::status::state_dot;
-use crate::ui::text::{display_width, truncate_end};
+use crate::ui::text::{display_width, sanitize_terminal_line, truncate_end};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
@@ -458,15 +459,17 @@ pub(crate) fn row_line_with_scrolling<'a>(
             if budget > 1 {
                 spans.push(Span::raw(" "));
                 let budget = budget - 2;
-                let definition = (row.definition.as_str(), title_style);
+                let [reference, separator, title] =
+                    agent_name_parts(&row.reference, &row.definition);
+                let definition = (title, title_style);
                 let pinned = pinned_width(row);
                 if pinned < budget {
                     // `{ref}: ` stays put and a definition the row cannot hold,
                     // such as a long lane seat's definition, scrolls after it
                     // on the shared clock like the task line.
                     if pinned > 0 {
-                        spans.push(Span::styled(row.reference.as_str(), identifier_style));
-                        spans.push(Span::styled(": ", secondary_style));
+                        spans.push(Span::styled(reference, identifier_style));
+                        spans.push(Span::styled(separator, secondary_style));
                     }
                     spans.extend(ticker_spans(
                         &[definition],
@@ -477,8 +480,8 @@ pub(crate) fn row_line_with_scrolling<'a>(
                     ));
                 } else {
                     let segments = [
-                        (row.reference.as_str(), identifier_style),
-                        (": ", secondary_style),
+                        (reference, identifier_style),
+                        (separator, secondary_style),
                         definition,
                     ];
                     let name: String = segments.iter().map(|(text, _)| *text).collect();
@@ -571,16 +574,14 @@ pub fn row_travel(row: &SidebarRow, width: u16) -> usize {
                 display_width(&row.definition),
                 budget.saturating_sub(pinned_width(row)),
             );
-            // The lead stays put, so only the title's overrun beside it scrolls. The
-            // status line scrolls in full, on line three alone or under the task.
+            // The lead stays put, so only the title's overrun beside it scrolls.
             let title = task_line(row).map_or(0, |(lead, title)| {
                 overrun(
                     display_width(&title),
                     budget.saturating_sub(display_width(&lead)),
                 )
             });
-            let status = status_line(row).map_or(0, |text| overrun(display_width(&text), budget));
-            name.max(title).max(status)
+            name.max(title)
         }
         RowKind::Worktree => overrun(display_width(&row.label), worktree_name_budget(row, width)),
         _ => 0,
@@ -603,11 +604,8 @@ fn sandbox_width(row: &SidebarRow) -> usize {
 
 /// Cells an agent's pinned `{ref}: ` takes on line one; zero without a ref.
 fn pinned_width(row: &SidebarRow) -> usize {
-    if row.reference.is_empty() {
-        0
-    } else {
-        display_width(&row.reference) + 2
-    }
+    let [reference, separator, _] = agent_name_parts(&row.reference, &row.definition);
+    display_width(reference) + display_width(separator)
 }
 
 /// An agent's task line, `Task 22944: ` then `Title`: the number is the task
@@ -620,18 +618,11 @@ fn task_line(row: &SidebarRow) -> Option<(String, String)> {
     Some((format!("Task {number}: "), title.clone()))
 }
 
-/// The agent's status line for line three when it holds no task. Control
-/// characters (ESC, C0, DEL, C1) are dropped before trimming, so a stored value
-/// draws as inert text; blank text counts as none.
-fn status_line(row: &SidebarRow) -> Option<String> {
-    let printable: String = row
-        .status_line
-        .as_deref()?
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect();
-    let trimmed = printable.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+/// The agent's status line for line three when it holds no task. Each line
+/// break becomes a space. Other control characters are dropped before drawing.
+fn status_line(row: &SidebarRow) -> Option<Cow<'_, str>> {
+    let printable = sanitize_terminal_line(row.status_line.as_deref()?);
+    (!printable.is_empty()).then_some(printable)
 }
 
 /// The `budget`-cell window of `text` the marquee shows at `ticker`: the
@@ -819,7 +810,7 @@ pub(crate) fn row_third_line_with_travel<'a>(
         }
     } else {
         // With no task held, the status line fills line three.
-        spans.extend(status_spans(row, budget, chrome, max_travel));
+        spans.extend(status_spans(row, budget, chrome));
     }
     Line::from(spans)
 }
@@ -827,31 +818,17 @@ pub(crate) fn row_third_line_with_travel<'a>(
 /// An agent's fourth line: the status line under its task. Only a task holder
 /// has one; it stays blank while the agent reports no status.
 pub fn row_fourth_line<'a>(row: &'a SidebarRow, width: u16, chrome: &Chrome) -> Line<'a> {
-    row_fourth_line_with_travel(row, width, chrome, chrome.view.title_travel)
-}
-
-pub(crate) fn row_fourth_line_with_travel<'a>(
-    row: &'a SidebarRow,
-    width: u16,
-    chrome: &Chrome,
-    max_travel: usize,
-) -> Line<'a> {
     if row.height() < 4 {
         return Line::default();
     }
     let budget = usize::from(width).saturating_sub(3 + display_width(&nest_prefix(row)));
     let mut spans = vec![continuation_indent(row, width, &chrome.palette)];
-    spans.extend(status_spans(row, budget, chrome, max_travel));
+    spans.extend(status_spans(row, budget, chrome));
     Line::from(spans)
 }
 
 /// The status line, scrolling alone in `budget` cells; none when blank.
-fn status_spans(
-    row: &SidebarRow,
-    budget: usize,
-    chrome: &Chrome,
-    max_travel: usize,
-) -> Vec<Span<'static>> {
+fn status_spans(row: &SidebarRow, budget: usize, chrome: &Chrome) -> Vec<Span<'static>> {
     let Some(text) = status_line(row).filter(|_| budget > 0) else {
         return Vec::new();
     };
@@ -860,7 +837,7 @@ fn status_spans(
         &[(&text, style)],
         budget,
         chrome.ticker,
-        max_travel,
+        0,
         chrome.prefs.title_scrolling,
     )
 }

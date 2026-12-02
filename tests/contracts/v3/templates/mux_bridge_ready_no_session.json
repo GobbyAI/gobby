@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_bridge_ready_no_session",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/mcp/bridge/ready",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/bridge/ready",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "mask": []
+}

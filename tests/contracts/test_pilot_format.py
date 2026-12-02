@@ -318,6 +318,29 @@ def test_startup_keys_apply_and_inventory_holds(tmp_path: Path) -> None:
         assert "synthetic-probe-rule" in inventory.get("rules", []), "the declared rule is absent"
 
 
+def test_an_engines_startup_key_provisions_its_stores_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each provisioning mints fresh run stores and rewrites the config, so a second one replaces
+    the first."""
+    from tests.contracts import recorder_v3_engines
+
+    provisioned: list[Mapping[str, Any]] = []
+    monkeypatch.setattr(
+        recorder_v3_engines, "apply_engines", lambda switches, **_: provisioned.append(switches)
+    )
+    switches = {"memory": True}
+    with _migrated(tmp_path) as (database, _token):
+        recorder_v3_startup.apply_pilot_startup(
+            {"engines": switches},
+            database=database,
+            home=tmp_path / "home",
+            project_root=tmp_path / "project",
+            machine_id=str(uuid.uuid4()),
+        )
+    assert provisioned == [switches], f"one engines key provisioned {len(provisioned)} times"
+
+
 SEAT_BODY = {
     "name": "synthetic-probe-seat",
     "prompts": {"agent": "Synthetic seat."},
@@ -477,11 +500,17 @@ BAD_PILOT_SHAPES: dict[str, Any] = {
 
 
 def test_loader_and_applier_agree_on_the_startup_key_set() -> None:
+    from tests.contracts.recorder_v3_agents import FAKE_AGENTS_KEY
+    from tests.contracts.recorder_v3_mcp_fixtures import MCP_FIXTURES_KEY
+    from tests.contracts.recorder_v3_stores import ENGINES_KEY
+
     landed = {"config", "channels", "secrets"}
+    run = {ENGINES_KEY, FAKE_AGENTS_KEY, MCP_FIXTURES_KEY}
     expected = (
         landed
         | recorder_v3_startup.PILOT_STARTUP_KEYS
         | set(recorder_v3_startup.DAEMON_VARIABLE_KEYS)
+        | run
     )
     assert corpus_v3.STARTUP_KEYS == expected, (
         f"the loader keys {sorted(corpus_v3.STARTUP_KEYS)} differ from {sorted(expected)}"
@@ -766,6 +795,11 @@ def test_seq_rank_vectors(vector: dict[str, Any]) -> None:
 @pytest.mark.parametrize("vector", _vectors("alias"), ids=lambda vector: vector["id"])
 def test_alias_vectors(vector: dict[str, Any]) -> None:
     assert _vector_problem(vector) is None, "an alias vector does not hold"
+
+
+@pytest.mark.parametrize("vector", _vectors("seconds_text"), ids=lambda vector: vector["id"])
+def test_seconds_text_vectors(vector: dict[str, Any]) -> None:
+    assert _vector_problem(vector) is None, "a seconds_text vector does not hold"
 
 
 PATTERN_VECTORS: dict[str, Any] = json.loads(

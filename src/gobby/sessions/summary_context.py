@@ -19,6 +19,7 @@ from gobby.sessions.summary_transcripts import (
 )
 from gobby.sessions.workspace_context import _missing_workspace_git_context, _session_git_paths
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.utils.assistant_text import assistant_text_tail
 
 if TYPE_CHECKING:
     from gobby.sessions.summarize import SessionManagerProtocol, SessionSummaryConfigProtocol
@@ -216,7 +217,7 @@ def _source_hash_payload(
 ) -> dict[str, Any]:
     return {
         "last_assistant_content": _summary_source_text(
-            getattr(session, "last_assistant_content", None)
+            assistant_text_tail(getattr(session, "last_assistant_content", None))
         ),
         "prompt_template": prompt_template or "",
         "summary_context": summary_context,

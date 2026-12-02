@@ -18,8 +18,11 @@ def normalize_status_line(status_line: str | None) -> str | None:
     The sidebar draws the line into terminal cells, so an ESC, a CR or a bell from a
     seat must not reach the operator's terminal as-is. A blank result means clear.
     """
-    collapsed = " ".join((status_line or "").split())
-    return "".join(ch for ch in collapsed if ch.isprintable()) or None
+    printable = "".join(ch for ch in status_line or "" if ch.isprintable() or ch.isspace())
+    text = " ".join(printable.split())
+    if len(text) > STATUS_LINE_MAX_LENGTH:
+        raise ValueError(f"status_line must be at most {STATUS_LINE_MAX_LENGTH} characters")
+    return text or None
 
 
 class _ManagerState(Protocol):
@@ -107,8 +110,6 @@ class _SessionMetadataUpdateMixin:
             True when the session row exists and was written, False otherwise.
         """
         text = normalize_status_line(status_line)
-        if text is not None and len(text) > STATUS_LINE_MAX_LENGTH:
-            raise ValueError(f"status_line must be at most {STATUS_LINE_MAX_LENGTH} characters")
         with self.db.transaction():
             cursor = self.db.execute(
                 "UPDATE sessions SET status_line = %s WHERE id = %s",

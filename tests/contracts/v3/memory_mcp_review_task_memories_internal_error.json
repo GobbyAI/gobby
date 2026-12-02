@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_review_task_memories_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.mcp-review-task-memories.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:review_task_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "review_task_memories",
+    "arguments": {
+      "task_id": "#1",
+      "changes_summary": "Synthetic corpus change summary.",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_review_task_memories_internal_error.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "memory_search_failed",
+    "message": "Memory search failed for task #1: timestamp too large (after year 10K): 'infinity'"
+  },
+  "mask": []
+}

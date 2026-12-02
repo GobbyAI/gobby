@@ -5,3 +5,5 @@
 
 #[path = "family.rs"]
 mod family;
+#[path = "node_admission.rs"]
+mod node_admission;

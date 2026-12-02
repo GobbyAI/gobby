@@ -10,6 +10,7 @@ lives in ``test_negotiation.py``.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -184,9 +185,15 @@ class TestWebSocketConnectMissingURL:
 class TestWebSocketConnectTransportFailure:
     async def test_transport_enter_failure(self, conn: WebSocketTransportConnection) -> None:
         harness = _ClientHarness()
-        harness.transport_enter_error = OSError("refused")
+        harness.transport_enter_error = OSError(errno.ECONNREFUSED, "refused")
         ws_patch, client_patch = harness.patches()
-        with ws_patch, client_patch, pytest.raises(MCPError, match="refused"):
+        with (
+            ws_patch,
+            client_patch,
+            pytest.raises(
+                MCPError, match=r"connection failed: ConnectionRefusedError \(ECONNREFUSED\)$"
+            ),
+        ):
             await conn.connect()
 
         assert conn.state == ConnectionState.FAILED
@@ -202,7 +209,11 @@ class TestWebSocketConnectHandshakeFailure:
     ) -> None:
         harness = _ClientHarness(handshake_error=RuntimeError("handshake boom"))
         ws_patch, client_patch = harness.patches()
-        with ws_patch, client_patch, pytest.raises(MCPError, match="handshake boom"):
+        with (
+            ws_patch,
+            client_patch,
+            pytest.raises(MCPError, match=r"connection failed: RuntimeError$"),
+        ):
             await conn.connect()
 
         assert conn.state == ConnectionState.FAILED
@@ -421,7 +432,7 @@ class TestWebSocketBaseProperties:
         conn._session = session
 
         assert await conn.health_check() is False
-        assert conn.last_health_error == "RuntimeError: down"
+        assert conn.last_health_error == "RuntimeError"
 
 
 # ===========================================================================

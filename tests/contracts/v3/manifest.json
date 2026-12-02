@@ -2485,7 +2485,526 @@
     "workspace_gap_tab_unknown_workspace.json",
     "workspace_gap_wait_bad_pattern.json",
     "workspace_gap_wait_stale.json",
-    "workspace_gap_wait_unknown.json"
+    "workspace_gap_wait_unknown.json",
+    "memory_delete_ok.json",
+    "memory_delete_absent.json",
+    "memory_list_ok.json",
+    "memory_list_limit_invalid.json",
+    "memory_graph_ok.json",
+    "memory_graph_memory_limit_zero.json",
+    "memory_graph_counts_ok.json",
+    "memory_graph_counts_no_graph.json",
+    "memory_graph_entities_ok.json",
+    "memory_graph_entities_limit_negative.json",
+    "memory_graph_neighbors_ok.json",
+    "memory_graph_neighbors_no_graph.json",
+    "memory_graph_rebuild_status_ok.json",
+    "memory_graph_rebuild_status_absent_job.json",
+    "memory_search_ok.json",
+    "memory_search_missing_query.json",
+    "memory_stats_ok.json",
+    "memory_stats_invalid_project.json",
+    "memory_get_ok.json",
+    "memory_get_absent.json",
+    "memory_dream_status_ok.json",
+    "memory_dream_status_absent.json",
+    "memory_create_ok.json",
+    "memory_create_missing_fields.json",
+    "memory_crossrefs_rebuild_ok.json",
+    "memory_crossrefs_rebuild_invalid_project.json",
+    "memory_embeddings_reindex_ok.json",
+    "memory_embeddings_reindex_absent_project.json",
+    "memory_graph_clear_ok.json",
+    "memory_graph_clear_no_graph.json",
+    "memory_graph_rebuild_ok.json",
+    "memory_graph_rebuild_background_invalid.json",
+    "memory_invalidate_ok.json",
+    "memory_reconcile_dry_run_ok.json",
+    "memory_reconcile_dry_run_invalid.json",
+    "memory_demote_ok.json",
+    "memory_demote_absent.json",
+    "memory_move_ok.json",
+    "memory_move_absent.json",
+    "memory_promote_ok.json",
+    "memory_promote_absent.json",
+    "memory_restore_ok.json",
+    "memory_restore_absent.json",
+    "memory_dream_dry_run_ok.json",
+    "memory_dream_dry_run_invalid.json",
+    "memory_dream_revert_ok.json",
+    "memory_dream_revert_absent.json",
+    "memory_update_ok.json",
+    "memory_update_absent.json",
+    "memory_admission_delete_api_memories_memory_id_none.json",
+    "memory_admission_delete_api_memories_memory_id_api_key.json",
+    "memory_admission_delete_api_memories_memory_id_local_operator.json",
+    "memory_admission_delete_api_memories_memory_id_cookie.json",
+    "memory_admission_delete_api_memories_memory_id_managed_cookie.json",
+    "memory_admission_delete_api_memories_memory_id_agent_token.json",
+    "memory_admission_delete_api_memories_memory_id_own_session_token.json",
+    "memory_admission_get_api_memories_none.json",
+    "memory_admission_get_api_memories_api_key.json",
+    "memory_admission_get_api_memories_local_operator.json",
+    "memory_admission_get_api_memories_cookie.json",
+    "memory_admission_get_api_memories_managed_cookie.json",
+    "memory_admission_get_api_memories_agent_token.json",
+    "memory_admission_get_api_memories_own_session_token.json",
+    "memory_admission_get_api_memories_graph_none.json",
+    "memory_admission_get_api_memories_graph_api_key.json",
+    "memory_admission_get_api_memories_graph_local_operator.json",
+    "memory_admission_get_api_memories_graph_cookie.json",
+    "memory_admission_get_api_memories_graph_managed_cookie.json",
+    "memory_admission_get_api_memories_graph_agent_token.json",
+    "memory_admission_get_api_memories_graph_own_session_token.json",
+    "memory_admission_get_api_memories_graph_counts_none.json",
+    "memory_admission_get_api_memories_graph_counts_api_key.json",
+    "memory_admission_get_api_memories_graph_counts_local_operator.json",
+    "memory_admission_get_api_memories_graph_counts_cookie.json",
+    "memory_admission_get_api_memories_graph_counts_managed_cookie.json",
+    "memory_admission_get_api_memories_graph_counts_agent_token.json",
+    "memory_admission_get_api_memories_graph_counts_own_session_token.json",
+    "memory_admission_get_api_memories_graph_entities_none.json",
+    "memory_admission_get_api_memories_graph_entities_api_key.json",
+    "memory_admission_get_api_memories_graph_entities_local_operator.json",
+    "memory_admission_get_api_memories_graph_entities_cookie.json",
+    "memory_admission_get_api_memories_graph_entities_managed_cookie.json",
+    "memory_admission_get_api_memories_graph_entities_agent_token.json",
+    "memory_admission_get_api_memories_graph_entities_own_session_token.json",
+    "memory_admission_get_api_memories_graph_entities_entity_key_neighbors_none.json",
+    "memory_admission_get_api_memories_graph_entities_entity_key_neighbors_api_key.json",
+    "memory_admission_get_api_memories_graph_entities_entity_key_neighbors_local_operator.json",
+    "memory_admission_get_api_memories_graph_entities_entity_key_neighbors_cookie.json",
+    "memory_admission_get_api_memories_graph_entities_entity_key_neighbors_managed_cookie.json",
+    "memory_admission_get_api_memories_graph_entities_entity_key_neighbors_agent_token.json",
+    "memory_admission_get_api_memories_graph_entities_entity_key_neighbors_own_session_token.json",
+    "memory_admission_get_api_memories_graph_rebuild_status_none.json",
+    "memory_admission_get_api_memories_graph_rebuild_status_api_key.json",
+    "memory_admission_get_api_memories_graph_rebuild_status_local_operator.json",
+    "memory_admission_get_api_memories_graph_rebuild_status_cookie.json",
+    "memory_admission_get_api_memories_graph_rebuild_status_managed_cookie.json",
+    "memory_admission_get_api_memories_graph_rebuild_status_agent_token.json",
+    "memory_admission_get_api_memories_graph_rebuild_status_own_session_token.json",
+    "memory_admission_get_api_memories_search_none.json",
+    "memory_admission_get_api_memories_search_api_key.json",
+    "memory_admission_get_api_memories_search_local_operator.json",
+    "memory_admission_get_api_memories_search_cookie.json",
+    "memory_admission_get_api_memories_search_managed_cookie.json",
+    "memory_admission_get_api_memories_search_agent_token.json",
+    "memory_admission_get_api_memories_search_own_session_token.json",
+    "memory_admission_get_api_memories_stats_none.json",
+    "memory_admission_get_api_memories_stats_api_key.json",
+    "memory_admission_get_api_memories_stats_local_operator.json",
+    "memory_admission_get_api_memories_stats_cookie.json",
+    "memory_admission_get_api_memories_stats_managed_cookie.json",
+    "memory_admission_get_api_memories_stats_agent_token.json",
+    "memory_admission_get_api_memories_stats_own_session_token.json",
+    "memory_admission_get_api_memories_memory_id_none.json",
+    "memory_admission_get_api_memories_memory_id_api_key.json",
+    "memory_admission_get_api_memories_memory_id_local_operator.json",
+    "memory_admission_get_api_memories_memory_id_cookie.json",
+    "memory_admission_get_api_memories_memory_id_managed_cookie.json",
+    "memory_admission_get_api_memories_memory_id_agent_token.json",
+    "memory_admission_get_api_memories_memory_id_own_session_token.json",
+    "memory_admission_get_memory_dream_run_id_none.json",
+    "memory_admission_get_memory_dream_run_id_api_key.json",
+    "memory_admission_get_memory_dream_run_id_local_operator.json",
+    "memory_admission_get_memory_dream_run_id_cookie.json",
+    "memory_admission_get_memory_dream_run_id_managed_cookie.json",
+    "memory_admission_get_memory_dream_run_id_agent_token.json",
+    "memory_admission_get_memory_dream_run_id_own_session_token.json",
+    "memory_admission_post_api_memories_none.json",
+    "memory_admission_post_api_memories_api_key.json",
+    "memory_admission_post_api_memories_local_operator.json",
+    "memory_admission_post_api_memories_cookie.json",
+    "memory_admission_post_api_memories_managed_cookie.json",
+    "memory_admission_post_api_memories_agent_token.json",
+    "memory_admission_post_api_memories_own_session_token.json",
+    "memory_admission_post_api_memories_crossrefs_rebuild_none.json",
+    "memory_admission_post_api_memories_crossrefs_rebuild_api_key.json",
+    "memory_admission_post_api_memories_crossrefs_rebuild_local_operator.json",
+    "memory_admission_post_api_memories_crossrefs_rebuild_cookie.json",
+    "memory_admission_post_api_memories_crossrefs_rebuild_managed_cookie.json",
+    "memory_admission_post_api_memories_crossrefs_rebuild_agent_token.json",
+    "memory_admission_post_api_memories_crossrefs_rebuild_own_session_token.json",
+    "memory_admission_post_api_memories_embeddings_reindex_none.json",
+    "memory_admission_post_api_memories_embeddings_reindex_api_key.json",
+    "memory_admission_post_api_memories_embeddings_reindex_local_operator.json",
+    "memory_admission_post_api_memories_embeddings_reindex_cookie.json",
+    "memory_admission_post_api_memories_embeddings_reindex_managed_cookie.json",
+    "memory_admission_post_api_memories_embeddings_reindex_agent_token.json",
+    "memory_admission_post_api_memories_embeddings_reindex_own_session_token.json",
+    "memory_admission_post_api_memories_graph_clear_none.json",
+    "memory_admission_post_api_memories_graph_clear_api_key.json",
+    "memory_admission_post_api_memories_graph_clear_local_operator.json",
+    "memory_admission_post_api_memories_graph_clear_cookie.json",
+    "memory_admission_post_api_memories_graph_clear_managed_cookie.json",
+    "memory_admission_post_api_memories_graph_clear_agent_token.json",
+    "memory_admission_post_api_memories_graph_clear_own_session_token.json",
+    "memory_admission_post_api_memories_graph_rebuild_none.json",
+    "memory_admission_post_api_memories_graph_rebuild_api_key.json",
+    "memory_admission_post_api_memories_graph_rebuild_local_operator.json",
+    "memory_admission_post_api_memories_graph_rebuild_cookie.json",
+    "memory_admission_post_api_memories_graph_rebuild_managed_cookie.json",
+    "memory_admission_post_api_memories_graph_rebuild_agent_token.json",
+    "memory_admission_post_api_memories_graph_rebuild_own_session_token.json",
+    "memory_admission_post_api_memories_invalidate_none.json",
+    "memory_admission_post_api_memories_invalidate_api_key.json",
+    "memory_admission_post_api_memories_invalidate_local_operator.json",
+    "memory_admission_post_api_memories_invalidate_cookie.json",
+    "memory_admission_post_api_memories_invalidate_managed_cookie.json",
+    "memory_admission_post_api_memories_invalidate_agent_token.json",
+    "memory_admission_post_api_memories_invalidate_own_session_token.json",
+    "memory_admission_post_api_memories_reconcile_none.json",
+    "memory_admission_post_api_memories_reconcile_api_key.json",
+    "memory_admission_post_api_memories_reconcile_local_operator.json",
+    "memory_admission_post_api_memories_reconcile_cookie.json",
+    "memory_admission_post_api_memories_reconcile_managed_cookie.json",
+    "memory_admission_post_api_memories_reconcile_agent_token.json",
+    "memory_admission_post_api_memories_reconcile_own_session_token.json",
+    "memory_admission_post_api_memories_memory_id_demote_none.json",
+    "memory_admission_post_api_memories_memory_id_demote_api_key.json",
+    "memory_admission_post_api_memories_memory_id_demote_local_operator.json",
+    "memory_admission_post_api_memories_memory_id_demote_cookie.json",
+    "memory_admission_post_api_memories_memory_id_demote_managed_cookie.json",
+    "memory_admission_post_api_memories_memory_id_demote_agent_token.json",
+    "memory_admission_post_api_memories_memory_id_demote_own_session_token.json",
+    "memory_admission_post_api_memories_memory_id_move_none.json",
+    "memory_admission_post_api_memories_memory_id_move_api_key.json",
+    "memory_admission_post_api_memories_memory_id_move_local_operator.json",
+    "memory_admission_post_api_memories_memory_id_move_cookie.json",
+    "memory_admission_post_api_memories_memory_id_move_managed_cookie.json",
+    "memory_admission_post_api_memories_memory_id_move_agent_token.json",
+    "memory_admission_post_api_memories_memory_id_move_own_session_token.json",
+    "memory_admission_post_api_memories_memory_id_promote_none.json",
+    "memory_admission_post_api_memories_memory_id_promote_api_key.json",
+    "memory_admission_post_api_memories_memory_id_promote_local_operator.json",
+    "memory_admission_post_api_memories_memory_id_promote_cookie.json",
+    "memory_admission_post_api_memories_memory_id_promote_managed_cookie.json",
+    "memory_admission_post_api_memories_memory_id_promote_agent_token.json",
+    "memory_admission_post_api_memories_memory_id_promote_own_session_token.json",
+    "memory_admission_post_api_memories_memory_id_restore_none.json",
+    "memory_admission_post_api_memories_memory_id_restore_api_key.json",
+    "memory_admission_post_api_memories_memory_id_restore_local_operator.json",
+    "memory_admission_post_api_memories_memory_id_restore_cookie.json",
+    "memory_admission_post_api_memories_memory_id_restore_managed_cookie.json",
+    "memory_admission_post_api_memories_memory_id_restore_agent_token.json",
+    "memory_admission_post_api_memories_memory_id_restore_own_session_token.json",
+    "memory_admission_post_memory_dream_none.json",
+    "memory_admission_post_memory_dream_api_key.json",
+    "memory_admission_post_memory_dream_local_operator.json",
+    "memory_admission_post_memory_dream_cookie.json",
+    "memory_admission_post_memory_dream_managed_cookie.json",
+    "memory_admission_post_memory_dream_agent_token.json",
+    "memory_admission_post_memory_dream_own_session_token.json",
+    "memory_admission_post_memory_dream_run_id_revert_none.json",
+    "memory_admission_post_memory_dream_run_id_revert_api_key.json",
+    "memory_admission_post_memory_dream_run_id_revert_local_operator.json",
+    "memory_admission_post_memory_dream_run_id_revert_cookie.json",
+    "memory_admission_post_memory_dream_run_id_revert_managed_cookie.json",
+    "memory_admission_post_memory_dream_run_id_revert_agent_token.json",
+    "memory_admission_post_memory_dream_run_id_revert_own_session_token.json",
+    "memory_admission_put_api_memories_memory_id_none.json",
+    "memory_admission_put_api_memories_memory_id_api_key.json",
+    "memory_admission_put_api_memories_memory_id_local_operator.json",
+    "memory_admission_put_api_memories_memory_id_cookie.json",
+    "memory_admission_put_api_memories_memory_id_managed_cookie.json",
+    "memory_admission_put_api_memories_memory_id_agent_token.json",
+    "memory_admission_put_api_memories_memory_id_own_session_token.json",
+    "memory_mcp_list_tools_memory.json",
+    "memory_mcp_list_tools_review_learning.json",
+    "memory_mcp_schema_backup_memories.json",
+    "memory_mcp_schema_create_memory.json",
+    "memory_mcp_schema_delete_memory.json",
+    "memory_mcp_schema_demote_from_global.json",
+    "memory_mcp_schema_densify_knowledge_graph_cooccurrence.json",
+    "memory_mcp_schema_get_memory.json",
+    "memory_mcp_schema_get_related_memories.json",
+    "memory_mcp_schema_list_memories.json",
+    "memory_mcp_schema_memory_dream.json",
+    "memory_mcp_schema_memory_dream_decisions.json",
+    "memory_mcp_schema_memory_dream_revert.json",
+    "memory_mcp_schema_memory_dream_status.json",
+    "memory_mcp_schema_memory_stats.json",
+    "memory_mcp_schema_move_memory.json",
+    "memory_mcp_schema_promote_memory_to_global.json",
+    "memory_mcp_schema_rebuild_crossrefs.json",
+    "memory_mcp_schema_rebuild_knowledge_graph.json",
+    "memory_mcp_schema_recluster_knowledge_graph_entities.json",
+    "memory_mcp_schema_reindex_embeddings.json",
+    "memory_mcp_schema_restore_memories.json",
+    "memory_mcp_schema_restore_memory.json",
+    "memory_mcp_schema_review_task_memories.json",
+    "memory_mcp_schema_search_knowledge_graph.json",
+    "memory_mcp_schema_search_memories.json",
+    "memory_mcp_schema_surface_memories.json",
+    "memory_mcp_schema_update_memory.json",
+    "memory_mcp_schema_list_check_keys.json",
+    "memory_mcp_schema_recall_review_context.json",
+    "memory_mcp_schema_recall_review_lessons_by_class.json",
+    "memory_mcp_schema_recall_review_lessons_for_files.json",
+    "memory_mcp_schema_record_review_lesson.json",
+    "memory_mcp_schema_retire_review_lesson.json",
+    "memory_mcp_backup_memories_ok.json",
+    "memory_mcp_backup_memories_backup_off.json",
+    "memory_mcp_create_memory_ok.json",
+    "memory_mcp_create_memory_blank_rationale.json",
+    "memory_mcp_delete_memory_ok.json",
+    "memory_mcp_delete_memory_absent.json",
+    "memory_mcp_demote_memory_from_global_ok.json",
+    "memory_mcp_demote_memory_from_global_missing.json",
+    "memory_mcp_densify_knowledge_graph_cooccurrence_ok.json",
+    "memory_mcp_densify_knowledge_graph_cooccurrence_no_graph.json",
+    "memory_mcp_get_memory_ok.json",
+    "memory_mcp_get_memory_absent.json",
+    "memory_mcp_get_related_memories_ok.json",
+    "memory_mcp_get_related_memories_absent.json",
+    "memory_mcp_list_memories_ok.json",
+    "memory_mcp_list_memories_invalid_type.json",
+    "memory_mcp_memory_dream_ok.json",
+    "memory_mcp_memory_dream_dream_off.json",
+    "memory_mcp_memory_dream_decisions_ok.json",
+    "memory_mcp_memory_dream_decisions_absent.json",
+    "memory_mcp_memory_dream_revert_ok.json",
+    "memory_mcp_memory_dream_revert_absent.json",
+    "memory_mcp_memory_dream_status_ok.json",
+    "memory_mcp_memory_dream_status_absent.json",
+    "memory_mcp_memory_stats_ok.json",
+    "memory_mcp_memory_stats_unreadable_timestamp.json",
+    "memory_mcp_move_memory_ok.json",
+    "memory_mcp_move_memory_absent.json",
+    "memory_mcp_promote_memory_to_global_ok.json",
+    "memory_mcp_promote_memory_to_global_absent.json",
+    "memory_mcp_rebuild_crossrefs_ok.json",
+    "memory_mcp_rebuild_crossrefs_invalid_project.json",
+    "memory_mcp_rebuild_knowledge_graph_ok.json",
+    "memory_mcp_rebuild_knowledge_graph_graph_off.json",
+    "memory_mcp_recluster_knowledge_graph_entities_ok.json",
+    "memory_mcp_recluster_knowledge_graph_entities_no_graph.json",
+    "memory_mcp_reindex_embeddings_ok.json",
+    "memory_mcp_reindex_embeddings_update_refused.json",
+    "memory_mcp_restore_memories_ok.json",
+    "memory_mcp_restore_memories_backup_off.json",
+    "memory_mcp_restore_memory_ok.json",
+    "memory_mcp_restore_memory_absent.json",
+    "memory_mcp_review_task_memories_closed_by_caller.json",
+    "memory_mcp_review_task_memories_closed_by_descendant.json",
+    "memory_mcp_review_task_memories_closed_by_ancestor.json",
+    "memory_mcp_review_task_memories_closed_by_unrelated_session.json",
+    "memory_mcp_review_task_memories_closed_without_session.json",
+    "memory_mcp_search_knowledge_graph_ok.json",
+    "memory_mcp_search_memories_ok.json",
+    "memory_mcp_search_memories_invalid_type.json",
+    "memory_mcp_surface_memories_turn_one_word.json",
+    "memory_mcp_surface_memories_turn_five_word_prompt.json",
+    "memory_mcp_surface_memories_turn_six_words.json",
+    "memory_mcp_surface_memories_turn_six_word_skill_load.json",
+    "memory_mcp_surface_memories_turn_missing_prompt.json",
+    "memory_mcp_update_memory_ok.json",
+    "memory_mcp_update_memory_absent.json",
+    "memory_mcp_list_check_keys_ok.json",
+    "memory_mcp_list_check_keys_invalid_domain.json",
+    "memory_mcp_recall_review_context_ok.json",
+    "memory_mcp_recall_review_context_finding_not_an_object.json",
+    "memory_mcp_recall_review_lessons_by_class_ok.json",
+    "memory_mcp_recall_review_lessons_by_class_no_types.json",
+    "memory_mcp_recall_review_lessons_for_files_ok.json",
+    "memory_mcp_recall_review_lessons_for_files_no_scope.json",
+    "memory_mcp_record_review_lesson_ok.json",
+    "memory_mcp_record_review_lesson_invalid_source_kind.json",
+    "memory_mcp_retire_review_lesson_ok.json",
+    "memory_mcp_retire_review_lesson_empty_evidence.json",
+    "memory_list_internal_error.json",
+    "memory_get_internal_error.json",
+    "memory_stats_internal_error.json",
+    "memory_graph_internal_error.json",
+    "memory_search_internal_error.json",
+    "memory_crossrefs_rebuild_internal_error.json",
+    "memory_graph_rebuild_internal_error.json",
+    "memory_graph_rebuild_status_internal_error.json",
+    "memory_create_internal_error.json",
+    "memory_update_internal_error.json",
+    "memory_delete_internal_error.json",
+    "memory_restore_internal_error.json",
+    "memory_promote_internal_error.json",
+    "memory_demote_internal_error.json",
+    "memory_move_internal_error.json",
+    "memory_graph_clear_internal_error.json",
+    "memory_mcp_backup_memories_internal_error.json",
+    "memory_mcp_get_memory_internal_error.json",
+    "memory_mcp_get_related_memories_internal_error.json",
+    "memory_mcp_list_memories_internal_error.json",
+    "memory_mcp_rebuild_crossrefs_store_internal_error.json",
+    "memory_mcp_rebuild_knowledge_graph_internal_error.json",
+    "memory_mcp_search_memories_internal_error.json",
+    "memory_mcp_list_check_keys_internal_error.json",
+    "memory_mcp_recall_review_lessons_by_class_internal_error.json",
+    "memory_mcp_recall_review_lessons_for_files_internal_error.json",
+    "memory_mcp_recall_review_context_internal_error.json",
+    "memory_mcp_create_memory_internal_error.json",
+    "memory_mcp_record_review_lesson_internal_error.json",
+    "memory_mcp_retire_review_lesson_internal_error.json",
+    "memory_mcp_delete_memory_internal_error.json",
+    "memory_mcp_demote_memory_from_global_internal_error.json",
+    "memory_mcp_promote_memory_to_global_internal_error.json",
+    "memory_mcp_move_memory_internal_error.json",
+    "memory_mcp_restore_memory_internal_error.json",
+    "memory_mcp_update_memory_internal_error.json",
+    "memory_mcp_review_task_memories_internal_error.json",
+    "memory_mcp_restore_memories_internal_error.json",
+    "memory_crossrefs_rebuild_reports_processed.json",
+    "memory_dream_revert_forfeited.json",
+    "memory_graph_rebuild_prompt_override.json",
+    "memory_graph_rebuild_status_after_prompt_override.json",
+    "memory_mcp_rebuild_knowledge_graph_prompt_override.json",
+    "memory_dream_status_prompt_override.json",
+    "memory_mcp_memory_dream_status_prompt_override.json",
+    "memory_engines_graph_rebuild_extracts.json",
+    "memory_engines_graph_entities_rebuilt.json",
+    "memory_engines_graph_recluster.json",
+    "memory_engines_dream_run_applies_plan.json",
+    "memory_engines_dream_status_after_run.json",
+    "memory_engines_dream_revert_restores.json",
+    "memory_engines_dream_interrupted_status.json",
+    "memory_engines_dream_job_is_restart_protected.json",
+    "memory_engines_surface_index_lines.json",
+    "chat_ws_chat_message_claude.json",
+    "chat_ws_chat_message_codex.json",
+    "chat_ws_chat_message_grok.json",
+    "chat_ws_chat_message_invalid_provider.json",
+    "chat_ws_stop_chat.json",
+    "chat_ws_ask_user_response.json",
+    "chat_ws_tool_approval_response.json",
+    "chat_ws_heartbeat.json",
+    "chat_ws_clear_chat.json",
+    "chat_ws_delete_chat.json",
+    "chat_ws_delete_chat_session.json",
+    "chat_ws_set_mode.json",
+    "chat_ws_set_mode_invalid.json",
+    "chat_ws_plan_approval_response_no_plan.json",
+    "chat_ws_plan_approval_response_bad_target.json",
+    "chat_ws_set_project.json",
+    "chat_ws_set_project_missing.json",
+    "chat_ws_set_worktree.json",
+    "chat_ws_set_worktree_missing_path.json",
+    "chat_ws_set_agent.json",
+    "chat_ws_set_agent_missing_name.json",
+    "chat_ws_set_provider.json",
+    "chat_ws_set_provider_invalid.json",
+    "chat_ws_continue_in_chat.json",
+    "chat_ws_continue_in_chat_missing_source.json",
+    "chat_ws_attach_to_session.json",
+    "chat_ws_attach_to_session_missing.json",
+    "chat_ws_detach_from_session.json",
+    "chat_ws_detach_from_session_missing.json",
+    "chat_ws_send_to_cli_session.json",
+    "chat_ws_send_to_cli_session_missing.json",
+    "mux_servers_list.json",
+    "mux_templates_list.json",
+    "mux_status_pending.json",
+    "mux_status_after_first_connect.json",
+    "mux_bridge_tool_timeouts.json",
+    "mux_bridge_ready_session.json",
+    "mux_bridge_ready_no_session.json",
+    "mux_refresh_stdio.json",
+    "mux_refresh_unknown_server.json",
+    "mux_servers_add_stdio.json",
+    "mux_servers_add_http.json",
+    "mux_servers_add_duplicate.json",
+    "mux_servers_add_missing_name.json",
+    "mux_servers_import_project.json",
+    "mux_servers_import_no_source.json",
+    "mux_servers_update.json",
+    "mux_servers_update_rename.json",
+    "mux_servers_patch_disable.json",
+    "mux_servers_patch_enabled_not_bool.json",
+    "mux_servers_delete.json",
+    "mux_servers_delete_unknown.json",
+    "mux_tools_call_http.json",
+    "mux_tools_call_stdio_broken.json",
+    "mux_rest_call_stdio_fixed.json",
+    "mux_rest_call_http_shaped.json",
+    "mux_mcp_call_tool_http.json",
+    "mux_ws_tool_call_stdio.json",
+    "mux_ws_tool_call_unknown_server.json",
+    "mux_mcp_list_mcp_servers.json",
+    "mux_mcp_add_mcp_server.json",
+    "mux_mcp_add_mcp_server_duplicate.json",
+    "mux_mcp_remove_mcp_server.json",
+    "mux_mcp_remove_mcp_server_unknown.json",
+    "mux_mcp_import_mcp_server.json",
+    "mux_mcp_import_mcp_server_no_source.json",
+    "mux_stdio_list_mcp_servers.json",
+    "mux_stdio_add_mcp_server.json",
+    "mux_stdio_add_mcp_server_unbound.json",
+    "mux_stdio_remove_mcp_server.json",
+    "mux_stdio_remove_mcp_server_unbound.json",
+    "mux_stdio_import_mcp_server.json",
+    "mux_stdio_import_mcp_server_unbound.json",
+    "mux_call_refusing_failed_connect.json",
+    "mux_call_refusing_breaker_open.json",
+    "mux_gated_strict_drop_item.json",
+    "mux_gated_strict_empty_item.json",
+    "mux_gated_repair_drop_item.json",
+    "mux_gated_repair_empty_item.json",
+    "mux_gated_off_drop_item.json",
+    "mux_gated_off_empty_item.json",
+    "mux_gated_repair_loop_falls_open.json",
+    "mux_gated_repair_error_skipped.json",
+    "code_index_graph_overview_ok.json",
+    "code_index_graph_overview_missing_project.json",
+    "code_index_graph_file_ok.json",
+    "code_index_graph_file_unknown_project.json",
+    "code_index_graph_neighbors_ok.json",
+    "code_index_graph_neighbors_unknown_project.json",
+    "code_index_graph_blast_radius_ok.json",
+    "code_index_graph_blast_radius_two_targets.json",
+    "code_index_graph_path_ok.json",
+    "code_index_graph_path_missing_symbols.json",
+    "code_index_graph_search_ok.json",
+    "code_index_graph_search_missing_query.json",
+    "code_index_graph_clear_ok.json",
+    "code_index_graph_clear_missing_project.json",
+    "code_index_graph_rebuild_ok.json",
+    "code_index_graph_rebuild_unknown_project.json",
+    "code_index_invalidate_ok.json",
+    "code_index_invalidate_missing_project.json",
+    "code_index_prune_ok.json",
+    "code_index_prune_invalid_retention.json",
+    "code_index_bm25_startup_healthy.json",
+    "code_index_bm25_startup_degraded.json",
+    "code_index_bm25_startup_repaired.json",
+    "comms_ext_attachment_bad_filename.json",
+    "comms_ext_attachment_oversize.json",
+    "comms_ext_attachment_delivery_failed.json",
+    "comms_ext_send_message_event.json",
+    "comms_ext_attachment_event.json",
+    "comms_ext_mcp_add_channel_ok.json",
+    "comms_ext_mcp_remove_channel_ok.json",
+    "comms_ext_mcp_set_channel_project_ok.json",
+    "comms_ext_mcp_attach_conversation_ok.json",
+    "comms_ext_mcp_detach_conversation_ok.json",
+    "comms_ext_mcp_link_identity_ok.json",
+    "comms_ext_mcp_resolve_operator_conversation_ok.json",
+    "comms_ext_mcp_send_attachment_ok.json",
+    "comms_ext_mcp_send_operator_message_ok.json",
+    "comms_ext_mcp_send_operator_attachment_ok.json",
+    "comms_ext_operator_message_recovery.json",
+    "comms_ext_webhook_url_verification.json",
+    "comms_ext_webhook_message_received.json",
+    "comms_ext_webhook_message_redelivered.json",
+    "comms_ext_pipeline_compose_report.json",
+    "comms_ext_webhook_interaction_ping.json",
+    "comms_ext_decision_answer_block.json",
+    "comms_ext_decision_answer_claim.json",
+    "comms_ext_mcp_send_proactive_message_ok.json",
+    "chat_history_get_full.json",
+    "chat_history_get_page.json",
+    "chat_history_get_out_of_range.json",
+    "chat_history_delete_local.json",
+    "chat_history_delete_attachment_sweep.json",
+    "mcp_http_preflight_post_case.json",
+    "mcp_http_preflight_get_case.json",
+    "mcp_http_preflight_delete_case.json"
   ],
   "families": {
     "cli": {
@@ -2599,6 +3118,38 @@
     "workspace_gap": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "memory": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "memory_engines": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "chat_ws": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "mux": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "code_index": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "comms_ext": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "chat_history": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "mcp_cors": {
+      "parity": "proxy",
+      "origin": "python"
     }
   },
   "shared_families": [
@@ -2622,7 +3173,11 @@
     "projects",
     "files_hub",
     "terminal_gap",
-    "workspace_gap"
+    "workspace_gap",
+    "memory",
+    "memory_engines",
+    "chat_ws",
+    "code_index"
   ],
   "startup": {
     "communications": {
@@ -5735,6 +6290,333 @@
           }
         ]
       }
+    },
+    "memory": {
+      "engines": {
+        "memory": true,
+        "graph": true,
+        "dream": true
+      },
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-memory-seat",
+            "definition": {
+              "name": "synthetic-memory-seat",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-memory-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "memory_engines": {
+      "engines": {
+        "memory": true,
+        "graph": true,
+        "dream": true,
+        "completions": true
+      },
+      "config": {
+        "memory.temporal_decay_half_life_days": 0,
+        "memory.kg.max_rebuild_concurrency": 1
+      },
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-memory-seat",
+            "definition": {
+              "name": "synthetic-memory-seat",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-memory-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "chat_ws": {
+      "engines": {
+        "web_chat_sandbox": false
+      },
+      "fake_agents": {
+        "claude": "agents/chat_ws_claude.json",
+        "codex": "agents/chat_ws_codex.json",
+        "grok": "agents/chat_ws_grok.json"
+      }
+    },
+    "mux": {
+      "mcp_fixtures": [
+        {
+          "name": "mux-stdio",
+          "transport": "stdio",
+          "script": "mux_stdio.json"
+        },
+        {
+          "name": "mux-http",
+          "transport": "http",
+          "script": "mux_http.json"
+        },
+        {
+          "name": "mux-stdio-refusing",
+          "transport": "stdio",
+          "script": "mux_stdio_refusing.json"
+        },
+        {
+          "name": "mux-gated-strict-drop",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "strict",
+            "repair_null_policy": "drop"
+          }
+        },
+        {
+          "name": "mux-gated-strict-empty",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "strict",
+            "repair_null_policy": "empty"
+          }
+        },
+        {
+          "name": "mux-gated-repair-drop",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "repair",
+            "repair_null_policy": "drop"
+          }
+        },
+        {
+          "name": "mux-gated-repair-empty",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "repair",
+            "repair_null_policy": "empty"
+          }
+        },
+        {
+          "name": "mux-gated-off-drop",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "off",
+            "repair_null_policy": "drop"
+          }
+        },
+        {
+          "name": "mux-gated-off-empty",
+          "transport": "stdio",
+          "script": "mux_gated.json",
+          "template": "openapi",
+          "template_values": {
+            "spec_path": "@mcp_fixture_dir@/openapi_spec.json",
+            "output_validation": "off",
+            "repair_null_policy": "empty"
+          }
+        }
+      ]
+    },
+    "code_index": {
+      "engines": {
+        "code_index": true,
+        "graph": true
+      },
+      "code_index_project": {
+        "files": {
+          "main.py": "from util import tokenize\n\n\ndef count_words(text):\n    return len(tokenize(text))\n\n\ndef main():\n    return count_words(\"Hello corpus world\")\n",
+          "util.py": "def normalize(text):\n    return text.strip().lower()\n\n\ndef tokenize(text):\n    return normalize(text).split()\n"
+        }
+      }
+    },
+    "comms_ext": {
+      "config": {
+        "communications.enabled": true,
+        "communications.webhook_base_url": "https://corpus-webhooks.test",
+        "web_chat_sandbox.enabled": false
+      },
+      "fake_agents": {
+        "claude": "agents/comms_ext_claude.json"
+      },
+      "channels": [
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+          "channel_type": "slack",
+          "name": "corpus-slack",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:corpus_slack_bot_token",
+            "signing_secret": "$secret:corpus_slack_signing_secret",
+            "default_destination": "C0CORPUS0001"
+          }
+        },
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+          "channel_type": "telegram",
+          "name": "corpus-telegram",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:corpus_telegram_bot_token",
+            "allow_from": [
+              "700001"
+            ]
+          }
+        },
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0003",
+          "channel_type": "discord",
+          "name": "corpus-discord",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:corpus_discord_bot_token",
+            "enable_gateway": false
+          }
+        }
+      ],
+      "secrets": [
+        "corpus_slack_bot_token",
+        "corpus_slack_signing_secret",
+        "corpus_telegram_bot_token",
+        "corpus_discord_bot_token",
+        "corpus_discord_public_key",
+        "corpus_telegram_webhook_secret"
+      ],
+      "sql": [
+        "comms_ext_discord_public_key.sql",
+        "comms_ext_telegram_webhook_secret.sql"
+      ],
+      "definitions": {
+        "agents": [
+          {
+            "name": "synthetic-comms-seat",
+            "definition": {
+              "name": "synthetic-comms-seat",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-comms-admin",
+            "definition": {
+              "name": "synthetic-comms-admin",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              },
+              "communications_admin": true
+            }
+          },
+          {
+            "name": "synthetic-comms-operator",
+            "definition": {
+              "name": "synthetic-comms-operator",
+              "prompts": {
+                "agent": "Synthetic seat."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              },
+              "operator_messaging": true,
+              "capabilities": [
+                "auto_attach_operator_conversations"
+              ]
+            }
+          },
+          {
+            "name": "synthetic-comms-responder",
+            "definition": {
+              "name": "synthetic-comms-responder",
+              "surfaces": [
+                "persona"
+              ],
+              "prompts": {
+                "persona": "Synthetic responder."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ],
+        "pipelines": [
+          {
+            "name": "synthetic-compose-report",
+            "definition": {
+              "name": "synthetic-compose-report",
+              "operator_messaging": true,
+              "steps": [
+                {
+                  "id": "compose",
+                  "mcp": {
+                    "server": "gobby-communications",
+                    "tool": "compose_status_report",
+                    "arguments": {
+                      "channel": "corpus-telegram",
+                      "integration_branch": "main",
+                      "operator_timezone": "UTC",
+                      "load_threshold": 1000000.0
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "chat_history": {
+      "files_home_files": {
+        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2001/corpus-note.txt": "corpus attachment one",
+        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2002/corpus-bound.txt": "corpus attachment two"
+      }
     }
   },
   "groups": {
@@ -5888,6 +6770,64 @@
           "chat.attachment_max_file_bytes": 16,
           "chat.attachment_max_total_bytes_per_message": 320
         }
+      }
+    },
+    "memory": {
+      "seeded": {},
+      "jobs": {},
+      "no_graph": {
+        "engines": {
+          "memory": true,
+          "dream": true
+        }
+      },
+      "graph_clear": {},
+      "mcp": {},
+      "mcp_global": {},
+      "mcp_reindex": {},
+      "mcp_stats": {},
+      "mcp_off": {
+        "engines": {
+          "memory": true,
+          "graph": true,
+          "dream": false
+        },
+        "config": {
+          "memory_backup.enabled": false
+        }
+      },
+      "mcp_stats_fault": {},
+      "mcp_reindex_fault": {},
+      "redaction": {},
+      "redaction_restore": {
+        "config": {
+          "memory_backup.backup_path": ".gobby/corpus-memories.jsonl"
+        }
+      },
+      "waiver_branches": {},
+      "prompt_overrides": {
+        "engines": {
+          "memory": true,
+          "graph": true,
+          "dream": true,
+          "completions": true
+        },
+        "config": {
+          "memory.temporal_decay_half_life_days": 0,
+          "memory.kg.max_rebuild_concurrency": 1
+        }
+      }
+    },
+    "code_index": {
+      "bm25_degraded": {
+        "sql": [
+          "code_index_bm25_startup_degraded.sql"
+        ]
+      },
+      "bm25_repaired": {
+        "sql": [
+          "code_index_bm25_startup_repaired.sql"
+        ]
       }
     }
   }

@@ -290,8 +290,8 @@ where
             return Ok(());
         };
         // The recovery order runs only for a worker served by the Rust runner.
-        let recovery = (form == StartForm::Worker && supervisor.runner_mode() == RunnerMode::Rust)
-            .then(|| (RecoveryRegistry::default(), RecoveryProgress::new()));
+        let (writer, admission) = crate::state::worker_admission(form, runner).unzip();
+        let recovery = writer.as_ref().map(|_| (RecoveryRegistry::default(), RecoveryProgress::new()));
         let pool = pool.context("backend requires database_url")?;
         let database_url = bootstrap
             .database_url
@@ -316,6 +316,26 @@ where
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
         }
+        // The hub answers node admission for the Projects family, which reads the authority
+        // when it starts and the hub's machine from the home. Without a readable hub machine id
+        // the family refuses a node's question as admission unavailable.
+        if let Err(error) = gobby_core::machine::read_machine_id_from_home(home) {
+            tracing::warn!(
+                target: TARGET,
+                "gdaemon serve: node admission is unavailable: {error}"
+            );
+        }
+        // One value decides class B for the node admission authority and every listener's front
+        // door, so the two cannot name different owners.
+        let browser_testing = crate::front_door::admission::browser::BrowserTesting::default();
+        crate::nodes::admission_api::install(
+            &mut extensions,
+            crate::nodes::admission_api::HubNodeAdmission::new(
+                auth.key_resolver(),
+                Arc::clone(&pool),
+                browser_testing.clone(),
+            ),
+        );
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -425,14 +445,14 @@ where
             secret.clone(),
             (form == StartForm::Worker).then(|| state.write_token.clone()),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
-        );
+        ).with_admission(admission.clone());
         let retire = tokio::spawn({
             let native_ws = native_ws.clone();
             let backend = state.backend.clone();
             async move { native_ws.retire_on_backend_change(backend).await }
         });
-        if let (Some((native, progress, start_horizon_ms)), Ok(started)) =
-            (recovery, started.as_ref())
+        if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
+            (recovery, started.as_ref(), writer)
         {
             supervisor = supervisor.with_recovery(Arc::new(RecoveryDriver::new(
                 RECOVERY_ORDER,
@@ -442,7 +462,7 @@ where
                 progress,
                 bootstrap.mode,
                 start_horizon_ms,
-            )));
+            ).with_admission(writer)));
         }
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let (context, mut lifecycle) = match started {
@@ -474,6 +494,7 @@ where
             tls.map(|loaded| loaded.config),
             auth,
             ListenerShared {
+                admission,
                 runtime: Some(state),
                 native: native_routes,
                 compare_log: Some(compare_log),
@@ -484,6 +505,7 @@ where
                 agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
                 session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
                 credential_home: Some(Arc::from(home)),
+                browser_testing,
             },
             async {
                 tokio::select! {
@@ -759,6 +781,7 @@ pub async fn serve(
 /// What `run` adds to every listener's [`FrontDoorState`]; `serve` sets only `families`.
 #[derive(Default)]
 struct ListenerShared {
+    admission: Option<crate::front_door::worker_admission::AdmissionHandle>,
     #[cfg(unix)]
     runtime: Option<Arc<crate::state::RuntimeState>>,
     native: NativeRoutes,
@@ -777,6 +800,9 @@ struct ListenerShared {
     credential_home: Option<Arc<Path>>,
     /// The hub liveness and session reads behind agent bearers; `None` refuses them.
     agent_authority: Option<Arc<dyn AgentAuthority>>,
+    /// Who decides class B cookies at each listener's native serving points. `run` shares the
+    /// value with the node admission authority.
+    browser_testing: crate::front_door::admission::browser::BrowserTesting,
 }
 
 async fn serve_with_runtime(
@@ -795,6 +821,7 @@ async fn serve_with_runtime(
     } in listeners
     {
         let mut state = FrontDoorState {
+            admission: shared.admission.clone(),
             #[cfg(unix)]
             runtime: shared.runtime.clone(),
             native: shared.native.clone(),
@@ -803,6 +830,7 @@ async fn serve_with_runtime(
             session_cookies: shared.session_cookies.clone(),
             credential_home: shared.credential_home.clone(),
             agent_authority: shared.agent_authority.clone(),
+            browser_testing: shared.browser_testing.clone(),
             ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
         };
         if let Some(native_ws) = &shared.native_ws {

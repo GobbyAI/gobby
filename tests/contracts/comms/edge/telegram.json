@@ -9,7 +9,8 @@
         "id": 1000001,
         "is_bot": true,
         "first_name": "corpus",
-        "username": "corpus_bot"
+        "username": "corpus_bot",
+        "message_id": 5001
       }
     }
   },

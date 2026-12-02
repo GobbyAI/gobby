@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from gobby.mcp_proxy.metrics import ToolMetricsManager
     from gobby.memory.manager import MemoryManager
     from gobby.providers.capacity_service import ProviderCapacityService
+    from gobby.sessions.processor_types import ProcessorHost
     from gobby.storage.clones import LocalCloneManager
     from gobby.storage.concurrency import CoverageExecutor
     from gobby.storage.hub.protocol import HubDatabase
@@ -104,6 +105,7 @@ def setup_internal_registries(
     workspace_manager: WorkspaceManager | None = None,
     workspace_ops_resolver: Callable[[], WorkspaceOps | None] | None = None,
     agent_pane_reserver_resolver: Callable[[], AgentPaneReserver | None] | None = None,
+    transcript_processor_resolver: Callable[[], ProcessorHost | None] | None = None,
 ) -> InternalRegistryManager:
     """
     Setup internal MCP registries (tasks, messages, memory, metrics, agents, worktrees).
@@ -254,6 +256,7 @@ def setup_internal_registries(
             session_manager=session_manager,
             llm_service_resolver=llm_service_resolver,
             memory_manager_resolver=memory_manager_resolver,
+            transcript_processor_resolver=transcript_processor_resolver,
             startup_config=initial_config,
             config_resolver=config_resolver,
             db=db,

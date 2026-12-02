@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "mux_call_refusing_breaker_open",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {"server_name": "mux-stdio-refusing", "tool_name": "echo", "arguments": {"text": "hello"}}
+  },
+  "seed": [
+    {"http": {"method": "POST", "path": "/api/mcp/refresh", "credential": "operator", "body": {"server": "mux-stdio-refusing"}}}
+  ],
+  "normalizers": {"/response/body/error": "seconds_text"},
+  "mask": []
+}

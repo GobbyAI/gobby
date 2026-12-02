@@ -1,17 +1,29 @@
+use super::spawn::spawn_bounded;
 use super::*;
 use crate::lease::NamedLock;
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
+use crate::lifecycle::services::{StartEntry, run_start_list};
+use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_channel::{
     WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV,
 };
+use crate::lifecycle::worker_handshake::WorkerSession;
 use crate::lifecycle::worker_handshake::{
     ErrorBody, INIT_PHASES, ProtocolViolation, UnknownOutcome, WorkerCallError, WorkerHandshake,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError, public_refusal_reason};
 use gobby_core::family::lifecycle::StartFailure;
 use gobby_core::schema::SchemaIdentityContract;
-use std::{collections::BTreeSet, sync::Mutex as StdMutex, time::Duration};
-use tokio::time::timeout;
+use serde_json::json;
+use std::{
+    collections::BTreeSet,
+    io,
+    os::fd::{AsRawFd, OwnedFd},
+    process::Stdio,
+    sync::Mutex as StdMutex,
+    time::Duration,
+};
+use tokio::{process::Command, time::timeout};
 
 #[tokio::test]
 async fn backend_exec_seals_inherited_descriptors() -> anyhow::Result<()> {
@@ -395,6 +407,607 @@ fn rust_mode_supervisor(home: &tempfile::TempDir) -> BackendSupervisor {
     BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
 }
 
+async fn assert_admission_resets_on_exit(
+    lease: Option<ActiveDaemonLease>,
+    expected_exit: SupervisorExit,
+) -> Result<()> {
+    use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
+
+    let home = tempfile::tempdir()?;
+    let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+        .context("claim the test PID file")?;
+    // Keep the worker alive without replying to the handshake, so neither a handshake
+    // failure nor an ordinary child exit can reset the admission snapshot first.
+    let mut config = BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sleep","60"]"#))?;
+    config.drain_timeout = Duration::from_millis(10);
+    config.heartbeat_interval = Duration::from_millis(100);
+    let loss = lease.as_ref().map(ActiveDaemonLease::loss);
+    let (writer, admission) = AdmissionWriter::new();
+    let driver = RecoveryDriver::new(
+        &[],
+        Vec::new(),
+        Vec::new(),
+        FamilyContext::unconfigured(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        0,
+    )
+    .with_admission(writer.clone());
+    let lease = lease.map(|lease| Arc::new(NamedLock::new(lease)));
+    let mut supervisor = BackendSupervisor::with_runner(lease, claim, config, RunnerMode::Rust)
+        .with_recovery(Arc::new(driver));
+    let mut states = supervisor.subscribe();
+    let (stop, shutdown) = watch::channel(false);
+    let interrupt = async {
+        states
+            .wait_for(|state| matches!(state, BackendStatus::Starting { .. }))
+            .await?;
+        let generation = admission.snapshot().generation;
+        assert_ne!(generation, 0);
+        writer.bound(generation);
+        writer.carry_set(generation, true, None);
+        assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        assert_eq!(admission.snapshot().state, AdmissionState::Open);
+        assert!(admission.snapshot().opened_worker_live);
+        if let Some(loss) = loss {
+            loss.publish();
+        } else {
+            stop.send_replace(true);
+        }
+        Ok::<_, anyhow::Error>(generation)
+    };
+    let (exit, generation) = timeout(Duration::from_secs(30), async {
+        tokio::join!(supervisor.run(shutdown), interrupt)
+    })
+    .await?;
+    assert_eq!(exit?, expected_exit);
+    let snapshot = admission.snapshot();
+    assert_eq!(snapshot.generation, generation?);
+    assert_eq!(snapshot.state, AdmissionState::Unbound);
+    assert!(
+        !snapshot.opened_worker_live,
+        "the supervisor reaped the worker it opened, so no opened worker is live"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn admission_resets_when_the_backend_drains() -> Result<()> {
+    assert_admission_resets_on_exit(None, SupervisorExit::Stopped).await?;
+    Ok(())
+}
+
+/// What one observed stop drain showed: whether the worker was still alive when admission
+/// closed, and how long after the stop admission stayed Open.
+struct ObservedDrain {
+    /// The worker's pid, from its `Starting` status.
+    pid: u32,
+    alive_at_close: bool,
+    open_after_stop: Duration,
+}
+
+/// A stop drain leaves the generation Open through the worker's grace window, so the Stop hooks
+/// sent then are forwarded, and closes admission only once the worker has been reaped.
+#[tokio::test]
+async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> Result<()> {
+    // The worker ignores SIGTERM, so it lives through the whole grace and is reaped only after
+    // the drain's kill. The stop waits for the trap: a SIGTERM that lands before it kills the
+    // shell at once, and admission then closes at that exit while the pid is still unreaped.
+    let observed = observe_armed_stop_drain(
+        r#"["/bin/sh","-c","trap '' TERM; : > \"$GOBBY_HOME/armed\"; sleep 60"]"#,
+        Duration::from_secs(2),
+        Some("armed"),
+    )
+    .await?;
+    assert!(
+        !observed.alive_at_close,
+        "admission closed while the draining worker was still alive"
+    );
+    Ok(())
+}
+
+/// A worker that leaves early in the grace closes admission at its exit, not at the grace's end.
+#[tokio::test]
+async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> Result<()> {
+    // sleep ends at once on the drain's SIGTERM; the grace is far longer than the test's bound.
+    let grace = Duration::from_secs(20);
+    let observed = observe_stop_drain(r#"["/bin/sleep","60"]"#, grace).await?;
+    assert!(!observed.alive_at_close);
+    assert!(
+        observed.open_after_stop < Duration::from_secs(5),
+        "admission stayed Open {:?} after the worker exited, inside a {grace:?} grace",
+        observed.open_after_stop
+    );
+    Ok(())
+}
+
+/// A Python-mode drain keeps its whole grace after the runner exits on SIGTERM, and a descendant
+/// the runner left lives until the grace ends, then is killed with the group.
+#[tokio::test]
+async fn a_python_mode_drain_keeps_the_whole_grace_after_its_runner_exits() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let command = r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; trap 'exit 0' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#;
+    let config = BackendConfig::from_command_json(home.path(), Some(command))?;
+    // No generation source: the child is spawned as Python mode spawns it.
+    let mut backend = BackendChild::spawn(&config, None).await?;
+    while !home.path().join("armed").exists() {
+        // test-quality: allow SLEEP_IN_TEST -- a poll for a file the runner writes; there is no change wait on it
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let descendant: i32 = std::fs::read_to_string(home.path().join("descendant"))?
+        .trim()
+        .parse()?;
+    // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+    let grace = Duration::from_secs(2);
+    let started = std::time::Instant::now();
+    let drain = backend.drain(grace, || {});
+    tokio::pin!(drain);
+    tokio::select! {
+        drained = &mut drain => anyhow::bail!(
+            "the drain ended {:?} into a {grace:?} grace: {:?}",
+            started.elapsed(),
+            drained.map(|drained| drained.status)
+        ),
+        // test-quality: allow SLEEP_IN_TEST -- the probe point halfway through the real grace
+        () = tokio::time::sleep(grace / 2) => {}
+    }
+    assert!(
+        alive(descendant),
+        "the descendant was killed inside the grace"
+    );
+    let drained = timeout(Duration::from_secs(10), drain).await??;
+    assert!(started.elapsed() >= grace);
+    assert_eq!(
+        drained.status.code(),
+        Some(0),
+        "the runner exited on its own"
+    );
+    assert!(!drained.leader_killed);
+    let killed_by = std::time::Instant::now() + Duration::from_secs(5);
+    while alive(descendant) && std::time::Instant::now() < killed_by {
+        // test-quality: allow SLEEP_IN_TEST -- the killed orphan is reaped by init, which offers no wait
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!alive(descendant), "the descendant outlived the grace");
+    Ok(())
+}
+
+/// Starts `command` as a backend and returns it with the PID its shell wrote to `descendant`.
+async fn spawn_with_descendant(
+    home: &tempfile::TempDir,
+    command: &str,
+    generation: Option<&GenerationSource>,
+) -> Result<(BackendChild, i32)> {
+    let config = BackendConfig::from_command_json(home.path(), Some(command))?;
+    let backend = BackendChild::spawn(&config, generation).await?;
+    let path = home.path().join("descendant");
+    let descendant = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                return pid;
+            }
+            // test-quality: allow SLEEP_IN_TEST -- a poll for a file the shell writes; there is no change wait on it
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok((backend, descendant))
+}
+
+/// Whether `pid` exists, as signal 0 reports it.
+fn pid_exists(pid: i32) -> bool {
+    // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Waits up to five seconds for `pid` to be gone; init reaps a killed orphan with no wait to await.
+async fn gone_within_five_seconds(pid: i32) -> bool {
+    let by = std::time::Instant::now() + Duration::from_secs(5);
+    while pid_exists(pid) && std::time::Instant::now() < by {
+        // test-quality: allow SLEEP_IN_TEST -- the killed orphan is reaped by init, which offers no wait
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    !pid_exists(pid)
+}
+
+/// Reaping the leader frees its PID, and with it the group ID. Nothing then proves the ID still
+/// names the group the supervisor spawned, so it is never signalled again, even while a former
+/// member lives: a reused ID would name an unrelated group.
+#[tokio::test]
+async fn a_reaped_leader_s_group_id_is_never_signalled() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (mut backend, descendant) = spawn_with_descendant(
+        &home,
+        r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; exit 0"]"#,
+        None,
+    )
+    .await?;
+    let status = timeout(Duration::from_secs(10), backend.child.wait()).await??;
+    assert!(status.success(), "the leader exited with {status}");
+    let signalled = backend.signal_owned_group(libc::SIGKILL);
+    let survived = pid_exists(descendant);
+    // SAFETY: the descendant is this test's own process; SIGKILL ends it whatever the assertions say.
+    unsafe { libc::kill(descendant, libc::SIGKILL) };
+    assert!(
+        matches!(signalled, Ok(false)),
+        "the saved group ID was signalled after its leader was reaped: {signalled:?}"
+    );
+    assert!(survived, "a signal reached the reaped leader's group ID");
+    Ok(())
+}
+
+/// A Rust-mode drain whose worker leaves inside the grace kills the descendant the worker left at
+/// the worker's exit. It signals the group while the exited leader still holds the group ID, and
+/// reaps the leader after.
+#[tokio::test]
+async fn a_rust_mode_drain_kills_the_descendant_its_worker_left_at_the_worker_s_exit() -> Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let (mut backend, descendant) = spawn_with_descendant(
+        &home,
+        r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; trap 'exit 0' TERM; while :; do sleep 0.1; done"]"#,
+        Some(&GenerationSource::default()),
+    )
+    .await?;
+    assert!(backend.worker_generation().is_some(), "a Rust-mode child");
+    let grace = Duration::from_secs(20);
+    let started = std::time::Instant::now();
+    let drained = timeout(Duration::from_secs(10), backend.drain(grace, || {})).await??;
+    assert!(
+        started.elapsed() < grace / 2,
+        "the drain waited {:?} after its worker exited",
+        started.elapsed()
+    );
+    assert_eq!(
+        drained.status.code(),
+        Some(0),
+        "the worker exited on its own"
+    );
+    assert!(!drained.leader_killed);
+    let killed = gone_within_five_seconds(descendant).await;
+    if !killed {
+        // SAFETY: the descendant is this test's own process; the kill only cleans up after a failure.
+        unsafe { libc::kill(descendant, libc::SIGKILL) };
+    }
+    assert!(killed, "the descendant outlived its worker's drain");
+    Ok(())
+}
+
+/// A Rust-mode drain whose worker leaves inside the grace gives a group member that is leaving on
+/// its own the bounded group wait, as after a worker's own exit, before any group kill.
+#[tokio::test]
+async fn a_rust_mode_drain_lets_a_leaving_member_finish_before_the_group_kill() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (mut backend, descendant) = spawn_with_descendant(
+        &home,
+        r#"["/bin/sh","-c","sh -c 'trap \"\" TERM; echo $$ > \"$GOBBY_HOME/descendant\"; sleep 1; : > \"$GOBBY_HOME/finished\"' & trap 'exit 0' TERM; while :; do sleep 0.1; done"]"#,
+        Some(&GenerationSource::default()),
+    )
+    .await?;
+    let grace = Duration::from_secs(20);
+    let started = std::time::Instant::now();
+    let drained = timeout(Duration::from_secs(10), backend.drain(grace, || {})).await??;
+    assert!(
+        started.elapsed() < grace / 2,
+        "the drain waited {:?} after its worker exited",
+        started.elapsed()
+    );
+    assert!(!drained.leader_killed);
+    let gone = gone_within_five_seconds(descendant).await;
+    if !gone {
+        // SAFETY: the descendant is this test's own process; the kill only cleans up after a failure.
+        unsafe { libc::kill(descendant, libc::SIGKILL) };
+    }
+    assert!(gone, "the leaving member outlived the drain");
+    assert!(
+        home.path().join("finished").exists(),
+        "the group was killed before a member leaving on its own could finish"
+    );
+    Ok(())
+}
+
+/// A worker that exits on its own closes admission at its exit, though a descendant it left keeps
+/// the group alive through the bounded group wait that follows.
+#[tokio::test]
+async fn a_worker_s_own_exit_closes_admission_before_the_group_wait() -> Result<()> {
+    use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
+
+    let home = tempfile::tempdir()?;
+    let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+        .context("claim the test PID file")?;
+    let config = BackendConfig::from_command_json(home.path(), Some(r#"["/bin/true"]"#))?;
+    let (writer, admission) = AdmissionWriter::new();
+    let driver = Arc::new(
+        RecoveryDriver::new(
+            &[],
+            Vec::new(),
+            Vec::new(),
+            FamilyContext::unconfigured(),
+            RecoveryProgress::new(),
+            RunMode::Standalone,
+            0,
+        )
+        .with_admission(writer.clone()),
+    );
+    let supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
+        .with_recovery(Arc::clone(&driver));
+    let round = driver.begin_round(&**crate::startup::progress::shared()).n;
+    writer.reset(round);
+    writer.bound(round);
+    writer.carry_set(round, true, None);
+    assert!(writer.slot_ok(round, RecoverySlot::DeadHandoffResume));
+    assert_eq!(admission.snapshot().state, AdmissionState::Open);
+    let (mut backend, descendant) = spawn_with_descendant(
+        &home,
+        r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; exit 0"]"#,
+        Some(&GenerationSource::default()),
+    )
+    .await?;
+    // The wait loop ends a worker only once its leader's exit was observed.
+    let leader = i32::try_from(backend.child.id().context("the leader is unreaped")?)?;
+    assert!(
+        timeout(
+            Duration::from_secs(10),
+            super::group_exit::leader_exit(leader)
+        )
+        .await??
+    );
+    let observed = std::time::Instant::now();
+    let closed = async {
+        while admission.snapshot().state == AdmissionState::Open {
+            // test-quality: allow SLEEP_IN_TEST -- a poll interval inside the test's deadline; the admission handle offers no change wait, and paused time would skip the real group wait
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        observed.elapsed()
+    };
+    let (status, open_after_exit) = timeout(Duration::from_secs(10), async {
+        tokio::join!(supervisor.end_exited_worker(&mut backend), closed)
+    })
+    .await?;
+    let status = status?;
+    let gone = gone_within_five_seconds(descendant).await;
+    if !gone {
+        // SAFETY: the descendant is this test's own process; the kill only cleans up after a failure.
+        unsafe { libc::kill(descendant, libc::SIGKILL) };
+    }
+    assert!(status.success(), "the worker exited with {status}");
+    assert!(
+        open_after_exit < super::group_exit::GROUP_EXIT_WAIT,
+        "admission stayed Open {open_after_exit:?} after the worker exited, through the group wait"
+    );
+    assert!(gone, "the descendant outlived the group wait");
+    Ok(())
+}
+
+/// Opens a generation for `command`'s worker, stops the supervisor, and watches admission until
+/// it closes. The worker never answers its handshake, so only the stop drain ends it.
+async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<ObservedDrain> {
+    observe_armed_stop_drain(command, drain_timeout, None).await
+}
+
+/// [`observe_stop_drain`], stopping only once the worker has written `armed` under its home,
+/// so a worker that installs a signal trap first has it in place when the stop arrives.
+async fn observe_armed_stop_drain(
+    command: &str,
+    drain_timeout: Duration,
+    armed: Option<&str>,
+) -> Result<ObservedDrain> {
+    use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
+
+    let home = tempfile::tempdir()?;
+    let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+        .context("claim the test PID file")?;
+    let mut config = BackendConfig::from_command_json(home.path(), Some(command))?;
+    config.drain_timeout = drain_timeout;
+    config.heartbeat_interval = Duration::from_millis(100);
+    let (writer, admission) = AdmissionWriter::new();
+    let driver = RecoveryDriver::new(
+        &[],
+        Vec::new(),
+        Vec::new(),
+        FamilyContext::unconfigured(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        0,
+    )
+    .with_admission(writer.clone());
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
+        .with_recovery(Arc::new(driver));
+    let mut states = supervisor.subscribe();
+    let (stop, shutdown) = watch::channel(false);
+    let observe = async {
+        let pid = match *states
+            .wait_for(|state| matches!(state, BackendStatus::Starting { .. }))
+            .await?
+        {
+            BackendStatus::Starting { pid } => pid,
+            _ => anyhow::bail!("wait_for returned a status other than Starting"),
+        };
+        let generation = admission.snapshot().generation;
+        writer.bound(generation);
+        writer.carry_set(generation, true, None);
+        assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        if let Some(armed) = armed {
+            let armed = home.path().join(armed);
+            while !armed.exists() {
+                // test-quality: allow SLEEP_IN_TEST -- a poll for a file the worker writes; there is no change wait on it, and the call's 30 s timeout bounds it
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let stopped_at = std::time::Instant::now();
+        stop.send_replace(true);
+        while admission.snapshot().state == AdmissionState::Open {
+            // test-quality: allow SLEEP_IN_TEST -- a poll interval inside the test's deadline; the admission handle offers no change wait, and paused time would skip the real drain grace
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let open_after_stop = stopped_at.elapsed();
+        // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
+        let alive = unsafe { libc::kill(i32::try_from(pid)?, 0) } == 0;
+        Ok::<_, anyhow::Error>((pid, generation, alive, open_after_stop))
+    };
+    let (exit, observed) = timeout(Duration::from_secs(30), async {
+        tokio::join!(supervisor.run(shutdown), observe)
+    })
+    .await?;
+    assert_eq!(exit?, SupervisorExit::Stopped);
+    let (pid, generation, alive_at_close, open_after_stop) = observed?;
+    let snapshot = admission.snapshot();
+    assert_eq!(snapshot.generation, generation);
+    assert_eq!(snapshot.state, AdmissionState::Unbound);
+    assert!(!snapshot.opened_worker_live);
+    Ok(ObservedDrain {
+        pid,
+        alive_at_close,
+        open_after_stop,
+    })
+}
+
+/// Every field of each info event on the lifecycle target, as `name=value` text.
+#[derive(Clone, Default)]
+struct LifecycleInfo(Arc<StdMutex<Vec<String>>>);
+
+#[derive(Default)]
+struct Fields(Vec<String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{}={value:?}", field.name()));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LifecycleInfo {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let metadata = event.metadata();
+        if *metadata.level() != tracing::Level::INFO || metadata.target() != "gobby.lifecycle" {
+            return;
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fields.0.join(" "));
+    }
+}
+
+/// Stops the supervisor over `command`'s worker and returns the drain's log line with the
+/// worker's pid.
+async fn drain_line(
+    command: &str,
+    drain_timeout: Duration,
+    armed: Option<&str>,
+) -> Result<(String, u32)> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let lines = LifecycleInfo::default();
+    let subscriber = tracing_subscriber::Registry::default().with(lines.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let observed = observe_armed_stop_drain(command, drain_timeout, armed).await?;
+    let lines = lines
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let drained: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("worker drained"))
+        .collect();
+    match drained.as_slice() {
+        [line] => Ok(((*line).clone(), observed.pid)),
+        _ => anyhow::bail!("one drain line was logged: {lines:?}"),
+    }
+}
+
+/// The stop drain logs the worker's pid, generation and how it exited: by its signal, by its
+/// own exit code, or with its leader killed at the drain bound.
+#[tokio::test]
+async fn the_stop_drain_logs_how_the_worker_exited() -> Result<()> {
+    let grace = Duration::from_secs(20);
+    let (signalled, pid) = drain_line(r#"["/bin/sleep","60"]"#, grace, None).await?;
+    let fields: Vec<&str> = signalled.split(' ').collect();
+    for field in [
+        format!("pid={pid}"),
+        "generation=1".to_owned(),
+        "signal=Some(15)".to_owned(),
+        "code=None".to_owned(),
+        "leader_killed=false".to_owned(),
+    ] {
+        assert!(fields.contains(&field.as_str()), "{field} in {signalled}");
+    }
+    let (clean, _) = drain_line(
+        r#"["/bin/sh","-c","trap 'exit 0' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#,
+        grace,
+        Some("armed"),
+    )
+    .await?;
+    for field in ["code=Some(0)", "signal=None", "leader_killed=false"] {
+        assert!(clean.contains(field), "{field} in {clean}");
+    }
+    let (killed, _) = drain_line(
+        r#"["/bin/sh","-c","trap '' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#,
+        Duration::from_secs(1),
+        Some("armed"),
+    )
+    .await?;
+    for field in ["signal=Some(9)", "leader_killed=true"] {
+        assert!(killed.contains(field), "{field} in {killed}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn admission_resets_when_the_handshake_loses_its_lease() -> Result<()> {
+    use crate::lease::LeaseMode;
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_test_support::{
+        database::start_run_database,
+        hub_guard::{check_test_hub, database_url_for_tests},
+    };
+
+    let url = database_url_for_tests().context("lease test requires the isolated test hub")?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = start_run_database(&guard)?;
+    let (client, connection) =
+        tokio_postgres::connect(database.url(), tokio_postgres::NoTls).await?;
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE deployment_runtime (deployment_token text PRIMARY KEY, \
+             fencing_epoch bigint NOT NULL, grant_signing_secret text NOT NULL, \
+             epoch_updated_at timestamptz NOT NULL)",
+        )
+        .await?;
+    drop(client);
+    connection.await??;
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-admission-lease-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let mut lease =
+        ActiveDaemonLease::new(Arc::new(pool), "admission-test", "test", LeaseMode::Hub)?;
+    assert!(lease.try_acquire().await?);
+    assert_admission_resets_on_exit(Some(lease), SupervisorExit::LeaseLost).await
+}
+
 /// A protocol violation in the handshake refuses the supervisor, and the refusal names the
 /// handshake as its reason.
 #[test]
@@ -690,6 +1303,98 @@ fn a_recovery_start_error_is_a_crash() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The scripted worker's replies to the start list: each entry before `failing` ran, and
+/// `failing` answers `op_failed`.
+fn start_list_failing_at(failing: usize) -> ScriptedChannel {
+    start_list_replies(Some(failing))
+}
+
+/// The scripted worker's replies to the first four start entries: each ran, except `failing`,
+/// which answers `op_failed` and ends the script.
+fn start_list_replies(failing: Option<usize>) -> ScriptedChannel {
+    let ids = [
+        "message_processor",
+        "owner_loop_bindings",
+        "coordination_waits",
+        "http_serve",
+    ];
+    let count = failing.map_or(ids.len(), |failing| failing + 1);
+    ScriptedChannel::replying(ids.iter().take(count).enumerate().map(move |(index, id)| {
+        let payload = if Some(index) == failing {
+            ("error", json!({"code": "op_failed", "message": "probe"}))
+        } else {
+            ("result", json!({"entry": id, "ran": true, "result": null}))
+        };
+        Ok(json!({
+            "protocol_version": 1,
+            "generation": 7,
+            "operation_id": format!("7:{}", index + 1),
+            (payload.0): payload.1,
+        })
+        .to_string()
+        .into_bytes())
+    }))
+}
+
+/// A start list that fails before the worker's listener is bound, at `owner_loop_bindings`,
+/// `coordination_waits` or `http_serve`, or whose reply misses its deadline, takes the crash
+/// path: no sticky exit and no refused status.
+#[tokio::test(start_paused = true)]
+async fn a_start_list_failure_before_bind_is_a_crash() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let list = [
+        StartEntry::MessageProcessor,
+        StartEntry::OwnerLoopBindings,
+        StartEntry::CoordinationWaits,
+        StartEntry::HttpServe,
+    ];
+    let mut errors = Vec::new();
+    for (failing, entry) in [
+        (1, "owner_loop_bindings"),
+        (2, "coordination_waits"),
+        (3, "http_serve"),
+    ] {
+        let mut channel = start_list_failing_at(failing);
+        let mut session = WorkerSession::new(7).expect("a nonzero generation");
+        let result = run_start_list(&mut channel, &mut session, &list, &[]).await;
+        assert!(
+            matches!(
+                &result,
+                Err(WorkerStartError::Recovery {
+                    step: "start_list",
+                    cause: RecoveryFailure::StartBeforeBind { entry: failed },
+                }) if *failed == entry
+            ),
+            "failing at {entry}: {result:?}"
+        );
+        errors.extend(result.err());
+    }
+    let mut channel = start_list_replies(None).delayed(Duration::from_secs(301));
+    let mut session = WorkerSession::new(7).expect("a nonzero generation");
+    let result = run_start_list(&mut channel, &mut session, &list, &[]).await;
+    assert!(
+        matches!(
+            &result,
+            Err(WorkerStartError::Recovery {
+                step: "start_list",
+                cause: RecoveryFailure::Call(WorkerCallError::Unknown(_)),
+            })
+        ),
+        "a missed deadline is an unknown outcome: {result:?}"
+    );
+    errors.extend(result.err());
+    for error in &errors {
+        assert_eq!(
+            supervisor.handle_handshake_failure(error),
+            None,
+            "{error:?} respawns"
+        );
+        assert_eq!(refused_reason(&supervisor), None, "{error:?} never refuses");
+    }
+    Ok(())
+}
+
 /// A fatal recovery failure that no relaunch clears refuses the supervisor, with the failing
 /// family's name as the reason.
 #[test]
@@ -721,6 +1426,38 @@ async fn python_mode_runs_no_phase() -> anyhow::Result<()> {
         child.worker.is_none(),
         "a Python-mode child has no attachment"
     );
+    Ok(())
+}
+
+/// A Rust-mode supervisor's workers run the start list it was given, and a Python-mode
+/// supervisor's run none, whether it was given a list or keeps the compiled one.
+#[test]
+fn python_mode_runs_no_start_list() -> anyhow::Result<()> {
+    static LIST: [StartEntry; 2] = [StartEntry::MessageProcessor, StartEntry::HttpServe];
+    let home = tempfile::tempdir()?;
+    let rust = rust_mode_supervisor(&home).with_service_list(&LIST);
+    assert_eq!(
+        rust.service_list(),
+        &LIST,
+        "a Rust-mode worker runs its list"
+    );
+    for given in [None, Some(&LIST)] {
+        let home = tempfile::tempdir()?;
+        let pid_file = home.path().join("gobby.pid");
+        let claim = claim_pid_file(&pid_file, Role::Daemon)?.expect("fresh pid file is claimable");
+        let config =
+            BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sh","-c","exit 0"]"#))?;
+        let python = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Python);
+        let python = match given {
+            Some(list) => python.with_service_list(list),
+            None => python,
+        };
+        assert!(
+            python.service_list().is_empty(),
+            "a Python-mode worker runs no start list (given {given:?}): {:?}",
+            python.service_list()
+        );
+    }
     Ok(())
 }
 
@@ -1083,10 +1820,17 @@ async fn rust_mode_channel_loss_respawns_with_a_new_generation() -> anyhow::Resu
 }
 
 /// A Rust-mode start of the real worker answers the handshake over its attached channel with the
-/// embedded schema identity and the three commands. The worker's boot does no database work, so the
-/// isolated test hub is named only through the environment.
+/// embedded schema identity and the three commands. As in production, the supervisor's lease holds
+/// this home's deployment_runtime row before the spawn: the worker binds its read-only view of that
+/// row before serving. The row lives in a run database on the isolated test hub.
 #[tokio::test]
 async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
+    use crate::lease::LeaseMode;
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_test_support::{
+        database::start_run_database,
+        hub_guard::{check_test_hub, database_url_for_tests},
+    };
     use std::os::unix::fs::PermissionsExt;
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1096,9 +1840,42 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         "the real-worker test needs the checkout's interpreter at {}",
         python.display()
     );
-    let database_url =
-        std::env::var("DATABASE_URL").context("DATABASE_URL must name the isolated test hub")?;
+    let hub_url =
+        database_url_for_tests().context("DATABASE_URL must name the isolated test hub")?;
+    let guard = check_test_hub(Some(&hub_url), &|name| std::env::var(name).ok(), None)?;
+    let database = start_run_database(&guard)?;
+    let database_url = database.url().to_owned();
+    let (client, connection) =
+        tokio_postgres::connect(&database_url, tokio_postgres::NoTls).await?;
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE deployment_runtime (deployment_token text PRIMARY KEY, \
+             fencing_epoch bigint NOT NULL, grant_signing_secret text NOT NULL, \
+             epoch_updated_at timestamptz NOT NULL)",
+        )
+        .await?;
+    drop(client);
+    connection.await??;
     let home = tempfile::tempdir()?;
+    let pool = Pool::build(
+        &database_url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-real-worker-handshake-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let mut lease = ActiveDaemonLease::new(
+        Arc::new(pool),
+        "real-worker-handshake-test",
+        &gobby_core::grant::deployment_token(home.path()),
+        LeaseMode::Hub,
+    )?;
+    assert!(
+        lease.try_acquire().await?,
+        "the test lease writes the deployment row"
+    );
     let files_home = home.path().join("files-home");
     std::fs::create_dir(&files_home)?;
     let bootstrap = home.path().join("bootstrap.yaml");
@@ -1196,4 +1973,26 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         "the worker exited with {status} after its channel closed"
     );
     Ok(())
+}
+
+#[test]
+fn a_drain_kill_ends_the_leader_only_when_the_leader_dies_of_it() {
+    use super::child::drain_killed_leader;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::ExitStatus;
+
+    let killed = ExitStatus::from_raw(libc::SIGKILL);
+    let exited = ExitStatus::from_raw(0);
+    assert!(drain_killed_leader(true, true, killed));
+    // The deadline edge: the leader exited on its own as the grace ended, and the kill was
+    // delivered to the descendant it left, so the leader keeps its own status.
+    assert!(!drain_killed_leader(true, true, exited));
+    assert!(
+        !drain_killed_leader(false, true, killed),
+        "no group took the kill"
+    );
+    assert!(
+        !drain_killed_leader(true, false, killed),
+        "a leader reaped inside the grace was not running at the kill"
+    );
 }

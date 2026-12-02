@@ -1,7 +1,6 @@
 //! Replays the recorded `callers_*` front-door cases through the native front door.
 //!
-//! The pilot loader lives in the private `http_replay` module tree, so this module includes the
-//! same source files by path rather than editing that tree. Each case is sent through an
+//! The cases load through the suite's `http_replay` pilot loader. Each case is sent through an
 //! in-process front door whose only family is a probe that claims every path except the signed
 //! and runtime-grant routes, and answers an admitted request with its caller class. The recorded
 //! cases on those routes stay Python's at the front door and are not replayed. The hub the front
@@ -12,40 +11,6 @@
 //! `{error, code}` refusal body, or the middleware's own `{error}` body. Refusals are compared
 //! whole, status, body and CORS headers. Every other recorded answer is an admitted answer, and
 //! only the caller class the admission decided is compared.
-
-// The suite already loads the `http_replay` tree, whose loader is private to it. These three files
-// are included again by path, deliberately, so the replay reads the pilot loader without editing
-// that tree. `duplicate_mod` names exactly this double inclusion.
-
-// Included again by path: the `http_replay` tree keeps this module private to its own binary.
-// The replay reads the loader alone, so the helpers the `http_replay` tree sends with go unused.
-#[allow(clippy::duplicate_mod, dead_code)]
-#[path = "http_replay/corpus_pilot.rs"]
-mod corpus_pilot;
-
-// Included again by path: the `http_replay` tree keeps this module private to its own binary.
-#[allow(clippy::duplicate_mod)]
-#[path = "http_replay/normalize.rs"]
-mod normalize;
-
-// Included again by path: the `http_replay` tree keeps this module private to its own binary.
-#[allow(clippy::duplicate_mod)]
-#[path = "http_replay/corpus.rs"]
-mod corpus;
-
-/// The one item `corpus_pilot` reads from `http_replay/platform_http.rs`, whose own imports
-/// reach the rest of that tree. The definition is that file's, unchanged.
-mod platform_http {
-    use base64::alphabet::STANDARD;
-    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
-
-    /// Base64 as Python's `base64.b64decode(text, validate=True)` reads it: the standard
-    /// alphabet with its padding required, and the unused bits of a last symbol not checked.
-    pub const PYTHON_BASE64: GeneralPurpose = GeneralPurpose::new(
-        &STANDARD,
-        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
-    );
-}
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
@@ -87,7 +52,7 @@ use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
-use corpus::Case;
+use crate::http_replay::corpus::{self, Case};
 
 /// The front door's shared secret. It is not a credential any recording sends.
 const FRONT_DOOR_SECRET: &str = "callers-replay-front-door-secret";

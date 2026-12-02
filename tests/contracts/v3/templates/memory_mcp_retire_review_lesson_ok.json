@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_retire_review_lesson_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-review-learning:retire_review_lesson",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "retire_review_lesson",
+    "arguments": {
+      "pattern_id": "synthetic-corpus-pattern",
+      "evidence": {
+        "note": "synthetic obsolescence"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-review-learning/tools/record_review_lesson",
+        "credential": "session:caller",
+        "body": {
+          "source_kind": "review_comment",
+          "source": "corpus",
+          "source_review": "corpus-lesson-1",
+          "decision": "confirmed",
+          "finding": {
+            "title": "Synthetic corpus finding",
+            "principle": "Synthetic corpus principle",
+            "pattern_id": "synthetic-corpus-pattern"
+          },
+          "evidence": {
+            "note": "synthetic corpus evidence"
+          }
+        }
+      }
+    }
+  ],
+  "mask": []
+}

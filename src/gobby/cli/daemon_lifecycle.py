@@ -34,7 +34,7 @@ from gobby.utils.dependency_requirements import (
 )
 from gobby.utils.env import E2E_ISOLATED_HOME_ENV, is_test_protect_enabled
 from gobby.utils.local_token import daemon_auth_headers
-from gobby.utils.status import fetch_rich_status, format_status_message
+from gobby.utils.status import RichStatusProbe, fetch_rich_status, format_status_message
 
 from ._daemon_handoffs import protect_pending_handoffs
 from ._daemon_protected_runs import (
@@ -729,14 +729,13 @@ def _restart_backend(
 @click.pass_context
 def status(ctx: click.Context) -> None:
     """Show Gobby daemon operational health dashboard."""
+    from gobby.cli.daemon_health import fetch_admission_status, report_managed_health
     from gobby.cli.exposure_config import exposure_status_lines
     from gobby.cli.runtime import get_cli_runtime, require_cli_database
     from gobby.storage.hub.managed import managed_grant_path
     from gobby.storage.schema_divergence import collect_installed_binary_set, collect_schema_heads
 
     if managed_grant_path() is not None:
-        from gobby.cli.daemon_health import report_managed_health
-
         report_managed_health(ctx)
 
     binary_set = collect_installed_binary_set()
@@ -845,7 +844,15 @@ def status(ctx: click.Context) -> None:
                     pass
 
     # Fetch API status data
-    status_probe = asyncio.run(fetch_rich_status(http_port, timeout=3.0))
+    async def fetch_status_and_admission() -> RichStatusProbe:
+        rich, admission = await asyncio.gather(
+            fetch_rich_status(http_port, timeout=3.0), fetch_admission_status(http_port)
+        )
+        if admission is not None:
+            click.echo(admission)
+        return rich
+
+    status_probe = asyncio.run(fetch_status_and_admission())
     api_data = status_probe.api_data
     control_plane_error = None
     status_details_error = None

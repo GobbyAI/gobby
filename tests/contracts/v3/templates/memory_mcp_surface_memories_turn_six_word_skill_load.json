@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_surface_memories_turn_six_word_skill_load",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:surface_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "surface_memories",
+    "arguments": {
+      "text": "please load the synthetic corpus skill",
+      "trigger": "turn",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_surface_memories_turn_six_word_skill_load.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-memory/tools/create_memory",
+        "credential": "session:caller",
+        "body": {
+          "content": "Corpus memory the surface fallback finds.",
+          "rationale": "Recorded by the memory corpus."
+        }
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/memories/0/updated_at": "timestamp"
+  },
+  "mask": []
+}

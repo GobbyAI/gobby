@@ -1,4 +1,4 @@
-//! Internal MCP family contract (plan `rust-internal-mcp-servers` section 1.1).
+//! Internal MCP family contract.
 //!
 //! Tests sit under the `mcp_contract` suite module so `cargo nextest run -p gobby-core
 //! -E 'test(mcp_contract)'` selects them by name.
@@ -288,20 +288,86 @@ struct LeakyRequest {
     context: leaky::ToolContext,
 }
 
+#[tokio::test]
+async fn families_compose_into_one_server() {
+    // Two families contribute disjoint tools under one server name and the
+    // same description; discovery lists family order, then each family's
+    // declared tool order. The first family declares its tools out of name
+    // order, so a name-sorted listing inside one family fails this test.
+    let composed = registry(vec![
+        || {
+            ToolServer::new(
+                "fixture-composed",
+                "Composed.",
+                vec![noop("gamma_two"), noop("beta_one")],
+            )
+        },
+        || ToolServer::new("fixture-composed", "Composed.", vec![noop("alpha_three")]),
+    ]);
+    assert!(
+        composed.is_ok(),
+        "two families on one server must compose: {:?}",
+        composed.as_ref().err()
+    );
+    let composed = composed.expect("asserted above");
+
+    let servers: Vec<(&str, &str)> = composed.servers().collect();
+    assert_eq!(servers, vec![("fixture-composed", "Composed.")]);
+
+    let names: Vec<&str> = composed
+        .tools("fixture-composed")
+        .map(|tool| tool.name())
+        .collect();
+    assert_eq!(names, vec!["gamma_two", "beta_one", "alpha_three"]);
+
+    for tool in ["gamma_two", "beta_one", "alpha_three"] {
+        let answer = composed
+            .call("fixture-composed", tool, ToolContext::default(), json!({}))
+            .await;
+        assert!(
+            matches!(answer, Ok(Value::Null)),
+            "{tool}: composed tool did not dispatch: {answer:?}"
+        );
+    }
+}
+
 #[test]
-fn invalid_descriptors_fail_startup() {
-    // Two families claim one server name.
+fn duplicate_tool_across_families_is_refused() {
     assert_eq!(
         registry(vec![
-            || ToolServer::new("gobby-dup", "A.", vec![noop("a")]),
-            || ToolServer::new("gobby-dup", "B.", vec![noop("b")]),
+            || ToolServer::new("fixture-composed", "Composed.", vec![noop("shared")]),
+            || {
+                ToolServer::new(
+                    "fixture-composed",
+                    "Composed.",
+                    vec![noop("other"), noop("shared")],
+                )
+            },
         ])
         .err(),
-        Some(RegistryError::DuplicateServer {
-            server: "gobby-dup".into()
+        Some(RegistryError::DuplicateTool {
+            server: "fixture-composed".into(),
+            tool: "shared".into()
         })
     );
+}
 
+#[test]
+fn conflicting_server_description_is_refused() {
+    assert_eq!(
+        registry(vec![
+            || ToolServer::new("fixture-composed", "First.", vec![noop("one")]),
+            || ToolServer::new("fixture-composed", "Second.", vec![noop("two")]),
+        ])
+        .err(),
+        Some(RegistryError::ConflictingServerDescription {
+            server: "fixture-composed".into()
+        })
+    );
+}
+
+#[test]
+fn invalid_descriptors_fail_startup() {
     // One server lists a tool name twice.
     assert_eq!(
         registry(vec![|| {

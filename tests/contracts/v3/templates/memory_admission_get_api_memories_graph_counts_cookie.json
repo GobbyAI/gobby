@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_graph_counts_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "cookie:caller",
+  "ledger_key": "HTTP GET /api/memories/graph/counts",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/counts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/graph"
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_import_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "MCP HTTP gobby:import_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "import_mcp_server",
+    "arguments": {
+      "from_project": "mux_mcp_import_mcp_server-source"
+    }
+  },
+  "seed": [
+    {
+      "project": {
+        "as": "source"
+      }
+    },
+    {
+      "project": {}
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/servers",
+        "credential": "operator",
+        "body": {
+          "name": "mux-stdio-source",
+          "transport": "stdio",
+          "command": "mux-stdio",
+          "project_id": "69e15b2c-9543-584c-8896-fcbbf95ec07c"
+        }
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"imported\": [\n    \"mux-stdio-source\"\n  ],\n  \"message\": \"Imported 1 server(s) from project 'mux_mcp_import_mcp_server-source'\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "imported": [
+          "mux-stdio-source"
+        ],
+        "message": "Imported 1 server(s) from project 'mux_mcp_import_mcp_server-source'"
+      }
+    }
+  },
+  "mask": []
+}

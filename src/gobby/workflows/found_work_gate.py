@@ -31,6 +31,7 @@ from gobby.tasks.transcript_evidence_models import (
     TranscriptEvidenceUnavailable,
     TranscriptValidationRun,
 )
+from gobby.utils.assistant_text import assistant_text_tail
 from gobby.workflows.found_work_confirm import confirm_shirk
 from gobby.workflows.found_work_dispositions import has_owner_filed_disposition
 from gobby.workflows.validation_cover import (
@@ -698,7 +699,7 @@ async def _assistant_message(
             session = None
         if session is not None:
             for value in (
-                getattr(session, "last_assistant_content", None),
+                assistant_text_tail(getattr(session, "last_assistant_content", None)),
                 getattr(session, "handoff_markdown", None),
             ):
                 if isinstance(value, str) and value.strip():

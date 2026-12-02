@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_remove_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:remove_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "remove_mcp_server",
+    "arguments": {"name": "mux-stdio", "scope": "global"}
+  },
+  "mask": []
+}

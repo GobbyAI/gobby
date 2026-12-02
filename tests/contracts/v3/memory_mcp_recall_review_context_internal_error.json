@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_recall_review_context_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.mcp-recall-review-context.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-review-learning:recall_review_context",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "recall_review_context",
+    "arguments": {
+      "findings": [
+        "Corpus memory for the memory_mcp_recall_review_context_internal_error case"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_recall_review_context_internal_error.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "timestamp too large (after year 10K): 'infinity'",
+    "error_code": "EXECUTION_ERROR",
+    "server_name": "gobby-review-learning",
+    "tool_name": "recall_review_context",
+    "fallback_suggestions": "@mask@"
+  },
+  "mask": [
+    "/response/fallback_suggestions"
+  ]
+}

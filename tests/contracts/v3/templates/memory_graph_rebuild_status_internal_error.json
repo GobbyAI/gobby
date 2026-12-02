@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_status_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-graph-rebuild-status.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/rebuild/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/rebuild/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_graph_rebuild_status_internal_error.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/memories/graph/rebuild",
+        "credential": "operator",
+        "query": {
+          "project_id": "4ec2bb0b-f2f0-5d96-ba9c-6618fead6804"
+        },
+        "status": 500
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/job_id",
+    "/response/body/started_at",
+    "/response/body/updated_at",
+    "/response/body/completed_at"
+  ]
+}

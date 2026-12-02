@@ -222,6 +222,7 @@ def commit_definition_changes(
     definition_variable_names: set[str] | None = None,
     overlays: dict[str, Any] | None = None,
     workspace_persistent: bool | None = None,
+    reset_pane_title: bool = False,
 ) -> dict[str, Any]:
     """Recheck identity under the step lock and commit exactly one variable merge."""
     from gobby.storage.hub.protocol import AgentStepInstanceMutation
@@ -310,6 +311,10 @@ def commit_definition_changes(
         elif identity_change:
             delta["_agent_definition_drift"] = None
         manager.merge_variables(session_id, delta)
+        if reset_pane_title and (current_agent or "default") != agent:
+            from gobby.storage.workspace_pane_labels import clear_session_pane_label
+
+            clear_session_pane_label(db, session_id)
         merged = manager.get_variable_subset(session_id, ("_agent_type", "_active_skill_names"))
         return {"status": "applied", "agent": agent, "variables": merged}
 
@@ -452,6 +457,7 @@ async def apply_agent_definition_impl(
             definition_variable_names=set(body.workflows.variables),
             overlays={**overlays, **(variables or {})},
             workspace_persistent=body.persistent_workspace,
+            reset_pane_title=True,
         )
     except WorkspaceOwnershipError as exc:
         return _refusal("workspace_unavailable", str(exc))

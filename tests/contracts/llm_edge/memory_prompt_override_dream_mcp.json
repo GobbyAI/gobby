@@ -1,0 +1,27 @@
+{
+  "completions": [
+    {
+      "route": "dream_planner",
+      "marker": "Respond with valid JSON.",
+      "pages": [
+        {
+          "summary": "One stale corpus memory is deleted and one durable memory is kept.",
+          "actions": [
+            {
+              "action": "keep",
+              "memory_id": "677fe0d5-97bb-57d7-9ea1-1e89960c02c4",
+              "reason": "The memory is durable.",
+              "confidence": 0.95
+            },
+            {
+              "action": "delete",
+              "memory_id": "decad110-2fda-5e39-86a0-41cafa776ab9",
+              "reason": "The memory is stale.",
+              "confidence": 0.95
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

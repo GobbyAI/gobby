@@ -26,6 +26,8 @@ from gobby.storage.machines import LocalMachineManager
 from gobby.storage.projects import LocalProjectManager
 from gobby.storage.sessions import SessionManager
 from gobby.storage.skills import LocalSkillManager
+from gobby.storage.terminals import TerminalManager
+from gobby.storage.workspaces import WorkspaceManager
 from gobby.workflows.definitions import AgentDefinitionBody, AgentSelector, AgentStepWorkflowBody
 from gobby.workflows.engine import RuleEngine
 from gobby.workflows.state_manager import SessionVariableManager
@@ -436,6 +438,47 @@ async def test_relaunch_switches_seat_and_clears_previous_keys(
     assert variables["_agent_type"] == target
     assert variables["x_only"] is None
     assert variables["_agent_definition_keys"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_definition_clears_the_pane_title(
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    definitions: dict[str, AgentDefinitionBody],
+) -> None:
+    session_id = register_session(temp_db, monkeypatch, sample_project["id"])
+    session = SessionManager(temp_db).get(session_id)
+    assert session is not None and session.machine_id is not None and session.project_id is not None
+    terminal_id = str(uuid4())
+    TerminalManager(temp_db).create_pending(
+        terminal_id,
+        session.project_id,
+        "native",
+        "gobby",
+        terminal_id,
+        machine_id=session.machine_id,
+        session_id=session.id,
+    )
+    workspaces = WorkspaceManager(temp_db)
+    workspace = workspaces.create(session.machine_id, "definition-title")[0]
+    initial = workspaces.create_tab(
+        workspace.id, pane_id=str(uuid4()), project_id=session.project_id
+    )
+    pane = initial.panes[0]
+    workspaces.set_pane_terminal(pane.id, terminal_id, owns_terminal=False)
+
+    apply = apply_definition()
+    assert (await apply(agent="x", db=temp_db, session_id=session_id))["status"] == "applied"
+    workspaces.rename_pane(pane.id, "Field notes")
+    await apply(agent="x", db=temp_db, session_id=session_id, relaunch=True)
+    same = workspaces.get_pane_for_terminal(terminal_id)
+    assert same is not None and same.label == "Field notes"
+
+    changed = await apply(agent="y", db=temp_db, session_id=session_id, relaunch=True)
+    assert changed["status"] == "applied"
+    renamed = workspaces.get_pane_for_terminal(terminal_id)
+    assert renamed is not None and renamed.label is None
 
 
 def test_concurrent_activations_recheck_permission_under_lock(

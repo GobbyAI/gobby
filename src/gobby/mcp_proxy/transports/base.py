@@ -9,6 +9,7 @@ from typing import Any, Literal
 from mcp.client import Client, ClientSession, Transport
 from mcp.types import Implementation
 
+from gobby.mcp_proxy.connection_cleanup import describe_connect_failure
 from gobby.mcp_proxy.models import (
     ConnectionState,
     MCPAuthorizationRequired,
@@ -41,9 +42,7 @@ def gobby_client_info() -> Implementation:
 
 
 def _format_health_error(error: Exception) -> str:
-    message = " ".join(str(error).split())
-    detail = f"{type(error).__name__}: {message}" if message else type(error).__name__
-    return detail[:_HEALTH_ERROR_MAX_LENGTH]
+    return " ".join(describe_connect_failure(error).split())[:_HEALTH_ERROR_MAX_LENGTH]
 
 
 class BaseTransportConnection:
@@ -261,7 +260,9 @@ class OwnerTaskTransportConnection(BaseTransportConnection):
             # and its type when the group contains exactly one failure.
             while isinstance(e, ExceptionGroup) and len(e.exceptions) == 1:
                 e = e.exceptions[0]
-            error_msg = str(e) if str(e) else f"{type(e).__name__}: Connection closed or timed out"
+            # A third-party failure's text can carry the URL's credentials, so the log
+            # and the published error name only its type and status.
+            error_msg = describe_connect_failure(e)
             if connected:
                 # The session was live; this is a teardown failure, and the
                 # caller is already unwinding.

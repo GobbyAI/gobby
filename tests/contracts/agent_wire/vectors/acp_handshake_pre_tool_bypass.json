@@ -1,0 +1,57 @@
+{
+  "vector": "acp_handshake_pre_tool_bypass",
+  "known_bad": true,
+  "session": "grok_handshake_pre_tool_bypass",
+  "observed": "An fs/write_text_file the agent sends while the client waits for session/new is served with no pre-tool check and the file is written; the same request during session/prompt is denied by the pre-tool callback.",
+  "pre_tool_decision": {
+    "decision": "deny",
+    "reason": "no shell"
+  },
+  "calls": [
+    {
+      "phase": "handshake",
+      "call": "start",
+      "agent_request": {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "fs/write_text_file",
+        "params": {
+          "sessionId": "session-1",
+          "path": "@ROOT@/work/handshake.txt",
+          "content": "handshake-time write\n"
+        }
+      },
+      "pre_tool_calls": 0,
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "result": null
+      },
+      "file_written": true
+    },
+    {
+      "phase": "prompt",
+      "call": "send",
+      "agent_request": {
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "fs/write_text_file",
+        "params": {
+          "sessionId": "session-1",
+          "path": "@ROOT@/work/prompt.txt",
+          "content": "prompt-time write\n"
+        }
+      },
+      "pre_tool_calls": 1,
+      "reply": {
+        "jsonrpc": "2.0",
+        "id": 102,
+        "error": {
+          "code": -32000,
+          "message": "no shell"
+        }
+      },
+      "file_written": false
+    }
+  ]
+}

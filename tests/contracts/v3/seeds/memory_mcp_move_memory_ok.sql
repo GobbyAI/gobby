@@ -1,0 +1,2 @@
+-- One live memory of the case project, which the case moves to its peer project.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('73009324-d042-5204-9eb4-79969b61e394', '8d32352c-c16a-5959-a7e4-907fe2f7732f', false, 'fact', 'Corpus memory for the memory_mcp_move_memory_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

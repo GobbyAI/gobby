@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_add_mcp_server_duplicate",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "MCP HTTP gobby:add_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "add_mcp_server",
+    "arguments": {
+      "name": "mux-stdio",
+      "transport": "stdio",
+      "command": "mux-stdio",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": false,\n  \"error\": \"duplicate\",\n  \"name\": \"mux-stdio\",\n  \"id\": \"2a6f851a-b1f9-56b7-b3f9-5bc0c533ebb2\",\n  \"scope\": \"global\",\n  \"template\": null\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": false,
+        "error": "duplicate",
+        "name": "mux-stdio",
+        "id": "2a6f851a-b1f9-56b7-b3f9-5bc0c533ebb2",
+        "scope": "global",
+        "template": null
+      }
+    }
+  },
+  "mask": []
+}

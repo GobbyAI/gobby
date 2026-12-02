@@ -1,0 +1,7 @@
+-- The four memories of the rebuild case, in this case's own project; the case's seed then
+-- rebuilds the project graph from the same pinned pages before the read.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action, graph_processed, graph_status) VALUES
+('a1e00000-0000-4000-8000-000000000201', '3eba2064-9df1-5cd3-8ff2-818822398378', false, 'fact', 'Qdrant, FalkorDB and PostgreSQL hold the corpus memory stores.', 'user', '[]'::jsonb, 'Recorded by the memory engine corpus.', '2026-01-01 00:00:04+00', '2026-01-01 00:00:04+00', NULL, NULL, true, 'completed'),
+('a1e00000-0000-4000-8000-000000000202', '3eba2064-9df1-5cd3-8ff2-818822398378', false, 'fact', 'Redis and SQLite serve the corpus caches.', 'user', '[]'::jsonb, 'Recorded by the memory engine corpus.', '2026-01-01 00:00:03+00', '2026-01-01 00:00:03+00', NULL, NULL, true, 'completed'),
+('a1e00000-0000-4000-8000-000000000203', '3eba2064-9df1-5cd3-8ff2-818822398378', false, 'fact', 'Lisbon, Porto and Braga are corpus cities.', 'user', '[]'::jsonb, 'Recorded by the memory engine corpus.', '2026-01-01 00:00:02+00', '2026-01-01 00:00:02+00', NULL, NULL, true, 'completed'),
+('a1e00000-0000-4000-8000-000000000204', '3eba2064-9df1-5cd3-8ff2-818822398378', false, 'fact', 'Faro and Coimbra are further corpus cities.', 'user', '[]'::jsonb, 'Recorded by the memory engine corpus.', '2026-01-01 00:00:01+00', '2026-01-01 00:00:01+00', NULL, NULL, true, 'completed');
