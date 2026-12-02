@@ -2608,6 +2608,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-ingress"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "gobby-mcp"
 version = "0.1.54"
 dependencies = [
