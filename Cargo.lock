@@ -2784,6 +2784,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-workflows"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
