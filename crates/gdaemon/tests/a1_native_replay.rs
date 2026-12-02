@@ -61,6 +61,7 @@ use crate::http_replay::compare::{first_difference, normalized_document, recorde
 use crate::http_replay::corpus::{self, Case, Kind, recorded_db_delta, recorded_side_effects};
 use crate::http_replay::db_delta::{Row, table_delta};
 use crate::http_replay::normalize::normalize_document;
+use crate::http_replay::secret_places::{declarations, write_confined};
 use crate::http_replay::side_effects::{home_captures, home_root_snapshot};
 use crate::http_replay::{
     Door, Replay, Transports, classify, mcp_session, no_waivers, observe_on, open_window,
@@ -892,45 +893,6 @@ async fn snapshot(db: &Client, entry: &Value) -> Result<Vec<Row>, String> {
         .collect()
 }
 
-/// Writes each run-held confined value at its policy place as the kind's placeholder, as the
-/// recorder's registry does before a response is stored (Python `redact_confined`; the same rule
-/// as REC-PILOT's `secret_places::write_confined`, which R38.3 leaves private). The places are
-/// `CONFINED_FIELDS` of `tests/contracts/pilot_policy.json`. An absent, null or empty place stays;
-/// a place holding any other value is refused.
-fn write_confined(document: &mut Value, held: &[(&str, &str)]) -> Result<(), String> {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/pilot_policy.json");
-    let policy: Value = serde_json::from_slice(&std::fs::read(&path).expect("the pilot policy"))
-        .expect("the pilot policy is JSON");
-    for spec in policy["CONFINED_FIELDS"].as_array().into_iter().flatten() {
-        let kind = spec["kind"].as_str().unwrap_or_default();
-        for place in spec["places"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            let Some(value) = document.pointer_mut(place) else {
-                continue;
-            };
-            if value.is_null() || value.as_str() == Some("") {
-                continue;
-            }
-            let confined = value.as_str().is_some_and(|text| {
-                held.iter()
-                    .any(|(held_kind, held_value)| *held_kind == kind && *held_value == text)
-            });
-            if !confined {
-                return Err(format!(
-                    "the confined {kind} place {place} holds another value"
-                ));
-            }
-            *value = Value::String(format!("@redacted:{kind}@"));
-        }
-    }
-    Ok(())
-}
-
 /// The files a case's side effects watch, before or after its request.
 fn side_snapshots(case: &Case, home: &Path) -> Result<Vec<BTreeMap<String, String>>, String> {
     case.side_effects
@@ -1083,9 +1045,14 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
             Value::Array(home_captures(before, after, &effect["match"]))
         })
         .collect();
-    let mut document = answer.document(case.cors_headers)?;
-    let deployment = gobby_core::grant::deployment_token(recipe.home);
-    write_confined(&mut document, &[("deployment_token", deployment.as_str())])?;
+    // The recorder's registry writes the run's deployment token at its confined places
+    // (Python `redact_confined`) before a response is stored.
+    let held = [(
+        "deployment_token".to_owned(),
+        gobby_core::grant::deployment_token(recipe.home),
+    )];
+    let document = write_confined(&answer.document(case.cors_headers)?, declarations(), &held)
+        .map_err(|error| format!("{error:?}"))?;
     let observed = contract_body_placeholders(document, &lengths, &case.b64json_answers);
     Ok(match compare(case, &observed, &db_delta, &side_effects)? {
         None => Outcome::Match,

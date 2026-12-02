@@ -434,6 +434,10 @@ fn with_utc_session_timezone(parts: &mut Vec<(String, String)>) {
     }
 }
 
+#[cfg(test)]
+#[path = "handshake_dsn_tests.rs"]
+mod dsn_tests;
+
 fn rejection(code: &str, message: &str) -> Response<Body> {
     json_response(
         StatusCode::FORBIDDEN,

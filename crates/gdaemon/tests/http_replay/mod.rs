@@ -54,7 +54,7 @@ mod platform_http;
 mod post_answer_wait;
 #[cfg(test)]
 mod post_answer_wait_tests;
-mod secret_places;
+pub(crate) mod secret_places;
 #[cfg(test)]
 mod secret_places_tests;
 pub(crate) mod side_effects;
