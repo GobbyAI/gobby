@@ -1,0 +1,1416 @@
+//! The A1-RUNTIME native replay (plan commit 1, rulings R38). Every A1 corpus case, every callers
+//! case on a runtime route, every callers case on a runtime-grant route and the signed callers
+//! cases replay through the native front door with the Python backend down, so a case answers
+//! only when a native family claims it. The cases sit in groups; each group test is red until the
+//! commit that makes its family answer natively, and fails first on any harness or parity
+//! difference, so its red always names "no native claim yet" and nothing else.
+//!
+//! The door is the production one: every selectable family with the runtime family routed
+//! Native, the hub's API keys, agent authority and session cookies, and a dead backend. Seeds,
+//! credentials and the comparison follow the Python recorder (`tests/contracts/recorder_v3*.py`):
+//! seed, snapshot, mint the credential, send, snapshot, then compare through REC-PILOT's own
+//! `table_delta`, side-effect capture and normalization (R38.3).
+//!
+//! `dormant_leg_replays_unchanged` holds the other side: with the runtime family on its code
+//! default, every v3 HTTP and non-stdio MCP case still self-replays through the selected families.
+
+#[path = "a1_native_replay/seed.rs"]
+mod seed;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::http::{HeaderName, HeaderValue, Method, Request};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use gobby_core::api_key_format;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::grant::presentation::{sign_grant, signature_matches};
+use gobby_core::grant::{
+    AGENT_RUN_HEADER, CALLER_PROJECT_HEADER, GRANT_HEADER, GrantBundle, MANAGED_EXECUTION_HEADER,
+    SESSION_HEADER, encode_grant_header, expected_schema_identity, parse_grant_json,
+};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::RouteFamily;
+use gobby_daemon::front_door::admission::agent::HubAgentAuthority;
+use gobby_daemon::front_door::admission::cookie::SessionCookieVerifier;
+use gobby_daemon::front_door::admission::grant_route::match_grant_route;
+use gobby_daemon::front_door::auth::{AuthState, KeyResolver, PostgresKeyResolver};
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::registry::selectable;
+use gobby_daemon::front_door::routes::RouteTable;
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_test_support::corpus_v2::{RESPONSE_HEADER_ALLOWLIST, is_json, request_target};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use http_body_util::BodyExt;
+use rand::RngCore as _;
+use serde_json::{Value, json};
+use tokio_postgres::{Client, NoTls};
+
+use crate::fixture_database::migrated_database;
+use crate::http_replay::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
+use crate::http_replay::compare::{first_difference, normalized_document, recorded_document};
+use crate::http_replay::corpus::{self, Case, Kind, recorded_db_delta, recorded_side_effects};
+use crate::http_replay::db_delta::{Row, table_delta};
+use crate::http_replay::normalize::normalize_document;
+use crate::http_replay::side_effects::{home_captures, home_root_snapshot};
+use crate::http_replay::{
+    Door, Replay, Transports, classify, mcp_session, no_waivers, observe_on, open_window,
+    v3_manifest,
+};
+use seed::{E2E_PROJECT, MACHINE, Seeded, VECTORS_TOKEN, VECTORS_URL};
+
+const FRONT_DOOR_SECRET: &str = "a1-native-replay-front-door-secret";
+/// The recorder's client is a loopback peer.
+const PEER: &str = "127.0.0.1:4100";
+const HOST: &str = "127.0.0.1:60887";
+/// A closed port: the Python backend is down for every native leg.
+const DEAD_BACKEND: &str = "127.0.0.1:9";
+/// The run home's managed capability signing key, a fixed test key.
+const SIGNING_KEY: [u8; 32] = [0x5a; 32];
+/// The seed of the operator's API key, the bootstrap key the recorder's operator presents.
+const OPERATOR_SEED: [u8; 32] = [0x31; 32];
+
+const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+const SIGNED_NONCE_PATH: &str = "/api/runtime/signed-request/nonce";
+const PROTECTED_RUNS_PATH: &str = "/api/admin/cron/protected-runs";
+const SIGN_IN_LINK_PATH: &str = "/api/auth/sign-in-link";
+const SIGN_IN_PATH: &str = "/api/auth/sign-in";
+const LOGOUT_PATH: &str = "/api/auth/logout";
+const COOKIE_NAME: &str = "gobby_session";
+const ALLOWED_ORIGIN: &str = "http://localhost:5173";
+const BREAK_GLASS_HEADER: &str = "X-Gobby-Break-Glass";
+
+/// `local_token.AGENT_TOKEN_MAX_TTL_SECONDS`: an untimed run token's and a session token's TTL.
+const TOKEN_MAX_TTL_SECONDS: i64 = 86_400;
+/// `recorder_v3_credentials.EXPIRED_RUN_TIMEOUT_SECONDS` (-3600) plus the token's 60 s grace.
+const EXPIRED_RUN_TTL_SECONDS: i64 = -3_540;
+/// `recorder_v3_credentials.TOOL_TIMEOUT_SECONDS`.
+const TOOL_TTL_SECONDS: i64 = 300;
+/// `recorder_v3_credentials.EXPIRED_GRANT_MARGIN_SECONDS`.
+const EXPIRED_GRANT_MARGIN_SECONDS: i64 = 60;
+
+/// The test claimants that bind the runtime-grant class on the grant routes (R38.6). Empty until
+/// the commit that binds a test claimant turns `native_leg_grant_routes` green.
+const GRANT_CLAIMANTS: &[&dyn RouteFamily<FrontDoorState>] = &[];
+
+/// The replay groups, each turned green by its own later commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Challenge,
+    HandshakeManaged,
+    Config,
+    GrantRoutes,
+    Nonce,
+}
+
+/// Where a case sits: in one group, deferred to a named commit, or excluded for a named reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    In(Group),
+    Deferred(&'static str),
+    Excluded(&'static str),
+}
+
+/// The renewal cases, whose group test lands with the commit that records the renewal refusals.
+const DEFERRED_TO_COMMIT_2: [&str; 2] = [
+    "a1_runtime_handshake_renewal_ok",
+    "a1_runtime_handshake_renewal_expiry_notice",
+];
+
+/// The A1 and callers HTTP cases this harness owns, in manifest order.
+fn owned_cases() -> Vec<Case> {
+    corpus::load_manifest(&v3_manifest())
+        .expect("v3 manifest")
+        .into_iter()
+        .filter(|case| case.kind == Kind::Http)
+        .filter(|case| {
+            case.family == "a1_runtime" || (case.family == "callers" && callers_owned(case))
+        })
+        .collect()
+}
+
+fn method_and_path(case: &Case) -> (Method, String) {
+    let spec = case
+        .request
+        .as_ref()
+        .expect("an http case carries a request");
+    let method =
+        Method::from_bytes(spec["method"].as_str().expect("method").as_bytes()).expect("a method");
+    (method, spec["path"].as_str().expect("path").to_owned())
+}
+
+/// A callers case on a runtime route or a runtime-grant route, or a signed request on the
+/// protected-runs route (the `callers_signed_*` spenders).
+fn callers_owned(case: &Case) -> bool {
+    let (method, path) = method_and_path(case);
+    path.starts_with("/api/runtime/")
+        || path.starts_with("/api/config/")
+        || match_grant_route(&method, &path).is_some()
+        || (path == PROTECTED_RUNS_PATH && signed_credential(case))
+}
+
+/// Whether the case's recorded credential is a signed request, valid or invalid.
+fn signed_credential(case: &Case) -> bool {
+    let credential = recording(&case.name)["credential"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    credential.starts_with("signed:") || credential.starts_with("invalid:signed_")
+}
+
+fn placement(case: &Case) -> Placement {
+    if case.target == "backend" {
+        return Placement::Excluded(
+            "sent to the Python listener directly, never through the front door",
+        );
+    }
+    if DEFERRED_TO_COMMIT_2.contains(&case.name.as_str()) {
+        return Placement::Deferred("deferred to commit 2");
+    }
+    let (method, path) = method_and_path(case);
+    let group = match path.as_str() {
+        "/api/runtime/handshake/challenge" => Group::Challenge,
+        HANDSHAKE_PATH => Group::HandshakeManaged,
+        "/api/runtime/config" => Group::Config,
+        SIGNED_NONCE_PATH | PROTECTED_RUNS_PATH => Group::Nonce,
+        _ if match_grant_route(&method, &path).is_some() => Group::GrantRoutes,
+        _ => panic!("{} on {method} {path} has no group", case.name),
+    };
+    Placement::In(group)
+}
+
+fn group_cases(group: Group) -> Vec<Case> {
+    owned_cases()
+        .into_iter()
+        .filter(|case| placement(case) == Placement::In(group))
+        .collect()
+}
+
+/// The raw recording file of a case, for the seed steps the loader does not keep.
+fn recording(name: &str) -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/contracts/v3")
+        .join(format!("{name}.json"));
+    serde_json::from_slice(&std::fs::read(&path).expect("a recording file")).expect("json")
+}
+
+/// The outcome of one native replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Outcome {
+    Match,
+    /// No native family answered: the request, or the request that mints or seeds its
+    /// credential, reached the down backend.
+    NotNative(String),
+    /// The native answer differs from the recording at this pointer.
+    Diff(String),
+    /// The harness could not replay the case as the recorder did.
+    Gap(String),
+}
+
+/// One answer from the door: the status, every header and the body bytes.
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, wanted: &str) -> Option<String> {
+        let values: Vec<&str> = self
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        (!values.is_empty()).then(|| values.join(", "))
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    /// Whether this is the front door's own backend-down answer: the request was proxied, so no
+    /// native family claimed it.
+    fn proxied(&self) -> bool {
+        let body = self.json();
+        self.status == 503 && body["status"] == "unavailable" && body["backend"]["state"] == "down"
+    }
+
+    /// The recorded answer shape: the status, the allowlisted headers (and the CORS headers
+    /// when the case keeps them) and the body by its content type.
+    fn document(&self, cors_headers: bool) -> Result<Value, String> {
+        let mut headers = serde_json::Map::new();
+        for name in RESPONSE_HEADER_ALLOWLIST {
+            if let Some(value) = self.header(name) {
+                headers.insert((*name).to_owned(), Value::String(value));
+            }
+        }
+        if cors_headers {
+            let names: BTreeSet<String> = self
+                .headers
+                .iter()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .filter(|name| name.starts_with("access-control-"))
+                .collect();
+            for name in names {
+                if let Some(value) = self.header(&name) {
+                    headers.insert(name, Value::String(value));
+                }
+            }
+        }
+        let content_type = self.header("content-type");
+        let body = if self.body.is_empty() {
+            Value::Null
+        } else if is_json(content_type.as_deref()) {
+            serde_json::from_slice(&self.body).map_err(|error| format!("a JSON body: {error}"))?
+        } else {
+            Value::String(String::from_utf8_lossy(&self.body).into_owned())
+        };
+        Ok(json!({"status": self.status, "headers": headers, "body": body}))
+    }
+}
+
+/// Sends one request through the door: the replay's Host, then `headers`, then the request's own
+/// headers, with a JSON body as the recorder's client sends one.
+async fn exchange(door: &FrontDoor, spec: &Value, headers: &[(String, String)]) -> Answer {
+    let mut spec = spec.clone();
+    if spec.get("query").is_none_or(Value::is_null) {
+        spec["query"] = json!({});
+    }
+    let method =
+        Method::from_bytes(spec["method"].as_str().unwrap_or("GET").as_bytes()).expect("a method");
+    let (body, json_body) = match &spec["body"] {
+        Value::Null => (Vec::new(), false),
+        other => (serde_json::to_vec(other).expect("a body"), true),
+    };
+    let mut request = Request::builder()
+        .method(method)
+        .uri(request_target(&spec))
+        .body(Body::from(body))
+        .expect("a request");
+    let map = request.headers_mut();
+    map.insert("host", HeaderValue::from_static(HOST));
+    if json_body {
+        map.insert("content-type", HeaderValue::from_static("application/json"));
+    }
+    let recorded = spec["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_owned()));
+    for (name, value) in headers.iter().cloned().chain(recorded) {
+        map.insert(
+            HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+            HeaderValue::from_str(&value).expect("a header value"),
+        );
+    }
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let response = door.handle(request, peer, false).await;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a response body")
+        .to_bytes()
+        .to_vec();
+    Answer {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn bearer(value: &str) -> (String, String) {
+    ("Authorization".to_owned(), format!("Bearer {value}"))
+}
+
+fn header(name: &str, value: &str) -> (String, String) {
+    (name.to_owned(), value.to_owned())
+}
+
+fn now_seconds() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_secs(),
+    )
+    .expect("the clock fits in an i64")
+}
+
+/// `secrets.token_urlsafe(48)`: a run-generated value no daemon holds.
+fn random_text() -> String {
+    let mut bytes = [0_u8; 48];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// A credential as built for a case: its headers, or the reason it could not be built natively
+/// because the request that mints it reached the down backend.
+enum Minted {
+    Headers(Vec<(String, String)>),
+    Proxied(String),
+}
+
+/// What a recipe reads: the door to mint through, the run database, the home, the operator's
+/// key, the break-glass value and the case's seeds.
+struct Recipe<'a> {
+    door: &'a FrontDoor,
+    db: &'a Client,
+    home: &'a Path,
+    operator: &'a str,
+    break_glass: &'a str,
+    seeded: &'a Seeded,
+}
+
+impl Recipe<'_> {
+    fn principal(&self, label: &str) -> Result<&seed::Principal, String> {
+        self.seeded
+            .principals
+            .get(label)
+            .ok_or_else(|| format!("no seeded principal {label:?}"))
+    }
+
+    /// The case's one seeded agent-run principal, which a signed invalid form signs as.
+    fn signing_seat(&self) -> Result<&seed::Principal, String> {
+        let seats: Vec<&seed::Principal> = self
+            .seeded
+            .principals
+            .values()
+            .filter(|principal| principal.run_id.is_some())
+            .collect();
+        match seats.as_slice() {
+            [seat] => Ok(seat),
+            _ => Err(format!(
+                "a signed form signs as one agent-run seat, not {}",
+                seats.len()
+            )),
+        }
+    }
+
+    fn token(&self, principal: &seed::Principal, kind: &str, ttl: i64) -> String {
+        let now = now_seconds();
+        let (run, execution) = match kind {
+            "agent_run" => (principal.run_id.as_deref(), None),
+            "tool_chat" => (
+                None,
+                Some(
+                    principal
+                        .execution_id
+                        .as_deref()
+                        .or(principal.run_id.as_deref())
+                        .unwrap_or(&principal.session_id),
+                ),
+            ),
+            _ => (None, None),
+        };
+        let project = if kind == "tool_chat" {
+            self.seeded.project_id.as_str()
+        } else {
+            principal.project_id.as_str()
+        };
+        mint_agent_token(
+            &SIGNING_KEY,
+            &AgentTokenClaims {
+                session_id: &principal.session_id,
+                project_id: project,
+                machine_id: MACHINE,
+                iat: now,
+                exp: now + ttl,
+                agent_run_id: run,
+                managed_execution_id: execution,
+                kind: Some(kind),
+            },
+        )
+    }
+
+    /// A run token's headers: the bearer, the run and session, and the caller project when bound.
+    fn run_headers(
+        &self,
+        principal: &seed::Principal,
+        ttl: i64,
+        bound: bool,
+    ) -> Vec<(String, String)> {
+        let mut headers = vec![
+            bearer(&self.token(principal, "agent_run", ttl)),
+            header(
+                AGENT_RUN_HEADER,
+                principal.run_id.as_deref().unwrap_or_default(),
+            ),
+            header(SESSION_HEADER, &principal.session_id),
+        ];
+        if bound {
+            headers.push(header(CALLER_PROJECT_HEADER, &principal.project_id));
+        }
+        headers
+    }
+
+    /// The headers `credential`'s recipe sends (`recorder_v3_credentials.credential_headers`).
+    async fn headers(&self, credential: &str) -> Result<Minted, String> {
+        let (kind, label) = credential.split_once(':').unwrap_or((credential, ""));
+        let headers = match (kind, label) {
+            ("none", _) => vec![],
+            // "operator" and "machine:bootstrap" are the recordings' labels for the bootstrap key.
+            ("operator", _) | ("machine", "bootstrap") => vec![bearer(self.operator)],
+            ("break_glass", _) => vec![header(BREAK_GLASS_HEADER, self.break_glass)],
+            ("grant", _) => match self.operator_grant().await? {
+                Ok(grant) => vec![
+                    bearer(self.operator),
+                    header(GRANT_HEADER, &encode(&grant)?),
+                ],
+                Err(reason) => return Ok(Minted::Proxied(reason)),
+            },
+            ("invalid", "grant_foreign") => vec![header(GRANT_HEADER, &random_text())],
+            ("invalid", form) if form.starts_with("grant_") => {
+                return self.invalid_grant(form).await;
+            }
+            ("invalid", "signed_bad_mac" | "signed_reused_nonce") => {
+                return self.signed(self.signing_seat()?).await;
+            }
+            ("signed", label) => return self.signed(self.principal(label)?).await,
+            ("cookie" | "cookie_revoked", _) => {
+                return self
+                    .cookie(vec![bearer(self.operator)], kind == "cookie_revoked")
+                    .await;
+            }
+            ("browser", label) => {
+                let principal = self.principal(label)?;
+                let minting = vec![
+                    bearer(&self.token(principal, "session", TOKEN_MAX_TTL_SECONDS)),
+                    header(SESSION_HEADER, &principal.session_id),
+                    header(CALLER_PROJECT_HEADER, &principal.project_id),
+                ];
+                return self.cookie(minting, false).await;
+            }
+            ("session", label) => {
+                let principal = self.principal(label)?;
+                vec![
+                    bearer(&self.token(principal, "session", TOKEN_MAX_TTL_SECONDS)),
+                    header(SESSION_HEADER, &principal.session_id),
+                    header(CALLER_PROJECT_HEADER, &principal.project_id),
+                ]
+            }
+            ("agent_run", label) => {
+                self.run_headers(self.principal(label)?, TOKEN_MAX_TTL_SECONDS, true)
+            }
+            ("agent_run_unbound", label) => {
+                self.run_headers(self.principal(label)?, TOKEN_MAX_TTL_SECONDS, false)
+            }
+            ("agent_run_expired", label) => {
+                self.run_headers(self.principal(label)?, EXPIRED_RUN_TTL_SECONDS, true)
+            }
+            ("grant_for", label) => {
+                let principal = self.principal(label)?;
+                let mut run = self.run_headers(principal, TOKEN_MAX_TTL_SECONDS, true);
+                match self.handshake_grant(&run, &principal.project_id).await? {
+                    Ok(grant) => run.push(header(GRANT_HEADER, &encode(&grant)?)),
+                    Err(reason) => return Ok(Minted::Proxied(reason)),
+                }
+                run
+            }
+            ("tool", label) => {
+                let principal = self.principal(label)?;
+                if principal.kind != "tool" {
+                    return Err(format!("principal {label:?} is not a tool seat"));
+                }
+                vec![
+                    bearer(&self.token(principal, "tool_chat", TOOL_TTL_SECONDS)),
+                    header(
+                        MANAGED_EXECUTION_HEADER,
+                        principal.execution_id.as_deref().unwrap_or_default(),
+                    ),
+                    header(SESSION_HEADER, &principal.session_id),
+                    header(CALLER_PROJECT_HEADER, &principal.project_id),
+                ]
+            }
+            _ => return Err(format!("no native recipe for credential {credential}")),
+        };
+        Ok(Minted::Headers(headers))
+    }
+
+    /// A grant the handshake issues to `headers` for `project` on this machine
+    /// (`recorder_v3_support.mint_runtime_grant`); the inner error names a proxied mint.
+    async fn handshake_grant(
+        &self,
+        headers: &[(String, String)],
+        project: &str,
+    ) -> Result<Result<GrantBundle, String>, String> {
+        let spec = json!({
+            "method": "POST",
+            "path": HANDSHAKE_PATH,
+            "headers": {},
+            "body": {"machine_id": MACHINE, "project_id": project},
+        });
+        let answer = exchange(self.door, &spec, headers).await;
+        if answer.proxied() {
+            return Ok(Err(
+                "proxied while minting the credential's runtime grant".to_owned()
+            ));
+        }
+        if answer.status != 200 {
+            return Err(format!(
+                "the minting handshake answered HTTP {}",
+                answer.status
+            ));
+        }
+        let grant =
+            serde_json::to_vec(&answer.json()["grant"]).map_err(|error| error.to_string())?;
+        parse_grant_json(&grant)
+            .map(Ok)
+            .map_err(|error| format!("the minted grant: {error}"))
+    }
+
+    /// The operator's grant for the E2E project, as the `grant` recipe mints it.
+    async fn operator_grant(&self) -> Result<Result<GrantBundle, String>, String> {
+        self.handshake_grant(&[bearer(self.operator)], E2E_PROJECT)
+            .await
+    }
+
+    /// The minted grant changed as `form` names (`recorder_v3_credentials._invalid_grant`).
+    async fn invalid_grant(&self, form: &str) -> Result<Minted, String> {
+        let grant = match self.operator_grant().await? {
+            Ok(grant) => grant,
+            Err(reason) => return Ok(Minted::Proxied(reason)),
+        };
+        let presented = if form == "grant_revoked" {
+            self.revoke(&grant).await?;
+            grant
+        } else {
+            let secret = self.signing_secret(&grant.deployment.token).await?;
+            if form == "grant_tampered" {
+                let mut tampered = grant.clone();
+                tampered.signature = flip_hex(&grant.signature)?;
+                if signature_matches(&tampered, secret.as_bytes()) {
+                    return Err("the tampered grant still verifies".to_owned());
+                }
+                tampered
+            } else {
+                let changed = changed_grant(grant, form)?;
+                sign_grant(&changed, secret.as_bytes()).map_err(|error| error.to_string())?
+            }
+        };
+        Ok(Minted::Headers(vec![
+            bearer(self.operator),
+            header(GRANT_HEADER, &encode(&presented)?),
+        ]))
+    }
+
+    /// `deployment_runtime.grant_signing_secret` of the grant's deployment, as the daemon reads it.
+    async fn signing_secret(&self, token: &str) -> Result<String, String> {
+        let row = self
+            .db
+            .query_one(
+                "SELECT grant_signing_secret FROM deployment_runtime WHERE deployment_token = $1",
+                &[&token],
+            )
+            .await
+            .map_err(|error| format!("the grant signing secret: {error}"))?;
+        Ok(row.get(0))
+    }
+
+    /// Revokes the grant's interactive generation (`ManagedCredentialManager.revoke_interactive`).
+    async fn revoke(&self, grant: &GrantBundle) -> Result<(), String> {
+        let generation = grant
+            .credential_generation()
+            .and_then(|generation| i32::try_from(generation).ok())
+            .ok_or("the minted grant names no interactive credential generation")?;
+        let row = self
+            .db
+            .query_opt(
+                "SELECT managed_execution_id::text FROM \
+                 gobby_agent_auth.lookup_interactive_principal($1::text, $2::text::uuid, \
+                 $3::text::uuid, $4::integer)",
+                &[
+                    &grant.deployment.token,
+                    &grant.principal.machine_id,
+                    &grant.principal.project_id,
+                    &generation,
+                ],
+            )
+            .await
+            .map_err(|error| format!("look up the grant's principal: {error}"))?
+            .ok_or("the minted grant's principal is not bound")?;
+        let execution: String = row.get(0);
+        let revoked: i32 = self
+            .db
+            .query_one(
+                "SELECT gobby_agent_auth.revoke_principal($1::text::uuid, $2::integer)",
+                &[&execution, &generation],
+            )
+            .await
+            .map_err(|error| format!("revoke the grant's principal: {error}"))?
+            .get(0);
+        if revoked < 1 {
+            return Err(format!("the revoke of the minted grant revoked {revoked}"));
+        }
+        Ok(())
+    }
+
+    /// A signed request's headers (`recorder_v3_credentials.signed_headers`): a nonce the door
+    /// issues for the seat's run token payload, then a MAC over the request.
+    async fn signed(&self, principal: &seed::Principal) -> Result<Minted, String> {
+        let token = self.token(principal, "agent_run", TOKEN_MAX_TTL_SECONDS);
+        let payload = token
+            .split('.')
+            .nth(1)
+            .ok_or("the run token has no payload")?;
+        let spec = json!({
+            "method": "POST",
+            "path": SIGNED_NONCE_PATH,
+            "headers": {},
+            "body": {"payload": payload},
+        });
+        let answer = exchange(self.door, &spec, &[]).await;
+        if answer.proxied() {
+            return Ok(Minted::Proxied(
+                "proxied while minting the signed request's nonce".to_owned(),
+            ));
+        }
+        Err(format!(
+            "the nonce route answered HTTP {} natively; the signed MAC recipe lands with the \
+             native signed service (plan commit 28)",
+            answer.status
+        ))
+    }
+
+    /// A sign-in cookie minted with `minting` and exchanged, logged out again when `revoked`
+    /// (`recorder_v3_credentials._cookie_headers`).
+    async fn cookie(
+        &self,
+        minting: Vec<(String, String)>,
+        revoked: bool,
+    ) -> Result<Minted, String> {
+        let link = exchange(
+            self.door,
+            &json!({"method": "POST", "path": SIGN_IN_LINK_PATH, "headers": {}, "body": null}),
+            &minting,
+        )
+        .await;
+        if link.proxied() {
+            return Ok(Minted::Proxied(
+                "proxied while minting the sign-in link".to_owned(),
+            ));
+        }
+        if link.status != 200 {
+            return Err(format!(
+                "the sign-in link mint answered HTTP {}",
+                link.status
+            ));
+        }
+        let url = link.json()["url"].as_str().unwrap_or_default().to_owned();
+        let token = url
+            .split_once("token=")
+            .map(|(_, rest)| rest.split('&').next().unwrap_or_default().to_owned())
+            .filter(|token| !token.is_empty())
+            .ok_or("the sign-in link names no token")?;
+        let exchanged = exchange(
+            self.door,
+            &json!({"method": "GET", "path": SIGN_IN_PATH, "query": {"token": token},
+                    "headers": {}, "body": null}),
+            &[],
+        )
+        .await;
+        if exchanged.proxied() {
+            return Ok(Minted::Proxied(
+                "proxied while exchanging the sign-in link".to_owned(),
+            ));
+        }
+        let cookie = exchanged
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .find_map(|(_, value)| {
+                let pair = value.split(';').next()?.trim();
+                let (name, value) = pair.split_once('=')?;
+                (name == COOKIE_NAME && !value.is_empty())
+                    .then(|| value.trim_matches('"').to_owned())
+            });
+        let cookie = match (exchanged.status, cookie) {
+            (303, Some(cookie)) => cookie,
+            (status, _) => return Err(format!("the sign-in exchange answered HTTP {status}")),
+        };
+        let headers = vec![
+            header("Cookie", &format!("{COOKIE_NAME}={cookie}")),
+            header("Origin", ALLOWED_ORIGIN),
+        ];
+        if revoked {
+            let logout = exchange(
+                self.door,
+                &json!({"method": "POST", "path": LOGOUT_PATH, "headers": {}, "body": null}),
+                &headers,
+            )
+            .await;
+            if logout.proxied() {
+                return Ok(Minted::Proxied(
+                    "proxied while logging the cookie out".to_owned(),
+                ));
+            }
+            if logout.status != 200 {
+                return Err(format!("the logout answered HTTP {}", logout.status));
+            }
+        }
+        Ok(Minted::Headers(headers))
+    }
+}
+
+fn encode(grant: &GrantBundle) -> Result<String, String> {
+    encode_grant_header(grant).map_err(|error| error.to_string())
+}
+
+/// `text` with its last hex digit's low bit flipped (`recorder_v3_credentials._flip_hex`).
+fn flip_hex(text: &str) -> Result<String, String> {
+    let last = text.chars().last().ok_or("an empty value to change")?;
+    let digit = last
+        .to_digit(16)
+        .ok_or("a value that does not end in a hex digit")?;
+    let flipped = char::from_digit(digit ^ 1, 16).ok_or("a hex digit")?;
+    Ok(format!("{}{flipped}", &text[..text.len() - 1]))
+}
+
+/// The minted grant with the one field `form` names changed, not yet re-signed
+/// (`recorder_v3_credentials._changed_grant`).
+fn changed_grant(mut grant: GrantBundle, form: &str) -> Result<GrantBundle, String> {
+    match form {
+        "grant_wrong_deployment" => grant.deployment.token = flip_hex(&grant.deployment.token)?,
+        "grant_wrong_schema" => grant.schema_identity.latest_version += 1,
+        "grant_wrong_api_contract" => grant.api_contract += 1,
+        "grant_stale_epoch" => grant.deployment.fencing_epoch -= 1,
+        "grant_expired" => {
+            let shift = grant.expires_at - grant.issued_at + EXPIRED_GRANT_MARGIN_SECONDS;
+            grant.issued_at -= shift;
+            grant.expires_at -= shift;
+        }
+        other => return Err(format!("the invalid form {other} has no native recipe")),
+    }
+    Ok(grant)
+}
+
+/// The request with each seeded placeholder resolved (`recorder_v3_seeds.resolve_placeholders`):
+/// a run's id, a session's id, and the payload of a run token minted for the seat.
+fn resolved(value: &Value, recipe: &Recipe<'_>) -> Result<Value, String> {
+    Ok(match value {
+        Value::String(text) => {
+            let mut text = text.clone();
+            for (label, principal) in &recipe.seeded.principals {
+                text = text.replace(&format!("@session_id:{label}@"), &principal.session_id);
+                if let Some(run) = &principal.run_id {
+                    text = text.replace(&format!("@run_id:{label}@"), run);
+                    let marker = format!("@run_payload:{label}@");
+                    if text.contains(&marker) {
+                        let token = recipe.token(principal, "agent_run", TOKEN_MAX_TTL_SECONDS);
+                        let payload = token.split('.').nth(1).unwrap_or_default().to_owned();
+                        text = text.replace(&marker, &payload);
+                    }
+                }
+            }
+            for marker in ["@run_id:", "@session_id:", "@user_id:", "@run_payload:"] {
+                if text.contains(marker) {
+                    return Err(format!("an unresolved seed placeholder in {text:?}"));
+                }
+            }
+            Value::String(text)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| resolved(item, recipe))
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| Ok((key.clone(), resolved(item, recipe)?)))
+                .collect::<Result<_, String>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+/// A `db_delta` entry's table as the recorder snapshots it (`recorder_v3_delta.snapshot_table`):
+/// the entry's columns in its snapshot order, each value in its JSON form.
+async fn snapshot(db: &Client, entry: &Value) -> Result<Vec<Row>, String> {
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let columns: Vec<&str> = entry["columns"]
+        .as_array()
+        .ok_or("a db_delta entry that selects every column has no native snapshot")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let order: Vec<&str> = entry
+        .get("order_by")
+        .unwrap_or(&entry["key"])
+        .as_array()
+        .ok_or("a db_delta entry has no key")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let table = entry["table"]
+        .as_str()
+        .ok_or("a db_delta entry has no table")?;
+    let table = table.split('.').map(quote).collect::<Vec<_>>().join(".");
+    let pairs = columns
+        .iter()
+        .map(|column| format!("'{}', {}", column.replace('\'', "''"), quote(column)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let order = order
+        .iter()
+        .map(|column| quote(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = db
+        .query(
+            &format!("SELECT json_build_object({pairs})::text FROM {table} ORDER BY {order}"),
+            &[],
+        )
+        .await
+        .map_err(|error| format!("snapshot {table}: {error}"))?;
+    rows.iter()
+        .map(|row| {
+            let text: String = row.get(0);
+            match serde_json::from_str(&text) {
+                Ok(Value::Object(map)) => Ok(map),
+                _ => Err(format!("a snapshot row of {table} is not an object")),
+            }
+        })
+        .collect()
+}
+
+/// Writes each run-held confined value at its policy place as the kind's placeholder, as the
+/// recorder's registry does before a response is stored (Python `redact_confined`; the same rule
+/// as REC-PILOT's `secret_places::write_confined`, which R38.3 leaves private). The places are
+/// `CONFINED_FIELDS` of `tests/contracts/pilot_policy.json`. An absent, null or empty place stays;
+/// a place holding any other value is refused.
+fn write_confined(document: &mut Value, held: &[(&str, &str)]) -> Result<(), String> {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/pilot_policy.json");
+    let policy: Value = serde_json::from_slice(&std::fs::read(&path).expect("the pilot policy"))
+        .expect("the pilot policy is JSON");
+    for spec in policy["CONFINED_FIELDS"].as_array().into_iter().flatten() {
+        let kind = spec["kind"].as_str().unwrap_or_default();
+        for place in spec["places"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let Some(value) = document.pointer_mut(place) else {
+                continue;
+            };
+            if value.is_null() || value.as_str() == Some("") {
+                continue;
+            }
+            let confined = value.as_str().is_some_and(|text| {
+                held.iter()
+                    .any(|(held_kind, held_value)| *held_kind == kind && *held_value == text)
+            });
+            if !confined {
+                return Err(format!(
+                    "the confined {kind} place {place} holds another value"
+                ));
+            }
+            *value = Value::String(format!("@redacted:{kind}@"));
+        }
+    }
+    Ok(())
+}
+
+/// The files a case's side effects watch, before or after its request.
+fn side_snapshots(case: &Case, home: &Path) -> Result<Vec<BTreeMap<String, String>>, String> {
+    case.side_effects
+        .iter()
+        .map(|effect| match effect["channel"].as_str() {
+            Some("files_home_write") => home_root_snapshot(home, &effect["match"])
+                .map_err(|error| format!("a side-effect snapshot: {error}")),
+            other => Err(format!("the {other:?} side effect has no native capture")),
+        })
+        .collect()
+}
+
+/// The comparison of one native answer against its recording, as `classify` compares a replay:
+/// the recorded side with its masks, the observed side normalized by the case's rules. The
+/// recording's vector store token stands for the URL the run published.
+fn compare(
+    case: &Case,
+    observed: &Value,
+    db_delta: &[Value],
+    side_effects: &[Value],
+) -> Result<Option<String>, String> {
+    let window = open_window();
+    let recorded_db = recorded_db_delta(case).map_err(|error| format!("{error:?}"))?;
+    let recorded_side = recorded_side_effects(case).map_err(|error| format!("{error:?}"))?;
+    let recorded = case
+        .response
+        .as_ref()
+        .ok_or("the case records no response")?;
+    let mut recorded: Value =
+        serde_json::from_str(&recorded.to_string().replace(VECTORS_TOKEN, VECTORS_URL))
+            .map_err(|error| error.to_string())?;
+    // A grant's schema identity is build-derived: the build that answers decides it, as the v2
+    // replay's `REPLAY_BUILD_MASKS` says (tests/contracts/http_corpus.py). The recorded identity
+    // is the recording head's, so the expected one is this build's.
+    if let Some(identity) = recorded.pointer_mut("/body/grant/schema_identity") {
+        *identity =
+            serde_json::to_value(expected_schema_identity()).map_err(|error| error.to_string())?;
+    }
+    let expected = normalize_document(
+        &recorded_document(case, &recorded, &recorded_db, &recorded_side),
+        &case.mask,
+        &[],
+        &window,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let actual = normalized_document(case, observed, db_delta, side_effects, &window)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(first_difference(&expected, &actual).map(|pointer| {
+        let at = |document: &Value| document.pointer(&pointer).cloned().unwrap_or(Value::Null);
+        format!(
+            "{pointer}: recorded {} observed {}",
+            at(&expected),
+            at(&actual)
+        )
+    }))
+}
+
+/// Replays one case in the recorder's order: seed, snapshot, mint the credential, send, snapshot,
+/// compare.
+async fn replay_case(case: &Case, recipe_base: &RunContext<'_>) -> Outcome {
+    match try_replay_case(case, recipe_base).await {
+        Ok(outcome) => outcome,
+        Err(gap) => Outcome::Gap(gap),
+    }
+}
+
+/// The run a group replays in.
+struct RunContext<'a> {
+    door: &'a FrontDoor,
+    db: &'a Client,
+    home: &'a Path,
+    run_url: &'a str,
+    operator: &'a str,
+    break_glass: &'a str,
+}
+
+async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, String> {
+    if case.platform_http {
+        return Err("a platform_http case has no native answer document".to_owned());
+    }
+    let raw = recording(&case.name);
+    let steps = raw["seed"].as_array().cloned().unwrap_or_default();
+    let seeded = seed::seed_case(run.db, run.home, run.run_url, &case.name, &steps).await?;
+    let recipe = Recipe {
+        door: run.door,
+        db: run.db,
+        home: run.home,
+        operator: run.operator,
+        break_glass: run.break_glass,
+        seeded: &seeded,
+    };
+    for step in &seeded.http {
+        let credential = step["credential"].as_str().unwrap_or("none");
+        let spec = resolved(step, &recipe)?;
+        let headers = match recipe.headers(credential).await? {
+            Minted::Headers(headers) => headers,
+            Minted::Proxied(reason) => {
+                return Ok(Outcome::NotNative(format!("seed step: {reason}")));
+            }
+        };
+        let answer = exchange(run.door, &spec, &headers).await;
+        if answer.proxied() {
+            return Ok(Outcome::NotNative(format!(
+                "proxied while seeding {} {}",
+                spec["method"], spec["path"]
+            )));
+        }
+        if answer.status >= 400 {
+            return Err(format!("the seed step answered HTTP {}", answer.status));
+        }
+    }
+    let mut before = Vec::new();
+    for entry in &case.db_delta {
+        before.push(snapshot(run.db, entry).await?);
+    }
+    let files_before = side_snapshots(case, recipe.home)?;
+    let spec = case
+        .request
+        .as_ref()
+        .ok_or("an http case carries a request")?;
+    let (spec, _, lengths) = expand_body_placeholders(&resolved(spec, &recipe)?, Value::Null)
+        .map_err(|error| format!("{error:?}"))?;
+    let credential = raw["credential"].as_str().unwrap_or("none");
+    let headers = match recipe.headers(credential).await? {
+        Minted::Headers(headers) => headers,
+        Minted::Proxied(reason) => return Ok(Outcome::NotNative(reason)),
+    };
+    let answer = exchange(run.door, &spec, &headers).await;
+    if answer.proxied() {
+        return Ok(Outcome::NotNative(format!(
+            "proxied: no native claim on {} {}",
+            spec["method"].as_str().unwrap_or_default(),
+            spec["path"].as_str().unwrap_or_default()
+        )));
+    }
+    let window = open_window();
+    let mut db_delta = Vec::new();
+    for (entry, before) in case.db_delta.iter().zip(&before) {
+        let after = snapshot(run.db, entry).await?;
+        db_delta.push(
+            table_delta(before, &after, entry, &window).map_err(|error| format!("{error:?}"))?,
+        );
+    }
+    let files_after = side_snapshots(case, recipe.home)?;
+    let side_effects: Vec<Value> = case
+        .side_effects
+        .iter()
+        .zip(files_before.iter().zip(&files_after))
+        .map(|(effect, (before, after))| {
+            Value::Array(home_captures(before, after, &effect["match"]))
+        })
+        .collect();
+    let mut document = answer.document(case.cors_headers)?;
+    let deployment = gobby_core::grant::deployment_token(recipe.home);
+    write_confined(&mut document, &[("deployment_token", deployment.as_str())])?;
+    let observed = contract_body_placeholders(document, &lengths, &case.b64json_answers);
+    Ok(match compare(case, &observed, &db_delta, &side_effects)? {
+        None => Outcome::Match,
+        Some(difference) => Outcome::Diff(difference),
+    })
+}
+
+/// The production front door over the run: every selectable family plus `extra`, the runtime
+/// family routed Native, the hub's keys, agent authority and session cookies, a dead backend.
+fn native_door(
+    pool: &Arc<Pool>,
+    home: &Path,
+    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+) -> FrontDoor {
+    let resolver: Arc<dyn KeyResolver> = Arc::new(PostgresKeyResolver::new(Arc::clone(pool)));
+    let auth = Arc::new(
+        AuthState::new(
+            FRONT_DOOR_SECRET.to_owned(),
+            Some(resolver),
+            home.join("bootstrap.yaml"),
+        )
+        .expect("auth state"),
+    );
+    let backend: SocketAddr = DEAD_BACKEND.parse().expect("the dead backend address");
+    let state = FrontDoorState::new(backend, BackendState::Down, auth)
+        .with_credential_home(home.to_path_buf())
+        .with_session_cookies(Arc::new(SessionCookieVerifier::new(Arc::clone(pool))))
+        .with_agent_authority(Arc::new(HubAgentAuthority::new(Arc::clone(pool))));
+    let mut families = selectable(Some(pool), home);
+    families.extend_from_slice(extra);
+    let routes = BTreeMap::from([("runtime".to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(&families, &routes, &state);
+    FrontDoor::new(state, table)
+}
+
+fn run_pool(url: &str) -> Arc<Pool> {
+    Arc::new(
+        Pool::build(
+            url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-a1-native-replay-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool"),
+    )
+}
+
+/// Seeds the run and replays `cases`; the roles the run created are read back either way.
+async fn replay_run(
+    cases: &[Case],
+    url: &str,
+    home: &Path,
+    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+) -> (Result<Vec<(String, Outcome)>, String>, Vec<String>) {
+    let (db, connection) = match tokio_postgres::connect(url, NoTls).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            return (
+                Err(format!("connect the run database: {error}")),
+                Vec::new(),
+            );
+        }
+    };
+    let driver = tokio::spawn(connection);
+    let operator = api_key_format::encode(&OPERATOR_SEED);
+    let break_glass = random_text();
+    let outcomes = async {
+        db.batch_execute("SET TIME ZONE 'UTC'")
+            .await
+            .map_err(|error| error.to_string())?;
+        seed::seed_run(&db, home, url, &operator, &random_text(), &break_glass).await?;
+        let pool = run_pool(url);
+        let door = native_door(&pool, home, extra);
+        let run = RunContext {
+            door: &door,
+            db: &db,
+            home,
+            run_url: url,
+            operator: &operator,
+            break_glass: &break_glass,
+        };
+        let mut outcomes = Vec::new();
+        for case in cases {
+            outcomes.push((case.name.clone(), replay_case(case, &run).await));
+        }
+        Ok(outcomes)
+    }
+    .await;
+    let roles = seed::role_names(&db).await.unwrap_or_default();
+    drop(db);
+    driver.abort();
+    (outcomes, roles)
+}
+
+/// Replays `group` in a fresh migrated run database and tears it down, with the roles it created,
+/// before anything is asserted.
+fn replay_group(
+    group: Group,
+    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+) -> Vec<(String, Outcome)> {
+    let hub = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => panic!("DATABASE_URL must name the isolated test hub"),
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&hub), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let run = migrated_database(&guard).expect("start a migrated run database");
+    let home = tempfile::tempdir().expect("a Gobby home");
+    write_capability_signing_key(home.path(), &SIGNING_KEY).expect("the signing key");
+    let cases = group_cases(group);
+    let url = run.url().to_owned();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    let (outcomes, roles) = runtime.block_on(replay_run(&cases, &url, home.path(), extra));
+    drop(runtime);
+    run.teardown().expect("tear down the run database");
+    let mut admin = connect_readwrite_without_grant(&hub).expect("connect the test hub");
+    for role in roles {
+        admin
+            .batch_execute(&format!(
+                "DROP ROLE IF EXISTS \"{}\"",
+                role.replace('"', "\"\"")
+            ))
+            .expect("drop a seeded role");
+    }
+    let outcomes = outcomes.expect("seed the run");
+    assert_eq!(
+        outcomes.len(),
+        cases.len(),
+        "{group:?}: every case is replayed"
+    );
+    outcomes
+}
+
+/// Prints every outcome, then asserts in order: no harness gap and no parity difference (either
+/// would make the red mean something else), then no case left without a native answer.
+fn assert_native(group: Group, outcomes: &[(String, Outcome)], not_native: &str) {
+    for (name, outcome) in outcomes {
+        eprintln!("{group:?} {name}: {outcome:?}");
+    }
+    let broken: Vec<&(String, Outcome)> = outcomes
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::Gap(_) | Outcome::Diff(_)))
+        .collect();
+    assert!(
+        broken.is_empty(),
+        "{group:?}: {} cases fail for a reason other than a missing native claim: {broken:?}",
+        broken.len()
+    );
+    let proxied: Vec<&String> = outcomes
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::NotNative(_)))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        proxied.is_empty(),
+        "{group:?}: {} of {} cases have no native answer yet ({not_native}): {proxied:?}",
+        proxied.len(),
+        outcomes.len()
+    );
+}
+
+#[test]
+fn case_map_places_every_case_once() {
+    let cases = owned_cases();
+    let mut seen = BTreeSet::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for case in &cases {
+        assert!(
+            seen.insert(case.name.clone()),
+            "{} is listed twice",
+            case.name
+        );
+        let key = match placement(case) {
+            Placement::In(group) => format!("{group:?}"),
+            Placement::Deferred(reason) => format!("deferred: {reason}"),
+            Placement::Excluded(reason) => format!("excluded: {reason}"),
+        };
+        *counts.entry(key).or_default() += 1;
+    }
+    let groups: usize = [
+        Group::Challenge,
+        Group::HandshakeManaged,
+        Group::Config,
+        Group::GrantRoutes,
+        Group::Nonce,
+    ]
+    .into_iter()
+    .map(|group| group_cases(group).len())
+    .sum();
+    let placed_elsewhere = counts
+        .iter()
+        .filter(|(key, _)| key.starts_with("deferred") || key.starts_with("excluded"))
+        .map(|(_, count)| count)
+        .sum::<usize>();
+    assert_eq!(
+        groups + placed_elsewhere,
+        cases.len(),
+        "each case sits in exactly one place"
+    );
+    let expected: BTreeMap<String, usize> = [
+        ("Challenge", 3),
+        ("Config", 13),
+        ("GrantRoutes", 70),
+        ("HandshakeManaged", 10),
+        ("Nonce", 7),
+        ("deferred: deferred to commit 2", 2),
+        (
+            "excluded: sent to the Python listener directly, never through the front door",
+            6,
+        ),
+    ]
+    .into_iter()
+    .map(|(key, count)| (key.to_owned(), count))
+    .collect();
+    assert_eq!(counts, expected, "the pinned case map");
+}
+
+/// The handshake challenge: the managed proof is answered by gruntime once the challenge
+/// commit lands; until then the managed case reaches the down backend.
+#[test]
+fn native_leg_challenge() {
+    let outcomes = replay_group(Group::Challenge, &[]);
+    assert_native(
+        Group::Challenge,
+        &outcomes,
+        "the managed challenge is still proxied",
+    );
+}
+
+/// The handshake for every principal: the operator's is native today; the agent-run, tool and
+/// rotation handshakes, and the refusals of other callers, answer natively once managed
+/// issuance lands.
+#[test]
+fn native_leg_handshake_managed() {
+    let outcomes = replay_group(Group::HandshakeManaged, &[]);
+    assert_native(
+        Group::HandshakeManaged,
+        &outcomes,
+        "managed handshakes and their refusals are still proxied",
+    );
+}
+
+/// `GET /api/runtime/config` with every grant form and every caller class.
+#[test]
+fn native_leg_config() {
+    let outcomes = replay_group(Group::Config, &[]);
+    assert_native(
+        Group::Config,
+        &outcomes,
+        "non-operator callers are still proxied",
+    );
+}
+
+/// The runtime-grant routes. [`GRANT_CLAIMANTS`] stays empty until a test claimant binds the
+/// runtime-grant class (R38.6), so every grant route reaches the down backend until then.
+#[test]
+fn native_leg_grant_routes() {
+    let outcomes = replay_group(Group::GrantRoutes, GRANT_CLAIMANTS);
+    assert_native(
+        Group::GrantRoutes,
+        &outcomes,
+        "no family binds the runtime-grant class yet",
+    );
+}
+
+/// The signed-request nonce and the protected-runs spenders. With the backend down, every case
+/// observes the front door's backend-down answer (proxied, no native claim) until plan commit 29
+/// flips `runtime_signed` to Native: the nonce route, and the nonce every signed credential is
+/// minted with, are proxied. At commit 29 the nonce is issued natively and each case must replay
+/// native and equal its recording; any other difference fails the first assertion.
+#[test]
+fn native_leg_nonce() {
+    let outcomes = replay_group(Group::Nonce, &[]);
+    assert_native(
+        Group::Nonce,
+        &outcomes,
+        "expected proxied until plan commit 29 flips runtime_signed to Native",
+    );
+}
+
+/// With the runtime family on its code default (Proxy), the selected families replay every v3
+/// HTTP and non-stdio MCP case exactly as the compiled families do.
+#[tokio::test]
+async fn dormant_leg_replays_unchanged() {
+    let home = tempfile::tempdir().expect("home");
+    let pool = Arc::new(
+        Pool::build(
+            "postgresql://test@127.0.0.1:1/test",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-a1-native-replay-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("a lazy pool"),
+    );
+    let families = selectable(Some(&pool), home.path());
+    assert!(
+        families.iter().any(|family| family.name() == "runtime"),
+        "the pool selects the runtime family"
+    );
+    let door = Door::of(&families);
+    let mut replayed = 0;
+    for case in corpus::load_manifest(&v3_manifest()).expect("v3 manifest") {
+        let entered = match case.kind {
+            Kind::Http => true,
+            Kind::Mcp => mcp_session::transport(&case) != Some("stdio"),
+            Kind::Ws | Kind::Cli => false,
+        };
+        if !entered {
+            continue;
+        }
+        let window = open_window();
+        let observed = observe_on(&case, home.path(), &window, &Transports::recorded(), &door)
+            .await
+            .expect("observe");
+        let replay = classify(&case, &no_waivers(), &observed, &window).expect("classify");
+        assert_eq!(replay, Replay::Match, "{} (dormant leg)", case.name);
+        replayed += 1;
+    }
+    assert!(replayed > 0, "the dormant leg replays the v3 cases");
+}

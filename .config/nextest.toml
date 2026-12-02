@@ -101,6 +101,11 @@ filter = 'package(gobby-runtime) & binary(suite) & (test(/^config::/) | test(/^g
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
+# The A1 native replay legs seed runs whose handshakes and tool seats create hub roles.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^a1_native_replay::native_leg_/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
 # Fresh Cargo/Zig builds must not starve host tests sharing this run's machine:
 # upgrade tests exercise the product's fixed 15s budget, including rollback.
 # Include every host-prefixed module: they reuse the built executable and must

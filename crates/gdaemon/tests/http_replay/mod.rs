@@ -30,10 +30,10 @@ mod cli_observe;
 mod cli_replay_tests;
 mod cli_sandbox;
 mod cli_send_policy;
-mod compare;
+pub(crate) mod compare;
 pub(crate) mod corpus;
 mod corpus_pilot;
-mod db_delta;
+pub(crate) mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
@@ -57,7 +57,7 @@ mod post_answer_wait_tests;
 mod secret_places;
 #[cfg(test)]
 mod secret_places_tests;
-mod side_effects;
+pub(crate) mod side_effects;
 mod signed_headers;
 #[cfg(test)]
 mod skill_reference_tests;
