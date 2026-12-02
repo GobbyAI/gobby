@@ -25,18 +25,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderName, HeaderValue, Method, Request};
+use axum::http::{HeaderName, HeaderValue, Method, Request, Response};
 use bytes::Bytes;
 use gobby_core::admission::AgentClaims;
 use gobby_core::api_key_format;
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::json::Json;
 use gobby_core::json::{COMPACT, dumps};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::{
+    BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
+};
 use gobby_core::schema::SchemaRunner;
 use gobby_core::telemetry::{SampleValue, Telemetry};
 use gobby_core::tool_error_text::extract_error_snippet;
@@ -57,6 +61,7 @@ use gobby_daemon::mcp::dispatch::PreDispatch;
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Preflight, WorkerHandle};
+use gobby_daemon::mcp::rest::CALL_PATH;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
@@ -91,6 +96,8 @@ const DISPATCH_PROJECT: &str = "4b000000-0000-4000-8000-0000000000cc";
 const OTHER_PROJECT: &str = "4b000000-0000-4000-8000-0000000000ee";
 /// The session an agent bearer is bound to.
 const AGENT_SESSION: &str = "4b000000-0000-4000-8000-0000000000ab";
+/// The machine the agent bearer names.
+const AGENT_MACHINE: &str = "4c000000-0000-4000-8000-0000000000dd";
 const TICKET: &str = "fixture-rest-ticket";
 /// Characters in a large result: over the default offload threshold.
 const LARGE: usize = 20_000;
@@ -592,6 +599,14 @@ impl Hub {
             .expect("store the config value");
     }
 
+    /// The `open_tool_errors` each session carries, by session.
+    fn open_tool_errors(&self) -> Vec<Vec<String>> {
+        self.rows(
+            "SELECT session_id::text, (variables->'open_tool_errors')::text \
+             FROM session_variables WHERE variables ? 'open_tool_errors' ORDER BY session_id",
+        )
+    }
+
     /// Every stored result: its project, server and tool.
     fn stored(&self) -> Vec<Vec<String>> {
         self.rows(
@@ -625,7 +640,7 @@ fn agent_bearer(key: &[u8; 32]) -> String {
         &AgentTokenClaims {
             session_id: AGENT_SESSION,
             project_id: CALLER_PROJECT,
-            machine_id: "4c000000-0000-4000-8000-0000000000dd",
+            machine_id: AGENT_MACHINE,
             iat: 1_700_000_000,
             exp: 4_000_000_000,
             agent_run_id: None,
@@ -1371,9 +1386,12 @@ fn a_pass_running_proxy_call_with_no_session_takes_the_endpoint_path() {
 // ---------------------------------------------------------------------------------------
 // The route's own checks.
 
-/// The call route's own refusals, with nothing sent: a non-boolean `offload`, a call that
-/// names no server or no tool, and an inbound body over 16 MiB. A stale wrapper calling a
-/// wait tool gets Python's mismatch result.
+/// The call routes' own refusals, with nothing sent:
+/// - a non-boolean `offload`;
+/// - a call that names no server or no tool;
+/// - an inbound body over 16 MiB, on each POST route.
+///
+/// A stale wrapper calling a wait tool gets Python's mismatch result on both call routes.
 #[test]
 fn the_call_routes_answer_their_own_refusals_with_nothing_sent() {
     let hub = Hub::start();
@@ -1382,7 +1400,38 @@ fn the_call_routes_answer_their_own_refusals_with_nothing_sent() {
         let detail = |error: &str| json!({"detail": {"success": false, "error": error}});
         let required = "Required fields: server_name or server_id, and tool_name";
         let oversized = vec![b' '; 16 * MIB + 1];
+        let too_large = Reply {
+            status: 413,
+            body: json!({"detail": "Request body too large"}),
+        };
+        let stale = ok(json!({
+            "success": false,
+            "error_code": "GOBBY_MCP_WRAPPER_STALE",
+            "error": "Gobby MCP stdio wrapper protocol version is missing or \
+                      incompatible. Restart the MCP client session before running \
+                      wait tools.",
+            "tool_name": "wait_for_output",
+            "provided_wrapper_protocol_version": "0",
+            "expected_wrapper_protocol_version": "1",
+            "restart_required": true,
+        }));
         let cases = [
+            (
+                Req::new(Method::POST, "/api/mcp/tools/schema").raw(&oversized),
+                too_large.clone(),
+            ),
+            (
+                Req::new(
+                    Method::POST,
+                    &format!("/api/mcp/{NATIVE}/tools/native_tool"),
+                )
+                .raw(&oversized),
+                too_large.clone(),
+            ),
+            (
+                Req::call(NATIVE, "wait_for_output", json!({})).set(WRAPPER, "0"),
+                stale.clone(),
+            ),
             (
                 Req::post(
                     "/api/mcp/tools/call",
@@ -1409,24 +1458,11 @@ fn the_call_routes_answer_their_own_refusals_with_nothing_sent() {
             ),
             (
                 Req::new(Method::POST, "/api/mcp/tools/call").raw(&oversized),
-                Reply {
-                    status: 413,
-                    body: json!({"detail": "Request body too large"}),
-                },
+                too_large,
             ),
             (
                 Req::per_tool(NATIVE, "wait_for_output", json!({})).set(WRAPPER, "0"),
-                ok(json!({
-                    "success": false,
-                    "error_code": "GOBBY_MCP_WRAPPER_STALE",
-                    "error": "Gobby MCP stdio wrapper protocol version is missing or \
-                              incompatible. Restart the MCP client session before running \
-                              wait tools.",
-                    "tool_name": "wait_for_output",
-                    "provided_wrapper_protocol_version": "0",
-                    "expected_wrapper_protocol_version": "1",
-                    "restart_required": true,
-                })),
+                stale,
             ),
         ];
         let mut observed = Vec::new();
@@ -1437,6 +1473,225 @@ fn the_call_routes_answer_their_own_refusals_with_nothing_sent() {
         assert_eq!(observed, expected);
         assert_eq!(fixture.log.events(), Vec::<String>::new());
     });
+}
+
+/// What only Python reads relays whole, and Python's own answer is the answer, byte for
+/// byte:
+/// - a call body that is not JSON;
+/// - a schema lookup that names no tool;
+/// - a lookup of a tool the Native server does not register;
+/// - names Python normalizes (padded, or in the wrapper's `mcp__` form).
+///
+/// None of them reaches the context route, the worker or the endpoint.
+#[test]
+fn pythons_own_route_answers_what_only_python_reads() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let refused = |error: &str| json!({"detail": {"success": false, "error": error}});
+        let schema = json!({"type": "object", "properties": {}});
+        let described = json!({
+            "success": true, "name": "native_tool", "inputSchema": schema, "server": NATIVE,
+        });
+        let cases = [
+            (
+                Req::new(Method::POST, "/api/mcp/tools/call").raw(b"{not json"),
+                400,
+                refused("Invalid JSON: Expecting property name enclosed in double quotes"),
+            ),
+            (
+                Req::post("/api/mcp/tools/schema", &json!({"server_name": NATIVE})),
+                400,
+                refused("Required fields: server_name or server_id, and tool_name"),
+            ),
+            (
+                Req::post(
+                    "/api/mcp/tools/schema",
+                    &json!({"server_name": NATIVE, "tool_name": "no_such_tool"}),
+                ),
+                404,
+                refused(&format!(
+                    "Tool 'no_such_tool' not found on server '{NATIVE}'"
+                )),
+            ),
+            (
+                Req::post(
+                    "/api/mcp/tools/schema",
+                    &json!({"server_name": format!(" {NATIVE} "), "tool_name": "native_tool"}),
+                ),
+                200,
+                described.clone(),
+            ),
+            (
+                Req::post(
+                    "/api/mcp/tools/schema",
+                    &json!({
+                        "server_name": NAMESPACE,
+                        "tool_name": format!("mcp__{NATIVE}__native_tool"),
+                    }),
+                ),
+                200,
+                described,
+            ),
+        ];
+        let mut observed = Vec::new();
+        for (request, status, body) in &cases {
+            fixture.route(
+                &format!("{} {}", request.method, request.target),
+                *status,
+                body.clone(),
+            );
+            observed.push(fixture.send(request).await);
+        }
+        let expected: Vec<Reply> = cases
+            .iter()
+            .map(|(_, status, body)| Reply {
+                status: *status,
+                body: body.clone(),
+            })
+            .collect();
+        assert_eq!(observed, expected);
+        let bodies: Vec<String> = fixture.log.relays().into_iter().map(|r| r.2).collect();
+        let sent: Vec<String> = cases
+            .iter()
+            .map(|(request, _, _)| String::from_utf8_lossy(&request.body).into_owned())
+            .collect();
+        assert_eq!(bodies, sent, "each relay carries its body unchanged");
+        assert_eq!(
+            (
+                fixture.log.contexts().len(),
+                fixture.log.phases().len(),
+                fixture.log.sends().len()
+            ),
+            (0, 0, 0)
+        );
+    });
+}
+
+/// A tool a server does not register is no Native tool: the endpoint answers the call, and
+/// its failure answers as Python's route shapes a failure, counted as failed.
+#[test]
+fn an_unknown_tool_on_a_native_server_answers_the_endpoints_failure() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let missing = json!({
+            "success": false,
+            "error": format!("Tool 'no_such_tool' not found on '{NATIVE}'"),
+            "server_name": NATIVE, "tool_name": "no_such_tool",
+        });
+        fixture.endpoint(undispatched(NATIVE, "no_such_tool", missing.clone()));
+        let (reply, counted) = moved(async {
+            fixture
+                .send(&Req::call(NATIVE, "no_such_tool", json!({})))
+                .await
+        })
+        .await;
+        assert_eq!(reply, ok(missing));
+        assert_eq!(counted, [1, 0, 1]);
+        assert_eq!(fixture.log.events(), ["endpoint"]);
+        assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
+    });
+}
+
+/// A family whose Template and Segment rows overlap the REST rows.
+struct Overlapping;
+
+static OVERLAPPING: Overlapping = Overlapping;
+
+const fn overlapping(method: Option<Method>, path: PathMatch) -> RouteClaim {
+    RouteClaim {
+        method,
+        path,
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    }
+}
+
+static OVERLAPPING_CLAIMS: &[RouteClaim] = &[
+    overlapping(Some(Method::POST), PathMatch::Template("/api/mcp/{}/call")),
+    overlapping(None, PathMatch::Segment("/api/mcp")),
+];
+
+impl RouteFamily<FrontDoorState> for Overlapping {
+    fn name(&self) -> &'static str {
+        "fixture-overlap"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+
+    fn route_claims(&self) -> &'static [RouteClaim] {
+        OVERLAPPING_CLAIMS
+    }
+
+    fn claim_enabled(&self, _state: &FrontDoorState) -> bool {
+        true
+    }
+
+    fn serve_claim<'a>(
+        &'a self,
+        _state: &'a FrontDoorState,
+        _peer: SocketAddr,
+        _request: Request<Body>,
+    ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
+        Box::pin(async { Err(Response::new(Body::from("overlap"))) })
+    }
+}
+
+/// Where another family's rows overlap the REST rows, the REST rows win their own paths: an
+/// Exact row beats a Template row and a Template row beats a Segment row. The overlapping
+/// family keeps every path the REST rows do not claim.
+#[test]
+fn the_rest_rows_win_their_paths_over_overlapping_template_and_segment_rows() {
+    let auth = Arc::new(
+        AuthState::new("boot-secret".into(), None, Default::default()).expect("auth state"),
+    );
+    let state = FrontDoorState::new(
+        SocketAddr::from(([127, 0, 0, 1], 9)),
+        BackendState::Down,
+        auth,
+    );
+    let mut families = GatewayMount::Native.families(FAMILIES);
+    let gateway = RouteTable::new(&families, &BTreeMap::new(), &state)
+        .claim_owner(&Method::POST, CALL_PATH, false)
+        .expect("the native mount claims the call route");
+    families.push(&OVERLAPPING);
+    let table = RouteTable::new(&families, &BTreeMap::new(), &state);
+    let cases = [
+        (Method::POST, CALL_PATH, gateway),
+        (Method::GET, "/api/mcp/tools", gateway),
+        (Method::POST, "/api/mcp/tools/schema", gateway),
+        (Method::GET, "/api/mcp/fixture-server/tools", gateway),
+        (
+            Method::POST,
+            "/api/mcp/fixture-server/tools/fixture-tool",
+            gateway,
+        ),
+        (
+            Method::POST,
+            "/api/mcp/fixture-server/call",
+            "fixture-overlap",
+        ),
+        (Method::GET, "/api/mcp/elsewhere", "fixture-overlap"),
+    ];
+    let observed: Vec<Option<&str>> = cases
+        .iter()
+        .map(|(method, path, _)| table.claim_owner(method, path, false))
+        .collect();
+    let expected: Vec<Option<&str>> = cases.iter().map(|(_, _, owner)| Some(*owner)).collect();
+    assert_eq!(observed, expected);
 }
 
 /// Python's own refusals of the caller context, raised through the endpoint, answer
@@ -1571,9 +1826,10 @@ fn an_unmarked_call_offloads_and_a_cli_internal_per_tool_call_stays_inline() {
     );
 }
 
-/// An agent bearer's call runs both phases. The authority the op requests and the after
-/// phase carry is the verified credential's, and the handler is given the decided scope's
-/// session and dispatch project.
+/// An agent bearer's call runs both phases, and the handler is given the decided scope's
+/// session and dispatch project. Each phase's authority is the verified credential's, whole:
+/// the before phase carries the call context's, and the after phase carries the completion
+/// scope's. The bearer's machine has no owner on the hub, so it has no scope user.
 #[test]
 fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
     let hub = Hub::start();
@@ -1592,22 +1848,16 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
             ["context", "op before", "native native_tool", "op after"]
         );
         let ops = fixture.log.ops();
-        let authorities: Vec<(Value, Value)> = ops
-            .iter()
-            .map(|op| {
-                (
-                    op["authority"]["class"].clone(),
-                    op["authority"]["session_id"].clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            authorities,
-            [
-                (json!("agent"), json!(AGENT_SESSION)),
-                (json!("agent"), json!(AGENT_SESSION))
-            ]
-        );
+        let verified = json!({
+            "class": "agent",
+            "session_id": AGENT_SESSION,
+            "agent_run_id": null,
+            "project_id": CALLER_PROJECT,
+            "machine_id": AGENT_MACHINE,
+            "scope_user_id": null,
+        });
+        let authorities: Vec<Value> = ops.iter().map(|op| op["authority"].clone()).collect();
+        assert_eq!(authorities, [verified.clone(), verified]);
         assert_eq!(
             (
                 &ops[1]["effective_session_id"],
@@ -1828,6 +2078,8 @@ fn a_policy_denial_or_an_invalid_call_dispatches_nothing_and_runs_no_after_phase
         assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
         assert_eq!(fixture.log.leases.load(Ordering::SeqCst), 1);
     });
+    // A refusal's tracking is the op's: the gateway itself writes no open tool error.
+    assert_eq!(hub.open_tool_errors(), Vec::<Vec<String>>::new());
 }
 
 /// A decision whose worker generation is replaced as it is delivered authorizes nothing,
@@ -2030,6 +2282,8 @@ fn failed_results_answer_pythons_rest_failure_shapes() {
             )
         );
     });
+    // An unmarked failure is tracked by no one: the gateway writes no open tool error.
+    assert_eq!(hub.open_tool_errors(), Vec::<Vec<String>>::new());
 }
 
 /// The calls' moves of the three counters while `run` runs.
