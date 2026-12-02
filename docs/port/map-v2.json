@@ -3141,7 +3141,9 @@
         "workflows (command matching and command environment)"
       ],
       "depends_on": [
-        "RULE-N1"
+        "RULE-N1",
+        "A1-SECRETS",
+        "GW-1"
       ],
       "oracle": "P0-DECISIONS' path, cwd and classifier cases, with known-bad rows (D18). P0-DECISIONS' normalizer vectors of these modules replay equal, every apply_path_scope_metadata, normalize_tool_fields, command_patterns_match, executable_command_subjects, rule_matches_agent and blocks_direct_provider_launch vector included; Python source that fails to parse yields the Python classifier's result; each Site row's unanswered read takes its row's outcome on RULE-N1's scripted CheckoutReads. The vectors of src/gobby/hooks/tool_outcomes.py replay equal.",
       "size": "L, 2 checkpoints (cwd scoping, inline interpreters, path scope and tool fields; matching, selectors, the launch guard and navigation). Python in scope: ~9.0K (cwd 0.6K, inline interpreters 1.2K, path scope, shell execution and tool fields 3.1K, matching, selectors, launch guard and navigation 3.4K, command environment and matching variables 0.6K, the call-tool argument helpers 0.1K); Rust ~6.5K.",
