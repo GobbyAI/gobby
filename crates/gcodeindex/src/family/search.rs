@@ -92,7 +92,7 @@ async fn search(context: &FamilyContext, query: Option<&str>) -> Result<Value, R
     })).collect::<Vec<_>>() }))
 }
 
-fn read_hub_identity(home: &Path) -> Result<(String, String), Response> {
+pub(super) fn read_hub_identity(home: &Path) -> Result<(String, String), Response> {
     let machine =
         read_machine_id_from_home(home).map_err(|_| graph_failure("read hub machine identity"))?;
     let url = postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
@@ -101,7 +101,7 @@ fn read_hub_identity(home: &Path) -> Result<(String, String), Response> {
     Ok((machine, url))
 }
 
-fn active_flag(values: &Map<String, Value>, key: &str) -> Result<bool, Response> {
+pub(super) fn active_flag(values: &Map<String, Value>, key: &str) -> Result<bool, Response> {
     values.get(key).map_or(Ok(true), |value| {
         value
             .as_bool()
@@ -166,7 +166,7 @@ impl SearchArgs {
 }
 
 // Pydantic accepts an optional sign, grouped digits and a zero decimal part for integers.
-fn integer_text(input: &str) -> Option<String> {
+pub(super) fn integer_text(input: &str) -> Option<String> {
     let input = input.trim();
     let (integer, fraction) = input
         .split_once('.')

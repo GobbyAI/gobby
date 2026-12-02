@@ -12,6 +12,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
 use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::falkor_store::IsolatedFalkor;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tower_service::Service;
@@ -110,6 +111,50 @@ impl Fixture {
             self.disabled.path()
         };
         family().router().with_state(self.context(home))
+    }
+
+    pub fn projected_checkout(&self, falkor: &IsolatedFalkor) -> String {
+        let mut client = connect_readwrite_without_grant(self.run.url()).expect("fixture database");
+        let checkout = self.home.path().join("checkout");
+        let project: String = client.query_one(
+            "INSERT INTO code_indexed_projects (id) VALUES (gen_random_uuid()) RETURNING id::text",
+            &[],
+        ).expect("seed projected project").get(0);
+        client
+            .execute(
+                "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+                &[
+                    &HUB,
+                    &project,
+                    &checkout.to_str().expect("fixture checkout path"),
+                ],
+            )
+            .expect("seed projected project selector");
+        for path in ["src/pkg/main.py", "src/pkg/helper.py"] {
+            client.execute(
+                "INSERT INTO code_indexed_files (id, project_id, file_path, language, content_hash)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2, 'python', 'fixture-hash')",
+                &[&project, &path],
+            ).expect("seed projected file");
+            client.execute(
+                "INSERT INTO code_indexed_file_states (machine_id, project_id, file_path, content_hash)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, 'fixture-hash')",
+                &[&HUB, &project, &path],
+            ).expect("seed projected file selector");
+        }
+        let service = json!({
+            "databases.falkordb.host": falkor.host,
+            "databases.falkordb.port": falkor.port,
+            "databases.falkordb.password": falkor.password,
+        });
+        client.execute(
+            "UPDATE config_active_state
+             SET state = jsonb_set(state, '{active_values}', state->'active_values' || $2::text::jsonb)
+             WHERE deployment_token = $1",
+            &[&gobby_core::grant::deployment_token(self.home.path()), &service.to_string()],
+        ).expect("publish isolated Falkor config");
+        project
     }
 
     fn context(&self, home: &Path) -> FamilyContext {

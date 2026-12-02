@@ -18,6 +18,7 @@ use crate::node::{
 };
 
 pub mod family_search;
+pub mod graph_views;
 
 /// The verified principal a hub read runs as.
 #[derive(Debug, Clone)]
