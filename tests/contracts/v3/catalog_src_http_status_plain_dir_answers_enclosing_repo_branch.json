@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_plain_dir_answers_enclosing_repo_branch",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "17e7397f-4b33-53ac-93fb-0e864c9ee692"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "current_branch": "main",
+      "branch_count": 1,
+      "worktree_count": 0,
+      "clone_count": 0,
+      "repo_path": "@mask@",
+      "ahead": null,
+      "behind": null
+    }
+  },
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

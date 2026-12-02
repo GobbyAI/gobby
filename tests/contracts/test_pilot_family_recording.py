@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from tests.contracts import corpus_v3, pilot_policy, pilot_replay, pilot_writer, recorder_v3
+from tests.contracts.http_corpus import CorpusError
 from tests.contracts.pilot_format_cases import FAMILY, _case, _loads, _refused
 from tests.contracts.pilot_replay import RecordedCase, RecordHooks
 from tests.contracts.platform_secret_fields import platform_response_secret_fields
@@ -386,4 +387,29 @@ def test_after_pass_case_without_its_marker_is_not_written(
         refusal = str(error)
     assert refusal is not None and "marker" in refusal, (
         f"an after-pass case whose derived marker is {list(derived)} was recorded: {refusal}"
+    )
+
+
+def test_the_family_recorder_reads_its_manifest_through_the_corpus_loader(tmp_path: Path) -> None:
+    corpus = _probe_corpus(
+        tmp_path / "corpus", (), groups={FAMILY: {"nulls": {"config": {"synthetic.key": None}}}}
+    )
+    loader_refusal: str | None = None
+    try:
+        corpus_v3.load_manifest(corpus)
+    except CorpusError as error:
+        loader_refusal = str(error)
+    assert loader_refusal is not None, "the corpus loader accepts a null startup config value"
+    refusal: str | None = None
+    try:
+        pilot_replay.record_family(
+            FAMILY,
+            corpus_dir=corpus,
+            scratch=tmp_path / "scratch",
+            edge=pilot_replay.FakeEdge(tmp_path / "edge"),
+        )
+    except CorpusError as error:
+        refusal = str(error)
+    assert refusal == loader_refusal, (
+        f"the recorder's manifest refusal differs from the loader's: {refusal!r}"
     )

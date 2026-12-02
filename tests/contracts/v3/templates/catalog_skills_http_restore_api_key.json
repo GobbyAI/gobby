@@ -1,0 +1,69 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_restore_api_key",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP POST /api/skills/{skill_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/33f0ec65-14a0-51fc-9bcc-0ac9263c6fd8/restore",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "ffa33cfa-e603-5e65-8843-930946bf2d31"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_restore_api_key.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": [],
+  "normalizers": {
+    "/response/body/skill/updated_at": "ts_rank"
+  }
+}

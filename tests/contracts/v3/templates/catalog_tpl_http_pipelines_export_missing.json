@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_export_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/pipelines/definitions/{definition_id}/export",
+  "request": {
+    "method": "GET",
+    "path": "/api/pipelines/definitions/2bcc3dc0-dd00-5ab6-91d4-4d3a69717db0/export",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

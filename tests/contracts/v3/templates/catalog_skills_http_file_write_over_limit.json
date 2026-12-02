@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_write_over_limit",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/skills/f44be576-c931-58f6-ae3f-4a55c1967c3a/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "d20d284b-3212-5e5e-a821-17b9e8dacfa7"
+    },
+    "body": {
+      "content": "@large_body:1048577@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_write_over_limit.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skill_files",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "skill_id",
+        "path",
+        "file_type",
+        "content_hash",
+        "size_bytes"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_reserved_fields",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_pair",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": [
+        "catalog ai reserved one",
+        "catalog ai reserved two"
+      ],
+      "project_id": "synthetic-project",
+      "provider": "synthetic-provider"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embed"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

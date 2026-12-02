@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_update_cookie",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP PUT /api/skills/{skill_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/skills/e9b0a696-d209-5683-a9d4-163e4fcc6592",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "4a4ab508-3919-543d-ae86-acf25547fe8f"
+    },
+    "body": {
+      "description": "Synthetic skill, updated."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_update_cookie.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": [],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_vision_unavailable",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_vision_limit",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/llm/vision/extract",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/vision/extract",
+    "query": {},
+    "headers": {},
+    "multipart": [
+      {
+        "name": "file",
+        "filename": "fixture.png",
+        "content_type": "text/plain",
+        "content_base64": "c3ludGhldGlj"
+      },
+      {
+        "name": "provider",
+        "value": "grok"
+      }
+    ]
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "code": "capability_unavailable",
+      "capability": "vision_extract",
+      "provider": "grok",
+      "model": null,
+      "reason": "No daemon vision_extract adapter has proven image payload support for Grok."
+    }
+  },
+  "mask": []
+}

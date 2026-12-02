@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_trunk_no_upstream",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "9596ed98-e644-507f-b427-7d136b7c660f"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "current_branch": "trunk",
+      "branch_count": 4,
+      "worktree_count": 0,
+      "clone_count": 0,
+      "repo_path": "@mask@",
+      "ahead": null,
+      "behind": null
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}

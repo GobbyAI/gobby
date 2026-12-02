@@ -1,0 +1,113 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_vision_invalid_description",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_binary_images",
+  "tags": [
+    "head:e9a9f0d6c6dcac7771d64a103162b09b158ed6e6"
+  ],
+  "ledger_key": "HTTP POST /api/llm/vision/extract",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/vision/extract",
+    "query": {},
+    "headers": {},
+    "multipart": [
+      {
+        "name": "file",
+        "filename": "shape.png",
+        "content_type": "image/png",
+        "content_base64": "iVBORw0KGgoAAAANSUhEUgAAARgAAAEYCAAAAACi5bZQAAABXUlEQVR42u3QAREAAAQEMBT/6gpI4LYI6xSXUSBGjBgxYsSIESNGjBjEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIEYMYMWLEiBEjRowYMWLEKBAjRowYMWLEiBEjRgxixIgRI0aMGDFivlvwaAKvgv4TogAAAABJRU5ErkJggg=="
+      },
+      {
+        "name": "provider",
+        "value": "endpoint:synthetic-vision-sentinel"
+      },
+      {
+        "name": "model",
+        "value": "synthetic-vision-model"
+      },
+      {
+        "name": "context",
+        "value": "Describe the synthetic fixture."
+      }
+    ]
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "file": {
+        "path": "shape.png",
+        "content_base64": "iVBORw0KGgoAAAANSUhEUgAAARgAAAEYCAAAAACi5bZQAAABXUlEQVR42u3QAREAAAQEMBT/6gpI4LYI6xSXUSBGjBgxYsSIESNGjBjEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIEYMYMWLEiBEjRowYMWLEKBAjRowYMWLEiBEjRgxixIgRI0aMGDFivlvwaAKvgv4TogAAAABJRU5ErkJggg==",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Vision extraction failed"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "vision-sentinel"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "vision-sentinel",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "vision-sentinel",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "image_url",
+                    "image_url": {
+                      "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAARgAAAEYCAAAAACi5bZQAAABXUlEQVR42u3QAREAAAQEMBT/6gpI4LYI6xSXUSBGjBgxYsSIESNGjBjEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIEYMYMWLEiBEjRowYMWLEKBAjRowYMWLEiBEjRgxixIgRI0aMGDFivlvwaAKvgv4TogAAAABJRU5ErkJggg=="
+                    }
+                  },
+                  {
+                    "type": "text",
+                    "text": "Describe the synthetic fixture.\n\nPlease describe this image in detail, focusing on key visual elements, any text visible, and the overall context or meaning."
+                  }
+                ]
+              }
+            ],
+            "model": "synthetic-vision-model",
+            "max_tokens": 1024
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

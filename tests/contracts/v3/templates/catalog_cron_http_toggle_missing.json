@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_toggle_missing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/cron/jobs/{job_id}/toggle",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs/e8cc4a36-4df0-5f83-86c1-f41967321ea6/toggle",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_vllm_missing_model",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_dimension",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/start",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/start",
+    "query": {},
+    "headers": {},
+    "body": {
+      "catalog_key": "qwen3-0.6b-q8",
+      "provider": "vllm",
+      "model": "synthetic-absent-model"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "vLLM endpoint at @pattern@/v1 does not serve model 'synthetic-absent-model'. Served models: synthetic-switch-model"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "switch"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "switch",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": "application/json",
+          "body": null
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/detail": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    }
+  },
+  "mask": []
+}

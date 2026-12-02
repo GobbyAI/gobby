@@ -1,0 +1,94 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_zip_valid",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:install_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "install_skill",
+    "arguments": {
+      "source": "@checkout@/archives/zip_valid.zip"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "file": {
+        "path": "archives/zip_valid.zip",
+        "content_base64": "UEsDBBQAAAAAAAAAIVwi52Z/ZAAAAGQAAAAIAAAAU0tJTEwubWQtLS0KbmFtZTogc3luLWFyY2hpdmUtemlwLXZhbGlkCmRlc2NyaXB0aW9uOiBTeW50aGV0aWMgc291cmNlIGZpeHR1cmUuCi0tLQoKUmVhZCB0aGUgYXJjaGl2ZSBndWlkZS4KUEsDBBQAAAAAAAAAIVw/Dnv1FQAAABUAAAAZAAAAcmVmZXJlbmNlcy9ub3RlLnN5bnRoZXRpY1N5bnRoZXRpYyBjb21wYW5pb24uClBLAQIUAxQAAAAAAAAAIVwi52Z/ZAAAAGQAAAAIAAAAAAAAAAAAAACkgQAAAABTS0lMTC5tZFBLAQIUAxQAAAAAAAAAIVw/Dnv1FQAAABUAAAAZAAAAAAAAAAAAAACkgYoAAAByZWZlcmVuY2VzL25vdGUuc3ludGhldGljUEsFBgAAAAACAAIAfQAAANYAAAAAAA==",
+        "mtime": "2026-01-01T00:00:00+00:00"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "skill_files",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "skill_id",
+        "path",
+        "file_type",
+        "content_hash",
+        "size_bytes"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": []
+}

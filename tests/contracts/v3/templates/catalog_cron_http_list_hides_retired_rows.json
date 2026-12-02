@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_list_hides_retired_rows",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {
+      "project_id": "3188e535-1500-544a-8379-9b48b6865444"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_list_hides_retired_rows.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_prompts_get_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompts",
+  "ledger_key": "HTTP GET /api/config/prompts/{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/prompts/synthetic/area/get",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "credential": "operator",
+        "method": "PUT",
+        "path": "/api/config/prompts/synthetic/area/get",
+        "query": {},
+        "headers": {},
+        "body": {
+          "content": "---\ndescription: Synthetic prompt\n---\nSynthetic prompt body for {{ subject }}."
+        }
+      }
+    }
+  ],
+  "mask": []
+}

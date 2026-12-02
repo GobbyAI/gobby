@@ -1,0 +1,249 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_apply_plan_review_manifest_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:gamma",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:apply_plan_review_manifest",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "apply_plan_review_manifest",
+    "arguments": {
+      "evidence_id": "b98e9423-affe-5c78-94ee-669259ee689b",
+      "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+      "round_result": {
+        "verdict": "approved",
+        "findings": [],
+        "routing_decisions": {},
+        "manifest_entries": [
+          {
+            "title": "Work",
+            "category": "docs",
+            "task_type": "feature",
+            "depends_on": [],
+            "validation_criteria": "1.1.1: Docs exist. file: `docs/synthetic.md`",
+            "labels": [
+              "covers:task-1-synthetic:1.1:1.1.1"
+            ],
+            "tdd": false,
+            "source_section": "1.1"
+          }
+        ],
+        "coverage_attestation": {
+          "version": 1,
+          "evidence_id": "b98e9423-affe-5c78-94ee-669259ee689b",
+          "lanes": [
+            {
+              "lane_id": "requirements_traceability",
+              "status": "completed",
+              "candidate_count": 0
+            },
+            {
+              "lane_id": "repository_blast_radius",
+              "status": "delegated-verified",
+              "candidate_count": 0
+            },
+            {
+              "lane_id": "runtime_invariants",
+              "status": "completed",
+              "candidate_count": 0
+            }
+          ],
+          "source_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "disposition_counts": {
+            "total": 0,
+            "emitted_findings": 0,
+            "dismissed": 0
+          },
+          "cross_lane_interaction_complete": true,
+          "adjacent_variant_complete": true,
+          "shadow_manifest_status": {
+            "status": "valid",
+            "manifest_digest": "2708611ae4549da39dcd4c7b0fecade28f25dc81dcd3b4db28133da50126b090",
+            "entry_count": 1
+          },
+          "attestation_digest": "283ecef27834759358a72b4c1a8db6b6d5c634e8cfb319ce6a6fbdd691668482"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_apply_plan_review_manifest_ok.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/prepare_plan_review_round",
+        "credential": "session:alpha",
+        "body": {
+          "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+          "round_number": 2,
+          "project": "7b0dce86-7a90-500b-8e2a-2bc1bbc53286",
+          "session_id": "@session_id:alpha@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_apply_plan_review_manifest_ok_rename.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/bind_static_review_seats",
+        "credential": "session:alpha",
+        "body": {
+          "evidence_id": "b98e9423-affe-5c78-94ee-669259ee689b",
+          "writer_session_id": "@session_id:beta@",
+          "coordinator_session_id": "@session_id:gamma@"
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "result": {
+        "applied": true,
+        "evidence_id": "b98e9423-affe-5c78-94ee-669259ee689b",
+        "manifest_digest": "39baf8082ef284d03f12fa998b8a07ab300b3ec111f9e20a0c2612f297d00ac7"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "evidence_id": "b98e9423-affe-5c78-94ee-669259ee689b"
+            },
+            "column": "manifest_state",
+            "before": null,
+            "after": "applied"
+          },
+          {
+            "key": {
+              "evidence_id": "b98e9423-affe-5c78-94ee-669259ee689b"
+            },
+            "column": "round_result",
+            "before": null,
+            "after": {
+              "verdict": "approved",
+              "findings": [],
+              "manifest_entries": [
+                {
+                  "tdd": false,
+                  "title": "Work",
+                  "labels": [
+                    "covers:task-1-synthetic:1.1:1.1.1"
+                  ],
+                  "category": "docs",
+                  "task_type": "feature",
+                  "depends_on": [],
+                  "source_section": "1.1",
+                  "validation_criteria": "1.1.1: Docs exist. file: `docs/synthetic.md`"
+                }
+              ],
+              "routing_decisions": {},
+              "coverage_attestation": {
+                "lanes": [
+                  {
+                    "status": "completed",
+                    "lane_id": "requirements_traceability",
+                    "candidate_count": 0
+                  },
+                  {
+                    "status": "delegated-verified",
+                    "lane_id": "repository_blast_radius",
+                    "candidate_count": 0
+                  },
+                  {
+                    "status": "completed",
+                    "lane_id": "runtime_invariants",
+                    "candidate_count": 0
+                  }
+                ],
+                "version": 1,
+                "evidence_id": "b98e9423-affe-5c78-94ee-669259ee689b",
+                "source_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "attestation_digest": "283ecef27834759358a72b4c1a8db6b6d5c634e8cfb319ce6a6fbdd691668482",
+                "disposition_counts": {
+                  "total": 0,
+                  "dismissed": 0,
+                  "emitted_findings": 0
+                },
+                "shadow_manifest_status": {
+                  "status": "valid",
+                  "entry_count": 1,
+                  "manifest_digest": "2708611ae4549da39dcd4c7b0fecade28f25dc81dcd3b4db28133da50126b090"
+                },
+                "adjacent_variant_complete": true,
+                "cross_lane_interaction_complete": true
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_vision_local_upload",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_binary_images",
+  "ledger_key": "HTTP POST /api/llm/vision/extract",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/vision/extract",
+    "query": {},
+    "headers": {},
+    "multipart": [
+      {
+        "name": "file",
+        "filename": "shape.png",
+        "content_type": "image/png",
+        "content_base64": "iVBORw0KGgoAAAANSUhEUgAAARgAAAEYCAAAAACi5bZQAAABXUlEQVR42u3QAREAAAQEMBT/6gpI4LYI6xSXUSBGjBgxYsSIESNGjBjEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIEYMYMWLEiBEjRowYMWLEKBAjRowYMWLEiBEjRgxixIgRI0aMGDFivlvwaAKvgv4TogAAAABJRU5ErkJggg=="
+      },
+      {
+        "name": "provider",
+        "value": "endpoint:synthetic-vision"
+      },
+      {
+        "name": "model",
+        "value": "synthetic-vision-model"
+      },
+      {
+        "name": "context",
+        "value": "Describe the synthetic fixture."
+      }
+    ]
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "vision"
+        ]
+      }
+    }
+  ],
+  "mask": [],
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "file": {
+        "path": "shape.png",
+        "content_base64": "iVBORw0KGgoAAAANSUhEUgAAARgAAAEYCAAAAACi5bZQAAABXUlEQVR42u3QAREAAAQEMBT/6gpI4LYI6xSXUSBGjBgxYsSIESNGjBjEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiBGDGDFixIgRI0aMGDFiECNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESNGDGLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEiEGMGDFixIgRI0aMGDGIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIESMGMWLEiBEjRowYMWLEIEaMGDFixIgRI0aMGMSIESNGjBgxYsSIEYMYMWLEiBEjRowYMWLEKBAjRowYMWLEiBEjRgxixIgRI0aMGDFivlvwaAKvgv4TogAAAABJRU5ErkJggg==",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    }
+  ]
+}

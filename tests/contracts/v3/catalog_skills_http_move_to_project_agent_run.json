@@ -1,0 +1,94 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_move_to_project_agent_run",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP POST /api/skills/{skill_id}/move-to-project",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/23d21f4a-0c97-5ca2-b111-be281912d84f/move-to-project",
+    "query": {
+      "project_id": "6c9b2736-e1e0-5ffa-9341-2ba69b06cead"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "6c9b2736-e1e0-5ffa-9341-2ba69b06cead"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_move_to_project_agent_run.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

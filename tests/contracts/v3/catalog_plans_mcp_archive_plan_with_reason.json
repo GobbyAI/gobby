@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_archive_plan_with_reason",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:archive_plan",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "archive_plan",
+    "arguments": {
+      "plan_id": "task-1-synthetic",
+      "reason": "Synthetic archive reason.",
+      "project": "757c1121-d1b5-5279-a689-8d6ac5137eda"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_archive_plan_with_reason.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "plan": {
+        "id": "1a5e3ca8-72cd-5727-9097-b8170426bfa8",
+        "project_id": "757c1121-d1b5-5279-a689-8d6ac5137eda",
+        "plan_id": "task-1-synthetic",
+        "plan_path": ".gobby/plans/completed/task-1-synthetic.md",
+        "plan_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "plan_kind": "implementation",
+        "state": "archived",
+        "root_task_ref": "1",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@mask@",
+        "archived_at": "@mask@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "plans",
+      "key": [
+        "project_id",
+        "plan_id"
+      ],
+      "columns": [
+        "project_id",
+        "plan_id",
+        "plan_path",
+        "plan_hash",
+        "plan_kind",
+        "state",
+        "root_task_ref"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "project_id": "757c1121-d1b5-5279-a689-8d6ac5137eda",
+              "plan_id": "task-1-synthetic"
+            },
+            "column": "plan_path",
+            "before": ".gobby/plans/task-1-synthetic.md",
+            "after": ".gobby/plans/completed/task-1-synthetic.md"
+          },
+          {
+            "key": {
+              "project_id": "757c1121-d1b5-5279-a689-8d6ac5137eda",
+              "plan_id": "task-1-synthetic"
+            },
+            "column": "state",
+            "before": "active",
+            "after": "archived"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": [
+    "/response/result/plan/updated_at",
+    "/response/result/plan/archived_at"
+  ]
+}

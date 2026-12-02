@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_update_name",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP PATCH /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/cron/jobs/0b996b63-0168-5d26-ac75-8d4af4ac07b6",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "catalog-cron-http_update_name.renamed"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_update_name.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "job": {
+        "id": "0b996b63-0168-5d26-ac75-8d4af4ac07b6",
+        "project_id": "b3999df9-16a6-5951-b441-96d42d65b772",
+        "name": "catalog-cron-http_update_name.renamed",
+        "display_name": "catalog-cron-http_update_name.renamed",
+        "description": null,
+        "schedule_type": "cron",
+        "cron_expr": "0 2 * * *",
+        "interval_seconds": null,
+        "run_at": null,
+        "timezone": "UTC",
+        "action_type": "shell",
+        "action_config": {
+          "args": [
+            "ok"
+          ],
+          "command": "printf"
+        },
+        "enabled": true,
+        "is_system": false,
+        "next_run_at": "2027-01-01T02:00:00+00:00",
+        "last_run_at": null,
+        "last_status": null,
+        "consecutive_failures": 0,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "name",
+            "before": "catalog-cron-http_update_name.job",
+            "after": "catalog-cron-http_update_name.renamed"
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/job/updated_at": "timestamp"
+  },
+  "mask": []
+}

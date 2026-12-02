@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_move_to_project_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/move-to-project",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/e7a9c88a-5f2d-5e68-a770-5bbef0630081/move-to-project",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "5be1a069-63eb-5b38-9323-ddb8296bc384"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

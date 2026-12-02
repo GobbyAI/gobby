@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_runs_empty",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs/{job_id}/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs/df576f33-b869-54f2-8f1e-5e60b928a905/runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_runs_empty.sql"
+    }
+  ],
+  "mask": []
+}

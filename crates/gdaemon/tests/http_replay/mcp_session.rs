@@ -13,7 +13,10 @@
 //! resolved API-key caller, the class the recorded daemon admitted. The self-replay target is a
 //! session stub: it refuses a message without the replay key, issues a session id, refuses a later
 //! message without it, and answers the call with the recording. Its accept and serve errors fail
-//! the observation.
+//! the observation. The call's base64url-JSON and large-body placeholders are expanded before it
+//! is sent and before the stub answers, and its answer is contracted, through the pair an HTTP
+//! case uses (`body_placeholders.rs`). A differential leg expands and contracts through the same
+//! pair.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -45,14 +48,13 @@ use tokio::task::JoinHandle;
 use crate::common::{close_read_client, serve_http1};
 
 use super::backend::{Backends, Door, Leg, Presents};
+use super::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use super::corpus::{Case, Kind};
 use super::differential::{
     Accept, DifferentialError, Extras, Observation, RecordedTarget, spawn_listener_target,
 };
 use super::normalize::Window;
-use super::{
-    DriverError, expanded, large_body, recorded_response, self_db_delta, self_side_effects,
-};
+use super::{DriverError, expanded, recorded_response, self_db_delta, self_side_effects};
 
 /// The longest one message may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -388,11 +390,18 @@ pub(super) async fn session_leg(
         .invocation
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
+    // A leg serves no recording, so only the invocation's placeholders expand.
+    let (invocation, _, lengths) = expand_body_placeholders(invocation, Value::Null)
+        .map_err(|error| shape(format!("{}: {}", case.name, error.0)))?;
     let backends = Backends::new([(case.family.as_str(), backend)]);
     let (addr, listener) = session_listener(&Door::of(families), &backends, target, home).await;
     let _listener = Leg(vec![listener]);
     Ok(Observation {
-        response: session_call(addr, invocation).await?,
+        response: contract_body_placeholders(
+            session_call(addr, &invocation).await?,
+            &lengths,
+            &case.b64json_answers,
+        ),
         db_delta: extras.db_delta,
         side_effects: extras.side_effects,
     })
@@ -447,7 +456,8 @@ where
         .ok_or_else(|| DriverError::Shape(format!("{} has no invocation", case.name)))?;
     // A pattern token is answered as its rule's sample, as every other transport answers it.
     let recording = super::with_pattern_samples(case, recorded_response(case)?);
-    let (invocation, recording, lengths) = large_body::expanded_exchange(invocation, recording);
+    let (invocation, recording, lengths) = expand_body_placeholders(invocation, recording)
+        .map_err(|error| DriverError::Shape(format!("{}: {}", case.name, error.0)))?;
     let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
     let (target, stub) = if let Some(backend) = backend {
         (backend, None)
@@ -469,7 +479,7 @@ where
     leg.stop(stub).await.map_err(DriverError::Io)?; // A stub's accept or serve error fails the leg.
     let response = answered.map_err(DriverError::Differential)?;
     Ok(Observation {
-        response: large_body::contract(response, &lengths),
+        response: contract_body_placeholders(response, &lengths, &case.b64json_answers),
         db_delta: self_db_delta(case, window)?,
         side_effects: self_side_effects(case, window)?,
     })

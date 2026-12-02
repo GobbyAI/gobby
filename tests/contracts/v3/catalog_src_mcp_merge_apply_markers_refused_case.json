@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_apply_markers_refused_case",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_offline",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_apply",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_apply",
+    "arguments": {
+      "resolution_id": "f621b841-b16c-56f1-8109-764b19403c6c"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_apply_markers_refused_case.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-merge/tools/merge_start",
+        "credential": "operator",
+        "body": {
+          "worktree_id": "d1000228-4000-4f00-8a01-000000000001",
+          "source_branch": "trunk",
+          "target_branch": "synthetic-incoming"
+        },
+        "expect": "tool_failure"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_merge_apply_markers_refused_case_after.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Cannot apply README.md: Resolved content contains Git conflict markers"
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

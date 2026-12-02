@@ -1521,11 +1521,20 @@ def _launch_below_the_pick(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _
         "prebuild_native_bin",
         "_apply_schema",
         "_seed_rows",
-        "seed_runtime_config",
         "ensure_local_api_key",
         "read_managed_signing_key",
     ):
         monkeypatch.setattr(recorder_daemon_v3, step, nothing)
+    seeded: dict[str, str | None] = {}
+
+    def seed(_database: Any, _root: Path, _sockets: Path, *, vectors_url: str | None) -> None:
+        seeded["vectors_url"] = vectors_url
+
+    # The run database is a stand-in, so the effective vector URL is the one the seed wrote.
+    monkeypatch.setattr(recorder_daemon_v3, "seed_runtime_config", seed)
+    monkeypatch.setattr(
+        recorder_daemon_v3, "effective_vector_url", lambda _db: seeded["vectors_url"]
+    )
     monkeypatch.setattr(recorder_daemon_v3, "apply_run_startup", lambda _entry, **_options: ())
     monkeypatch.setattr(recorder_daemon_v3, "provider_edge_variables", lambda edge: {})
     monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon_env", lambda home, **options: {})

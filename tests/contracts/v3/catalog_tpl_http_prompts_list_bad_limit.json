@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_prompts_list_bad_limit",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP GET /api/config/prompts",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/prompts",
+    "query": {
+      "limit": "0"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "greater_than_equal",
+          "loc": [
+            "query",
+            "limit"
+          ],
+          "msg": "Input should be greater than or equal to 1",
+          "input": "0",
+          "ctx": {
+            "ge": 1
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

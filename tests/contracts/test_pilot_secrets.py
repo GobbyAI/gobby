@@ -73,6 +73,7 @@ EXPECTED_TARGETS = {
     CONTRACTS / "pilot_normalizer_vectors.json",
     CONTRACTS / "code_index" / "reconcile_vectors.json",
     CONTRACTS / "comms" / "retention_vectors.json",
+    CONTRACTS / "catalog",
 }
 EXPLICIT_SHOWS = {
     ("public", "config_store", "is_secret"),

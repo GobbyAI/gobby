@@ -1,0 +1,150 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_append_plan_changelog_round_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:beta",
+  "ledger_key": "MCP gobby-plans:append_plan_changelog_round",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "append_plan_changelog_round",
+    "arguments": {
+      "evidence_id": "cbc7210f-3cef-5491-b95a-d90c2f175b85",
+      "prose": "**Round 2** `kind: verification`\n\n- verdict: needs_review",
+      "round_result": {
+        "verdict": "needs_review",
+        "findings": [],
+        "coverage_attestation": {
+          "version": 1,
+          "evidence_id": "cbc7210f-3cef-5491-b95a-d90c2f175b85",
+          "lanes": [
+            {
+              "lane_id": "requirements_traceability",
+              "status": "completed",
+              "candidate_count": 0
+            },
+            {
+              "lane_id": "repository_blast_radius",
+              "status": "delegated-verified",
+              "candidate_count": 0
+            },
+            {
+              "lane_id": "runtime_invariants",
+              "status": "completed",
+              "candidate_count": 0
+            }
+          ],
+          "source_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "disposition_counts": {
+            "total": 0,
+            "emitted_findings": 0,
+            "dismissed": 0
+          },
+          "cross_lane_interaction_complete": true,
+          "adjacent_variant_complete": true,
+          "shadow_manifest_status": {
+            "status": "invalid",
+            "diagnostics": [
+              {
+                "code": "synthetic_shadow_failure",
+                "message": "invalid"
+              }
+            ]
+          },
+          "attestation_digest": "fe3ca45fe08308fe1f57ce6a5e74079a65161f81f482ff7cc3ac648322583cd4"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain",
+        "fixed_session": true
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n\n## V1 Verification\n`kind: verification`\n\nReview rounds.\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_append_plan_changelog_round_ok.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/prepare_plan_review_round",
+        "credential": "session:alpha",
+        "body": {
+          "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+          "round_number": 2,
+          "project": "d9e41cfa-ef8d-5f1a-8dba-8da2d0135ff0",
+          "session_id": "@session_id:alpha@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_append_plan_changelog_round_ok_rename.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/bind_static_review_seats",
+        "credential": "session:alpha",
+        "body": {
+          "evidence_id": "cbc7210f-3cef-5491-b95a-d90c2f175b85",
+          "writer_session_id": "@session_id:beta@",
+          "coordinator_session_id": "@session_id:gamma@"
+        }
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_apply_dirty_tree_refused",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_apply",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_apply",
+    "arguments": {
+      "resolution_id": "d1000229-4000-4f00-8a01-000000000002"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_ff"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_apply_dirty_tree_refused.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "."
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    }
+  ],
+  "mask": [],
+  "daemon": "own"
+}

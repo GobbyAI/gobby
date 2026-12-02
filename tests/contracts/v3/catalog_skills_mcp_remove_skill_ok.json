@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_remove_skill_ok",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:remove_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "remove_skill",
+    "arguments": {
+      "skill_id": "4d566194-c6c2-5476-aad9-e378005d7244"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_remove_skill_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "removed": true,
+      "skill_name": "syn-a-600eb667b5"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "skill_files",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "skill_id",
+        "path",
+        "file_type",
+        "content_hash",
+        "size_bytes"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

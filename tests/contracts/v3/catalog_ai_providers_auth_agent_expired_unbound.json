@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_auth_agent_expired_unbound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:agent_expired",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "capability_invalid"
+    }
+  },
+  "mask": []
+}

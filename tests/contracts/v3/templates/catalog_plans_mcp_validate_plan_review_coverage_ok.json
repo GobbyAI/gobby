@@ -1,0 +1,162 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_review_coverage_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:alpha",
+  "ledger_key": "MCP gobby-plans:validate_plan_review_coverage",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "validate_plan_review_coverage",
+    "arguments": {
+      "evidence_id": "0cf53dc3-b60a-5d02-b290-9484ee1604d2",
+      "lane_results": [
+        {
+          "lane_id": "requirements_traceability",
+          "status": "completed",
+          "section_ids_checked": [
+            "1.1"
+          ],
+          "source_citations": [
+            {
+              "path": ".gobby/plans/task-1-synthetic.md",
+              "sha256": "8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1"
+            }
+          ],
+          "candidate_issues": []
+        },
+        {
+          "lane_id": "repository_blast_radius",
+          "status": "delegated-verified",
+          "section_ids_checked": [
+            "1.1"
+          ],
+          "source_citations": [
+            {
+              "path": ".gobby/plans/task-1-synthetic.md",
+              "sha256": "8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1"
+            }
+          ],
+          "candidate_issues": []
+        },
+        {
+          "lane_id": "runtime_invariants",
+          "status": "completed",
+          "section_ids_checked": [
+            "1.1"
+          ],
+          "source_citations": [
+            {
+              "path": ".gobby/plans/task-1-synthetic.md",
+              "sha256": "8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1"
+            }
+          ],
+          "candidate_issues": []
+        }
+      ],
+      "candidate_dispositions": {
+        "cross_lane_interaction_complete": true,
+        "adjacent_variant_complete": true,
+        "items": []
+      },
+      "shadow_manifest_status": {
+        "status": "valid",
+        "routing_decisions": {},
+        "manifest_entries": [
+          {
+            "title": "Work",
+            "category": "docs",
+            "task_type": "feature",
+            "depends_on": [],
+            "validation_criteria": "1.1.1: Docs exist. file: `docs/synthetic.md`",
+            "labels": [
+              "covers:task-1-synthetic:1.1:1.1.1"
+            ],
+            "tdd": false,
+            "source_section": "1.1"
+          }
+        ],
+        "manifest_digest": "2708611ae4549da39dcd4c7b0fecade28f25dc81dcd3b4db28133da50126b090",
+        "entry_count": 1
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_review_coverage_ok.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/prepare_plan_review_round",
+        "credential": "session:alpha",
+        "body": {
+          "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+          "round_number": 2,
+          "project": "bfba3879-9079-51e3-a792-ef43558d4bb0",
+          "session_id": "@session_id:alpha@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_review_coverage_ok_rename.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

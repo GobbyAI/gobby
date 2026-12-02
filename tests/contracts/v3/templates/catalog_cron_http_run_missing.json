@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_run_missing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/cron/jobs/{job_id}/run",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs/94aac17f-a78b-5b13-a544-2f165971f25e/run",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

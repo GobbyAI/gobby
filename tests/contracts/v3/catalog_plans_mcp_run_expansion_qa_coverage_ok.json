@@ -1,0 +1,110 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_run_expansion_qa_coverage_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:fefe8024d9d1de52b6ca72438f675678cf93d0e7"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:run_expansion_qa_coverage",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "run_expansion_qa_coverage",
+    "arguments": {
+      "run_id": "cf368b75-3d3a-5cd7-a308-8d04490599b4"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_run_expansion_qa_coverage_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "run_id": "cf368b75-3d3a-5cd7-a308-8d04490599b4",
+      "passed": false,
+      "manifest_path": ".gobby/plans/coverage/8517e2db-5041-5c63-9c38-cec55c2d6ce2/1/task-1-synthetic.coverage.yaml",
+      "qa_result": {
+        "passed": false,
+        "manifest_path": ".gobby/plans/coverage/8517e2db-5041-5c63-9c38-cec55c2d6ce2/1/task-1-synthetic.coverage.yaml",
+        "coverage": {
+          "header": {
+            "plan_id": "task-1-synthetic",
+            "plan_hash": "8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1",
+            "root_task_ref": "1",
+            "project_id": "8517e2db-5041-5c63-9c38-cec55c2d6ce2",
+            "generated_at": "@mask@",
+            "task_tree_source": "db",
+            "task_tree_source_hash": "33be18e14512761343ac0243c934da2b85fb37f14d127a388eda526cad7fcdb8",
+            "evidence_summary": []
+          },
+          "rows": [
+            {
+              "section_id": "1.1",
+              "item_id": "1.1.1",
+              "status": "missing",
+              "plan_node_hash": "f24863908effffbaf400808e455cd6c7b0760457681d532d65d2928a49c086a9",
+              "leaves": [],
+              "deferral_target": null,
+              "evidence": [],
+              "detail": ""
+            }
+          ]
+        },
+        "failures": [
+          {
+            "section_id": "1.1",
+            "item_id": "1.1.1",
+            "status": "missing",
+            "detail": "coverage status missing",
+            "leaves": []
+          }
+        ],
+        "scope": {
+          "plan_path": "@mask@",
+          "plan_id": "task-1-synthetic",
+          "plan_hash": "8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1",
+          "root_task": "1",
+          "project_id": "8517e2db-5041-5c63-9c38-cec55c2d6ce2",
+          "task_tree": "db"
+        },
+        "artifacts": {
+          "task_id": "4be345e6-1587-5e4b-8de3-4adec91f903c",
+          "plan_file_path": ".gobby/plans/task-1-synthetic.md",
+          "plan_file_hash": "8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1",
+          "base_commit_sha": null,
+          "expansion_run_id": "cf368b75-3d3a-5cd7-a308-8d04490599b4"
+        }
+      },
+      "run_status": "completed"
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": [
+    "/response/result/qa_result/coverage/header/generated_at",
+    "/response/result/qa_result/scope/plan_path"
+  ]
+}

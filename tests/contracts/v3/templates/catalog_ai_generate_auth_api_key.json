@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_auth_api_key",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

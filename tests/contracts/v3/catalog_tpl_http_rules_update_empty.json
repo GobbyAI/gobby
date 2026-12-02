@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_update_empty",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/rules/{name}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/rules/synthetic-tpl-rule-update-empty",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_rules_update_empty.sql"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "No fields to update"
+    }
+  },
+  "mask": []
+}

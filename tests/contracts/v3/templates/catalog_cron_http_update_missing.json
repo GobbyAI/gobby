@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_update_missing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/cron/jobs/5cba9401-3bc9-5617-a882-3978fd89d70c",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "catalog-cron-http_update_missing.renamed"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

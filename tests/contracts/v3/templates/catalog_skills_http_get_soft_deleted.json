@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_get_soft_deleted",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/673bc4de-bb1d-5078-9553-c23600af100b",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "eca10ed4-0f81-508a-a815-6656430d1b9f"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_get_soft_deleted.sql"
+    }
+  ],
+  "mask": []
+}

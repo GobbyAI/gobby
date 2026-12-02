@@ -1,0 +1,311 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_finalize_plan_review_evidence_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:alpha",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:finalize_plan_review_evidence",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "finalize_plan_review_evidence",
+    "arguments": {
+      "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff",
+      "round_result": {
+        "verdict": "needs_review",
+        "findings": [],
+        "coverage_attestation": {
+          "version": 1,
+          "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff",
+          "lanes": [
+            {
+              "lane_id": "requirements_traceability",
+              "status": "completed",
+              "candidate_count": 0
+            },
+            {
+              "lane_id": "repository_blast_radius",
+              "status": "delegated-verified",
+              "candidate_count": 0
+            },
+            {
+              "lane_id": "runtime_invariants",
+              "status": "completed",
+              "candidate_count": 0
+            }
+          ],
+          "source_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "disposition_counts": {
+            "total": 0,
+            "emitted_findings": 0,
+            "dismissed": 0
+          },
+          "cross_lane_interaction_complete": true,
+          "adjacent_variant_complete": true,
+          "shadow_manifest_status": {
+            "status": "invalid",
+            "diagnostics": [
+              {
+                "code": "synthetic_shadow_failure",
+                "message": "invalid"
+              }
+            ]
+          },
+          "attestation_digest": "fd5130dd37c917081a4aeada7732a9346fe59c8a7dc974573959f146152348ad"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n\n## V1 Verification\n`kind: verification`\n\nReview rounds.\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_finalize_plan_review_evidence_ok.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/prepare_plan_review_round",
+        "credential": "session:alpha",
+        "body": {
+          "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+          "round_number": 2,
+          "project": "187a3abe-f650-59b2-8bd9-d8f365d7ada6",
+          "session_id": "@session_id:alpha@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_finalize_plan_review_evidence_ok_rename.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/bind_static_review_seats",
+        "credential": "session:alpha",
+        "body": {
+          "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff",
+          "writer_session_id": "@session_id:beta@",
+          "coordinator_session_id": "@session_id:gamma@"
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/append_plan_changelog_round",
+        "credential": "session:beta",
+        "body": {
+          "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff",
+          "prose": "**Round 2** `kind: verification`\n\n- verdict: needs_review",
+          "round_result": {
+            "verdict": "needs_review",
+            "findings": [],
+            "coverage_attestation": {
+              "version": 1,
+              "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff",
+              "lanes": [
+                {
+                  "lane_id": "requirements_traceability",
+                  "status": "completed",
+                  "candidate_count": 0
+                },
+                {
+                  "lane_id": "repository_blast_radius",
+                  "status": "delegated-verified",
+                  "candidate_count": 0
+                },
+                {
+                  "lane_id": "runtime_invariants",
+                  "status": "completed",
+                  "candidate_count": 0
+                }
+              ],
+              "source_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+              "disposition_counts": {
+                "total": 0,
+                "emitted_findings": 0,
+                "dismissed": 0
+              },
+              "cross_lane_interaction_complete": true,
+              "adjacent_variant_complete": true,
+              "shadow_manifest_status": {
+                "status": "invalid",
+                "diagnostics": [
+                  {
+                    "code": "synthetic_shadow_failure",
+                    "message": "invalid"
+                  }
+                ]
+              },
+              "attestation_digest": "fd5130dd37c917081a4aeada7732a9346fe59c8a7dc974573959f146152348ad"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff",
+      "round_result": {
+        "coverage_attestation": {
+          "adjacent_variant_complete": true,
+          "attestation_digest": "fd5130dd37c917081a4aeada7732a9346fe59c8a7dc974573959f146152348ad",
+          "cross_lane_interaction_complete": true,
+          "disposition_counts": {
+            "dismissed": 0,
+            "emitted_findings": 0,
+            "total": 0
+          },
+          "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff",
+          "lanes": [
+            {
+              "candidate_count": 0,
+              "lane_id": "requirements_traceability",
+              "status": "completed"
+            },
+            {
+              "candidate_count": 0,
+              "lane_id": "repository_blast_radius",
+              "status": "delegated-verified"
+            },
+            {
+              "candidate_count": 0,
+              "lane_id": "runtime_invariants",
+              "status": "completed"
+            }
+          ],
+          "shadow_manifest_status": {
+            "diagnostics": [
+              {
+                "code": "synthetic_shadow_failure",
+                "message": "invalid"
+              }
+            ],
+            "status": "invalid"
+          },
+          "source_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "version": 1
+        },
+        "findings": [],
+        "verdict": "needs_review"
+      },
+      "lesson_mint_status": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff"
+            },
+            "column": "round_result",
+            "before": null,
+            "after": {
+              "verdict": "needs_review",
+              "findings": [],
+              "coverage_attestation": {
+                "lanes": [
+                  {
+                    "status": "completed",
+                    "lane_id": "requirements_traceability",
+                    "candidate_count": 0
+                  },
+                  {
+                    "status": "delegated-verified",
+                    "lane_id": "repository_blast_radius",
+                    "candidate_count": 0
+                  },
+                  {
+                    "status": "completed",
+                    "lane_id": "runtime_invariants",
+                    "candidate_count": 0
+                  }
+                ],
+                "version": 1,
+                "evidence_id": "d5d3b316-478a-583e-899e-865609a22eff",
+                "source_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "attestation_digest": "fd5130dd37c917081a4aeada7732a9346fe59c8a7dc974573959f146152348ad",
+                "disposition_counts": {
+                  "total": 0,
+                  "dismissed": 0,
+                  "emitted_findings": 0
+                },
+                "shadow_manifest_status": {
+                  "status": "invalid",
+                  "diagnostics": [
+                    {
+                      "code": "synthetic_shadow_failure",
+                      "message": "invalid"
+                    }
+                  ]
+                },
+                "adjacent_variant_complete": true,
+                "cross_lane_interaction_complete": true
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

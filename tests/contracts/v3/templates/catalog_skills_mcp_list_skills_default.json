@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_list_skills_default",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:list_skills",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "list_skills",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_list_skills_default.sql"
+    }
+  ],
+  "daemon": "own",
+  "mask": []
+}

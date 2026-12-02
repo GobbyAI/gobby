@@ -1,0 +1,2 @@
+-- Tasks of the case project.
+INSERT INTO tasks (id, project_id, parent_task_id, title, description, priority, task_type, review_status, category, review_fail_count, seq_num, path_cache, created_at, updated_at) VALUES ('8f0cd570-f862-5842-96ca-0185292a7d30', 'ab83a406-f8fa-5cfc-be9a-b06c361546fb', NULL, 'Synthetic expansion root', NULL, 2, 'epic', 'pending', 'code', 0, 1, '1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

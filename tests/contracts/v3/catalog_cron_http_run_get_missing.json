@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_run_get_missing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/runs/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/runs/12972c6c-2560-57c0-9c26-62e7d58e072b",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Cron run not found: 12972c6c-2560-57c0-9c26-62e7d58e072b"
+    }
+  },
+  "mask": []
+}

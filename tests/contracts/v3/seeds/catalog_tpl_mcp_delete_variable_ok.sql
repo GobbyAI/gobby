@@ -1,0 +1,1 @@
+INSERT INTO session_variable_defaults (id, project_id, name, description, enabled, source, tags, deleted_at, created_at, updated_at, default_value) VALUES ('f95035fe-7019-5975-b91f-a4c0ddaa9cc5', NULL, 'synthetic_tpl_mv_delete', 'Synthetic seeded row.', true, 'custom', '["synthetic"]', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'true');

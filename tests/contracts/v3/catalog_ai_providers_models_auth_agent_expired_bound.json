@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_models_auth_agent_expired_bound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:agent_expired",
+  "group": "models_matrix",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers/models",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/models",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "9da3b7c0-0d4d-5a9f-bcab-e7ff8ff27101"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_ai_providers_models_auth_agent_expired_bound.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "capability_expired"
+    }
+  },
+  "mask": []
+}

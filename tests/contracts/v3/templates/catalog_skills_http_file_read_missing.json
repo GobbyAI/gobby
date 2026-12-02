@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_read_missing",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/f89fd5e3-ae46-56bf-8ffb-7304e08908e9/files/absent.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "4cf51024-13a5-5f4a-99d7-2ff716a65ed7"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_read_missing.sql"
+    }
+  ],
+  "mask": []
+}

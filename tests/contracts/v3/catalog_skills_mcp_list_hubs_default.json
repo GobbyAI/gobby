@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_list_hubs_default",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:list_hubs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "list_hubs",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "count": 5,
+      "hubs": [
+        {
+          "name": "anthropic-skills",
+          "type": "@mask@",
+          "base_url": null,
+          "auth_required": false,
+          "auth_configured": true
+        },
+        {
+          "name": "gobby-topic",
+          "type": "@mask@",
+          "base_url": null,
+          "auth_required": true,
+          "auth_key_name": "GITHUB_TOKEN",
+          "auth_configured": false
+        },
+        {
+          "name": "claude-plugins",
+          "type": "claude-plugins",
+          "base_url": "https://claude-plugins.dev",
+          "auth_required": false,
+          "auth_configured": true
+        },
+        {
+          "name": "clawdhub",
+          "type": "clawdhub",
+          "base_url": null,
+          "auth_required": false,
+          "auth_configured": true
+        },
+        {
+          "name": "skillsmp",
+          "type": "skillsmp",
+          "base_url": "https://skillsmp.com/api/v1",
+          "auth_required": true,
+          "auth_key_name": "SKILLSMP_API_KEY",
+          "auth_configured": false
+        }
+      ]
+    }
+  },
+  "mask": [
+    "/response/result/hubs/0/type",
+    "/response/result/hubs/1/type"
+  ]
+}

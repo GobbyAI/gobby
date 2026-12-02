@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_install_none",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/skills/hubs/install",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/hubs/install",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "d2028c4a-61ae-532a-95ca-672f576364c0"
+    },
+    "body": {
+      "hub_name": "synthetic-absent-hub",
+      "slug": "synthetic-slug"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

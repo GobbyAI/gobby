@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_groups_none",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "none",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/rules/groups",
+  "request": {
+    "method": "GET",
+    "path": "/api/rules/groups",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -44,6 +44,11 @@ Normalizers (names are exact):
   it only as a case-level normalizer whose pointer is ``/response`` or starts with
   ``/response/``, on an http or mcp case; the Rust self-replay writes the sample where such a
   response holds ``@pattern@``.
+- ``skill_reference_pointer``: every skill reference path token inside a string value
+  (``<skill-name>:references/<path>.md``, matched by ``SKILL_REFERENCE_REGEX``) becomes
+  ``@skill_reference@`` and the rest of the string is kept, so a replay must emit the same
+  sentence with some reference path. A string without a token is unchanged (the placeholder
+  itself included), and a value that is not a string fails.
 - ``bytes`` and ``none``: identity. ``bytes`` marks terminal, envelope and grant fields.
 - ``set`` is not a field normalizer. A db_delta table with ``order: "set"`` is sorted by its key
   (by the JSON text of each key value, in key order) before its unit is normalized.
@@ -68,6 +73,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+SKILL_REFERENCE = "skill_reference_pointer"
 FIELD_NORMALIZERS = frozenset(
     {
         "uuid_ordinal",
@@ -79,6 +85,7 @@ FIELD_NORMALIZERS = frozenset(
         "seq_rank",
         "alias",
         "run_home",
+        SKILL_REFERENCE,
         "seconds_text",
     }
 )
@@ -98,6 +105,16 @@ _RUN_HOME_PATH = re.compile(
     r"(?:\.gobby-home|gobby-full-daemon-[A-Za-z0-9]+/home)"
     r"""(?=$|[/\s="'`<>()\[\]{},;:|])"""
 )
+SKILL_REFERENCE_TOKEN = "@skill_reference@"
+# One skill reference path token (Rust ``SKILL_REFERENCE_REGEX``, the same text): a lowercase
+# skill name not glued to a word character or hyphen on its left, ``:references/``, one or more
+# non-empty segments without dots joined by single slashes, and ``.md`` not followed by a word
+# character. Every class is spelled in ASCII so Python ``re`` and the Rust replay read it alike.
+SKILL_REFERENCE_REGEX = (
+    r"(?<![A-Za-z0-9_-])[a-z0-9-]+:references/"
+    r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md(?![A-Za-z0-9_])"
+)
+_SKILL_REFERENCE = re.compile(SKILL_REFERENCE_REGEX)
 
 
 class NormalizationError(ValueError):
@@ -356,6 +373,10 @@ def _replacement(
         if not isinstance(value, str):
             raise NormalizationError(f"run_home needs a string at {where}")
         return _RUN_HOME_PATH.sub("@run@", value)
+    if name == SKILL_REFERENCE:
+        if not isinstance(value, str):
+            raise NormalizationError(f"{SKILL_REFERENCE} needs a string at {where}")
+        return _SKILL_REFERENCE.sub(SKILL_REFERENCE_TOKEN, value)
     if name == "seconds_text":
         if not isinstance(value, str):
             raise NormalizationError(f"seconds_text needs a string at {where}")

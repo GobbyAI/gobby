@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_usage_agy_stale",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "usage_agy",
+  "ledger_key": "HTTP GET /api/providers/{provider}/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/agy/usage",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_providers_usage_agy_stale.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/observed_at",
+    "/response/body/details/components/agy:synthetic-daily/source_observed_at",
+    "/response/body/details/components/agy|provider|Synthetic \u2014 daily|window:fraction/source_observed_at"
+  ]
+}

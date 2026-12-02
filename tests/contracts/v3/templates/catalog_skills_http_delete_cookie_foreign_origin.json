@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_delete_cookie_foreign_origin",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP DELETE /api/skills/{skill_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/skills/26fd7442-df5c-54ec-b9ce-d2fbc2601099",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "e0ae1ccb-beac-5017-b773-ba2838205fc6",
+      "Origin": "http://foreign.corpus.test"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_delete_cookie_foreign_origin.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": []
+}

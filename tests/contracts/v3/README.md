@@ -35,6 +35,12 @@ daemon per group, described under Daemon groups.
 - `files_hub`: the files routes (tree, read, image, write, git status and diff, projects and user markdown) and the chat attachment routes (upload, content, delete and limits). Shared. Startup keys: `git_histories`.
 - `terminal_gap`: the terminal routes (list and get) and the session tools that capture output, send keys, send a wake, and terminate a terminal. Shared. Startup keys: `definitions`.
 - `workspace_gap`: the `gobby-workspaces` tools over workspaces, tabs, panes and nodes. Shared. No startup keys.
+- `catalog_skills`: the skill routes and tools, with the skill hub and package installs behind CLI stubs and the vector store and embeddings behind loopback fakes. Shared. Startup keys: `config`, `definitions`, `loopback_fakes`.
+- `catalog_plans`: the plan routes and tools, with plan expansion against a held loopback model. Shared. Startup keys: `definitions`, `git_histories`.
+- `catalog_ai`: the LLM, embedding, vision, voice status, model inventory, decision and usage routes, against loopback provider fakes and CLI stubs. Shared. Startup keys: `config`, `definitions`, `loopback_fakes`.
+- `catalog_tpl`: the template routes for installed rules, prompts and other bundled definitions. Shared. Startup keys: `definitions`.
+- `catalog_cron`: the cron job routes and tools. Shared. Startup keys: `definitions`.
+- `catalog_src`: the source control routes and tools: status, branches, merges, merge resolution and conflict prediction. Shared. Startup keys: `definitions`, `git_histories`.
 - `mcp_cors`: CORS preflights on `/mcp` for POST, GET and DELETE. Not shared, so each case runs in a daemon of its own. No startup keys.
 
 `--pins` writes each family's pin module under `tests/contracts/v3_pins/`. `a1_config`,
@@ -79,6 +85,13 @@ The manifest declares these groups:
 - `prometheus_off`, under `obs`, sets the startup config key `telemetry.exporter.prometheus_enabled` to `false`.
 - `traces`, under `obs`, has an empty entry, so it adds nothing to the family startup.
 - `small_limit`, under `files_hub`, sets the startup config keys `chat.attachment_max_file_bytes` to `16` and `chat.attachment_max_total_bytes_per_message` to `320`.
+- `consumer_replay`, under `catalog_skills`, has an empty entry, so it adds nothing to the family startup.
+- `node_stubs` and `hub_stubs`, under `catalog_skills`, set `stubs`: CLI stubs placed on the daemon's path, each with its canned replies by argv (`node` and `npm`, and the skill hub CLI).
+- `held_expansion`, under `catalog_plans`, points the expansion endpoint at a loopback fake that holds its replies.
+- `reads` and `prompts`, under `catalog_tpl`, have empty entries, so they add nothing to the family startup.
+- The `catalog_src` groups `catalog_src_mcp_merge_apply_dirty_tree_refused`, `catalog_src_mcp_merge_apply_fast_forward_reused_resolution`, `catalog_src_mcp_merge_apply_restore_detached_head`, `catalog_src_mcp_predict_conflicts_clean_pair` and `catalog_src_mcp_predict_conflicts_conflicting_pair` each set `startup_git`: a named history built in the checkout before the daemon starts, with the staged files or detached head the entry names.
+- The `catalog_src` groups `merge_offline`, `merge_start_offline`, `merge_ai_unavailable`, `merge_ai_resolved`, `merge_ai_empty` and `merge_ai_mismatch` set the merge resolution candidates and point the resolver endpoint at a loopback fake with that group's replies.
+- The `catalog_ai` groups set config keys and `loopback_fakes`, the loopback provider fakes and their replies. A `@loopback:<name>@` value is the base URL of the fake of that name. A group with `qdrant` starts a disposable vector store of its own. The groups are `llm_baseline`, `llm_binary_images`, `llm_voice_disabled`, `llm_stt_disabled`, `llm_vision_limit`, `llm_vision_cli`, `llm_status_whisper`, `llm_status_audio`, `llm_qdrant`, `llm_switch_lms_loaded`, `llm_switch_lms_empty`, `llm_switch_dimension`, `llm_switch_multiple`, `llm_switch_single`, `llm_wire`, `llm_held_timeout`, the tool chat groups `llm_tool_chat` (tool_chat endpoints whose fakes script a tool call, a repeating tool call, a plain answer and a 500, with `gcode` and `grok` stubs), `llm_tool_chat_held` (one tool_chat endpoint whose fake holds its reply, for the loop timeout), `llm_tool_chat_cli` (`claude`, `codex` and `droid` stubs that hold each CLI's stdio dialogue, with a `gcode` stub) and `llm_tool_chat_cli_tool` (a `claude` stub whose dialogue calls the SDK's in-process MCP tool and checks the `gcode` stub's output in the answer), the decision groups `llm_dec_model_card`, `llm_dec_noul`, `llm_dec_score`, `llm_dec_shared`, `llm_dec_equal`, `llm_dec_split`, `llm_dec_partial`, `llm_dec_cooldown`, `llm_dec_limits`, `llm_dec_long_context`, `llm_dec_transport_failure`, `llm_dec_response_version_identity`, `llm_dec_openrouter_choice`, `llm_dec_retry_429`, `llm_dec_retry_503`, `llm_dec_nonretry_413`, `llm_dec_nonretry_400`, `llm_dec_invalid_answers`, `llm_dec_truncation`, `llm_dec_endpoint_timeout` and `llm_dec_caller_timeout`, the embedding groups `embed_one`, `embed_pair`, `embed_400`, `embed_401`, `embed_429`, `embed_ungranted`, `embed_cloud_nokey`, `lms_reload`, `lms_recover` and `lms_cooldown`, and the model and usage groups `cli_all`, `agy_probe_error`, `agy_old`, `models_matrix`, `models_snapshot`, `models_pending`, `models_context`, `models_lms`, `models_ollama`, `models_vllm`, `models_responses`, `endpoints`, `usage_agy` and `usage_agy_fail`. The embedding-switch groups `llm_switch_abort_flipping`, `llm_switch_complete`, `llm_switch_legacy_bare`, `llm_switch_legacy_resumed`, `llm_switch_gc_legacy_alias` and `llm_switch_gc_generation_ack` preload their disposable vector store before the daemon starts: `qdrant` then names `collections`, which map collection names to vector dimensions, and `aliases`, which map alias names to declared collections. The embedding-switch recovery cases each run in a daemon of their own, under a group named after the case: `catalog_ai_switch_start_crash_staging_journal`, `catalog_ai_switch_start_crash_stage_checks`, `catalog_ai_switch_start_crash_build_before_names`, `catalog_ai_switch_start_crash_flip_before_alias`, `catalog_ai_switch_start_crash_flip_after_memory_alias`, `catalog_ai_switch_start_crash_flip_after_tool_alias`, `catalog_ai_switch_start_crash_promote_staged_vectors`, `catalog_ai_switch_start_crash_complete_before_active` and `catalog_ai_switch_start_crash_gc_delete`. A case that kills its daemon does so with the `restart_daemon` seed; the others resume from seeded persisted state.
 - The `a1_publisher` groups are `a1_publisher_empty_store_ok`, `a1_publisher_removed_key_dropped`, `a1_publisher_restart_key_ok`, `a1_publisher_stored_revision_ok`, `a1_publisher_stored_template_ok` and `a1_publisher_stored_value_ok`. Each is the group of the case of the same name, and adds that case's `sql` file.
 - `machine_wide`, under `agents_http`, has an empty entry. Its cases are the machine-wide admission cells, which answer from a daemon with no seeded row.
 - `daemon_project`, under `worktrees`, adds `worktrees_group_daemon_project.sql`: one stale active clone in the daemon's own project.
@@ -111,6 +124,12 @@ uv run python -m tests.contracts.recorder_v3 --family projects
 uv run python -m tests.contracts.recorder_v3 --family files_hub
 uv run python -m tests.contracts.recorder_v3 --family terminal_gap
 uv run python -m tests.contracts.recorder_v3 --family workspace_gap
+uv run python -m tests.contracts.recorder_v3 --family catalog_skills
+uv run python -m tests.contracts.recorder_v3 --family catalog_plans
+uv run python -m tests.contracts.recorder_v3 --family catalog_ai
+uv run python -m tests.contracts.recorder_v3 --family catalog_tpl
+uv run python -m tests.contracts.recorder_v3 --family catalog_cron
+uv run python -m tests.contracts.recorder_v3 --family catalog_src
 uv run python -m tests.contracts.recorder_v3 --family memory
 uv run python -m tests.contracts.recorder_v3 --family memory_engines
 uv run python -m tests.contracts.recorder_v3 --family chat_ws
@@ -207,16 +226,28 @@ The kinds, each named with its label:
 - `invalid:signed_bad_mac`: signed headers whose MAC is under a key the daemon does not hold.
 - `invalid:signed_reused_nonce`: signed headers that reuse a nonce.
 - `invalid:grant_tampered`, `invalid:grant_wrong_deployment`, `invalid:grant_wrong_schema`,
-  `invalid:grant_wrong_api_contract`, `invalid:grant_stale_epoch`, `invalid:grant_expired` and
-  `invalid:grant_revoked`: the grant forms, described below.
+  `invalid:grant_wrong_api_contract`, `invalid:grant_stale_epoch`, `invalid:grant_expired`,
+  `invalid:grant_revoked` and `invalid:grant_wrong_capability`: the grant forms, described below.
 
 Every invalid form other than the grant forms is sent without the operator bearer. The grant forms
 present the operator bearer with a runtime grant that the daemon mints and then refuses: the
 grant's signature is tampered, one field is re-signed wrong under the run's grant signing secret,
-or the grant is revoked after it was minted (`INVALID_GRANT_FORMS` in the same module).
-`INVALID_GRANT_FORMS` in `tests/contracts/pilot_policy.py` lists the same seven as `invalid:` names.
+the grant is revoked after it was minted, or one capability is withdrawn and the grant re-signed
+(`INVALID_GRANT_FORMS` in the same module). `INVALID_GRANT_FORMS` in
+`tests/contracts/pilot_policy.py` lists the same eight as `invalid:` names.
 
-Each grant form has one recorded refusal. All seven send `GET /api/runtime/config`:
+`invalid:grant_wrong_capability` withdraws the capability that the case's route requires in the
+daemon's grant route table (`match_grant_route` in `src/gobby/servers/grant_auth.py`). The capability
+is made unavailable and the grant is re-signed, so the daemon answers `wrong_capability`. The form
+only withdraws a capability that the minted grant holds. `check_capability_removal` refuses a
+changed grant that holds a capability or broker operation the mint did not issue, that withdraws
+nothing, or that changes a field outside its capabilities. The recipe raises `CredentialError`, so
+the case is not sent, when the case has no request, when its route is not a grant route, or when the
+minted grant does not hold the capability that the route requires.
+
+The first seven grant forms each have one recorded refusal, and all seven send
+`GET /api/runtime/config`. That route is not a grant route, so `invalid:grant_wrong_capability`
+has no case there:
 
 | Form | Case file under `tests/contracts/v3/` | Status | Code |
 |---|---|---|---|
@@ -244,9 +275,13 @@ A case's `seed` list holds one object per step, applied in order (`apply_seed` i
 - `git`: a named history from the startup's `git_histories`, built in the case checkout, with the linked worktrees and dirty files that the step names (`tests/contracts/recorder_v3_git.py`).
 - `team`: an admitted claim-flow team on a fresh task, with one principal per seat under its label (`tests/contracts/recorder_v3_team.py`).
 - `files`: a step with `root` and `entries`. The root is `files_home` (the files directory of the run home) or `checkout` (the seeded checkout). Each entry has a `path`, a `mode` and one payload of `text`, `base64` or `symlink`. Every entry is checked before the first is written, so a refused step writes nothing (`apply_files_seed` in `tests/contracts/recorder_v3_files_seed.py`).
+- `file`: one file in the case checkout, with a `path`, an aware ISO 8601 `mtime` and exactly one of `text` or `content_base64` (`apply_file_seed` in the seeds module).
+- `symlink`: one symlink in the case checkout, with a `path`, a `target` that resolves inside the checkout and an `mtime`.
+- `wait_held`: waits until the named loopback fake holds `count` requests, or fails after `timeout_seconds` (`wait_held` in the seeds module).
+- `hold_qdrant`: arms the disposable vector store's holdable proxy to hold the `nth` request whose method is `method` and whose path starts with `path_prefix`. The hold is dropped when the case ends (`qdrant_hold_problem` in `tests/contracts/catalog/harness_startup.py`).
 
-The `project`, `principal`, `git` and `team` seeds are applied when the case is prepared. The
-`http` and `sql` steps run in order, and the `files` steps are written last, in order. All seeds run after the daemon is ready and before the
+The `project`, `principal`, `git`, `team`, `file` and `symlink` seeds are applied when the case is
+prepared. The `http`, `sql`, `wait_held` and `hold_qdrant` steps run in order, and the `files` steps are written last, in order. All seeds run after the daemon is ready and before the
 before-snapshots. Every seed id is derived from the case name. A case's project id is the same in every run, but
 its agent-run ids carry a per-run token, so they differ between runs (`recorder_v3_seeds.py`, and
 `run_token` in `recorder_v3_case.py`). Templates name principals by label, and the send path resolves the
@@ -297,6 +332,7 @@ A rule must match at least one value in its unit, or the unit fails.
 - `alias`: a string that is not a UUID becomes `@alias:<n>@`, numbered by first appearance.
 - `run_home`: each isolated replay home prefix in a string becomes `@run@`.
 - `pattern`: declared as `"name": "pattern"` with a regex and a sample. Every match of the regex inside a string becomes `@pattern@`. It is a case-level rule on `/response` pointers of http or mcp cases.
+- `skill_reference_pointer`: each skill reference path token in a string (`<skill-name>:references/<path>.md`) becomes `@skill_reference@`, and the rest of the string is kept. A string without a token is unchanged.
 - `bytes`: the identity. It marks terminal, envelope and grant fields.
 - `none`: the identity.
 - `unordered`: a collection rule on a list pointer, declared as `"name": "unordered"` with the `key` field. The list is sorted by the JSON text of each item's key before the field rules run.

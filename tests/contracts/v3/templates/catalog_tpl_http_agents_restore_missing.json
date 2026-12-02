@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_restore_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/definitions/{definition_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/definitions/a5b8d774-f22e-576a-89d8-dbc0bca8dc7a/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

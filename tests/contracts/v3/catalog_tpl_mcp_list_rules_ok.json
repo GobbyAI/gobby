@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_rules_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:list_rules",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_rules",
+    "arguments": {}
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "rules": [
+        {
+          "id": "@uuid:1@",
+          "name": "synthetic-tpl-alpha",
+          "description": null,
+          "event": "task_close",
+          "effects": [
+            {
+              "reason": "synthetic-tpl",
+              "type": "block"
+            }
+          ],
+          "group": "synthetic-tpl-group",
+          "when": "False",
+          "audience": null,
+          "agent_scope": null,
+          "enabled": true,
+          "priority": 100,
+          "source": "installed",
+          "tags": [
+            "synthetic"
+          ],
+          "project_id": null,
+          "has_template_update": false
+        },
+        {
+          "id": "@uuid:2@",
+          "name": "synthetic-tpl-beta",
+          "description": null,
+          "event": "task_close",
+          "effects": [
+            {
+              "reason": "synthetic-tpl",
+              "type": "block"
+            }
+          ],
+          "group": null,
+          "when": "False",
+          "audience": null,
+          "agent_scope": null,
+          "enabled": false,
+          "priority": 100,
+          "source": "installed",
+          "tags": [
+            "synthetic"
+          ],
+          "project_id": null,
+          "has_template_update": false
+        }
+      ],
+      "count": 2
+    }
+  },
+  "normalizers": {
+    "/response/result/rules/0/id": "uuid_ordinal",
+    "/response/result/rules/1/id": "uuid_ordinal"
+  },
+  "mask": []
+}

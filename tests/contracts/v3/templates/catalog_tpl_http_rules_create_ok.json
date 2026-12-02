@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_create_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/rules",
+  "request": {
+    "method": "POST",
+    "path": "/api/rules",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-rule-created",
+      "definition": {
+        "event": "task_close",
+        "when": "False",
+        "effects": [
+          {
+            "type": "block",
+            "reason": "synthetic-tpl"
+          }
+        ]
+      }
+    }
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/body/rule/id": "uuid_ordinal"
+  }
+}

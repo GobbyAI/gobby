@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_all_failed",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_dec_partial",
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {
+        "ranking": {
+          "type": "score",
+          "instructions": "Score the fixture.",
+          "levels": [
+            "Low",
+            "High"
+          ]
+        }
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "rejection"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

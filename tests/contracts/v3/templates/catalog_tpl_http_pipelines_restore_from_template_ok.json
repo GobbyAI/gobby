@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_restore_from_template_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/restore-from-template",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/68293944-1b6d-5838-aa5f-866430ce0eea/restore-from-template",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_restore_from_template_ok.sql"
+    }
+  ]
+}

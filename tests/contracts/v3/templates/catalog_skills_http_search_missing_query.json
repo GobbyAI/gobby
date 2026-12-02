@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_search_missing_query",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/skills/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/search",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "aa51a3ab-9d3e-59bc-914b-0bd953a8bda6"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

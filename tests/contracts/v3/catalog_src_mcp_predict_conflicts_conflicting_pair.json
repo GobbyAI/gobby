@@ -1,0 +1,85 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_predict_conflicts_conflicting_pair",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:predict_conflicts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "predict_conflicts",
+    "arguments": {
+      "worktree_ids": [
+        "d100025a-4000-4f00-8a01-000000000001",
+        "d100025a-4000-4f00-8a01-000000000004"
+      ],
+      "target_branch": "370f771a3f7ab6bab858639c83ba753c408b9a05"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_predict_conflicts_conflicting_pair.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "pairs": [
+        {
+          "a": "d100025a-4000-4f00-8a01-000000000001",
+          "b": "d100025a-4000-4f00-8a01-000000000004",
+          "clean": false,
+          "conflict_files": [
+            "README.md"
+          ],
+          "conflict_files_count": 1
+        }
+      ],
+      "target_predictions": [
+        {
+          "worktree_id": "d100025a-4000-4f00-8a01-000000000001",
+          "branch": "trunk",
+          "target_branch": "370f771a3f7ab6bab858639c83ba753c408b9a05",
+          "clean": true,
+          "conflict_files": [],
+          "conflict_files_count": 0
+        },
+        {
+          "worktree_id": "d100025a-4000-4f00-8a01-000000000004",
+          "branch": "synthetic-incoming",
+          "target_branch": "370f771a3f7ab6bab858639c83ba753c408b9a05",
+          "clean": true,
+          "conflict_files": [],
+          "conflict_files_count": 0
+        }
+      ],
+      "errors": []
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "."
+        ]
+      },
+      "recorded": [
+        {
+          "repo": ".",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

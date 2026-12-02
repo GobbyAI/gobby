@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_pipeline_task_ref_unknown",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_pipeline_task_ref_unknown.job",
+      "action_type": "pipeline",
+      "action_config": {
+        "pipeline_name": "synthetic-pipeline",
+        "inputs": {
+          "task_id": "#999"
+        }
+      },
+      "project_id": "3287f3e9-db0d-5792-a75f-82e2c452d4c7",
+      "cron_expr": "0 3 * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

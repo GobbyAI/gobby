@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_stats_agent_run",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP GET /api/skills/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/stats",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "0d43892f-af0a-5b4f-93aa-00d7057a3c56"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_stats_agent_run.sql"
+    }
+  ],
+  "daemon": "own",
+  "mask": []
+}

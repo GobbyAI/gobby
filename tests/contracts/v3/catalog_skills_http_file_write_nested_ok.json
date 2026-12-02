@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_write_nested_ok",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c92d1fd38e3464e54b0fe87a5f9723f1cbbdc84a"
+  ],
+  "ledger_key": "HTTP PUT /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/skills/08e1d53d-03c3-5746-ae63-84634f8196a1/files/references/area/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "e8f03abb-5d7b-5690-80e4-606108aec039"
+    },
+    "body": {
+      "content": "# Guide\n\nRewritten.\n"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_write_nested_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "path": "references/area/guide.md",
+      "file_type": "reference",
+      "size_bytes": 20,
+      "content_hash": "1dd98b7b008d2e0f842dc7067ef9b008e5762308a6f36c8fcb3bc1b2cf089a0d",
+      "content": "# Guide\n\nRewritten.\n"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skill_files",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "skill_id",
+        "path",
+        "file_type",
+        "content_hash",
+        "size_bytes"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "content_hash",
+            "before": "59b182de1d2f5d386513db1cf94ea313295b7ff54b7e334601c7425251d19505",
+            "after": "1dd98b7b008d2e0f842dc7067ef9b008e5762308a6f36c8fcb3bc1b2cf089a0d"
+          },
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "size_bytes",
+            "before": 18,
+            "after": 20
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "skill_event",
+          "event": "skill_updated",
+          "skill_id": "08e1d53d-03c3-5746-ae63-84634f8196a1",
+          "timestamp": "@ts:1@"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_run_job_missing",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:run_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "run_cron_job",
+    "arguments": {
+      "job_id": "7b6c0793-8167-5b2e-8eb7-3ca52679bf4f"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error_code": "cron_job_not_found",
+    "error": "Cron job not found: 7b6c0793-8167-5b2e-8eb7-3ca52679bf4f"
+  },
+  "mask": []
+}

@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_restore_session",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP POST /api/agents/definitions/{definition_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/definitions/fd48bb2c-4fcc-53bf-a754-29ce62d03832/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "catalog_tpl_http_agents_restore_session.sql"
+    }
+  ],
+  "mask": []
+}

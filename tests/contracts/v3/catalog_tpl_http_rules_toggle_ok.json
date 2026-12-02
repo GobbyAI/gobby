@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_toggle_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/rules/{name}/toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/rules/synthetic-tpl-rule-toggle/toggle",
+    "query": {},
+    "headers": {},
+    "body": {
+      "enabled": false
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_rules_toggle_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "rule": {
+        "id": "f67f36c9-939d-52ab-abf4-327b6052dfe0",
+        "name": "synthetic-tpl-rule-toggle",
+        "description": "Synthetic seeded row.",
+        "event": "task_close",
+        "group": null,
+        "when": "False",
+        "match": null,
+        "effects": [
+          {
+            "reason": "synthetic-tpl",
+            "type": "block"
+          }
+        ],
+        "audience": null,
+        "agent_scope": null,
+        "enabled": false,
+        "priority": 100,
+        "source": "installed",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null,
+        "warnings": []
+      }
+    }
+  },
+  "mask": []
+}

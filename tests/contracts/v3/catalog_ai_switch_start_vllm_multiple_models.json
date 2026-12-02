@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_vllm_multiple_models",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_multiple",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/start",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/start",
+    "query": {},
+    "headers": {},
+    "body": {
+      "catalog_key": "qwen3-0.6b-q8",
+      "provider": "vllm"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "model: auto requires exactly one served vLLM model; found 2: synthetic-switch-model, synthetic-second-model"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "switch"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "switch",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": "application/json",
+          "body": null
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

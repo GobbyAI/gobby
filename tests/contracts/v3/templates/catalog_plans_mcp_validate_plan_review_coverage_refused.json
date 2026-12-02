@@ -1,0 +1,107 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_review_coverage_refused",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:alpha",
+  "ledger_key": "MCP gobby-plans:validate_plan_review_coverage",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "validate_plan_review_coverage",
+    "arguments": {
+      "evidence_id": "336c2c26-6dad-5505-9dd2-6e4a1f7e195c",
+      "lane_results": [
+        {
+          "lane_id": "requirements_traceability",
+          "status": "completed",
+          "candidates": []
+        },
+        {
+          "lane_id": "repository_blast_radius",
+          "status": "delegated-verified",
+          "candidates": []
+        },
+        {
+          "lane_id": "runtime_invariants",
+          "status": "completed",
+          "candidates": []
+        }
+      ],
+      "candidate_dispositions": {},
+      "shadow_manifest_status": {
+        "status": "invalid",
+        "diagnostics": [
+          {
+            "code": "synthetic_shadow_failure",
+            "message": "invalid"
+          }
+        ]
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_review_coverage_refused.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [],
+  "mask": [
+    "/response/message",
+    "/response/errors/0/message"
+  ]
+}

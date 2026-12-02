@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_get_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP GET /api/rules/{name}",
+  "request": {
+    "method": "GET",
+    "path": "/api/rules/synthetic-tpl-alpha",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "rule": {
+        "id": "@uuid:1@",
+        "name": "synthetic-tpl-alpha",
+        "description": null,
+        "event": "task_close",
+        "group": "synthetic-tpl-group",
+        "when": "False",
+        "match": null,
+        "effects": [
+          {
+            "reason": "synthetic-tpl",
+            "type": "block"
+          }
+        ],
+        "audience": null,
+        "agent_scope": null,
+        "enabled": true,
+        "priority": 100,
+        "source": "installed",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null,
+        "warnings": []
+      }
+    }
+  },
+  "normalizers": {
+    "/response/body/rule/id": "uuid_ordinal"
+  },
+  "mask": []
+}

@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_stats_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/skills/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/stats",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "163dce6a-ecc3-5f8e-9e56-a5b94258db80"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_stats_browser.sql"
+    }
+  ],
+  "daemon": "own",
+  "mask": []
+}

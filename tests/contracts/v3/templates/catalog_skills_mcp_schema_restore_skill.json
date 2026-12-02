@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_schema_restore_skill",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "restore_skill",
+      "project_id": "e20ad1e7-c4ac-52dc-a0f9-075df233fb80"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

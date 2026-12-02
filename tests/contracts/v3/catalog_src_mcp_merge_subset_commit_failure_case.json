@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_subset_commit_failure_case",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_subset",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_subset",
+    "arguments": {
+      "worktree_id": "d1000269-4000-4f00-8a01-000000000001",
+      "source_branch": "synthetic-side",
+      "paths": [
+        "synthetic/change.txt"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base",
+      "hooks": {
+        "pre-commit": "#!/bin/sh\nprintf '%s\\n' 'Synthetic commit refused.' >&2\nexit 1\n"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_merge_subset_commit_failure_case.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "git commit failed: Synthetic commit refused."
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {
+            "files": {
+              "before": {
+                "README.md": "fadf2c197596fb83ea665ace2fa6e791066ccffccd4ceb1cfa7606ee08623560",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": "f0afd8744262088a8beb4761c74289284104cb051f9b08de8495e2c2b78cd996",
+                "synthetic/post-commit.txt": null
+              },
+              "after": {
+                "README.md": "fadf2c197596fb83ea665ace2fa6e791066ccffccd4ceb1cfa7606ee08623560",
+                "synthetic/change.txt": "626993cedea0b0c0088511b544bf3ea3a76f5a036422e0fc7979550da173212f",
+                "notes/trunk.txt": "f0afd8744262088a8beb4761c74289284104cb051f9b08de8495e2c2b78cd996",
+                "synthetic/post-commit.txt": null
+              }
+            },
+            "status": {
+              "before": [],
+              "after": [
+                "A  synthetic/change.txt"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

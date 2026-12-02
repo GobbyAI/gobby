@@ -7,7 +7,7 @@
   "credential": "agent_run:seat",
   "daemon": "own",
   "tags": [
-    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
   ],
   "ledger_key": "HTTP POST /api/runtime/handshake",
   "request": {
@@ -78,7 +78,9 @@
             "password": ""
           },
           "qdrant": {
-            "mode": "unavailable"
+            "mode": "direct",
+            "url": "@default_vectors_url@",
+            "api_key": ""
           },
           "embed": {
             "mode": "daemon"

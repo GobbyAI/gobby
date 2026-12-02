@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_create_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/variables",
+  "request": {
+    "method": "POST",
+    "path": "/api/variables",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic_tpl_created",
+      "value": 3,
+      "description": "Synthetic."
+    }
+  },
+  "mask": [
+    "/response/body/variable/created_at",
+    "/response/body/variable/updated_at"
+  ],
+  "normalizers": {
+    "/response/body/variable/id": "uuid_ordinal"
+  }
+}

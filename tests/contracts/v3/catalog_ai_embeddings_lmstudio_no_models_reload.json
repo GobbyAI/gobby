@@ -1,0 +1,103 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_lmstudio_no_models_reload",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "lms_reload",
+  "tags": [
+    "head:0450f54d870b47d59c835b6ba4938e5e777f854b"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "catalog ai lmstudio reload"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "embeddings": [
+        [
+          0.25,
+          0.5
+        ]
+      ],
+      "model": "synthetic-embed",
+      "dim": 2
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "lmstudio"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "lmstudio",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "catalog ai lmstudio reload"
+            ],
+            "model": "synthetic-embed",
+            "encoding_format": "base64"
+          }
+        },
+        {
+          "fake": "lmstudio",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "catalog ai lmstudio reload"
+            ],
+            "model": "synthetic-embed",
+            "encoding_format": "base64"
+          }
+        }
+      ]
+    },
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "lms"
+        ]
+      },
+      "recorded": [
+        {
+          "name": "lms",
+          "argv": [
+            "ps"
+          ]
+        },
+        {
+          "name": "lms",
+          "argv": [
+            "load",
+            "qwen/qwen3-embedding-0.6b@q8_0",
+            "-y"
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

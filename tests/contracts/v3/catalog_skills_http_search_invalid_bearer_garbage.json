@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_search_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "tags": [
+    "head:81e52006568c9e0d496cfe3b062ef529670ba630"
+  ],
+  "ledger_key": "HTTP GET /api/skills/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/search",
+    "query": {
+      "q": "synwafc3dd4422",
+      "project_id": "2e79bcc5-05ae-5d0f-99d2-889eea0df5a7"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "2e79bcc5-05ae-5d0f-99d2-889eea0df5a7"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_search_invalid_bearer_garbage.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "invalid_token"
+    }
+  },
+  "mask": []
+}

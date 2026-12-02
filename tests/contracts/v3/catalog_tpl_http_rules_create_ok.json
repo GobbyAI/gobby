@@ -1,0 +1,69 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_create_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP POST /api/rules",
+  "request": {
+    "method": "POST",
+    "path": "/api/rules",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-rule-created",
+      "definition": {
+        "event": "task_close",
+        "when": "False",
+        "effects": [
+          {
+            "type": "block",
+            "reason": "synthetic-tpl"
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "rule": {
+        "id": "@uuid:1@",
+        "name": "synthetic-tpl-rule-created",
+        "description": null,
+        "event": "task_close",
+        "group": null,
+        "when": "False",
+        "match": null,
+        "effects": [
+          {
+            "reason": "synthetic-tpl",
+            "type": "block"
+          }
+        ],
+        "audience": null,
+        "agent_scope": null,
+        "enabled": true,
+        "priority": 100,
+        "source": "custom",
+        "tags": [
+          "user"
+        ],
+        "project_id": null,
+        "warnings": []
+      }
+    }
+  },
+  "normalizers": {
+    "/response/body/rule/id": "uuid_ordinal"
+  },
+  "mask": []
+}

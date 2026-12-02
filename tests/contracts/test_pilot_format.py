@@ -41,6 +41,7 @@ from tests.contracts import (
     recorder_v3_seeds,
     recorder_v3_startup,
 )
+from tests.contracts.catalog.harness_startup import HARNESS_STARTUP_KEYS
 from tests.contracts.normalizers_v3 import NormalizationError, Window
 from tests.contracts.pilot_format_cases import FAMILY, _case, _load, _loads, _refused
 from tests.contracts.recorder_daemon_v3 import _apply_schema, _seed_rows
@@ -511,6 +512,8 @@ def test_loader_and_applier_agree_on_the_startup_key_set() -> None:
         | recorder_v3_startup.PILOT_STARTUP_KEYS
         | set(recorder_v3_startup.DAEMON_VARIABLE_KEYS)
         | run
+        # The recorder daemon applies these before the start; the applier refuses them.
+        | HARNESS_STARTUP_KEYS
     )
     assert corpus_v3.STARTUP_KEYS == expected, (
         f"the loader keys {sorted(corpus_v3.STARTUP_KEYS)} differ from {sorted(expected)}"

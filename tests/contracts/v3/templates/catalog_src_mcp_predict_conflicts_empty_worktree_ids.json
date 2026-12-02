@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_predict_conflicts_empty_worktree_ids",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:predict_conflicts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "predict_conflicts",
+    "arguments": {
+      "worktree_ids": []
+    }
+  },
+  "mask": []
+}

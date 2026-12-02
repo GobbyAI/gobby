@@ -461,6 +461,23 @@ def test_http_request_path_must_match_its_ledger_route_segment_by_segment(
 
 
 @pytest.mark.unit
+def test_http_ledger_path_converter_spans_nonempty_segments(tmp_path: Path) -> None:
+    template = "/api/synthetic/branches/{branch_name:path}/commits"
+    path = "/api/synthetic/branches/feature/slash/commits"
+
+    plain = _routed_http(template.replace(":path", ""), path)
+    empty = _routed_http(template, "/api/synthetic/branches//commits")
+    missing = _routed_http(template, "/api/synthetic/branches/commits")
+    for directory, invalid in (("plain", plain), ("empty", empty), ("missing", missing)):
+        corpus = _write_corpus(tmp_path / directory, version=3, cases=[invalid])
+        with pytest.raises(CorpusError, match="does not match request path"):
+            corpus_v3.load_cases(corpus)
+
+    routed = _routed_http(template, path)
+    assert _load_or_refusal(tmp_path / "routed", [routed]) == [routed]
+
+
+@pytest.mark.unit
 def test_a_response_collection_may_be_declared_unordered_by_a_key(tmp_path: Path) -> None:
     body = [{"name": "alpha"}, {"name": "beta"}]
     response = {"status": 200, "headers": {}, "body": body}

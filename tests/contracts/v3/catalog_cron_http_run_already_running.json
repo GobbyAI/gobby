@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_run_already_running",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP POST /api/cron/jobs/{job_id}/run",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs/3b3d2b4b-00c8-56cf-84e1-769cbcf2a6f8/run",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_run_already_running.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "code": "cron_job_already_running",
+        "message": "Cron job already has an active run: 3b3d2b4b-00c8-56cf-84e1-769cbcf2a6f8"
+      }
+    }
+  },
+  "mask": []
+}

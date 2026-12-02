@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_list_session",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/agents/definitions",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/definitions",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "mask": []
+}

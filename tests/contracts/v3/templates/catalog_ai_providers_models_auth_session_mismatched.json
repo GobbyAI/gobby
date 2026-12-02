@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_models_auth_session_mismatched",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "models_matrix",
+  "ledger_key": "HTTP GET /api/providers/models",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/models",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "c0c0e514-4a1b-4c2d-8e3f-00000000a1a1"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-ai-caller"
+      }
+    },
+    {
+      "sql": "catalog_ai_providers_models_auth_session_mismatched.sql"
+    }
+  ],
+  "mask": []
+}

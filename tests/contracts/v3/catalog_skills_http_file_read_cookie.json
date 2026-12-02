@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_read_cookie",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/25ab6949-16fc-5d90-ab65-16108bb56691/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "b1650bf0-e2d9-5b0a-83cd-a332ba19ef43"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_read_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "path": "guide.md",
+      "file_type": "reference",
+      "size_bytes": 18,
+      "content_hash": "59b182de1d2f5d386513db1cf94ea313295b7ff54b7e334601c7425251d19505",
+      "content": "# Guide\n\nRead me.\n"
+    }
+  },
+  "mask": []
+}

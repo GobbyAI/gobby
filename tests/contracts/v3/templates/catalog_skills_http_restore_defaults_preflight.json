@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_restore_defaults_preflight",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/skills/restore-defaults",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/skills/restore-defaults",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "31e93f12-1ba8-580b-a2a8-d41d6a6326ac",
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

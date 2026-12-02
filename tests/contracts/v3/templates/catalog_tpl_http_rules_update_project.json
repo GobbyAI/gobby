@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_update_project",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/rules/{name}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/rules/synthetic-tpl-rule-scoped",
+    "query": {
+      "project_id": "a727a447-f640-5084-815c-7384b31b66f1"
+    },
+    "headers": {},
+    "body": {
+      "enabled": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_tpl_http_rules_update_project.sql"
+    }
+  ],
+  "mask": []
+}

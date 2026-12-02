@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_run_get_existing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/runs/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/runs/738e2327-f5a6-5956-8c1b-7532ad6d9c92",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_run_get_existing.sql"
+    }
+  ],
+  "mask": []
+}

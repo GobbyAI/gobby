@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_update_project",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/rules/{name}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/rules/synthetic-tpl-rule-scoped",
+    "query": {
+      "project_id": "a727a447-f640-5084-815c-7384b31b66f1"
+    },
+    "headers": {},
+    "body": {
+      "enabled": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_tpl_http_rules_update_project.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "rule": {
+        "id": "8c627db5-77e1-5a97-81d1-25a017fd279f",
+        "name": "synthetic-tpl-rule-scoped",
+        "event": "task_close",
+        "effects": [
+          {
+            "reason": "synthetic-tpl",
+            "type": "block"
+          }
+        ],
+        "group": null,
+        "when": "False",
+        "match": null,
+        "enabled": false,
+        "priority": 100,
+        "description": "Synthetic seeded row.",
+        "source": "project",
+        "tags": [
+          "synthetic"
+        ],
+        "warnings": []
+      }
+    }
+  },
+  "mask": []
+}

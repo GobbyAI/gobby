@@ -1,0 +1,103 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_branches_local_upstream_worktree",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/branches",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/branches",
+    "query": {
+      "project_id": "b92651f9-e854-5cfb-91d4-47336424e3c9"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_upstream",
+      "origin": {
+        "dir": "origins/catalog_src_http_branches_local_upstream_worktree",
+        "push": {
+          "trunk": "incoming",
+          "published": "incoming"
+        }
+      }
+    },
+    {
+      "sql": "catalog_src_http_branches_local_upstream_worktree.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "branches": [
+        {
+          "name": "incoming",
+          "is_current": false,
+          "is_remote": false,
+          "ahead": 0,
+          "behind": 0,
+          "last_commit_date": "2026-01-01 00:00:02 +0000",
+          "worktree_id": "69c83274-18fd-535b-8f80-23ed70f031cd"
+        },
+        {
+          "name": "trunk",
+          "is_current": true,
+          "is_remote": false,
+          "ahead": 1,
+          "behind": 1,
+          "last_commit_date": "2026-01-01 00:00:03 +0000",
+          "worktree_id": null
+        },
+        {
+          "name": "origin",
+          "is_current": false,
+          "is_remote": true,
+          "ahead": 0,
+          "behind": 0,
+          "last_commit_date": "2026-01-01 00:00:02 +0000",
+          "worktree_id": null
+        },
+        {
+          "name": "published",
+          "is_current": false,
+          "is_remote": true,
+          "ahead": 0,
+          "behind": 0,
+          "last_commit_date": "2026-01-01 00:00:02 +0000",
+          "worktree_id": null
+        }
+      ],
+      "current_branch": "trunk"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

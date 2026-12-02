@@ -12,7 +12,7 @@
 //! whole, status, body and CORS headers. Every other recorded answer is an admitted answer, and
 //! only the caller class the admission decided is compared.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -52,6 +52,7 @@ use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
+use crate::http_replay::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use crate::http_replay::corpus::{self, Case};
 
 /// The front door's shared secret. It is not a credential any recording sends.
@@ -377,6 +378,17 @@ fn door(
     hub: &Arc<Hub>,
     registry: &Arc<BrowserTestingRegistry>,
 ) -> FrontDoor {
+    door_over(&PROBE, home, run_url, hub, registry)
+}
+
+/// The replay's front door over `family` alone.
+fn door_over(
+    family: &'static dyn RouteFamily<FrontDoorState>,
+    home: &Path,
+    run_url: &str,
+    hub: &Arc<Hub>,
+    registry: &Arc<BrowserTestingRegistry>,
+) -> FrontDoor {
     let resolver: Arc<dyn KeyResolver> = Arc::new(ReplayKeys {
         seeded_api_key_hash: api_key_format::hash(&seeded_api_key()),
         minted_hash: api_key_format::hash(&minted_key()),
@@ -402,7 +414,7 @@ fn door(
         .with_session_cookies(verifier)
         .with_agent_authority(hub.clone())
         .with_browser_testing(BrowserTestingOwner::Native, registry.clone(), liveness);
-    let table = RouteTable::new(&[&PROBE], &BTreeMap::new(), &state);
+    let table = RouteTable::new(&[family], &BTreeMap::new(), &state);
     FrontDoor::new(state, table)
 }
 
@@ -750,13 +762,14 @@ fn percent(text: &str) -> String {
         .collect()
 }
 
-/// Sends one recorded case. The Host is the replay's, the credential's headers come next, and
-/// the recorded request's own headers come last, as Python's template headers do.
-async fn send(door: &FrontDoor, case: &Case, credential: &[(String, String)]) -> Observed {
-    let spec = case
-        .request
-        .as_ref()
-        .expect("an http case carries a request");
+/// The request a recorded case puts on the wire, every body placeholder expanded, and the
+/// large-body sizes its answer is contracted with. The Host is the replay's, the credential's
+/// headers come next, and the recorded request's own headers come last, as Python's template
+/// headers do.
+fn wire_request(spec: &Value, credential: &[(String, String)]) -> (Request<Body>, BTreeSet<usize>) {
+    // The probe serves no recording, so only the request's placeholders expand.
+    let (spec, _, lengths) =
+        expand_body_placeholders(spec, Value::Null).expect("the request's placeholders expand");
     let method =
         Method::from_bytes(spec["method"].as_str().expect("method").as_bytes()).expect("a method");
     let uri = target(
@@ -787,6 +800,16 @@ async fn send(door: &FrontDoor, case: &Case, credential: &[(String, String)]) ->
             HeaderValue::from_str(value).expect("a header value"),
         );
     }
+    (request, lengths)
+}
+
+/// Sends one recorded case and contracts its answer, through the pair every replay leg uses.
+async fn send(door: &FrontDoor, case: &Case, credential: &[(String, String)]) -> Observed {
+    let spec = case
+        .request
+        .as_ref()
+        .expect("an http case carries a request");
+    let (request, lengths) = wire_request(spec, credential);
     let peer: SocketAddr = PEER.parse().expect("the peer address");
     let response = door.handle(request, peer, false).await;
     let status = response.status().as_u16();
@@ -818,6 +841,10 @@ async fn send(door: &FrontDoor, case: &Case, credential: &[(String, String)]) ->
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
+    // A declared answer pointer addresses the body inside the response.
+    let body = contract_body_placeholders(json!({ "body": body }), &lengths, &case.b64json_answers)
+        ["body"]
+        .take();
     Observed {
         status,
         body,
@@ -825,6 +852,124 @@ async fn send(door: &FrontDoor, case: &Case, credential: &[(String, String)]) ->
         answered,
         class,
     }
+}
+
+/// A shared base64url-JSON vector (`tests/contracts/b64json_vectors.json`): its placeholder and
+/// the value it encodes to.
+fn b64json_vector(id: &str) -> (Value, String) {
+    let path = v3_dir().join("../b64json_vectors.json");
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read vectors")).expect("json");
+    let vector = file["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .find(|vector| vector["id"] == id)
+        .expect("the vector is present");
+    (
+        vector["placeholder"].clone(),
+        vector["encoded"].as_str().expect("encoded").to_owned(),
+    )
+}
+
+/// The generated text a `@large_body:40@` placeholder stands for.
+const LARGE_40: &str = "synthetic large body text. synthetic lar";
+
+#[tokio::test]
+async fn a_callers_case_sends_its_body_placeholders_expanded() {
+    let (placeholder, encoded) = b64json_vector("RT_PREFIX");
+    let spec = json!({
+        "method": "POST",
+        "path": "/api/synthetic",
+        "query": {"cursor": placeholder.clone(), "text": "@large_body:40@"},
+        "headers": {},
+        "body": {"cursor": placeholder, "text": "@large_body:40@"},
+    });
+
+    let (request, lengths) = wire_request(&spec, &[]);
+
+    assert_eq!(lengths, BTreeSet::from([40]));
+
+    let uri = request.uri().to_string();
+    let sent = request.into_body().collect().await.expect("a body");
+    let sent = String::from_utf8(sent.to_bytes().to_vec()).expect("utf-8");
+    assert_eq!(
+        sent,
+        format!(r#"{{"cursor":"{encoded}","text":"{LARGE_40}"}}"#)
+    );
+    assert_eq!(
+        uri,
+        format!(
+            "/api/synthetic?cursor={encoded}&text={}",
+            LARGE_40.replace(' ', "%20")
+        )
+    );
+}
+
+/// Claims every path and answers an admitted request with the body it received.
+struct EchoProbe;
+
+impl RouteFamily<FrontDoorState> for EchoProbe {
+    fn name(&self) -> &'static str {
+        "callers_echo_probe"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api"]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new().route(
+            "/{*rest}",
+            any(|request: Request<Body>| async { Response::new(request.into_body()) }),
+        )
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+}
+
+static ECHO: EchoProbe = EchoProbe;
+
+/// What [`send`] observes of a placeholder case that declares `answers`, through a door that
+/// echoes the body it received. No database is reached.
+async fn echoed(body: &Value, answers: &[&str]) -> Observed {
+    let home = tempfile::tempdir().expect("a Gobby home");
+    let door = door_over(
+        &ECHO,
+        home.path(),
+        "postgresql://test@127.0.0.1:1/test",
+        &Arc::new(Hub::seeded()),
+        &Arc::new(BrowserTestingRegistry::new()),
+    );
+    let mut case = callers_cases().swap_remove(0);
+    case.request = Some(json!({
+        "method": "POST",
+        "path": "/api/synthetic",
+        "query": {},
+        "headers": {"content-type": "application/json"},
+        "body": body,
+    }));
+    case.b64json_answers = answers.iter().map(|&pointer| pointer.to_owned()).collect();
+    send(&door, &case, &[bearer(&seeded_api_key())]).await
+}
+
+#[tokio::test]
+async fn a_callers_answer_contracts_as_the_case_declares() {
+    let (placeholder, encoded) = b64json_vector("RT_PREFIX");
+    let body = json!({"cursor": placeholder, "text": "@large_body:40@"});
+
+    let declared = echoed(&body, &["/response/body/cursor"]).await;
+    let undeclared = echoed(&body, &[]).await;
+
+    assert_eq!(
+        (undeclared.status, &undeclared.body["cursor"]),
+        (200, &Value::String(encoded)),
+        "the door received the expanded value"
+    );
+    assert_eq!(undeclared.body["text"], "@large_body:40@");
+    assert_eq!((declared.status, declared.body), (200, body));
 }
 
 /// The recorded `access-control-` headers, as sorted pairs.

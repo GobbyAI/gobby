@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_crash_build_before_names",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP POST /api/embeddings/switch/resume",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/resume",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_empty_projects.sql"
+    },
+    {
+      "sql": "catalog_ai_switch_crash_prebuild.sql"
+    },
+    {
+      "hold_qdrant": {
+        "method": "PUT",
+        "path_prefix": "/collections/tool_embeddings@1024-cafe4080",
+        "nth": 1
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/embeddings/switch/resume",
+        "credential": "operator",
+        "body": null
+      }
+    },
+    {
+      "restart_daemon": {
+        "qdrant": true,
+        "timeout_seconds": 30
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "qdrant_state",
+      "match": {
+        "wait_for_absent": {
+          "collection": "gobby_github_issues@retired",
+          "deadline_seconds": 30
+        }
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_usage_transient_failure",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "usage_agy_fail",
+  "ledger_key": "HTTP GET /api/providers/{provider}/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/agy/usage",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_providers_usage_transient_failure.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/observed_at",
+    "/response/body/details/components/agy:synthetic-daily/source_observed_at"
+  ]
+}

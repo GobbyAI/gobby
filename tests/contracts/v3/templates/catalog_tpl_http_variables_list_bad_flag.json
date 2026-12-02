@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_list_bad_flag",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/variables",
+  "request": {
+    "method": "GET",
+    "path": "/api/variables",
+    "query": {
+      "enabled": "sometimes"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

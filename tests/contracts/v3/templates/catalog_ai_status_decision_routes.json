@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_status_decision_routes",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_dec_split",
+  "ledger_key": "HTTP GET /api/llm/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

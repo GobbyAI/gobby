@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_status_invalid_resolution_id",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_status",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_status",
+    "arguments": {
+      "resolution_id": "synthetic-invalid"
+    }
+  },
+  "mask": []
+}

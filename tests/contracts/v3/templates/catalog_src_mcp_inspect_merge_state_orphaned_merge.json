@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_inspect_merge_state_orphaned_merge",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_offline",
+  "ledger_key": "MCP gobby-merge:inspect_merge_state",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "inspect_merge_state",
+    "arguments": {
+      "worktree_id": "d1000270-4000-4f00-8a01-000000000001"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_inspect_merge_state_orphaned_merge.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-merge/tools/merge_start",
+        "credential": "operator",
+        "body": {
+          "worktree_id": "d1000270-4000-4f00-8a01-000000000001",
+          "source_branch": "trunk",
+          "target_branch": "synthetic-incoming"
+        },
+        "expect": "tool_failure"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_inspect_merge_state_orphaned_merge_after.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

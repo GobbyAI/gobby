@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_status_grant_insufficient_capability",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:grant_wrong_capability",
+  "ledger_key": "HTTP GET /api/llm/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

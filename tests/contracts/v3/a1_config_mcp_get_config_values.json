@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
   ],
   "ledger_key": "MCP gobby-config:get_config_values",
   "invocation": {
@@ -23,8 +23,8 @@
       "server_name": "gobby-config",
       "tool_name": "get_config_values",
       "content_kind": "json",
-      "total_chars": 63740,
-      "stored_chars": 63740,
+      "total_chars": 63780,
+      "stored_chars": 63780,
       "retrieval_available": true,
       "guidance": "@mask@",
       "result_id": "@mask@",
