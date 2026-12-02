@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use axum::http::request::Parts;
+use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
 use super::authority::DispatchedPair;
@@ -260,6 +261,11 @@ pub(super) async fn dispatch_mcp(
                 offload: true,
                 cli_internal: false,
                 intent: leg.intent,
+                form: if tool_result {
+                    ResultForm::CallToolResult
+                } else {
+                    ResultForm::Plain
+                },
             };
             let completed = completion::finish(hook, finish, result).await;
             drop(reply);

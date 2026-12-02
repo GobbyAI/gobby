@@ -43,6 +43,7 @@ use gobby_core::admission::Admission;
 use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
 use super::argument_check;
@@ -409,6 +410,7 @@ impl Call<'_> {
                             offload: true,
                             cli_internal: false,
                             intent: read.intent.as_deref(),
+                            form: ResultForm::Plain,
                         };
                         completion::finish(hook, finish, result).await
                     }

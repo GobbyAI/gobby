@@ -36,6 +36,7 @@ use gobby_core::admission::{Admission, Caller};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -593,6 +594,7 @@ impl CallEntry {
                     offload: leg.offload,
                     cli_internal: false,
                     intent: None,
+                    form: ResultForm::Plain,
                 };
                 completion::finish(&**self.tools.post_dispatch(), finish, result).await
             }

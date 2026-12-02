@@ -437,6 +437,21 @@ impl Hub {
             .map(|row| (row.get(0), row.get(1), row.get(2)))
             .collect()
     }
+
+    /// Every stored result's content kind and content.
+    fn stored_content(&self) -> Vec<(String, String)> {
+        let mut client =
+            connect_readwrite_without_grant(self.run.url()).expect("connect the run database");
+        client
+            .query(
+                "SELECT content_kind, content FROM tool_results ORDER BY created_at",
+                &[],
+            )
+            .expect("read the stored results")
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -924,6 +939,67 @@ fn a_lost_reply_answers_that_the_call_may_have_run_with_no_after_phase() {
         assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
     });
     assert!(hub.stored().is_empty());
+}
+
+fn as_tool_result(reply: &mut Value) {
+    reply["result_type"] = json!("call_tool_result");
+}
+
+/// An endpoint reply carrying an MCP tool result completes as one: the after phase gets it
+/// as a `call_tool_result`, so Python rehydrates the model, and a large text block is stored
+/// as its text, not as the JSON of the result around it.
+#[test]
+fn an_endpoint_tool_result_reaches_the_after_phase_and_offload_as_a_tool_result() {
+    let hub = Hub::start();
+    let block = "y".repeat(LARGE);
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        fixture.endpoint(Ep::Echo(
+            json!({"content": [{"type": "text", "text": block}], "isError": false}),
+            as_tool_result,
+        ));
+        let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+        let envelope = parsed(&result);
+        assert_eq!(
+            (&envelope["offloaded"], &envelope["content_kind"]),
+            (&json!(true), &json!("text")),
+            "{}",
+            text(&result).chars().take(400).collect::<String>()
+        );
+        let ops = fixture.log.ops();
+        assert_eq!(fixture.phases(), ["before", "after"]);
+        assert_eq!(ops[1]["result_type"], "call_tool_result");
+        assert_eq!(ops[1]["result"]["content"][0]["type"], "text");
+    });
+    assert!(
+        hub.stored_content() == [("text".to_owned(), block)],
+        "the block was stored as its text"
+    );
+}
+
+/// An endpoint tool result carrying an image stays inline whatever its size, as Python keeps
+/// a non-text result: nothing is stored and the result answers as it stands.
+#[test]
+fn an_endpoint_tool_result_with_an_image_stays_inline() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub, true).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        let image = json!({"type": "image", "data": "A".repeat(LARGE), "mimeType": "image/png"});
+        fixture.endpoint(Ep::Echo(
+            json!({"content": [image.clone()], "isError": false}),
+            as_tool_result,
+        ));
+        let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+        assert!(
+            result["content"] == json!([image]),
+            "the image answered inline: {}",
+            result.to_string().chars().take(400).collect::<String>()
+        );
+        assert_eq!(fixture.phases(), ["before", "after"]);
+    });
+    assert!(hub.stored_content().is_empty());
 }
 
 /// A 17 MiB result runs once, is too large for the after phase, which is skipped, and

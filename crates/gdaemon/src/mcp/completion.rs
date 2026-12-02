@@ -62,6 +62,8 @@ pub struct CompletionInput<'a> {
     pub intent: Option<&'a str>,
     /// The dispatched result.
     pub result: Value,
+    /// Which kind of value the result is, as the dispatch that produced it says.
+    pub form: ResultForm,
 }
 
 /// The completion pipeline as the gateway's post-dispatch hook: the after phase over the
@@ -88,10 +90,10 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             dispatched: input.fin.clone(),
             scope: input.scope.clone(),
             cli_internal: input.cli_internal,
-            result_type: if input.result.is_object() {
-                "dict"
-            } else {
-                "other"
+            result_type: match input.form {
+                ResultForm::CallToolResult => "call_tool_result",
+                ResultForm::Plain if input.result.is_object() => "dict",
+                ResultForm::Plain => "other",
             }
             .to_owned(),
             result: input.result.clone(),
@@ -130,7 +132,7 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             }
         };
         let result = Json::from(&input.result);
-        let envelope = match decide(&cfg, server, tool, &result, ResultForm::Plain, false) {
+        let envelope = match decide(&cfg, server, tool, &result, input.form, false) {
             OffloadDecision::Inline => return None,
             OffloadDecision::TooLarge(serialized) => {
                 let total = serialized.text.chars().count();
@@ -272,6 +274,8 @@ pub struct Finish<'a> {
     pub offload: bool,
     pub cli_internal: bool,
     pub intent: Option<&'a str>,
+    /// Which kind of value the dispatched result is.
+    pub form: ResultForm,
 }
 
 /// What `hook` makes of `result`: the full completion when the call carries an authorized
@@ -294,6 +298,7 @@ pub async fn finish(hook: &dyn PostDispatch, finish: Finish<'_>, result: Value) 
         cli_internal: finish.cli_internal,
         intent: finish.intent,
         result,
+        form: finish.form,
     })
     .await
 }

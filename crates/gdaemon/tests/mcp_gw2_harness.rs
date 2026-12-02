@@ -661,6 +661,67 @@ fn an_openapi_result_is_repaired_before_a_synthetic_after_rule_reads_it() {
     harness.teardown();
 }
 
+/// The value the session variable `name` holds for `session`, or empty.
+fn session_variable(harness: &GatewayHarness, session: &str, name: &str) -> String {
+    let rows = harness.query(
+        "SELECT COALESCE(variables->>$2, '') FROM session_variables
+         WHERE session_id = $1::text::uuid",
+        &[&session, &name],
+    );
+    rows.first()
+        .map(|row| row.get::<_, String>(0))
+        .unwrap_or_default()
+}
+
+/// A Proxy result that is an MCP tool result reaches a synthetic after rule as the model, so
+/// the rule reads its `content` blocks.
+#[test]
+fn an_after_rule_reads_the_content_of_a_proxied_tool_result() {
+    let harness = GatewayHarness::start(HarnessOptions {
+        configure: Some(Box::new(|context| {
+            seed_session_from(
+                context,
+                PIPELINE_SESSION,
+                SEED_MACHINE_ID,
+                SEED_PROJECT_ID,
+                "pipeline",
+            )
+        })),
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: true,
+    });
+    let mcp = harness.mcp_session();
+    create_rule(
+        &harness,
+        "fixture-read-output-content",
+        json!({
+            "event": "after_tool",
+            "when": "event.data.get('mcp_server') == 'fixture-echo'",
+            "effects": [{
+                "type": "set_variable",
+                "variable": "fixture_output_text",
+                "value": "event.data.get('tool_output').content[0].text",
+            }],
+        }),
+    );
+    let answered = call_tool(
+        &harness,
+        &mcp,
+        json!({
+            "server_name": "fixture-echo",
+            "tool_name": "echo_payload",
+            "arguments": {"payload": "read through content"},
+            "session_id": PIPELINE_SESSION,
+        }),
+    );
+    assert_eq!(text(&answered), "read through content", "{answered}");
+    assert_eq!(
+        session_variable(&harness, PIPELINE_SESSION, "fixture_output_text"),
+        "read through content"
+    );
+    harness.teardown();
+}
+
 // ---------------------------------------------------------------------------------------
 // Daemon-owned calls from an in-process caller.
 
