@@ -88,11 +88,17 @@ mod logging;
 #[path = "loopback_network.rs"]
 mod loopback_network;
 
+#[path = "mcp_caller_equivalence.rs"]
+mod mcp_caller_equivalence;
+
 #[path = "mcp_caller_sessions.rs"]
 mod mcp_caller_sessions;
 
 #[path = "mcp_cancel.rs"]
 mod mcp_cancel;
+
+#[path = "mcp_compat_client.rs"]
+mod mcp_compat_client;
 
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]

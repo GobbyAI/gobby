@@ -33,12 +33,14 @@ use gobby_core::admission::{Admission, Caller, InternalCall, InternalCallError, 
 use gobby_core::family::{Extensions as ContextExtensions, IDENTITY_ENTRY_HEADERS};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_credential::SESSION_SELECTOR_HEADERS;
+use serde_json::Value as Json;
 
 use super::FrontDoorState;
 use super::admission::cookie::{SESSION_COOKIE, class_a_candidate, session_cookie};
 use super::auth::{AuthState, FRONT_DOOR_PROOF_HEADER, KeyIdentity, ResolvedKey};
 use super::health::BackendState;
 use super::proxy::{self, ForwardError};
+use crate::mcp::authority::DaemonOwnedAuthority;
 use crate::startup::StartForm;
 
 /// The project headers a bearer binds beside its session selectors.
@@ -202,6 +204,18 @@ impl InternalCaller {
         *request.uri_mut() = uri;
         *request.headers_mut() = headers;
         Ok(request)
+    }
+}
+
+impl InternalCaller {
+    /// Sends one daemon-owned `tools/call` to the compatibility endpoint under
+    /// `authority`, with `body` as the call.
+    pub fn forward_daemon_owned<'a>(
+        &'a self,
+        _authority: &'a DaemonOwnedAuthority,
+        _body: Json,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async { Err(InternalCallError::DaemonOwnedUnsupported) })
     }
 }
 

@@ -2,9 +2,11 @@
 //! every Native dispatch passes through (docs/contracts/internal-mcp.md).
 
 mod argument_check;
+pub mod authority;
 pub mod call_tool;
 pub mod caller_sessions;
 pub mod cancel;
+pub mod compat_client;
 pub mod discovery;
 pub mod dispatch;
 mod error_code;
