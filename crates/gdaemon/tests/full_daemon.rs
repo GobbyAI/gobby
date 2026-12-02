@@ -1014,9 +1014,20 @@ main()
         assert_eq!(specs.len(), rows.len());
         for spec in specs {
             let row = rows.iter().find(|row| row["group"] == spec.group).unwrap();
-            let expected: Vec<_> = row["segments"]
-                .as_array()
-                .unwrap()
+            let segments = row["segments"].as_array().unwrap();
+            let all_steps: Vec<&Value> = segments
+                .iter()
+                .flat_map(|segment| segment["steps"].as_array().unwrap())
+                .collect();
+            // A listed skip ends the iteration only when every later step shares its error scope.
+            let ends_iteration = |step: &Value| {
+                let at = all_steps.iter().position(|listed| *listed == step).unwrap();
+                step["skip_rest_on_error"].as_bool().unwrap_or(false)
+                    && all_steps[at + 1..]
+                        .iter()
+                        .all(|later| later["error_scope"] == step["error_scope"])
+            };
+            let expected: Vec<_> = segments
                 .iter()
                 .map(|segment| {
                     let steps = segment["steps"].as_array().unwrap();
@@ -1029,7 +1040,7 @@ main()
                         },
                         "native" => SegmentSpec::Native {
                             step: names.into_iter().next().unwrap(),
-                            skip_rest_on_error: steps[0]["skip_rest_on_error"].as_bool().unwrap(),
+                            skip_rest_on_error: ends_iteration(&steps[0]),
                         },
                         kind => panic!("unknown periodic segment kind {kind}"),
                     }
