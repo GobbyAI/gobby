@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use dispatch::PreDispatch;
-use preflight::WorkerHandle;
+use preflight::{Preflight, WorkerHandle};
 
 /// The policy bound by the production gateway constructor.
 pub fn serve_policy<C: WorkerChannel + Send + 'static>(
-    _worker: WorkerHandle<C>,
+    worker: WorkerHandle<C>,
 ) -> Option<Arc<dyn PreDispatch>> {
-    None
+    Some(Arc::new(Preflight::new(worker)))
 }
 
 mod argument_check;

@@ -284,14 +284,11 @@ impl Call<'_> {
                 if let Some(leases) = self.tools.leases()
                     && latches_schema_lease(&payload)
                 {
-                    let fenced = if admits_effect(&*policy, &context) {
-                        self.table.fence(&ticket).await.ok()
-                    } else {
-                        None
-                    };
-                    match fenced {
-                        Some(_effect) => leases.record(&context.session_id, &server, &tool).await,
-                        None => leases.skip(&server, &tool),
+                    match self.table.fence(&ticket).await {
+                        Ok(_effect) if admits_effect(&*policy, &context) => {
+                            leases.record(&context.session_id, &server, &tool).await;
+                        }
+                        _ => leases.skip(&server, &tool),
                     }
                 }
                 return answer(call_tool::shape(payload, None));
