@@ -3,6 +3,7 @@
 
 pub mod capabilities;
 pub mod config;
+mod conninfo;
 mod grant;
 mod handshake;
 pub mod secrets;

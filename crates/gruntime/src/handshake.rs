@@ -29,12 +29,12 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
-use url::Url;
 use uuid::Uuid;
 
 use crate::RuntimeState;
 use crate::capabilities::capabilities_from_snapshot;
 use crate::config::{ActiveState, active_state, json_response};
+use crate::conninfo::Conninfo;
 use crate::grant::{grant_unavailable, internal, read_fence, unix_now};
 use crate::secrets::{SecretError, SecretStore};
 
@@ -377,49 +377,29 @@ fn random_password() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// The bootstrap database URL as libpq keywords, with the issued role and password, as
-/// Python's `_interactive_dsn`.
+/// The bootstrap database URL as libpq keywords, with the issued role and password, in the
+/// bytes of Python's `_interactive_dsn`: the hub conninfo
+/// (`conninfo_with_utc_session_timezone(url)`) parsed again by `conninfo_to_dict`, the role and
+/// password set with `dict.update`, and `make_conninfo("", **parsed)`. A URL libpq would refuse
+/// is refused; the logged error names only the refusal.
 fn interactive_dsn(
     database_url: &str,
     role: &str,
     password: &str,
 ) -> Result<String, Box<Response<Body>>> {
-    let url = Url::parse(database_url).map_err(internal)?;
-    let mut parts: Vec<(String, String)> = Vec::new();
-    if let Some(host) = url.host_str() {
-        parts.push(("host".into(), host.trim_matches(['[', ']']).into()));
-    }
-    if let Some(port) = url.port() {
-        parts.push(("port".into(), port.to_string()));
-    }
-    let dbname = url.path().trim_start_matches('/');
-    if !dbname.is_empty() {
-        parts.push(("dbname".into(), dbname.into()));
-    }
-    parts.extend(
-        url.query_pairs()
-            .filter(|(key, _)| key != "user" && key != "password")
-            .map(|(key, value)| (key.into_owned(), value.into_owned())),
-    );
-    with_utc_session_timezone(&mut parts);
-    parts.push(("user".into(), role.into()));
-    parts.push(("password".into(), password.into()));
-    Ok(parts
-        .iter()
-        .map(|(key, value)| {
-            let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
-            format!("{key}='{escaped}'")
-        })
-        .collect::<Vec<_>>()
-        .join(" "))
+    let mut conninfo = Conninfo::from_url(database_url).map_err(internal)?;
+    with_utc_session_timezone(&mut conninfo);
+    let mut conninfo = conninfo.reparsed();
+    conninfo.set("user", role.to_owned());
+    conninfo.set("password", password.to_owned());
+    Ok(conninfo.render())
 }
 
 /// Python's `conninfo_with_utc_session_timezone`: the session options gain
 /// `-ctimezone=UTC` unless a timezone option is already present, matched case-insensitively.
-fn with_utc_session_timezone(parts: &mut Vec<(String, String)>) {
-    let index = parts.iter().position(|(key, _)| key == "options");
-    let options = index.map_or("", |index| parts[index].1.as_str());
-    let lowered = options.to_ascii_lowercase();
+fn with_utc_session_timezone(conninfo: &mut Conninfo) {
+    let options = conninfo.get("options").unwrap_or_default();
+    let lowered = options.to_lowercase();
     if lowered.contains("-ctimezone=") || lowered.contains("-c timezone=") {
         return;
     }
@@ -428,10 +408,7 @@ fn with_utc_session_timezone(parts: &mut Vec<(String, String)>) {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    match index {
-        Some(index) => parts[index].1 = joined,
-        None => parts.push(("options".into(), joined)),
-    }
+    conninfo.set("options", joined);
 }
 
 #[cfg(test)]
