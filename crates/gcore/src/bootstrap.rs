@@ -261,7 +261,7 @@ pub fn parse_hub_database_bootstrap(
         bind_host,
         daemon_port,
         websocket_port: port_field(&yaml, "websocket_port", DEFAULT_WEBSOCKET_PORT),
-        ui_port: 0,
+        ui_port: port_field(&yaml, "ui_port", DEFAULT_UI_PORT),
         front_door,
     }))
 }
