@@ -35,12 +35,15 @@ async def schedule(*, generation: int, bound_natives: list[str]) -> object:
     return await worker.answer(SCHEDULE, params, {"groups": groups})
 
 
-async def start(*, group: str, attempt: str, segment: int, deadline_ms: int | None) -> object:
+async def start(
+    *, group: str, attempt: str, segment: int, deadline_ms: int | None, skip_scopes: list[str]
+) -> object:
     params: dict[str, Any] = {
         "group": group,
         "attempt": attempt,
         "segment": segment,
         "deadline_ms": deadline_ms,
+        "skip_scopes": list(skip_scopes),
     }
     return await base._worker().answer(START, params, {"status": "started", "start_wait_ms": 0})
 

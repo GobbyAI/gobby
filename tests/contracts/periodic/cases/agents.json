@@ -1,0 +1,25 @@
+{
+  "group": "agent-monitor",
+  "first_run_ms": 5000,
+  "next_delay_ms": 30000,
+  "native_step": "reconciliation-pending-reclassify",
+  "monitor_calls": [
+    "reconcile_pending_terminations",
+    "reap_stale_pending",
+    "check_trust_prompts",
+    "check_loop_prompts",
+    "check_approval_prompts",
+    "check_queued_continuation_prompts",
+    "check_periodic_enters",
+    "check_attention_agents",
+    "check_unhealthy_agents",
+    "reap_daemon_stop_orphans",
+    "expire_terminal_run_sessions",
+    "check_initialization_timeout",
+    "check_idle_agents",
+    "check_provider_stalls",
+    "check_completed_task_agents",
+    "check_autonomous_stuck_agents",
+    "refresh_active_run_dispatch_mutexes"
+  ]
+}

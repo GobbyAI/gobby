@@ -55,11 +55,16 @@ StepBody = Callable[[StepContext], Awaitable[None]]
 
 @dataclass(frozen=True, slots=True)
 class StepDef:
-    """One loop step. ``skip_rest_on_error`` ends the iteration when the step fails."""
+    """One loop step.
+
+    ``skip_rest_on_error`` makes the step's failure skip the later steps that share its
+    ``error_scope`` in the same iteration, as the legacy loop's try block around them did.
+    """
 
     name: str
     body: StepBody
     skip_rest_on_error: bool = False
+    error_scope: str = "pass"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +105,7 @@ class _Group:
     captured: bool = False
     capture: object = None
     steps: dict[str, StepDef] = field(default_factory=dict)
+    failed_scopes: set[str] = field(default_factory=set)
 
     def python_from(self, index: int) -> int | None:
         """The first Python segment at or after ``index``."""
@@ -115,6 +121,18 @@ class _Group:
         self.retained = None
         self.captured = False
         self.capture = None
+        self.failed_scopes = set()
+
+    def skips(self, name: str) -> bool:
+        """Whether step ``name`` is in a scope a failure of this attempt has ended."""
+        return self.steps[name].error_scope in self.failed_scopes
+
+    def nothing_left(self, segment: int, after: int) -> bool:
+        """Whether every step after the ``after``-th of ``segment`` is in an ended scope."""
+        later = [*self.plan[segment].steps[after + 1 :]]
+        for planned in self.plan[segment + 1 :]:
+            later.extend(planned.steps)
+        return all(self.skips(name) for name in later)
 
 
 def _decimal(text: str) -> int | None:
@@ -202,8 +220,19 @@ class AttemptRunner:
             return refused("stale_attempt")
         return state
 
-    async def start(self, group: str, attempt: str, segment: int, deadline_ms: int | None) -> Reply:
-        """Start ``segment`` of ``attempt`` under the remaining budget ``deadline_ms``."""
+    async def start(
+        self,
+        group: str,
+        attempt: str,
+        segment: int,
+        deadline_ms: int | None,
+        skip_scopes: Sequence[str] = (),
+    ) -> Reply:
+        """Start ``segment`` of ``attempt`` under the remaining budget ``deadline_ms``.
+
+        ``skip_scopes`` names the scopes a failed native segment of this attempt ended; the
+        segment skips their steps, as it skips those of its own attempt's failed steps.
+        """
         received = self._clock()
         if self._states is None:
             return refused("not_scheduled")
@@ -230,6 +259,7 @@ class AttemptRunner:
         state.retained = None
         state.running = segment
         state.next = state.python_from(segment + 1)
+        state.failed_scopes.update(skip_scopes)
         began: asyncio.Future[Reply] = asyncio.get_running_loop().create_future()
         state.task = asyncio.create_task(
             self._run(state, segment, received, deadline_ms, began),
@@ -297,7 +327,11 @@ class AttemptRunner:
             state.task = None
 
     async def _steps(self, state: _Group, segment: int) -> tuple[list[str], bool]:
-        """Run the segment's steps in order: each failure's message, and whether to skip."""
+        """Run the segment's steps in order: each failure's message, and whether to skip.
+
+        A step in an ended scope is skipped. The second value is true when a failure leaves
+        no later step of the iteration to run.
+        """
         definition = state.definition
         if not state.captured:
             try:
@@ -313,14 +347,18 @@ class AttemptRunner:
             stopping=self._is_closing,
         )
         errors: list[str] = []
-        for name in state.plan[segment].steps:
+        for index, name in enumerate(state.plan[segment].steps):
+            if state.skips(name):
+                continue
             step = state.steps[name]
             try:
                 await step.body(context)
             except Exception as exc:
                 errors.append(_message(exc))
                 if step.skip_rest_on_error:
-                    return errors, True
+                    state.failed_scopes.add(step.error_scope)
+                    if state.nothing_left(segment, index):
+                        return errors, True
         return errors, False
 
     def _is_closing(self) -> bool:
@@ -388,13 +426,18 @@ async def periodic_schedule(*, generation: int, bound_natives: tuple[str, ...]) 
 
 
 async def periodic_start(
-    *, group: str, attempt: str, segment: int, deadline_ms: int | None
+    *,
+    group: str,
+    attempt: str,
+    segment: int,
+    deadline_ms: int | None,
+    skip_scopes: tuple[str, ...] = (),
 ) -> Reply:
     """The ``periodic.start`` op on the current generation's runner."""
     runner = _CURRENT.runner
     if runner is None:
         return refused("not_scheduled")
-    return await runner.start(group, attempt, segment, deadline_ms)
+    return await runner.start(group, attempt, segment, deadline_ms, skip_scopes)
 
 
 async def periodic_poll(*, group: str, attempt: str, segment: int) -> Reply:

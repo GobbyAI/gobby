@@ -5,9 +5,6 @@
 //! runs in the reverse of start order. Hooks run for Native and Compare entries; a Proxy
 //! entry runs nothing.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -86,60 +83,10 @@ pub struct StartReport {
     pub ordinary: Vec<OrdinaryFailure>,
 }
 
-/// A registered job's schedule and its last outcome.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JobStatus {
-    pub enabled: bool,
-    pub interval: Duration,
-    pub last_result: Option<Result<(), String>>,
-}
-
-/// One run of a job.
-pub type JobRun =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
-
-/// Where a lease's jobs are registered and scheduled.
-pub trait JobSink: Send {
-    /// Registers a job. A duplicate name, a zero interval and a registration after the
-    /// sink started are refused.
-    fn register_job(&mut self, name: &str, interval: Duration, run: JobRun) -> anyhow::Result<()>;
-    /// Checks a registration against the rule [`JobSink::register_job`] applies, without
-    /// registering it, so staging refuses every job the commit would refuse.
-    /// `register_job` applies this same check before it registers.
-    fn validate_job(&self, name: &str, interval: Duration) -> anyhow::Result<()>;
-    /// Removes the registered job `name`; an unknown name is ignored. A pass whose commit
-    /// failed for a family removes the jobs it had registered for that family.
-    fn remove_job(&mut self, name: &str);
-    /// The status of the job `name`, when the sink tracks it.
-    fn status(&self, _name: &str) -> Option<JobStatus> {
-        None
-    }
-    /// Every registered job, in registration order.
-    fn statuses(&self) -> Vec<(String, JobStatus)> {
-        Vec::new()
-    }
-}
-
-/// Why a job registration was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JobRefused {
-    /// Only a Native family registers jobs; a Compare family's backend keeps running its own.
-    Compare,
-    /// The sink refused the job, with its reason.
-    Sink(String),
-}
-
 /// One family's view of an activation pass. Only the activation runner builds one.
-///
-/// Registrations are staged. The runner hands them to the job sink only when the whole
-/// pass succeeds; a fatal failure anywhere in the pass discards every staged job, and an
-/// ordinary failure discards only the failing family's.
 pub struct Activation<'a> {
     ctx: &'a FamilyContext,
     mode: FamilyMode,
-    family: &'static str,
-    sink: &'a mut (dyn JobSink + Send),
-    staged: &'a mut Vec<StagedJob>,
 }
 
 impl Activation<'_> {
@@ -152,44 +99,6 @@ impl Activation<'_> {
     pub fn mode(&self) -> FamilyMode {
         self.mode
     }
-
-    /// Stages a job for this lease. A Compare family is refused. A name this pass already
-    /// staged is refused, and so is every registration the sink's own rule
-    /// ([`JobSink::validate_job`]) refuses, so the family sees the refusal here rather
-    /// than when the pass commits.
-    pub fn register_job(
-        &mut self,
-        name: &str,
-        interval: Duration,
-        run: JobRun,
-    ) -> Result<(), JobRefused> {
-        if self.mode != FamilyMode::Native {
-            return Err(JobRefused::Compare);
-        }
-        if self.staged.iter().any(|job| job.name == name) {
-            return Err(JobRefused::Sink(format!(
-                "job {name} is already registered"
-            )));
-        }
-        self.sink
-            .validate_job(name, interval)
-            .map_err(|error| JobRefused::Sink(format!("{error:#}")))?;
-        self.staged.push(StagedJob {
-            family: self.family,
-            name: name.to_owned(),
-            interval,
-            run,
-        });
-        Ok(())
-    }
-}
-
-/// One job staged during an activation pass.
-struct StagedJob {
-    family: &'static str,
-    name: String,
-    interval: Duration,
-    run: JobRun,
 }
 
 /// One family and the backend its route resolved to.
@@ -317,52 +226,36 @@ pub async fn start_families<S: 'static>(
     pass_result(pass)
 }
 
-/// Runs each entry's `activate` once per lease. Jobs staged during the pass reach `jobs`
-/// only when the pass succeeds. A fatal error discards every staged job, deactivates in
-/// reverse the failing family first and then the families activated so far, and returns
-/// the failure, so a retry registers the same names cleanly. A family whose `activate`
-/// failed in the ordinary way counts as activated.
+/// Runs each entry's `activate` once per lease. A fatal error deactivates in reverse the
+/// failing family first and then the families already activated, and returns the failure.
+/// A family whose `activate` failed in the ordinary way counts as activated.
 ///
 /// That unwind shares one deadline across every hook it calls, `unwind_budget` from the
 /// moment the unwind begins, so time spent in a slow `activate` cannot exhaust the cleanup.
-///
-/// Staging applies the sink's own rule, so a family sees a refusal when it stages the
-/// job. An ordinary error discards only that family's staged jobs and marks its name. If
-/// the sink still refuses a job when the pass commits, that is one ordinary failure of the
-/// family that staged it: the jobs this pass registered for that family are removed and
-/// its remaining staged jobs are not registered.
 pub async fn activate_families<S: 'static>(
     entries: &[ActivationEntry<S>],
     ctx: &FamilyContext,
-    jobs: &mut (dyn JobSink + Send),
     unwind_budget: Duration,
 ) -> Result<StartReport, StartFailure> {
-    let mut staged = Vec::new();
     let mut activated = Vec::new();
     let mut report = StartReport::default();
     for entry in start_order(entries) {
         let family = entry.family;
-        let first_staged = staged.len();
         let mut activation = Activation {
             ctx,
             mode: mode_of(entry.backend),
-            family: family.name(),
-            sink: &mut *jobs,
-            staged: &mut staged,
         };
         let outcome = family.activate(&mut activation).await;
         activated.push(entry);
         match outcome {
             Ok(()) => {}
             Err(HookError::Ordinary { message }) => {
-                staged.truncate(first_staged);
                 record_ordinary(ctx, &mut report, family.name(), message);
             }
             Err(HookError::Fatal {
                 message,
                 relaunch_could_clear,
             }) => {
-                drop(staged);
                 let deadline = Instant::now() + unwind_budget;
                 deactivate_families(&activated, StopMode::Stop, deadline).await;
                 return Err(StartFailure {
@@ -373,43 +266,7 @@ pub async fn activate_families<S: 'static>(
             }
         }
     }
-    commit_staged(staged, ctx, jobs, &mut report);
     Ok(report)
-}
-
-/// Hands the staged jobs to the sink in staging order. The first refusal for a family
-/// removes the jobs already registered for it and skips the rest of its staged jobs.
-fn commit_staged(
-    staged: Vec<StagedJob>,
-    ctx: &FamilyContext,
-    jobs: &mut (dyn JobSink + Send),
-    report: &mut StartReport,
-) {
-    let mut registered: Vec<(&'static str, String)> = Vec::new();
-    let mut refused: Vec<&'static str> = Vec::new();
-    for job in staged {
-        if refused.contains(&job.family) {
-            continue;
-        }
-        match jobs.register_job(&job.name, job.interval, job.run) {
-            Ok(()) => registered.push((job.family, job.name)),
-            Err(error) => {
-                refused.push(job.family);
-                for (_, name) in registered
-                    .iter()
-                    .filter(|(family, _)| *family == job.family)
-                {
-                    jobs.remove_job(name);
-                }
-                record_ordinary(
-                    ctx,
-                    report,
-                    job.family,
-                    format!("job {}: {error:#}", job.name),
-                );
-            }
-        }
-    }
 }
 
 /// Runs each entry's `deactivate` in reverse start order and returns every failure. The

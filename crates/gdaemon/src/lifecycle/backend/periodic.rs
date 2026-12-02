@@ -17,7 +17,9 @@ use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::natives::NATIVE_STEPS;
-use crate::periodic::{self, AdmissionDeps, Attachment, DriverHandle, Registry, steps};
+use crate::periodic::{
+    self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor, steps,
+};
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
@@ -160,6 +162,10 @@ impl BackendSupervisor {
             LeaseSource::Daemon => daemon_lease(&self.config.home),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
+        if let Some(recovery) = &self.recovery {
+            agent_monitor::bind(&registry, recovery)?;
+            recovery.monitor_readiness.set_registry(&registry);
+        }
         let started = periodic::start(self.mode, registry, deps);
         // A driver a previous lifetime did not end stops as its command channel closes.
         drop(std::mem::replace(

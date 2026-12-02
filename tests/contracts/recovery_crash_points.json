@@ -451,6 +451,10 @@
         "replaced": true,
         "unchanged": [
           "agent_runs"
+        ],
+        "failed_steps": [
+          "hook_inbox_drain",
+          "periodic_monitor_not_admittable"
         ]
       }
     },
@@ -487,6 +491,10 @@
         "replaced": true,
         "unchanged": [
           "agent_runs"
+        ],
+        "failed_steps": [
+          "hook_barrier_classification",
+          "periodic_monitor_not_admittable"
         ]
       }
     },
@@ -781,6 +789,10 @@
           "sessions",
           "agent_runs",
           "inter_session_messages"
+        ],
+        "failed_steps": [
+          "hook_barrier_classification",
+          "periodic_monitor_not_admittable"
         ]
       }
     },
@@ -1533,6 +1545,10 @@
         "unchanged": [
           "sessions",
           "agent_runs"
+        ],
+        "failed_steps": [
+          "hook_inbox_drain",
+          "periodic_monitor_not_admittable"
         ]
       }
     },
@@ -1615,6 +1631,10 @@
           "sessions",
           "agent_runs",
           "inter_session_messages"
+        ],
+        "failed_steps": [
+          "hook_inbox_drain",
+          "periodic_monitor_not_admittable"
         ]
       }
     },
@@ -2827,6 +2847,10 @@
         "unchanged": [
           "agent_runs",
           "pipeline_executions"
+        ],
+        "failed_steps": [
+          "hook_barrier_classification",
+          "periodic_monitor_not_admittable"
         ]
       }
     },
@@ -2913,6 +2937,10 @@
         "replaced": true,
         "unchanged": [
           "agent_runs"
+        ],
+        "failed_steps": [
+          "hook_barrier_classification",
+          "periodic_monitor_not_admittable"
         ]
       }
     },
@@ -3002,6 +3030,10 @@
           "agent_runs",
           "sessions",
           "inter_session_messages"
+        ],
+        "failed_steps": [
+          "hook_barrier_classification",
+          "periodic_monitor_not_admittable"
         ]
       }
     },

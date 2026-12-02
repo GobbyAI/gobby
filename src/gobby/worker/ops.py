@@ -242,7 +242,13 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
     DomainOp(
         name="periodic.start",
         func="gobby.worker.periodic.runtime:periodic_start",
-        params={"group": Str(), "attempt": Str(), "segment": Int(), "deadline_ms": Optional(Int())},
+        params={
+            "group": Str(),
+            "attempt": Str(),
+            "segment": Int(),
+            "deadline_ms": Optional(Int()),
+            "skip_scopes": StrArray(),
+        },
     ),
     DomainOp(
         name="periodic.poll",
