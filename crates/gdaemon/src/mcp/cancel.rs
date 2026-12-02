@@ -47,7 +47,7 @@ use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};
 use super::intercept::{self, Invoked, NativeTools, Target};
 use super::preflight::Served;
-use super::proxy_backend::{self, ProxyCall, Surface};
+use super::proxy_backend::{self, ProxyCall, RestAnswer, Surface};
 use super::routing::{Backend, Dispatch};
 
 /// The request header naming a call's client-chosen id.
@@ -770,23 +770,6 @@ pub struct RestEntryCall<'a> {
     pub body: &'a Value,
     /// The call.
     pub call: CanonicalCall,
-}
-
-/// What a REST call answered: its result, and whether it is an MCP tool result.
-#[derive(Debug)]
-pub struct RestAnswer {
-    pub result: Value,
-    pub tool_result: bool,
-}
-
-impl RestAnswer {
-    /// A result that is not an MCP tool result.
-    pub fn plain(result: Value) -> Self {
-        Self {
-            result,
-            tool_result: false,
-        }
-    }
 }
 
 /// How a call entry dispatches one Native call.

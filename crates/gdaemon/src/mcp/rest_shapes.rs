@@ -9,7 +9,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Response, StatusCode};
 use gobby_core::family::FamilyContext;
 use gobby_core::json::Json;
-use gobby_core::tool_error_text::extract_error_snippet;
+use gobby_core::tool_error_text::{extract_error_snippet, render_bounded_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -117,21 +117,21 @@ pub(super) fn stale_wrapper(tool: &str, provided: Option<&str>) -> Option<Value>
     }))
 }
 
-/// The answer to a call whose request to the backend would be `size` bytes, over the
-/// outbound bound: a failed result carrying the keys of a result over the storage cap.
-pub(super) fn request_too_large(server: &str, tool: &str, size: usize) -> Value {
+/// The answer to a call whose request to the backend, `chars` characters long, is over the
+/// outbound bound: exactly the keys of gcore's envelope for a result over the storage cap,
+/// counted in characters as it counts them.
+pub(super) fn request_too_large(server: &str, tool: &str, chars: usize) -> Value {
     json!({
         "offloaded": false,
         "stored": false,
         "reason": "too_large",
-        "server_name": server,
-        "tool_name": tool,
+        "server_name": render_bounded_identity(server),
+        "tool_name": render_bounded_identity(tool),
         "content_kind": "json",
-        "total_chars": size,
+        "total_chars": chars,
         "stored_chars": 0,
         "retrieval_available": false,
         "guidance": REQUEST_TOO_LARGE_GUIDANCE,
-        "success": false,
     })
 }
 

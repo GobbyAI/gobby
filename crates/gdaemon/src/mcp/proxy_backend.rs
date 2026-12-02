@@ -19,13 +19,13 @@ use serde_json::{Map, Value, json};
 
 use super::authority::{AuthorizedScope, DispatchedPair};
 use super::call_tool::failure;
-use super::cancel::RestAnswer;
 use super::compat_client::{
-    CallReply, CallReq, CompatClient, CompatError, DecidedPair, PreparedTicket,
+    CallReply, CallReq, CompatClient, CompatError, DecidedPair, PreparedTicket, REQUEST_MAX_BYTES,
 };
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall, PostDispatch, PreDispatch};
 use super::preflight::Served;
+use super::rest_shapes;
 
 /// The argument keys the endpoint may add to a decided call: its schema injection.
 const INJECTED: [&str; 2] = ["session_id", "project_id"];
@@ -106,56 +106,66 @@ impl ProxyBackend {
     /// Sends `call` to the endpoint once, when its decision carries a ticket, or undecided
     /// when it arrived on a REST route and no policy pass ran.
     pub async fn call(&self, call: ProxyCall<'_>) -> Result<Proxied, CompatError> {
-        let stamp = call.context.policy_stamp.get();
-        let (surface, body, cli_internal, session_id, project_id) = match call.surface {
-            Surface::Mcp => (
-                "mcp",
-                None,
-                false,
-                Some(call.session_ref.to_owned()),
-                call.project_ref.map(str::to_owned),
-            ),
-            Surface::Rest { body, cli_internal } => {
-                ("rest", Some(body.clone()), cli_internal, None, None)
-            }
-        };
-        let (decided, prepared) = match (stamp, call.surface) {
-            (None, Surface::Rest { .. }) => (None, None),
-            _ => {
-                let (Some(ticket), Some(scope)) = (
-                    stamp.and_then(|stamp| stamp.ticket.clone()),
-                    call.context.authorized_scope.get(),
-                ) else {
-                    let unresolved = stamp.and_then(|stamp| stamp.unresolved.clone());
-                    return Ok(Proxied::Answered(
-                        unresolved.unwrap_or_else(|| failure("policy evaluation refused")),
-                    ));
-                };
-                let decided = DecidedPair {
-                    session_id: scope.session_id().map(str::to_owned),
-                    project_id: scope.project_id().map(str::to_owned),
-                };
-                (Some(decided), Some(PreparedTicket { ticket }))
-            }
-        };
-        let request = CallReq {
-            surface: surface.to_owned(),
-            server_name: call.call.server.clone(),
-            tool_name: call.call.tool.clone(),
-            arguments: Value::Object(call.call.arguments.clone()),
-            body,
-            session_id,
-            project_id,
-            decided,
-            prepared,
-            timeout: call.timeout,
-            cli_internal,
-        };
+        match request(&call) {
+            Ok(request) => self.send(call, request).await,
+            Err(answer) => Ok(Proxied::Answered(answer)),
+        }
+    }
+
+    /// Sends `request`, built for `call`, to the endpoint once.
+    async fn send(&self, call: ProxyCall<'_>, request: CallReq) -> Result<Proxied, CompatError> {
         let mut reply = self.client.call(call.inbound, request).await?;
         let body = std::mem::take(&mut reply.reply);
         let strip_nulls = matches!(call.surface, Surface::Mcp);
         read_reply(call.call, body, reply, strip_nulls)
     }
+}
+
+/// The endpoint request for `call`, or what answers it when its decision carries no ticket.
+fn request(call: &ProxyCall<'_>) -> Result<CallReq, Value> {
+    let stamp = call.context.policy_stamp.get();
+    let (surface, body, cli_internal, session_id, project_id) = match call.surface {
+        Surface::Mcp => (
+            "mcp",
+            None,
+            false,
+            Some(call.session_ref.to_owned()),
+            call.project_ref.map(str::to_owned),
+        ),
+        Surface::Rest { body, cli_internal } => {
+            ("rest", Some(body.clone()), cli_internal, None, None)
+        }
+    };
+    let (decided, prepared) = match (stamp, call.surface) {
+        (None, Surface::Rest { .. }) => (None, None),
+        _ => {
+            let (Some(ticket), Some(scope)) = (
+                stamp.and_then(|stamp| stamp.ticket.clone()),
+                call.context.authorized_scope.get(),
+            ) else {
+                let unresolved = stamp.and_then(|stamp| stamp.unresolved.clone());
+                return Err(unresolved.unwrap_or_else(|| failure("policy evaluation refused")));
+            };
+            let decided = DecidedPair {
+                session_id: scope.session_id().map(str::to_owned),
+                project_id: scope.project_id().map(str::to_owned),
+            };
+            (Some(decided), Some(PreparedTicket { ticket }))
+        }
+    };
+    Ok(CallReq {
+        surface: surface.to_owned(),
+        server_name: call.call.server.clone(),
+        tool_name: call.call.tool.clone(),
+        arguments: Value::Object(call.call.arguments.clone()),
+        body,
+        session_id,
+        project_id,
+        decided,
+        prepared,
+        timeout: call.timeout,
+        cli_internal,
+    })
 }
 
 /// What the endpoint's `reply` to `call` answers. An MCP tool result keeps its null fields
@@ -391,7 +401,25 @@ pub(super) async fn dispatch_rest(
             ..
         }
     );
-    let dispatched = match backend.call(leg.proxy).await {
+    let request = match request(&leg.proxy) {
+        Ok(request) => request,
+        Err(answer) => return RestAnswer::plain(answer),
+    };
+    // The decided request is checked against the outbound bound itself, so a decision that
+    // grew it past the bound sends nothing and runs no after phase.
+    let encoded = serde_json::to_string(&request).unwrap_or_default();
+    if encoded.len() > REQUEST_MAX_BYTES {
+        return RestAnswer {
+            result: rest_shapes::request_too_large(
+                &call.server,
+                &call.tool,
+                encoded.chars().count(),
+            ),
+            form: RestForm::RequestTooLarge,
+        };
+    }
+    drop(encoded);
+    let dispatched = match backend.send(leg.proxy, request).await {
         Ok(Proxied::Answered(answer)) => return RestAnswer::plain(answer),
         Ok(Proxied::Dispatched(dispatched)) => *dispatched,
         Err(error) => return RestAnswer::plain(error_answer(call, &error)),
@@ -443,6 +471,38 @@ pub(super) async fn dispatch_rest(
         && completed.get("error_code").is_none();
     RestAnswer {
         result: completed,
-        tool_result: tool_result && standing,
+        form: if tool_result && standing {
+            RestForm::ToolResult
+        } else {
+            RestForm::Plain
+        },
+    }
+}
+
+/// What a REST call answered: its result, and how the route shapes it.
+#[derive(Debug)]
+pub struct RestAnswer {
+    pub result: Value,
+    pub form: RestForm,
+}
+
+/// How a REST route shapes a call's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestForm {
+    /// A result that is not an MCP tool result.
+    Plain,
+    /// An MCP tool result.
+    ToolResult,
+    /// The too-large answer to a request over the outbound bound, answered as it stands.
+    RequestTooLarge,
+}
+
+impl RestAnswer {
+    /// A result that is not an MCP tool result.
+    pub fn plain(result: Value) -> Self {
+        Self {
+            result,
+            form: RestForm::Plain,
+        }
     }
 }

@@ -37,7 +37,7 @@ use super::compat_client::{
 use super::dispatch::{CallContext, CanonicalCall};
 use super::intercept::NativeTools;
 use super::preflight::{self, Served};
-use super::proxy_backend::error_answer;
+use super::proxy_backend::{RestForm, error_answer};
 use super::py_text::writes_an_integer_held_as_float;
 use super::rest_shapes::{self, Counter};
 use super::routing::Backend;
@@ -60,10 +60,6 @@ pub const PER_TOOL_TEMPLATE: &str = "/api/mcp/{}/tools/{}";
 const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
 /// The header a CLI marks its internal calls with.
 const CLI_INTERNAL_HEADER: &str = "x-gobby-cli-internal";
-
-/// The room left in the outbound bound for what a policy decision adds to a call: the
-/// decided session and project ids and the op's ticket.
-const DECISION_HEADROOM: usize = 4096;
 
 /// A REST row: after the refusal gate and authentication, from any peer.
 const fn row(method: Option<Method>, path: PathMatch, kind: Kind) -> RouteClaim {
@@ -295,8 +291,8 @@ async fn caller_context(
     }
 }
 
-/// The bytes of the endpoint request a call would send, undecided.
-fn outbound_size(call: &RestCall, body: &Value, cli_internal: bool) -> usize {
+/// The endpoint request a call would send undecided, encoded.
+fn outbound(call: &RestCall, body: &Value, cli_internal: bool) -> String {
     let request = CallReq {
         surface: "rest".to_owned(),
         server_name: call.server.clone(),
@@ -310,7 +306,7 @@ fn outbound_size(call: &RestCall, body: &Value, cli_internal: bool) -> usize {
         timeout: None,
         cli_internal,
     };
-    serde_json::to_vec(&request).map_or(usize::MAX, |bytes| bytes.len())
+    serde_json::to_string(&request).unwrap_or_default()
 }
 
 /// Serves `POST /api/mcp/tools/call` or the per-tool route at `path`.
@@ -374,20 +370,16 @@ async fn call(
         Served::RestCall
     };
     let pass_runs = preflight::pass_runs(served, wrapper.is_some(), caller);
-    // A call sent after the pass also carries the decision, so its request is checked with
-    // room for it, before any context request or op frame.
-    let size = outbound_size(&rest, &body, cli_internal);
-    let bound = if pass_runs {
-        REQUEST_MAX_BYTES - DECISION_HEADROOM
-    } else {
-        REQUEST_MAX_BYTES
-    };
-    if size > bound {
+    // The undecided request is checked before any context request or op frame; a decided
+    // one is checked again by the Proxy backend before it is sent.
+    let encoded = outbound(&rest, &body, cli_internal);
+    if encoded.len() > REQUEST_MAX_BYTES {
         rest_shapes::count(&state.context, Counter::Total);
-        rest_shapes::count(&state.context, Counter::Failed);
-        let answer = rest_shapes::request_too_large(&rest.server, &rest.tool, size);
-        return Outcome::Answer(rest_shapes::ok(&answer));
+        let answer =
+            rest_shapes::request_too_large(&rest.server, &rest.tool, encoded.chars().count());
+        return Outcome::Answer(too_large(state, &answer));
     }
+    drop(encoded);
     let native = ready.tools.table().backend(&rest.server, &rest.tool) == Backend::Native;
     let context = if native || pass_runs {
         let arguments = Value::Object(rest.arguments.clone());
@@ -451,8 +443,19 @@ async fn call(
             },
         })
         .await;
-    let shaped = rest_shapes::shaped(&state.context, answer.result, answer.tool_result);
+    let shaped = match answer.form {
+        RestForm::RequestTooLarge => return Outcome::Answer(too_large(state, &answer.result)),
+        RestForm::ToolResult => rest_shapes::shaped(&state.context, answer.result, true),
+        RestForm::Plain => rest_shapes::shaped(&state.context, answer.result, false),
+    };
     Outcome::Answer(rest_shapes::ok(&shaped))
+}
+
+/// The too-large `answer` to a request over the outbound bound, before the pass or after
+/// it, as it stands, counted as a failed call.
+fn too_large(state: &FrontDoorState, answer: &Value) -> Response<Body> {
+    rest_shapes::count(&state.context, Counter::Failed);
+    rest_shapes::ok(answer)
 }
 
 /// Serves `POST /api/mcp/tools/schema` for a Native tool named as written, with Python's
