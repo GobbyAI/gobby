@@ -10,7 +10,6 @@ use gobby_core::grant::deployment_token;
 use gobby_core::machine::read_machine_id_from_home;
 use serde_json::{Map, Value, json};
 use url::form_urlencoded;
-use uuid::Uuid;
 
 use super::{detail, graph_failure};
 
@@ -43,41 +42,42 @@ async fn search(context: &FamilyContext, query: Option<&str>) -> Result<Value, R
         .filter(|project| !project.is_empty())
         .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "project_id is required"))?;
     let limit = args.limit.ok_or_else(|| graph_failure("search limit"))?;
-    let Ok(project_id) = Uuid::parse_str(&project) else {
-        return Ok(json!({"results": []}));
-    };
-    let project_id = project_id.to_string();
     let home = context.home().to_path_buf();
     let (machine_id, database_url) = tokio::task::spawn_blocking(move || read_hub_identity(&home))
         .await
         .map_err(|_| graph_failure("join hub identity reader"))??;
-    let root = {
+    let selector = {
         let client = pool
             .get()
             .await
             .map_err(|_| graph_failure("get serve connection"))?;
         client
-            .query_opt(
-                "SELECT root_path FROM code_indexed_project_states
-                 WHERE machine_id = $1::text::uuid AND project_id = $2::text::uuid",
-                &[&machine_id, &project_id],
+            .query_one(
+                "SELECT $2::text::uuid::text, (
+                    SELECT root_path FROM code_indexed_project_states
+                    WHERE machine_id = $1::text::uuid AND project_id = $2::text::uuid
+                )",
+                &[&machine_id, &project],
             )
             .await
             .map_err(|_| graph_failure("read hub project selector"))?
     };
+    let root: Option<String> = selector
+        .try_get(1)
+        .map_err(|_| graph_failure("read hub project root"))?;
     let Some(root) = root else {
         return Ok(json!({"results": []}));
     };
     let scope = HubScope {
         machine_id,
-        project_id,
+        project_id: selector
+            .try_get(0)
+            .map_err(|_| graph_failure("read hub project id"))?,
         database_url,
         overlay_project_id: None,
     };
     let project = NodeScope {
-        root: root
-            .try_get(0)
-            .map_err(|_| graph_failure("read hub project root"))?,
+        root,
         parent_root: None,
     };
     let hits = tokio::task::spawn_blocking(move || {

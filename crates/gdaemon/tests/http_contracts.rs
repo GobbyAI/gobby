@@ -454,10 +454,14 @@ async fn cases_replay_in_declared_backend_state() {
 }
 
 const SEARCH_PROJECT: &str = "1135b833-e617-5e4c-b41d-f1198e9046e9";
+const SEARCH_NO_SELECTOR: &str = "b662b01f-07fd-4a9a-ada1-650603daa01e";
 const SEARCH_LOCAL: &str = "3b1bec02-2656-4b18-8c7f-054e6ab5faaa";
 const SEARCH_FOREIGN: &str = "8dc9096c-9402-4039-9b2b-37462dcb8144";
 
-fn search_run_database(home: &Path) -> gobby_test_support::database::RunDatabase {
+fn search_run_database(
+    home: &Path,
+    disabled_home: &Path,
+) -> gobby_test_support::database::RunDatabase {
     use gobby_core::postgres::connect_readwrite_without_grant;
     use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
@@ -470,23 +474,30 @@ fn search_run_database(home: &Path) -> gobby_test_support::database::RunDatabase
         .expect("schema runner")
         .apply()
         .expect("apply schema");
-    let active = json!({
-        "desired_values": {}, "active_values": {"code_index.graph_enabled": false},
-        "desired_overrides": {}, "pending_restart_keys": [], "failed_live_keys": {},
-        "desired_bindings": {}, "active_bindings": {}
-    })
-    .to_string();
+    for (home, active_values) in [
+        (home, json!({"code_index.graph_enabled": false})),
+        (disabled_home, json!({"code_index.enabled": false})),
+    ] {
+        let active = json!({
+            "desired_values": {}, "active_values": active_values,
+            "desired_overrides": {}, "pending_restart_keys": [], "failed_live_keys": {},
+            "desired_bindings": {}, "active_bindings": {}
+        });
+        client
+            .execute(
+                "INSERT INTO config_active_state (deployment_token, revision, state)
+                 VALUES ($1, 1, $2::text::jsonb)",
+                &[
+                    &gobby_core::grant::deployment_token(home),
+                    &active.to_string(),
+                ],
+            )
+            .expect("publish fixture config");
+    }
     client
         .execute(
-            "INSERT INTO config_active_state (deployment_token, revision, state)
-             VALUES ($1, 1, $2::text::jsonb)",
-            &[&gobby_core::grant::deployment_token(home), &active],
-        )
-        .expect("publish fixture config");
-    client
-        .execute(
-            "INSERT INTO code_indexed_projects (id) VALUES ($1::text::uuid)",
-            &[&SEARCH_PROJECT],
+            "INSERT INTO code_indexed_projects (id) VALUES ($1::text::uuid), ($2::text::uuid)",
+            &[&SEARCH_PROJECT, &SEARCH_NO_SELECTOR],
         )
         .expect("seed project");
     client
@@ -563,16 +574,26 @@ fn search_run_database(home: &Path) -> gobby_test_support::database::RunDatabase
 #[test]
 fn code_index_search_fallback_matches_python() {
     let home = tempfile::tempdir().expect("fixture home");
-    let run = search_run_database(home.path());
-    tokio::runtime::Builder::new_current_thread()
+    let disabled_home = tempfile::tempdir().expect("disabled fixture home");
+    let run = search_run_database(home.path(), disabled_home.path());
+    let mismatches = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("test runtime")
-        .block_on(assert_code_index_search_fallback(run.url(), home.path()));
+        .block_on(check_code_index_search_fallback(
+            run.url(),
+            home.path(),
+            disabled_home.path(),
+        ));
     run.teardown().expect("drop run database");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-async fn assert_code_index_search_fallback(url: &str, home: &Path) {
+async fn check_code_index_search_fallback(
+    url: &str,
+    home: &Path,
+    disabled_home: &Path,
+) -> Vec<String> {
     use super::front_door::{door_answer, forwarding_door_with_context, forwarding_request};
     use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
     use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -591,32 +612,42 @@ async fn assert_code_index_search_fallback(url: &str, home: &Path) {
         )
         .expect("fixture pool"),
     );
-    std::fs::write(home.join("machine_id"), SEARCH_LOCAL).expect("fixture machine");
-    std::fs::write(
-        home.join("bootstrap.yaml"),
-        format!("database_url: {url}\n"),
-    )
-    .expect("fixture bootstrap");
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
-    let context = FamilyContext::new(ContextParts {
-        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
-        backend: None,
-        lease: None,
-        budget: None,
-        serve_pool: Some(pool),
-        config,
-        home: home.to_path_buf(),
-        degraded: Default::default(),
-        config_publisher,
-        startup: None,
-        extensions: Default::default(),
-    });
+    for home in [home, disabled_home] {
+        std::fs::write(home.join("machine_id"), SEARCH_LOCAL).expect("fixture machine");
+        std::fs::write(
+            home.join("bootstrap.yaml"),
+            format!("database_url: {url}\n"),
+        )
+        .expect("fixture bootstrap");
+    }
+    let make_context = |home: &Path| {
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        FamilyContext::new(ContextParts {
+            publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(pool.clone()),
+            config,
+            home: home.to_path_buf(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions: Default::default(),
+        })
+    };
     let (target, _) = common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
     let door = forwarding_door_with_context(
         target,
         &[("code_index", RouteBackend::Native)],
         proxy::client(),
-        context,
+        make_context(home),
+    );
+    let disabled = forwarding_door_with_context(
+        target,
+        &[("code_index", RouteBackend::Native)],
+        proxy::client(),
+        make_context(disabled_home),
     );
     let path = "/api/code-index/graph/search";
     for (query, expected) in [
@@ -673,6 +704,48 @@ async fn assert_code_index_search_fallback(url: &str, home: &Path) {
             expected
         );
     }
+
+    let mut mismatches = Vec::new();
+    for (door, suffix, status, body) in [
+        (
+            &door,
+            "?project_id=not-a-uuid&q=Needle".to_owned(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"detail":"Code graph request failed"}),
+        ),
+        (
+            &disabled,
+            format!("?project_id={SEARCH_PROJECT}&q=Needle"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail":"Code indexer not available"}),
+        ),
+        (
+            &door,
+            format!("?project_id={SEARCH_PROJECT}&q=Needle&limit=abc"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"detail":[{
+                "type":"int_parsing", "loc":["query","limit"],
+                "msg":"Input should be a valid integer, unable to parse string as an integer",
+                "input":"abc",
+            }]}),
+        ),
+        (
+            &door,
+            format!("?project_id={SEARCH_NO_SELECTOR}&q=Needle"),
+            StatusCode::OK,
+            json!({"results": []}),
+        ),
+    ] {
+        let (actual_status, _, actual_body) =
+            door_answer(door, forwarding_request(&format!("{path}{suffix}"), false)).await;
+        let actual_body: Value = serde_json::from_slice(&actual_body).expect("native JSON");
+        if actual_status != status || actual_body != body {
+            mismatches.push(format!(
+                "{suffix}: expected {status} {body}, got {actual_status} {actual_body}"
+            ));
+        }
+    }
+    mismatches
 }
 
 #[tokio::test]
