@@ -411,7 +411,8 @@ async fn call(
             reply.session_id.clone().unwrap_or_default(),
             reply.project_id.clone(),
         )
-        .with_authority(authority.clone());
+        .with_authority(authority.clone())
+        .with_cli_internal(cli_internal);
         if !pass_runs {
             let scope = AuthorizedScope::new(
                 authority,
@@ -424,7 +425,9 @@ async fn call(
         }
         context
     } else {
-        CallContext::new(String::new(), None).with_authority(authority)
+        CallContext::new(String::new(), None)
+            .with_authority(authority)
+            .with_cli_internal(cli_internal)
     };
     rest_shapes::count(&state.context, Counter::Total);
     let server = rest.server.clone();

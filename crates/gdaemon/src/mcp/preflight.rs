@@ -464,7 +464,7 @@ impl<C: WorkerChannel + Send + 'static> PreDispatch for Preflight<C> {
                 session_id: Some(ctx.session_id.clone()).filter(|session| !session.is_empty()),
                 project_id: ctx.project_id.clone(),
                 authority: ctx.effect_authority.as_ref().map(|a| a.to_wire()),
-                cli_internal: false,
+                cli_internal: ctx.cli_internal,
                 resolve: self.resolve,
             };
             let (reply, generation) = before(&self.worker, &request, not_after).await?;
