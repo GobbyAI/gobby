@@ -538,5 +538,22 @@ async def mcp_tool_policy(request: dict[str, object]) -> dict[str, object]:
 
 
 def _context() -> PolicyContext:
-    """Return the worker's policy context; it is unbound until the owner binding lands."""
-    raise RuntimeError("mcp_tool_policy context unbound")
+    """Resolve policy services from the app that belongs to this worker invocation."""
+    from gobby.worker.gate import current_owner
+
+    try:
+        owner = current_owner()
+    except RuntimeError as exc:
+        raise RuntimeError("mcp_tool_policy context unbound") from exc
+
+    app = getattr(getattr(owner, "http_server", None), "app", None)
+    state = getattr(app, "state", None)
+    server = getattr(state, "server", None)
+    service = getattr(server, "tool_proxy", None)
+    hook_manager = getattr(state, "hook_manager", None)
+    database = getattr(getattr(server, "services", None), "database", None)
+    if service is None or hook_manager is None or database is None:
+        raise RuntimeError("mcp_tool_policy context unbound")
+    if getattr(hook_manager, "_workflow_handler", None) is None:
+        raise RuntimeError("mcp_tool_policy has no workflow handler")
+    return PolicyContext(service=service, hook_manager=hook_manager, database=database)
