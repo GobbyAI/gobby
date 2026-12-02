@@ -157,7 +157,7 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
         }
     };
     let outcome = if path == SCHEMA_PATH {
-        schema(&ready, &parts, &bytes).await
+        schema(state, &ready, &parts, &bytes).await
     } else {
         call(state, &ready, &parts, &bytes, &path).await
     };
@@ -266,14 +266,24 @@ fn read_call(body: &Map<String, Value>) -> Result<Option<RestCall>, &'static str
     }))
 }
 
-/// The caller context the endpoint derives for a REST request with `arguments` and `body`:
-/// `Err` with Python's refusal answered verbatim, or with `None` when the request relays.
+/// Why a REST request got no caller context.
+enum NoContext {
+    /// Python refused the caller, answered verbatim.
+    Refused(Response<Body>),
+    /// The endpoint gave no usable answer in time: the front door's typed unavailable.
+    Unavailable(Response<Body>),
+}
+
+/// The caller context the endpoint derives for a REST request with `arguments` and `body`.
+/// A context that times out or arrives malformed never relays the call: the call would
+/// then run under Python's route without the gateway's pass and fence.
 async fn caller_context(
+    state: &FrontDoorState,
     client: &CompatClient,
     parts: &Parts,
     arguments: Value,
     body: &Value,
-) -> Result<ContextReply, Option<Response<Body>>> {
+) -> Result<ContextReply, NoContext> {
     let request = ContextReq {
         surface: "rest".to_owned(),
         arguments,
@@ -283,11 +293,11 @@ async fn caller_context(
     };
     match client.context(parts, request).await {
         Ok(reply) => Ok(reply),
-        Err(CompatError::Status(status, refusal)) => {
+        Err(CompatError::Status(status, refusal)) if status < 500 => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            Err(Some(rest_shapes::answer(status, &refusal)))
+            Err(NoContext::Refused(rest_shapes::answer(status, &refusal)))
         }
-        Err(_) => Err(None),
+        Err(_) => Err(NoContext::Unavailable(state.backend_unavailable())),
     }
 }
 
@@ -380,18 +390,21 @@ async fn call(
         return Outcome::Answer(too_large(state, &answer));
     }
     drop(encoded);
-    let native = ready.tools.table().backend(&rest.server, &rest.tool) == Backend::Native;
+    let backend = ready.tools.table().backend(&rest.server, &rest.tool);
+    let native = backend == Backend::Native;
     let context = if native || pass_runs {
         let arguments = Value::Object(rest.arguments.clone());
-        let reply = match caller_context(ready.client, parts, arguments, &body).await {
+        let reply = match caller_context(state, ready.client, parts, arguments, &body).await {
             Ok(reply) => reply,
-            Err(Some(refusal)) => {
+            Err(NoContext::Refused(refusal)) => {
                 rest_shapes::count(&state.context, Counter::Total);
                 return Outcome::Answer(refusal);
             }
-            Err(None) => return Outcome::Relay,
+            Err(NoContext::Unavailable(unavailable)) => return Outcome::Answer(unavailable),
         };
-        if pass_runs && reply.session_id.is_none() {
+        // An unbound pass-running call is never dispatched natively: Python answers it. A
+        // Proxy call goes to the endpoint, behind which Python dispatches it anyway.
+        if pass_runs && reply.session_id.is_none() && backend != Backend::Proxy {
             return Outcome::Relay;
         }
         let context = CallContext::new(
@@ -460,7 +473,12 @@ fn too_large(state: &FrontDoorState, answer: &Value) -> Response<Body> {
 
 /// Serves `POST /api/mcp/tools/schema` for a Native tool named as written, with Python's
 /// shape and the schema lease under enforcement. Every other lookup relays whole.
-async fn schema(ready: &Ready<'_>, parts: &Parts, bytes: &Bytes) -> Outcome {
+async fn schema(
+    state: &FrontDoorState,
+    ready: &Ready<'_>,
+    parts: &Parts,
+    bytes: &Bytes,
+) -> Outcome {
     if EffectAuthority::from_verified(parts, ready.pool)
         .await
         .is_err()
@@ -491,10 +509,11 @@ async fn schema(ready: &Ready<'_>, parts: &Parts, bytes: &Bytes) -> Outcome {
         return Outcome::Relay;
     };
     let whole = Value::Object(body.clone());
-    let reply = match caller_context(ready.client, parts, whole.clone(), &whole).await {
+    let reply = match caller_context(state, ready.client, parts, whole.clone(), &whole).await {
         Ok(reply) => reply,
-        Err(Some(refusal)) => return Outcome::Answer(refusal),
-        Err(None) => return Outcome::Relay,
+        Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => {
+            return Outcome::Answer(answer);
+        }
     };
     let enforced = preflight::pass_runs(Served::RestCall, wrapper.is_some(), caller);
     if enforced && let (Some(session), Some(leases)) = (&reply.session_id, ready.tools.leases()) {

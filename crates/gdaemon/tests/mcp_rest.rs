@@ -251,9 +251,10 @@ struct Script {
 }
 
 fn dispatched(request: &Value, project: &str, result_type: &str, result: Value) -> Value {
-    let session = match &request["decided"]["session_id"] {
-        Value::String(session) => json!(session),
-        _ => json!(CALLER_SESSION),
+    // A decided pair is dispatched in as it stands, a session-less one included.
+    let session = match request.get("decided") {
+        Some(decided) => decided["session_id"].clone(),
+        None => json!(CALLER_SESSION),
     };
     json!({
         "compat": 1,

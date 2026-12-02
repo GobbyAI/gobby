@@ -460,7 +460,8 @@ impl<C: WorkerChannel + Send + 'static> PreDispatch for Preflight<C> {
             let not_after = *ctx.policy_not_after.get().ok_or(PolicyError::Unavailable)?;
             let request = BeforeRequest {
                 call: call.clone(),
-                session_id: Some(ctx.session_id.clone()),
+                // A REST caller with no session is asked about with no session.
+                session_id: Some(ctx.session_id.clone()).filter(|session| !session.is_empty()),
                 project_id: ctx.project_id.clone(),
                 authority: ctx.effect_authority.as_ref().map(|a| a.to_wire()),
                 cli_internal: false,
