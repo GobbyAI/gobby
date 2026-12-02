@@ -121,7 +121,7 @@ pub enum PausePoint {
     Start,
     /// Right before the attempt's exclusive wait for the fence.
     BeforeLock,
-    /// After the fence is held and the predecessors are listed, before the first termination.
+    /// Once the fence is held, before the termination loop.
     #[default]
     Severing,
 }
@@ -259,6 +259,9 @@ impl Scope {
         mut pause: Option<Arc<GatePause>>,
     ) -> Result<(), AttemptError> {
         GatePause::hold(&mut pause, PausePoint::Start).await;
+        // A hub-named predecessor holding the fence shared would hold the exclusive wait below
+        // to its lock timeout; the ones this scan sees end first.
+        self.terminate_visible(transaction).await?;
         GatePause::hold(&mut pause, PausePoint::BeforeLock).await;
         if let Err(error) = transaction
             .query_one("SELECT pg_advisory_xact_lock($1)", &[&self.key])
@@ -270,6 +273,7 @@ impl Scope {
                 error.into()
             });
         }
+        GatePause::hold(&mut pause, PausePoint::Severing).await;
         loop {
             // pg_stat_activity is a per-transaction snapshot; it must be cleared to observe a
             // terminated backend's exit (runner_gate.py:87-91).
@@ -285,7 +289,6 @@ impl Scope {
                     "Predecessor backends remained alive after termination: {pids:?}"
                 )));
             }
-            GatePause::hold(&mut pause, PausePoint::Severing).await;
             Self::terminate(transaction, &pids).await?;
             sleep(SEVER_POLL).await;
         }

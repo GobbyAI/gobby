@@ -424,9 +424,15 @@ mod on_hub {
                 message.starts_with("Predecessor fence deadline expired ("),
                 "Python's text: {message}"
             );
+            // The pass before the exclusive wait ends the hub-named predecessor it sees; the
+            // fence holder outside the prefix still fails the gate, so nothing is admitted.
             assert!(
-                hub.alive(predecessor.pid).await?,
-                "nothing is severed without the fence"
+                hub.gone_within(predecessor.pid).await?,
+                "the visible predecessor is terminated before the fence wait"
+            );
+            assert!(
+                hub.alive(holder.pid).await?,
+                "the holder outside the prefix is never terminated"
             );
             lease.release().await
         })
