@@ -78,6 +78,45 @@ fn grouped_rule_normalization_matches_python_defaults_and_metadata() {
 }
 
 #[test]
+fn rule_metadata_coercion_matches_python() {
+    // Recorded from RuleDefinitionMetadata.model_validate with the pinned Python runtime.
+    let cases = [
+        (serde_json::json!("1_000"), serde_json::json!(1000)),
+        (
+            serde_json::json!(1_099_511_627_776_i64),
+            serde_json::json!(1_099_511_627_776_i64),
+        ),
+    ];
+    for (input, expected) in cases {
+        let rule = serde_json::json!({"priority": input, "enabled": "yes"});
+        let normalized = normalize_rule_yaml_entry(rule.as_object().unwrap(), &Default::default())
+            .expect("Python accepts these coercions");
+        assert_eq!(normalized.metadata["priority"], expected);
+        assert_eq!(normalized.metadata["enabled"], true);
+    }
+
+    let exponent = serde_json::json!({"priority": "1e3"});
+    assert_eq!(
+        normalize_rule_yaml_entry(exponent.as_object().unwrap(), &Default::default()).unwrap_err(),
+        "Invalid rule definition: priority: Input should be a valid integer, unable to parse string as an integer"
+    );
+
+    let rule = serde_json::json!({"priority": "1e3", "enabled": "bad", "description": 4});
+    let error = normalize_rule_yaml_entry(rule.as_object().unwrap(), &Default::default())
+        .expect_err("Python rejects all three fields");
+    let description = error
+        .find("Input should be a valid string")
+        .expect("description error");
+    let enabled = error
+        .find("Input should be a valid boolean, unable to interpret input")
+        .expect("enabled error");
+    let priority = error
+        .find("Input should be a valid integer, unable to parse string as an integer")
+        .expect("priority error");
+    assert!(description < enabled && enabled < priority, "{error}");
+}
+
+#[test]
 fn rule_preparation_matches_python_receipt_disposition() {
     let oracle = python_oracle();
     for case in oracle["normalization"].as_array().unwrap() {

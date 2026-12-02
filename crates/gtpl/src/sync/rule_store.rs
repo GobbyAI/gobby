@@ -21,7 +21,7 @@ pub(super) struct PreparedRule {
     pub body: Value,
     pub description: Option<String>,
     pub enabled: bool,
-    pub priority: i32,
+    pub priority: String,
     pub tags: Vec<Value>,
 }
 
@@ -119,14 +119,14 @@ pub(super) async fn publish(
                     "UPDATE rule_definitions
                      SET project_id = $2::text::uuid, definition_json = $3::text::jsonb,
                          description = $4, enabled = CASE WHEN enabled_pinned THEN enabled ELSE $5 END,
-                         priority = $6, sources = $7::text::jsonb, tags = $8::text::jsonb,
+                         priority = $6::text::numeric::integer, sources = $7::text::jsonb, tags = $8::text::jsonb,
                          deleted_at = NULL, updated_at = clock_timestamp()
                      WHERE id = $1::text::uuid AND (
                          deleted_at IS NOT NULL OR project_id IS DISTINCT FROM $2::text::uuid
                          OR definition_json IS DISTINCT FROM $3::text::jsonb
                          OR description IS DISTINCT FROM $4
                          OR (NOT enabled_pinned AND enabled IS DISTINCT FROM $5)
-                         OR priority IS DISTINCT FROM $6
+                         OR priority IS DISTINCT FROM $6::text::numeric::integer
                          OR sources IS DISTINCT FROM $7::text::jsonb
                          OR tags IS DISTINCT FROM $8::text::jsonb)",
                     &[
@@ -166,7 +166,7 @@ pub(super) async fn publish(
     txn.execute(
         "INSERT INTO rule_definitions
              (id, name, project_id, definition_json, description, enabled, priority, sources, tags)
-         VALUES (gen_random_uuid(), $1, $2::text::uuid, $3::text::jsonb, $4, $5, $6,
+         VALUES (gen_random_uuid(), $1, $2::text::uuid, $3::text::jsonb, $4, $5, $6::text::numeric::integer,
                  $7::text::jsonb, $8::text::jsonb)",
         &[
             &rule.name,

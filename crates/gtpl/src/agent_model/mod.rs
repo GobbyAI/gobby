@@ -5,7 +5,7 @@
 //! one returns pydantic's ordered `(location, message)` errors.
 
 mod engine;
-mod python;
+pub(crate) mod python;
 mod rules;
 mod schema;
 use crate::yaml;

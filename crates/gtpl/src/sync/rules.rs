@@ -56,23 +56,17 @@ pub struct DispositionReport {
 pub async fn sync_embedded_rules(pool: &Pool) -> RuleSyncReport {
     let mut report = RuleSyncReport::default();
     let mut files = Vec::new();
-    for (key, bytes) in BUNDLED.under(RULES_ROOT) {
-        let path = Path::new(key);
-        let Ok(relative_path) = path.strip_prefix(RULES_ROOT) else {
-            continue;
-        };
-        if !active_rule_file(relative_path) {
-            continue;
-        }
+    for (relative_path, bytes) in bundled_rule_files(BUNDLED.under(RULES_ROOT)) {
         match std::str::from_utf8(bytes) {
             Ok(text) => files.push(RuleFile {
                 relative_path,
                 text,
                 project_id: None,
             }),
-            Err(error) => report
-                .errors
-                .push(format!("Failed to read rule file '{key}': {error}")),
+            Err(error) => report.errors.push(format!(
+                "Failed to read rule file '{RULES_ROOT}/{}': {error}",
+                relative_path.display()
+            )),
         }
     }
     sync_scan(
@@ -136,6 +130,19 @@ fn active_rule_file(path: &Path) -> bool {
         && !path
             .components()
             .any(|component| component.as_os_str() == "deprecated")
+}
+
+fn bundled_rule_files<'a>(
+    files: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Vec<(&'a Path, &'a [u8])> {
+    let mut files: Vec<_> = files
+        .filter_map(|(path, bytes)| {
+            let relative = Path::new(path).strip_prefix(RULES_ROOT).ok()?;
+            active_rule_file(relative).then_some((relative, bytes))
+        })
+        .collect();
+    files.sort_by_key(|(path, _)| *path);
+    files
 }
 
 async fn sync_file(
@@ -284,9 +291,7 @@ fn prepare_for_sync(
         priority: normalized
             .metadata
             .get("priority")
-            .and_then(Value::as_i64)
-            .and_then(|priority| i32::try_from(priority).ok())
-            .unwrap_or(100),
+            .map_or_else(|| "100".to_owned(), Value::to_string),
         tags,
     })
 }
@@ -299,5 +304,27 @@ pub async fn migrate_rule_delivery_dispositions(pool: &Pool) -> DispositionRepor
             errors: vec![format!("delivery disposition: partial failure: {error}")],
             ..DispositionReport::default()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_rule_files_follow_python_path_component_order() {
+        let entries = [
+            ("workflows/rules/a-b.yaml", b"first".as_slice()),
+            ("workflows/rules/a/x.yaml", b"second".as_slice()),
+            ("workflows/rules/deprecated/y.yaml", b"excluded".as_slice()),
+        ];
+        let ordered = bundled_rule_files(entries.into_iter());
+        assert_eq!(
+            ordered,
+            [
+                (Path::new("a/x.yaml"), b"second".as_slice()),
+                (Path::new("a-b.yaml"), b"first".as_slice()),
+            ]
+        );
     }
 }

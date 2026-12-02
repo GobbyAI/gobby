@@ -80,7 +80,7 @@ fn strip_underscores(text: &str) -> Option<String> {
 }
 
 /// pydantic lax `bool`.
-pub(super) fn lax_bool(value: &Value) -> Result<bool, String> {
+pub(crate) fn lax_bool(value: &Value) -> Result<bool, String> {
     match value {
         Value::Bool(flag) => Ok(*flag),
         Value::Number(number) => number_bool(number),
@@ -146,7 +146,7 @@ fn parse_float(text: &str) -> Option<f64> {
 }
 
 /// pydantic lax `int`.
-pub(super) fn lax_int(value: &Value) -> Result<i128, String> {
+pub(crate) fn lax_int(value: &Value) -> Result<i128, String> {
     match value {
         Value::Bool(flag) => Ok(i128::from(u8::from(*flag))),
         Value::Number(number) => {

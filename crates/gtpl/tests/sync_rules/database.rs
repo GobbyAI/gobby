@@ -543,6 +543,28 @@ fn replay_case(id: &str) -> Option<(Vec<Value>, Vec<Value>)> {
 }
 
 #[test]
+fn rule_sync_checks_integer_range_at_publication() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let source = "rules:\n  synth-wide-priority:\n    event: turn_start\n    priority: 1099511627776\n    effect: {type: inject_context, template: synthetic}\n  synth-valid-priority:\n    event: turn_start\n    priority: '1_000'\n    effect: {type: inject_context, template: synthetic}\n";
+    let files = BTreeMap::from([(format!("{RULE_ROOT}/priority.yaml"), source.to_owned())]);
+    let report = fixture.sync(&files, &Value::Null);
+    assert_eq!(report["synced"], 1);
+    assert_eq!(
+        report["errors"],
+        json!([
+            "Failed to sync rule 'synth-wide-priority' from priority.yaml: integer out of range"
+        ])
+    );
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "synth-valid-priority");
+    assert_eq!(rows[0]["priority"], 1000);
+}
+
+#[test]
 fn sweep_matches_python_rewrite_and_identical_rerun() {
     if let Some((actual, expected)) = replay_case("sync_rules_delivery_disposition_migrated") {
         assert_eq!(actual, expected);
