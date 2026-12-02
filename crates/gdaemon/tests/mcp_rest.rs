@@ -1226,6 +1226,46 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
     });
 }
 
+/// An enforced per-server list asks for the caller's session only when the Native entries
+/// answer alone, which is the one case that records a listed server. With the context route
+/// unavailable, Python's own list still answers, overlaid, and never the typed 503.
+#[test]
+fn an_enforced_list_python_answers_needs_no_caller_context() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let one = format!("/api/mcp/{NATIVE}/tools");
+        fixture.route(
+            &format!("GET {one}"),
+            200,
+            json!({"success": true, "tools": [{"name": "py_only", "brief": "p"}], "tool_count": 1}),
+        );
+        fixture.context(Ctx::Raw(
+            Duration::ZERO,
+            200,
+            json!({"compat": 1, "session_id": 7}),
+        ));
+        let mut replies = Vec::new();
+        for request in [Req::get(&one).wrapped(), Req::get(&one).agent()] {
+            replies.push(fixture.send(&request).await);
+        }
+        let native = |name: &str| json!({"name": name, "brief": NATIVE_BRIEF});
+        let listed = ok(json!({
+            "success": true,
+            "tools": [
+                {"name": "py_only", "brief": "p"},
+                native("native_tool"),
+                native("large_tool"),
+                native("failing_tool"),
+            ],
+            "tool_count": 4,
+        }));
+        assert_eq!(replies, [listed.clone(), listed]);
+        assert_eq!(fixture.log.contexts().len(), 0);
+        assert_eq!(fixture.log.listed(), Vec::<(String, String)>::new());
+    });
+}
+
 /// A break-glass caller (no outbound form) and a body Python alone reads relay whole:
 /// invalid JSON, a body that is not an object, and a server named by id. None of them
 /// reaches the endpoint or the worker.
