@@ -15,6 +15,7 @@ pub mod intercept;
 pub mod leases;
 mod listed_servers;
 mod metrics;
+pub mod preflight;
 mod py_text;
 pub mod routing;
 pub mod runtime;

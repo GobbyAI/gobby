@@ -124,6 +124,9 @@ mod mcp_intercept;
 #[cfg(unix)]
 mod mcp_mount;
 
+#[path = "mcp_preflight.rs"]
+mod mcp_preflight;
+
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
 

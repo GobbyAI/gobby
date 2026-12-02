@@ -241,10 +241,14 @@ async fn decisions(db: &Pool, caller: &Caller) -> Json {
     match (reach(caller), authority) {
         (Reach::Outbound, Ok(authority)) => {
             let wire = authority.to_wire();
-            let user = wire.get("scope_user_id").cloned();
-            answers["op_accepts"] = json!(user.is_some());
+            // A wire without the key answers a value no fixture holds, so it never matches.
+            let user = wire
+                .get("scope_user_id")
+                .cloned()
+                .unwrap_or_else(|| json!({"missing": "scope_user_id"}));
+            answers["scope_user_id"] = user.clone();
             answers["session_bound"] = json!(wire.get("session_id").is_some_and(|s| !s.is_null()));
-            answers["scope"] = json!({"bound": true, "user_id": user.unwrap_or(Json::Null)});
+            answers["scope"] = json!({"bound": true, "user_id": user});
         }
         (_, outcome) => answers["authority"] = json!(format!("{:?}", outcome.map(|a| a.class()))),
     }
@@ -261,7 +265,7 @@ fn expected(python: &Json, reach: Reach) -> Json {
     });
     match reach {
         Reach::Outbound => {
-            answers["op_accepts"] = json!(python["break_glass"] == json!(false));
+            answers["scope_user_id"] = python["resolved_user_id"].clone();
             answers["session_bound"] = json!(python["speaks_for_foreign_session"] == json!(false));
             answers["scope"] = python["scope"].clone();
         }

@@ -57,14 +57,14 @@
 //! }
 //! ```
 //!
-//! No authority kind is built directly:
+//! No authority is built directly from one of its kinds:
 //!
-//! ```compile_fail
-//! use gobby_daemon::mcp::authority::EffectAuthority;
+//! ```compile_fail,E0603
+//! use gobby_daemon::mcp::authority::{EffectAuthority, Kind};
 //!
-//! let _authority = EffectAuthority::ApiKey {
+//! let _authority = EffectAuthority(Kind::ApiKey {
 //!     scope_user_id: "user".to_owned(),
-//! };
+//! });
 //! ```
 
 use axum::http::request::Parts;

@@ -158,10 +158,10 @@ async fn context(
     let Some(session_project) = session_project(client, &session_id).await? else {
         return Ok(None);
     };
-    Ok(Some(CallContext {
+    Ok(Some(CallContext::new(
         session_id,
-        project_id: Some(call_project.unwrap_or(session_project)),
-    }))
+        Some(call_project.unwrap_or(session_project)),
+    )))
 }
 
 /// Refuses, as a doubt, text the shared resolver reads where this port does not follow
