@@ -13,3 +13,10 @@ pub mod registry;
 pub mod subscriptions;
 pub mod transport;
 mod transport_support;
+
+#[cfg(test)]
+mod connection;
+#[cfg(test)]
+mod connection_tests;
+#[cfg(test)]
+mod scheduler;
