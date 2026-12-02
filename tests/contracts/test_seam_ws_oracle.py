@@ -21,8 +21,8 @@ from websockets.sync.client import ClientConnection, connect
 from gobby.storage.auth import hash_token
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts.pilot_replay import provider_edge
-from tests.contracts.recorder_daemon_v3 import RecorderDaemon, recorder_daemon
-from tests.contracts.recorder_v3 import RunDatabase, open_run_database
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon, own_run_daemon
+from tests.contracts.recorder_v3 import RunDatabase
 from tests.contracts.recorder_v3_credentials import RecipeContext, credential_headers
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_seeds import apply_case_seeds
@@ -125,13 +125,11 @@ def oracle_credentials(daemon: RecorderDaemon, run: RunDatabase) -> dict[str, di
             "testing_cookie": credential_headers("browser:caller", context=recipe),
             "break_glass": credential_headers("break_glass", context=recipe),
             "agent_token": credential_headers("session:caller", context=recipe),
+            "machine_key_selector": credential_headers("machine:bootstrap", context=recipe),
         }
     session_id = seeded.principals["caller"].session_id
     assert session_id is not None
-    credentials["machine_key_selector"] = {
-        **credentials["api_key"],
-        "X-Gobby-Session-Id": session_id,
-    }
+    credentials["machine_key_selector"]["X-Gobby-Session-Id"] = session_id
     expire_cookie(run, credentials["expired_cookie"])
     return credentials
 
@@ -140,11 +138,8 @@ def oracle_credentials(daemon: RecorderDaemon, run: RunDatabase) -> dict[str, di
 def oracle(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Oracle]:
     root = tmp_path_factory.mktemp("seam-ws-oracle")
     with (
-        open_run_database() as run,
         provider_edge(root) as edge,
-        recorder_daemon(
-            base_url=run.base_url, database_url=run.url, startup={"break_glass": True}, edge=edge
-        ) as daemon,
+        own_run_daemon(startup={"break_glass": True}, edge=edge) as (run, daemon),
     ):
         yield Oracle(daemon, oracle_credentials(daemon, run))
 
@@ -183,7 +178,10 @@ def entry_observation(
         response = {"status": refused.response.status_code, "body": refused.response.body.decode()}
     except ConnectionClosed as closed:
         assert closed.rcvd is not None, "a refused upgrade must send a close frame"
-        response = {"status": 101, "close": {"code": closed.rcvd.code, "reason": closed.rcvd.reason}}
+        response = {
+            "status": 101,
+            "close": {"code": closed.rcvd.code, "reason": closed.rcvd.reason},
+        }
     return {"entry": entry, "path": path, "credential": credential, **response}
 
 
@@ -207,19 +205,38 @@ def test_python_entry_matrix(oracle: Oracle) -> None:
     assert observations == expected, json.dumps(observations, indent=2)
 
 
+def exchange_frames(
+    oracle: Oracle, entry: str, credential: str, frames: list[str], reply_count: int
+) -> tuple[str, list[str | bytes]]:
+    with oracle.dial(entry, ENTRY_PATHS[entry], credential) as websocket:
+        welcome = welcome_text(websocket.recv(timeout=RECEIVE_TIMEOUT), entry)
+        for frame in frames:
+            websocket.send(frame)
+        replies = [websocket.recv(timeout=RECEIVE_TIMEOUT) for _ in range(reply_count)]
+    return welcome, replies
+
+
 def test_python_message_recordings(oracle: Oracle) -> None:
+    labels = {
+        "browser:caller": "testing_cookie",
+        "machine:bootstrap": "machine_key_selector",
+        "operator": "api_key",
+    }
     paths = sorted(GOLDENS.glob("frame_*.json"))
     assert paths, "missing the v3 WS frame recordings"
     for path in paths:
         case = json.loads(path.read_text(encoding="utf-8"))
-        for entry, public_path in ENTRY_PATHS.items():
+        for entry in ENTRY_PATHS:
             credential = case["credential"]
-            if entry == "direct" and credential == "browser:caller":
+            if entry == "direct" and credential in {"browser:caller", "machine:bootstrap"}:
                 continue
-            label = "testing_cookie" if credential == "browser:caller" else "api_key"
-            with oracle.dial(entry, public_path, label) as websocket:
-                welcome_text(websocket.recv(timeout=RECEIVE_TIMEOUT), entry)
-                for frame in case["invocation"]["frames"]:
-                    websocket.send(frame)
-                replies = [websocket.recv(timeout=RECEIVE_TIMEOUT) for _ in case["response"]]
+            frames = case["invocation"]["frames"]
+            reply_count = len(case["response"])
+            welcome, replies = exchange_frames(
+                oracle, entry, labels[credential], frames, reply_count
+            )
             assert replies == case["response"], (entry, case["name"], replies)
+            if credential == "machine:bootstrap":
+                assert (welcome, replies) == exchange_frames(
+                    oracle, entry, "api_key", frames, reply_count
+                )
