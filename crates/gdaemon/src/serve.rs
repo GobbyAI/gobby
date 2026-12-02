@@ -358,6 +358,8 @@ where
             admin_ports::Dirs { home, bin },
             &pool,
         ) {
+            // A restart with no worker sends HOLD through the same binding the claim reads.
+            supervisor = supervisor.with_notices(Arc::clone(&ports.notices));
             extensions.insert(ports);
         }
         // The hub answers node admission for the Projects family, which reads the authority

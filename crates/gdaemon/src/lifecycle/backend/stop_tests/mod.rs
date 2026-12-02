@@ -27,6 +27,7 @@ mod cut;
 mod exchange;
 mod generation;
 mod marker;
+mod notices;
 mod phase_order;
 mod pre_ready;
 mod retire;

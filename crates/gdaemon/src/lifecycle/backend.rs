@@ -164,6 +164,8 @@ pub struct BackendSupervisor {
     stop_requests: tokio::sync::Mutex<StopRequests>,
     /// How W1 writes each HTTP stop's marker.
     marker_publish: Arc<dyn MarkerPublish>,
+    /// The admin ports' notices, through which a restart with no worker sends HOLD.
+    notices: Option<Arc<dyn crate::admin_lifecycle::ports::NoticePort>>,
     /// A test's injected W2 SIGTERM failure, as this errno; production sets none.
     #[cfg(test)]
     sigterm_error: Option<i32>,
@@ -219,6 +221,7 @@ impl BackendSupervisor {
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),
             marker_publish: Arc::new(stop::FsMarkerPublish),
+            notices: None,
             #[cfg(test)]
             sigterm_error: None,
             #[cfg(test)]

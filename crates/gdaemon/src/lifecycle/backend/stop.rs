@@ -27,12 +27,12 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExit};
 use crate::admin_lifecycle::handlers::RestartTicket;
-use crate::admin_lifecycle::ports::HandoffGuard;
+use crate::admin_lifecycle::ports::{HandoffGuard, Notice, NoticePort};
 use crate::lifecycle::shutdown_intent::{
     Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, drop_after_publication,
     open_slot, publish_intent,
 };
-use crate::lifecycle::stop::budget::{MARKER_IO, StopBudget, T3_GUARD};
+use crate::lifecycle::stop::budget::{MARKER_IO, NOTICE, StopBudget, T3_GUARD};
 use crate::lifecycle::stop::control::{
     CommittedStop, MarkerSpec, StopIntent, StopRequest, StopRequests,
 };
@@ -103,6 +103,13 @@ impl BackendSupervisor {
     /// The supervisor whose stop driver publishes each marker through `publish`.
     pub fn with_marker_publish(mut self, publish: Arc<dyn MarkerPublish>) -> Self {
         self.marker_publish = publish;
+        self
+    }
+
+    /// The supervisor whose restart with no worker alive sends HOLD through `notices`, the
+    /// admin ports' own binding.
+    pub fn with_notices(mut self, notices: Arc<dyn NoticePort>) -> Self {
+        self.notices = Some(notices);
         self
     }
 
@@ -234,16 +241,15 @@ impl BackendSupervisor {
         Ok(stop_end(&request, read, requests, ticket))
     }
 
-    /// A committed stop with no worker alive (a crash backoff, a childless lifetime): W1's
-    /// marker under the same deadline and slot protocol, then the committed intent. None for a
-    /// restart whose marker is not pending; the caller decides whether a next spawn follows,
-    /// and only then finishes the generation.
+    /// A committed stop with no worker alive (a crash backoff, a childless lifetime): a
+    /// restart's HOLD first, then W1's marker under the same deadline and slot protocol, then the
+    /// committed intent. None for a restart whose marker is not pending; the caller decides
+    /// whether a next spawn follows, and only then finishes the generation.
     pub(super) async fn stop_without_worker(
         &self,
         stop: CommittedStop,
         pulse: &mut Pulse<'_>,
     ) -> Option<SupervisorExit> {
-        let driver_start = Instant::now();
         let CommittedStop {
             request,
             budget,
@@ -251,6 +257,18 @@ impl BackendSupervisor {
             handoff_guard,
             ..
         } = stop;
+        // No worker sends HOLD here, so the driver does, before any marker or teardown work.
+        // The marker's own bound starts once HOLD returns.
+        if request.intent == StopIntent::Restart
+            && let Some(notices) = &self.notices
+        {
+            let deadline = (Instant::now() + NOTICE).min(budget.teardown);
+            let hold = timeout_at(deadline, notices.send(Notice::Hold, deadline));
+            if pulse.through(None, hold).await.is_err() {
+                tracing::warn!(target: "gobby.daemon", "HOLD notice cut at its bound");
+            }
+        }
+        let driver_start = Instant::now();
         // The lease's native groups outlive a crashed worker, so a Stop cuts them here too.
         if request.intent == StopIntent::Stop {
             self.begin_periodic_cut(&budget);
