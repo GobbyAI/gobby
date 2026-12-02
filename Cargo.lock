@@ -2404,6 +2404,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-assets"
+version = "0.5.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "gobby-client"
 version = "0.1.150"
 dependencies = [
