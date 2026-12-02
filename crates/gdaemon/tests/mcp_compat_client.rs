@@ -29,7 +29,8 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
 use gobby_daemon::mcp::authority::DaemonOwnedAuthority;
 use gobby_daemon::mcp::compat_client::{
-    CallReq, CompatClient, CompatError, ContextReply, ContextReq, ListReq, SchemaReq,
+    CallReq, CompatClient, CompatError, ContextReply, ContextReq, ListReq, REQUEST_MAX_BYTES,
+    SchemaReq,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -1098,6 +1099,56 @@ async fn a_scope_header_the_inbound_connection_field_nominates_does_not_reach_th
 }
 
 #[tokio::test]
+async fn a_bearer_bound_selector_the_inbound_connection_field_nominates_does_not_reach_the_compat_endpoint()
+ {
+    let (backend, seen) = recording_backend(CONTEXT_REPLY).await;
+    let caller = caller(backend);
+    // Admission binds the bearer's selectors from the same inbound headers, so the bound set
+    // carries the nominated session; ordinary proxying strips it, and so does compat.
+    let bound = [
+        ("x-gobby-agent-run-id", RUN),
+        ("x-gobby-project-id", PROJECT),
+        ("x-gobby-session-id", SESSION),
+    ];
+    let headers: Vec<(&str, &str)> = [("connection", "X-Gobby-Session-Id, keep-alive")]
+        .into_iter()
+        .chain(bound)
+        .collect();
+    let parts = inbound(
+        &headers,
+        Some(agent_caller()),
+        Some(VerifiedCredential::Bearer {
+            authorization: HeaderValue::from_static(AGENT_BEARER),
+            bound: header_map(&bound),
+        }),
+    );
+
+    let outbound = OutboundRequest {
+        method: Method::POST,
+        path: format!("{PREFIX}/tools/context"),
+        query: None,
+        headers: HeaderMap::new(),
+        body: Body::from("{}"),
+    };
+    let status = caller
+        .forward(&parts, outbound)
+        .await
+        .map(|r| r.status().as_u16());
+    let scopes: Vec<_> = take(&seen).iter().map(scope_headers).collect();
+
+    assert_eq!(
+        (status, scopes),
+        (
+            Ok(200),
+            vec![pairs(&[
+                ("x-gobby-agent-run-id", RUN),
+                ("x-gobby-project-id", PROJECT),
+            ])]
+        )
+    );
+}
+
+#[tokio::test]
 async fn the_inbound_scope_headers_reach_the_compat_endpoint_for_every_class_and_no_other_path() {
     let (backend, seen) = recording_backend(CONTEXT_REPLY).await;
     let caller = caller(backend);
@@ -1259,6 +1310,73 @@ async fn a_request_over_the_request_bound_is_unavailable_and_never_sent() {
                 ("context", Ok(Err(CompatError::Unavailable))),
                 ("daemon-owned call", Ok(Err(CompatError::Unavailable))),
             ],
+            0
+        )
+    );
+}
+
+/// `req` with its argument padded so the body the client sends, plus `overhead` bytes the
+/// forward adds, is exactly `total` bytes.
+fn padded_to(req: &CallReq, overhead: usize, total: usize) -> CallReq {
+    let mut sized = req.clone();
+    sized.arguments = json!({"value": ""});
+    let encoded = serde_json::to_vec(&serde_json::to_value(&sized).expect("a call value"))
+        .expect("a call body")
+        .len();
+    sized.arguments = json!({"value": "x".repeat(total - encoded - overhead)});
+    sized
+}
+
+/// The daemon-owned call body the client sends: its surface fixed, no pair and no ticket.
+fn daemon_body(req: &CallReq) -> CallReq {
+    CallReq {
+        surface: "daemon".into(),
+        decided: None,
+        prepared: None,
+        ..req.clone()
+    }
+}
+
+#[tokio::test]
+async fn a_request_of_exactly_the_bound_is_sent_and_the_authority_overhead_alone_refuses_one() {
+    let (backend, seen) = recording_backend("{\"compat\":1}").await;
+    let client = client(backend);
+    let parts = api_key_inbound(&[]);
+    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::Unbound))
+        .expect("a daemon-owned authority");
+    let added = ",\"authority\":".len()
+        + serde_json::to_vec(&authority.to_wire())
+            .expect("the authority wire")
+            .len();
+    let bound = REQUEST_MAX_BYTES;
+
+    let exact = padded_to(&call_req(Some(5.0)), 0, bound);
+    let call = client.call(&parts, exact).await.map(|r| r.reply);
+    let call_sent: Vec<usize> = take(&seen).iter().map(|r| r.body.len()).collect();
+
+    let owned_exact = padded_to(&daemon_body(&call_req(Some(5.0))), added, bound);
+    let owned = client
+        .call_daemon_owned(&authority, owned_exact)
+        .await
+        .map(|r| r.reply);
+    let owned_sent: Vec<usize> = take(&seen).iter().map(|r| r.body.len()).collect();
+
+    // The body alone is exactly the bound; only the authority the forward adds passes it.
+    let over = padded_to(&daemon_body(&call_req(Some(5.0))), 0, bound);
+    let refused = client
+        .call_daemon_owned(&authority, over)
+        .await
+        .map(|r| r.reply);
+    let refused_sent = take(&seen).len();
+
+    assert_eq!(
+        (call, call_sent, owned, owned_sent, refused, refused_sent),
+        (
+            Ok(json!({"compat": 1})),
+            vec![bound],
+            Ok(json!({"compat": 1})),
+            vec![bound],
+            Err(CompatError::Unavailable),
             0
         )
     );

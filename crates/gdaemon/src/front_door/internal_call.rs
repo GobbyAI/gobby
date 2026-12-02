@@ -314,8 +314,9 @@ impl InternalCall for InternalCaller {
 
 /// Carries the inbound request's session selectors and project headers into `headers`,
 /// since the compatibility endpoint selects a call's scope from them as Python's own
-/// route does. A header the credential already bound keeps its bound values, and a header
-/// the inbound `Connection` field nominates is not carried, as no hop forwards it to Python.
+/// route does. A header the credential already bound keeps its bound values. A header the
+/// inbound `Connection` field nominates is neither carried nor kept from the bound set, as
+/// no hop forwards it to Python.
 fn carry_scope_headers(inbound: &HeaderMap, headers: &mut HeaderMap) {
     let nominated: Vec<String> = inbound
         .get_all(CONNECTION)
@@ -326,7 +327,11 @@ fn carry_scope_headers(inbound: &HeaderMap, headers: &mut HeaderMap) {
         .collect();
     for name in SESSION_SELECTOR_HEADERS.into_iter().chain(PROJECT_HEADERS) {
         let name = header_name(name);
-        if headers.contains_key(&name) || nominated.iter().any(|token| token == name.as_str()) {
+        if nominated.iter().any(|token| token == name.as_str()) {
+            headers.remove(&name);
+            continue;
+        }
+        if headers.contains_key(&name) {
             continue;
         }
         for value in inbound.get_all(&name) {
