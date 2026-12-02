@@ -20,6 +20,8 @@ falkor = ["dep:redis"]
 qdrant = ["dep:reqwest", "dep:urlencoding"]
 indexing = ["dep:ignore"]
 search = ["dep:icu_casemap"]
+# The shared daemon Git runner (`daemon_git`).
+daemon-git = ["dep:tokio"]
 # Enables the in-memory graph analytics module; no optional dependency is needed.
 graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
@@ -97,6 +99,11 @@ path = "tests/suite.rs"
 name = "keyword_backend"
 path = "tests/keyword_backend.rs"
 required-features = ["search"]
+
+[[test]]
+name = "daemon_git"
+path = "tests/daemon_git.rs"
+required-features = ["daemon-git"]
 
 [[test]]
 name = "catalog_manifest_freshness"

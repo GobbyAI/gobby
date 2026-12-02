@@ -1,0 +1,858 @@
+//! Parity tests for task detail, session links, files, checkout scope, diff paging and
+//! suggestions. Recorded cases replay `tests/contracts/v3` seeds and assert the recorded
+//! Python result. Diff expectations come from the Python pager run against the same
+//! fixture repository.
+//!
+//! Per OS: the Git fixtures use POSIX paths, symlinks and a shell wrapper, so the Git
+//! tests run on macOS and Linux. The Windows drive, UNC and junction legs are unproven
+//! here and are recorded for post-port smoke.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::Result;
+use gobby_core::daemon_git::DaemonGit;
+use gobby_tasks::detail::{get_session_tasks, get_task, get_task_sessions, task_comments};
+use gobby_tasks::diff::{DiffRequest, get_task_diff, task_diff_page};
+use gobby_tasks::files::{find_file_overlaps, get_affected_files, get_artifacts};
+use gobby_tasks::git::{CheckoutScope, RepoPathRefusal, resolve_task_repo_path};
+use gobby_tasks::suggest::{SuggestOptions, suggest_next_task};
+use serde_json::{Value, json};
+use tokio_postgres::Client;
+
+mod support;
+use support::{BLOCKED, BLOCKER, CHILD, FOREIGN, FOREIGN_PROJECT, PROJECT, ROOT, with_database};
+
+const MACHINE: &str = "30000000-0000-0000-0000-000000000001";
+const OTHER_MACHINE: &str = "30000000-0000-0000-0000-000000000002";
+const SESSION: &str = "40000000-0000-0000-0000-000000000001";
+
+macro_rules! case {
+    ($name:literal) => {
+        (
+            $name,
+            include_str!(concat!("../../../tests/contracts/v3/", $name, ".json")),
+            include_str!(concat!("../../../tests/contracts/v3/seeds/", $name, ".sql")),
+        )
+    };
+}
+
+/// The recorded Python response of a contract case.
+fn recorded(json: &str) -> Value {
+    serde_json::from_str::<Value>(json).expect("recorded case")["response"].clone()
+}
+
+/// Seed the case project and replay its recorded seed SQL.
+async fn replay(client: &Client, (name, _, sql): (&str, &str, &str), project: &str) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+            &[&project, &name],
+        )
+        .await?;
+    let reader = format!("(SELECT machine_id FROM sessions WHERE external_id = '{name}/reader')");
+    client
+        .batch_execute(&sql.replace(&reader, &format!("'{MACHINE}'")))
+        .await?;
+    Ok(())
+}
+
+async fn seed_machines(client: &Client) -> Result<()> {
+    client
+        .batch_execute(&format!(
+            "WITH owner AS (
+                INSERT INTO users (id, email, name, password_hash)
+                VALUES (gen_random_uuid(), 'gtasks-detail@example.invalid', 'gtasks detail', 'unused')
+                RETURNING id
+             )
+             INSERT INTO machines (id, hostname, owner_user_id)
+             SELECT m.id, m.hostname, owner.id FROM owner,
+                (VALUES ('{MACHINE}'::uuid, 'current'), ('{OTHER_MACHINE}'::uuid, 'other'))
+                    AS m(id, hostname);
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num,
+                had_edits, message_count, turn_count, tool_call_count)
+             VALUES ('{SESSION}', 'detail-claimer', '{MACHINE}', 'claude', '{PROJECT}', 'active', 1,
+                FALSE, 0, 0, 0);"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// The Python `task_state_payload` of an open, unclaimed, unblocked task.
+fn open_state() -> Value {
+    json!({
+        "is_closed": false, "closed_at": null, "is_claimed": false,
+        "claimed_by_session_id": null, "is_blocked": false, "is_escalated": false
+    })
+}
+
+#[test]
+fn task_detail_matches_python() -> Result<()> {
+    with_database(async |client| {
+        let get_ok = case!("tasks_mcp_get_task_ok");
+        replay(&client, get_ok, "33cc44b3-da14-5cc0-ba5e-658f8fdf132d").await?;
+        assert_eq!(
+            get_task(&client, "#1", "33cc44b3-da14-5cc0-ba5e-658f8fdf132d", true).await?,
+            recorded(get_ok.1)["result"],
+        );
+        assert_eq!(
+            get_task(&client, "#9090", PROJECT, true).await?,
+            recorded(include_str!(
+                "../../../tests/contracts/v3/tasks_mcp_get_task_not_found.json"
+            )),
+        );
+
+        // Reference errors keep each TaskNotFoundError text (storage/tasks/_id.py:57-104,
+        // mcp_proxy/tools/tasks/_resolution.py:40-55).
+        let unknown = "20000000-0000-0000-0000-0000000000ff";
+        for (reference, error) in [
+            ("9090", "Task #9090 not found in project".to_owned()),
+            (
+                "9.9",
+                "Task with path '9.9' not found in project".to_owned(),
+            ),
+            ("#0", "Invalid seq_num: #0 (must be positive)".to_owned()),
+            ("#x", "Invalid seq_num format: #x".to_owned()),
+            (unknown, format!("Task with UUID '{unknown}' not found")),
+        ] {
+            assert_eq!(
+                get_task(&client, reference, PROJECT, true).await?,
+                json!({"error": error, "found": false}),
+                "{reference}"
+            );
+        }
+        // A UUID resolves without project scope for callers outside confinement (H1).
+        assert_eq!(
+            get_task(&client, FOREIGN, PROJECT, true).await?["id"],
+            FOREIGN
+        );
+
+        // Brief card dependency summaries (_formatters.py:123-142,174-205).
+        let card = get_task(&client, "#3", PROJECT, true).await?;
+        assert_eq!(card["id"], BLOCKED);
+        assert_eq!(
+            card["dependencies"]["blocked_by"],
+            json!([{
+                "ref": "#5", "id": BLOCKER, "title": "waiting prerequisite",
+                "state": open_state(), "dep_type": "blocks"
+            }]),
+        );
+        assert_eq!(card["dependencies"]["blocking"], json!([]));
+        assert_eq!(card["attestations"], json!([]));
+        let blocking = &get_task(&client, "#5", PROJECT, true).await?["dependencies"]["blocking"];
+        assert_eq!(blocking.as_array().map(Vec::len), Some(1), "{blocking}");
+        for (key, value) in [
+            ("ref", json!("#3")),
+            ("id", json!(BLOCKED)),
+            ("dep_type", json!("blocks")),
+        ] {
+            assert_eq!(blocking[0][key], value, "{key}");
+        }
+        assert_eq!(blocking[0]["title"], "blocked root");
+
+        // Full record: Task.to_dict plus dependency rows, candidate time, receipts and
+        // attestations (_crud.py:455-470, storage/tasks/_models.py:364-410).
+        let full = get_task(&client, "#3", PROJECT, false).await?;
+        let mut keys: Vec<&str> = full
+            .as_object()
+            .map(|map| map.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
+        let mut expected = vec![
+            "ref",
+            "project_id",
+            "title",
+            "state",
+            "priority",
+            "task_type",
+            "created_at",
+            "updated_at",
+            "description",
+            "parent_task_id",
+            "created_in_session_id",
+            "claimed_by_session_id",
+            "delegated_to_session_id",
+            "delegated_by_session_id",
+            "delegation_reason",
+            "delegated_at",
+            "closed_in_session_id",
+            "closed_commit_sha",
+            "closed_at",
+            "labels",
+            "closed_reason",
+            "review_status",
+            "review_feedback",
+            "category",
+            "validation_criteria",
+            "review_fail_count",
+            "review_epoch",
+            "validation_override_reason",
+            "merge_in_progress",
+            "blocked_by_merge",
+            "commits",
+            "escalated_at",
+            "escalation_reason",
+            "is_escalated",
+            "seq_num",
+            "path_cache",
+            "start_date",
+            "due_date",
+            "assigned_agent",
+            "implementation_domain",
+            "additional_skills",
+            "id",
+            "dependencies",
+            "candidate_sent_at",
+            "receipts",
+            "attestations",
+        ];
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert_eq!(full["ref"], "#3");
+        assert_eq!(full["project_id"], PROJECT);
+        assert_eq!(full["candidate_sent_at"], Value::Null);
+        assert_eq!(full["receipts"], json!([]));
+        assert_eq!(full["attestations"], json!([]));
+        let row = &full["dependencies"]["blocked_by"][0];
+        assert_eq!(row["task_id"], BLOCKED);
+        assert_eq!(row["depends_on"], BLOCKER);
+        assert_eq!(row["dep_type"], "blocks");
+        assert_eq!(full["dependencies"]["blocking"], json!([]));
+
+        // Comments page in creation order with a separate total (tasks_comment_routes.py:42-71).
+        for (id, second, body) in [("c3", 3, "third"), ("c1", 1, "first"), ("c2", 2, "second")] {
+            let id = format!("50000000-0000-0000-0000-0000000000{id}");
+            client
+                .execute(
+                    "INSERT INTO task_comments (id, task_id, author, author_type, body, created_at, updated_at)
+                     VALUES ($1::text::uuid, $2::text::uuid, 'reviewer', 'session', $3,
+                        TIMESTAMPTZ '2026-01-01 00:00:00+00' + $4::integer * INTERVAL '1 second',
+                        TIMESTAMPTZ '2026-01-01 00:00:00+00' + $4::integer * INTERVAL '1 second')",
+                    &[&id, &ROOT, &body, &second],
+                )
+                .await?;
+        }
+        let comment = |id: &str, second: u8, body: &str| {
+            let at = format!("2026-01-01T00:00:0{second}+00:00");
+            json!({
+                "id": format!("50000000-0000-0000-0000-0000000000{id}"), "task_id": ROOT,
+                "parent_comment_id": null, "author": "reviewer", "author_type": "session",
+                "body": body, "created_at": at, "updated_at": at
+            })
+        };
+        assert_eq!(
+            task_comments(&client, ROOT, 2, 0).await?,
+            json!({"comments": [comment("c1", 1, "first"), comment("c2", 2, "second")], "count": 2, "total": 3}),
+        );
+        assert_eq!(
+            task_comments(&client, ROOT, 2, 2).await?,
+            json!({"comments": [comment("c3", 3, "third")], "count": 1, "total": 3}),
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn get_session_tasks_matches_python() -> Result<()> {
+    with_database(async |client| {
+        seed_machines(&client).await?;
+        let linked = case!("tasks_mcp_get_session_tasks_ok");
+        replay(&client, linked, "fe6174d8-2c4a-57f6-a867-6d14f5bbefed").await?;
+        let session = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e03";
+        let expected = recorded(linked.1)["result"].clone();
+        assert_eq!(
+            get_session_tasks(&client, Some(session), None).await?,
+            expected
+        );
+        // The caller's context session is the default (tasks/_session.py:184).
+        assert_eq!(
+            get_session_tasks(&client, None, Some(session)).await?,
+            expected
+        );
+        assert_eq!(
+            get_session_tasks(&client, Some(session), Some(SESSION)).await?,
+            expected
+        );
+        assert_eq!(
+            get_session_tasks(&client, None, None).await?,
+            json!({"error": "No session_id provided and no session context available."}),
+        );
+
+        let touched = case!("tasks_mcp_get_task_sessions_ok");
+        replay(&client, touched, "5a56f158-f4a5-59da-97f4-4f7e5811570a").await?;
+        assert_eq!(
+            get_task_sessions(&client, "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c41").await?,
+            recorded(touched.1)["result"],
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn files_and_artifacts_match_python() -> Result<()> {
+    with_database(async |client| {
+        let files = case!("tasks_ops_get_affected_files_ok");
+        replay(&client, files, "fb45fe63-df56-53c7-9ef5-11066231c3f0").await?;
+        assert_eq!(
+            get_affected_files(&client, "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a21").await?,
+            recorded(files.1)["result"],
+        );
+
+        let overlaps = case!("tasks_ops_find_file_overlaps_ok");
+        replay(&client, overlaps, "85086757-20f0-5af7-aee5-6f888a95d90c").await?;
+        let ids = [
+            "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a31",
+            "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a32",
+            "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6a33",
+        ];
+        assert_eq!(
+            find_file_overlaps(&client, &ids).await?,
+            recorded(overlaps.1)["result"]
+        );
+
+        // Pairs sort their ids and appear in file-path order (task_affected_files.py:163-200).
+        for (task, path) in [
+            (BLOCKER, "a/x.py"),
+            (ROOT, "a/x.py"),
+            (BLOCKER, "b/y.py"),
+            (CHILD, "b/y.py"),
+            (ROOT, "b/y.py"),
+            (CHILD, "c/z.py"),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+                     VALUES ($1::text::uuid, $2, 'manual')",
+                    &[&task, &path],
+                )
+                .await?;
+        }
+        let pair = |a: &str, b: &str, files: &[&str]| json!({"task_a": a, "task_b": b, "shared_files": files, "overlap_count": files.len()});
+        assert_eq!(
+            find_file_overlaps(&client, &[BLOCKER, CHILD, ROOT]).await?,
+            json!({
+                "task_count": 3,
+                "overlapping_pairs": 3,
+                "overlaps": [
+                    pair(ROOT, BLOCKER, &["a/x.py", "b/y.py"]),
+                    pair(ROOT, CHILD, &["b/y.py"]),
+                    pair(CHILD, BLOCKER, &["b/y.py"]),
+                ],
+            }),
+        );
+        assert_eq!(
+            find_file_overlaps(&client, &[ROOT]).await?,
+            json!({"task_count": 1, "overlapping_pairs": 0, "overlaps": []}),
+        );
+
+        let artifacts = case!("tasks_ops_get_artifacts_ok");
+        replay(&client, artifacts, "7b387ac7-8bf4-5b01-aaa5-6d85e282382e").await?;
+        assert_eq!(
+            get_artifacts(&client, "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6ad1").await?,
+            recorded(artifacts.1)["result"],
+        );
+        assert_eq!(get_artifacts(&client, ROOT).await?, json!({}));
+        Ok(())
+    })
+}
+
+/// Python oracle output for the fixture repository (`get_task_diff_page_async` at the
+/// branch base, commits `first` and `second` linked).
+const DIFF_VECTORS: &str = r#"{
+ "first":"7227d4b46b03f937f9984932349cc5ac6e67e898",
+ "second":"dd54909abedc6f756c950d3d1fc367547e5bff64",
+ "third":"eb77ef01fe0de4a5d81e0b5ec73e5dedac412b37",
+ "full":{"content":{"encoding":"utf-8","text":"diff --git a/notes.txt b/notes.txt\nnew file mode 100644\nindex 0000000..4a58007\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+alpha\n\ndiff --git a/dir/accent.txt b/dir/accent.txt\nnew file mode 100644\nindex 0000000..aa8cb0a\n--- /dev/null\n+++ b/dir/accent.txt\n@@ -0,0 +1 @@\n+accent été\ndiff --git a/notes.txt b/notes.txt\nindex 4a58007..fbbee86 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1,2 @@\n alpha\n+beta\n"},"byte_start":0,"byte_end":407,"total_bytes":407,"complete":true,"commits":{"items":["7227d4b46b03f937f9984932349cc5ac6e67e898","dd54909abedc6f756c950d3d1fc367547e5bff64"],"cursor_offset":0,"cursor_limit":100,"cursor_end":2,"total":2,"complete":true},"manifest":{"items":[{"commit":"7227d4b46b03f937f9984932349cc5ac6e67e898","status":"A","path":{"encoding":"utf-8","text":"notes.txt"},"path_selector":"zFtYBGfMyUxHXuTs8QEFS92OoVJEhQYrLyhcyliM_IA","lines_added":1,"lines_deleted":0},{"commit":"dd54909abedc6f756c950d3d1fc367547e5bff64","status":"A","path":{"encoding":"utf-8","text":"dir/accent.txt"},"path_selector":"zEerY7fEjzco2RSW8_C-RLq03qkarJfnOG3O37zVQBU","lines_added":1,"lines_deleted":0},{"commit":"dd54909abedc6f756c950d3d1fc367547e5bff64","status":"M","path":{"encoding":"utf-8","text":"notes.txt"},"path_selector":"9sdrNfkj767Lbej3588nhhZnL_Tn6ypUuF_W74funkI","lines_added":1,"lines_deleted":0}],"cursor_offset":0,"cursor_limit":200,"cursor_end":3,"total":3,"complete":true},"snapshot_hash":"b5a6f51596144d14494a997f83ec69b61249f2fbeffeb664ea6d33a2731bee0c","view_hash":"16be6eeca78896b19dc6d934dedc9c152640b02738c42eee5851a3f6db2d4857"},
+ "head":{"content":{"encoding":"utf-8","text":"diff --git a/notes.txt b/notes.txt\nnew file mode 100644\nindex 00"},"byte_start":0,"byte_end":64,"total_bytes":407,"complete":false,"commits":{"items":["7227d4b46b03f937f9984932349cc5ac6e67e898","dd54909abedc6f756c950d3d1fc367547e5bff64"],"cursor_offset":0,"cursor_limit":100,"cursor_end":2,"total":2,"complete":true},"manifest":{"items":[{"commit":"7227d4b46b03f937f9984932349cc5ac6e67e898","status":"A","path":{"encoding":"utf-8","text":"notes.txt"},"path_selector":"zFtYBGfMyUxHXuTs8QEFS92OoVJEhQYrLyhcyliM_IA","lines_added":1,"lines_deleted":0},{"commit":"dd54909abedc6f756c950d3d1fc367547e5bff64","status":"A","path":{"encoding":"utf-8","text":"dir/accent.txt"},"path_selector":"zEerY7fEjzco2RSW8_C-RLq03qkarJfnOG3O37zVQBU","lines_added":1,"lines_deleted":0},{"commit":"dd54909abedc6f756c950d3d1fc367547e5bff64","status":"M","path":{"encoding":"utf-8","text":"notes.txt"},"path_selector":"9sdrNfkj767Lbej3588nhhZnL_Tn6ypUuF_W74funkI","lines_added":1,"lines_deleted":0}],"cursor_offset":0,"cursor_limit":200,"cursor_end":3,"total":3,"complete":true},"snapshot_hash":"b5a6f51596144d14494a997f83ec69b61249f2fbeffeb664ea6d33a2731bee0c","view_hash":"16be6eeca78896b19dc6d934dedc9c152640b02738c42eee5851a3f6db2d4857"},
+ "next":{"content":{"encoding":"utf-8","text":"00000..4a58007\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+alph"},"byte_start":64,"byte_end":128,"total_bytes":407,"complete":false,"commits":{"items":["7227d4b46b03f937f9984932349cc5ac6e67e898","dd54909abedc6f756c950d3d1fc367547e5bff64"],"cursor_offset":0,"cursor_limit":100,"cursor_end":2,"total":2,"complete":true},"manifest":{"items":[{"commit":"7227d4b46b03f937f9984932349cc5ac6e67e898","status":"A","path":{"encoding":"utf-8","text":"notes.txt"},"path_selector":"zFtYBGfMyUxHXuTs8QEFS92OoVJEhQYrLyhcyliM_IA","lines_added":1,"lines_deleted":0},{"commit":"dd54909abedc6f756c950d3d1fc367547e5bff64","status":"A","path":{"encoding":"utf-8","text":"dir/accent.txt"},"path_selector":"zEerY7fEjzco2RSW8_C-RLq03qkarJfnOG3O37zVQBU","lines_added":1,"lines_deleted":0},{"commit":"dd54909abedc6f756c950d3d1fc367547e5bff64","status":"M","path":{"encoding":"utf-8","text":"notes.txt"},"path_selector":"9sdrNfkj767Lbej3588nhhZnL_Tn6ypUuF_W74funkI","lines_added":1,"lines_deleted":0}],"cursor_offset":0,"cursor_limit":200,"cursor_end":3,"total":3,"complete":true},"snapshot_hash":"b5a6f51596144d14494a997f83ec69b61249f2fbeffeb664ea6d33a2731bee0c","view_hash":"16be6eeca78896b19dc6d934dedc9c152640b02738c42eee5851a3f6db2d4857"},
+ "missing_tokens":{"success":false,"error_code":"snapshot_required","error":"snapshot_hash and view_hash are required when any cursor is nonzero"},
+ "changed_snapshot":{"success":false,"error_code":"snapshot_changed","error":"the task diff snapshot changed between pages"},
+ "split_offset":274,
+ "split":{"content":{"encoding":"utf-8","text":"nt "},"byte_start":274,"byte_end":277,"total_bytes":407,"complete":false,"commits":{"items":["7227d4b46b03f937f9984932349cc5ac6e67e898","dd54909abedc6f756c950d3d1fc367547e5bff64"],"cursor_offset":0,"cursor_limit":100,"cursor_end":2,"total":2,"complete":true},"manifest":{"items":[{"commit":"7227d4b46b03f937f9984932349cc5ac6e67e898","status":"A","path":{"encoding":"utf-8","text":"notes.txt"},"path_selector":"zFtYBGfMyUxHXuTs8QEFS92OoVJEhQYrLyhcyliM_IA","lines_added":1,"lines_deleted":0},{"commit":"dd54909abedc6f756c950d3d1fc367547e5bff64","status":"A","path":{"encoding":"utf-8","text":"dir/accent.txt"},"path_selector":"zEerY7fEjzco2RSW8_C-RLq03qkarJfnOG3O37zVQBU","lines_added":1,"lines_deleted":0},{"commit":"dd54909abedc6f756c950d3d1fc367547e5bff64","status":"M","path":{"encoding":"utf-8","text":"notes.txt"},"path_selector":"9sdrNfkj767Lbej3588nhhZnL_Tn6ypUuF_W74funkI","lines_added":1,"lines_deleted":0}],"cursor_offset":0,"cursor_limit":200,"cursor_end":3,"total":3,"complete":true},"snapshot_hash":"b5a6f51596144d14494a997f83ec69b61249f2fbeffeb664ea6d33a2731bee0c","view_hash":"16be6eeca78896b19dc6d934dedc9c152640b02738c42eee5851a3f6db2d4857"},
+ "commit_view":{"content":{"encoding":"utf-8","text":"diff --git a/notes.txt b/notes.txt\nnew file mode 100644\nindex 0000000..4a58007\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+alpha\n"},"byte_start":0,"byte_end":130,"total_bytes":130,"complete":true,"commits":{"items":["7227d4b46b03f937f9984932349cc5ac6e67e898","dd54909abedc6f756c950d3d1fc367547e5bff64"],"cursor_offset":0,"cursor_limit":100,"cursor_end":2,"total":2,"complete":true},"manifest":{"items":[],"cursor_offset":0,"cursor_limit":0,"cursor_end":0,"total":3,"complete":false},"snapshot_hash":"b5a6f51596144d14494a997f83ec69b61249f2fbeffeb664ea6d33a2731bee0c","view_hash":"5da634528f32dade20ca0fbb47e0cb94bc1eb3a294d593ded604d10181c7d381"},
+ "not_linked":{"success":false,"error_code":"commit_not_linked","error":"commit is not linked to the task"},
+ "bad_limit":{"success":false,"error_code":"invalid_paging_argument","error":"limit_bytes must be between 4 and 30000","details":{"parameter":"limit_bytes","minimum":4,"maximum":30000,"actual":3}},
+ "bad_commit_text":{"success":false,"error_code":"invalid_commit","error":"invalid commit SHA: 'xyz'"},
+ "missing_cwd":{"success":false,"error_code":"invalid_commit","error":"commit does not resolve: 7227d4b46b03f937f9984932349cc5ac6e67e898"}
+}"#;
+
+/// A canonical temporary directory removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "gtasks-detail-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir(&path).expect("scratch dir");
+        Self(path.canonicalize().expect("canonical scratch"))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The oracle's isolated Git environment (`run_diff_oracle.sh`).
+fn oracle_env(home: &Path) -> Vec<(String, String)> {
+    let home = home.to_str().expect("utf-8 path").to_owned();
+    let mut env = vec![
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+        ("GIT_CONFIG_GLOBAL".to_owned(), format!("{home}/gitconfig")),
+        ("GIT_OPTIONAL_LOCKS".to_owned(), "0".to_owned()),
+        ("HOME".to_owned(), home),
+    ];
+    for role in ["AUTHOR", "COMMITTER"] {
+        env.push((format!("GIT_{role}_NAME"), "Oracle".to_owned()));
+        env.push((
+            format!("GIT_{role}_EMAIL"),
+            "oracle@example.invalid".to_owned(),
+        ));
+        env.push((
+            format!("GIT_{role}_DATE"),
+            "2026-01-01T00:00:00+00:00".to_owned(),
+        ));
+    }
+    env
+}
+
+/// Build the oracle repository under `home` and return its three commit SHAs.
+fn build_repo(home: &Path) -> (PathBuf, [String; 3]) {
+    std::fs::write(home.join("gitconfig"), "").unwrap();
+    let repo = home.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let env = oracle_env(home);
+    let git = |args: &[&str]| -> String {
+        let output = Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .output()
+            .expect("fixture git");
+        assert!(output.status.success(), "fixture git {args:?} failed");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "trunk"]);
+    std::fs::write(repo.join("notes.txt"), "alpha\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "first"]);
+    let first = git(&["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    std::fs::create_dir(repo.join("dir")).unwrap();
+    std::fs::write(repo.join("dir/accent.txt"), "accent été\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "second"]);
+    let second = git(&["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("unlinked.txt"), "gamma\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "third"]);
+    let third = git(&["rev-parse", "HEAD"]);
+    (repo, [first, second, third])
+}
+
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(future)
+}
+
+#[test]
+fn task_diff_matches_python() {
+    let vectors: Value = serde_json::from_str(DIFF_VECTORS).unwrap();
+    let scratch = Scratch::new();
+    let (repo, shas) = build_repo(&scratch.0);
+    // Fixture drift shows here, before any pager comparison.
+    assert_eq!(
+        shas,
+        [&vectors["first"], &vectors["second"], &vectors["third"]]
+            .map(|v| v.as_str().unwrap().to_owned())
+    );
+    let [first, second, third] = shas;
+    let git = DaemonGit::with_environment(oracle_env(&scratch.0));
+    let linked = [first.clone(), second];
+    let page = |request: DiffRequest| {
+        let git = &git;
+        let repo = &repo;
+        let linked = &linked;
+        async move {
+            match task_diff_page(git, repo, linked, &request).await {
+                Ok(page) => page,
+                Err(error) => error.as_json(),
+            }
+        }
+    };
+    block_on(async {
+        assert_eq!(page(DiffRequest::default()).await, vectors["full"]);
+        let head = page(DiffRequest {
+            limit_bytes: 64,
+            ..DiffRequest::default()
+        })
+        .await;
+        assert_eq!(head, vectors["head"]);
+        let tokens = |offset: i64, limit: i64| DiffRequest {
+            offset_bytes: offset,
+            limit_bytes: limit,
+            snapshot_hash: Some(
+                vectors["head"]["snapshot_hash"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            view_hash: Some(vectors["head"]["view_hash"].as_str().unwrap().to_owned()),
+            ..DiffRequest::default()
+        };
+        assert_eq!(page(tokens(64, 64)).await, vectors["next"]);
+        assert_eq!(
+            page(DiffRequest {
+                offset_bytes: 64,
+                limit_bytes: 64,
+                ..DiffRequest::default()
+            })
+            .await,
+            vectors["missing_tokens"],
+        );
+        assert_eq!(
+            page(DiffRequest {
+                snapshot_hash: Some("0".repeat(64)),
+                ..tokens(64, 64)
+            })
+            .await,
+            vectors["changed_snapshot"],
+        );
+        // A page boundary inside a UTF-8 sequence ends before it (byte_end 277, not 278).
+        assert_eq!(page(tokens(274, 4)).await, vectors["split"]);
+        assert_eq!(
+            page(DiffRequest {
+                commit: Some(first.clone()),
+                manifest_limit: 0,
+                ..DiffRequest::default()
+            })
+            .await,
+            vectors["commit_view"],
+        );
+        assert_eq!(
+            page(DiffRequest {
+                commit: Some(third),
+                ..DiffRequest::default()
+            })
+            .await,
+            vectors["not_linked"],
+        );
+        assert_eq!(
+            page(DiffRequest {
+                limit_bytes: 3,
+                ..DiffRequest::default()
+            })
+            .await,
+            vectors["bad_limit"],
+        );
+        assert_eq!(
+            page(DiffRequest {
+                commit: Some("xyz".to_owned()),
+                ..DiffRequest::default()
+            })
+            .await,
+            vectors["bad_commit_text"],
+        );
+        // An unavailable checkout reads as an unresolvable commit, as in Python
+        // (coordinator ruling for commit 3).
+        let absent = scratch.0.join("absent");
+        let missing = task_diff_page(&git, &absent, &linked, &DiffRequest::default()).await;
+        assert_eq!(
+            missing.map_err(|error| error.as_json()),
+            Err(vectors["missing_cwd"].clone())
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn git_refuses_outside_machine_and_project_before_spawn() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let scratch = Scratch::new();
+    let root = scratch.0.clone();
+    let (repo, [first, second, _]) = build_repo(&root);
+    let outside = root.join("outside");
+    let overlay = root.join("overlay");
+    let foreign_overlay = root.join("foreign-overlay");
+    for dir in [&outside, &overlay, &foreign_overlay] {
+        std::fs::create_dir(dir)?;
+    }
+    symlink(&outside, repo.join("escape"))?;
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin)?;
+    let spawn_log = root.join("spawns");
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\necho x >> \"$GOBBY_SPAWN_LOG\"\nexec /usr/bin/git \"$@\"\n",
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+    let mut env = oracle_env(&root);
+    env[0].1 = format!("{}:/usr/bin:/bin", bin.display());
+    env.push((
+        "GOBBY_SPAWN_LOG".to_owned(),
+        spawn_log.display().to_string(),
+    ));
+    let git = DaemonGit::with_environment(env);
+    let spawns = || {
+        std::fs::read_to_string(&spawn_log)
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+    };
+    let text = |path: &Path| path.to_str().expect("utf-8 path").to_owned();
+
+    with_database(async |client| {
+        seed_machines(&client).await?;
+        client
+            .execute(
+                "UPDATE tasks SET commits = $2::text::jsonb WHERE id = $1::text::uuid",
+                &[&ROOT, &json!([first, second]).to_string()],
+            )
+            .await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES
+                    ('{MACHINE}', '{PROJECT}', '{repo}'),
+                    ('{MACHINE}', '{FOREIGN_PROJECT}', '{gone}');
+                 INSERT INTO worktrees (id, project_id, machine_id, worktree_path, status) VALUES
+                    (gen_random_uuid(), '{PROJECT}', '{MACHINE}', '{overlay}', 'active'),
+                    (gen_random_uuid(), '{PROJECT}', '{OTHER_MACHINE}', '{foreign}', 'active');",
+                repo = text(&repo),
+                gone = text(&root.join("gone")),
+                overlay = text(&overlay),
+                foreign = text(&foreign_overlay),
+            ))
+            .await?;
+        let scope = |project_path: Option<&'static str>| CheckoutScope {
+            task_id: ROOT,
+            project_id: PROJECT,
+            current_machine: MACHINE,
+            caller_machine: Some(MACHINE),
+            project_path,
+        };
+        let leak = |path: &Path| -> &'static str { Box::leak(text(path).into_boxed_str()) };
+
+        // A validated checkout reaches Git.
+        let page = get_task_diff(
+            &client,
+            &git,
+            &scope(Some(leak(&repo))),
+            &DiffRequest::default(),
+        )
+        .await?;
+        assert_eq!(page["total_bytes"], 407, "{page}");
+        assert!(spawns() > 0, "a valid checkout must spawn Git");
+        let page = get_task_diff(&client, &git, &scope(None), &DiffRequest::default()).await?;
+        assert_eq!(page["total_bytes"], 407, "{page}");
+        assert_eq!(
+            resolve_task_repo_path(&client, &scope(Some(leak(&overlay)))).await?,
+            Ok(overlay.clone()),
+        );
+        let before = spawns();
+
+        // Every refusal answers before any spawn (task_repo_paths.py:279-437,
+        // workspace_machine_scope.py:15-69).
+        let outside_message = "project_path is outside the task project repo and registered \
+                               task/ancestor worktree or clone paths";
+        let file = repo.join("notes.txt");
+        let refusals = [
+            (Some(leak(&outside)), outside_message.to_owned()),
+            (Some(leak(&foreign_overlay)), outside_message.to_owned()),
+            (
+                Some(leak(&repo.join("escape"))),
+                format!(
+                    "project_path contains symlink component: {}",
+                    text(&repo.join("escape"))
+                ),
+            ),
+            (
+                Some(leak(&repo.join("absent"))),
+                format!(
+                    "project_path does not exist: {}",
+                    text(&repo.join("absent"))
+                ),
+            ),
+            (
+                Some(leak(&file)),
+                format!("project_path is not a directory: {}", text(&file)),
+            ),
+        ];
+        for (project_path, message) in refusals {
+            let scope = scope(project_path);
+            assert_eq!(
+                resolve_task_repo_path(&client, &scope).await?,
+                Err(RepoPathRefusal::Path(message.clone())),
+                "{project_path:?}"
+            );
+            assert_eq!(
+                get_task_diff(&client, &git, &scope, &DiffRequest::default()).await?,
+                json!({"error": message}),
+            );
+        }
+        let foreign_machine = CheckoutScope {
+            caller_machine: Some(OTHER_MACHINE),
+            ..scope(Some(leak(&repo)))
+        };
+        assert_eq!(
+            resolve_task_repo_path(&client, &foreign_machine).await?,
+            Err(RepoPathRefusal::MachineMismatch(format!(
+                "Project_checkout {PROJECT} belongs to machine {OTHER_MACHINE}, not current machine {MACHINE}"
+            ))),
+        );
+        let refused =
+            get_task_diff(&client, &git, &foreign_machine, &DiffRequest::default()).await?;
+        assert!(refused.get("content").is_none(), "{refused}");
+        let missing_root = CheckoutScope {
+            task_id: FOREIGN,
+            project_id: FOREIGN_PROJECT,
+            ..scope(None)
+        };
+        assert_eq!(
+            resolve_task_repo_path(&client, &missing_root).await?,
+            Err(RepoPathRefusal::Path(format!(
+                "project checkout root does not exist: {}",
+                text(&root.join("gone"))
+            ))),
+        );
+        let refused = get_task_diff(&client, &git, &missing_root, &DiffRequest::default()).await?;
+        assert!(refused.get("content").is_none(), "{refused}");
+        assert_eq!(spawns(), before, "a refused checkout spawned Git");
+        Ok(())
+    })
+}
+
+#[test]
+fn suggestion_matches_python() -> Result<()> {
+    with_database(async |client| {
+        seed_machines(&client).await?;
+        let suggest_ok = case!("tasks_mcp_suggest_next_task_ok");
+        let case_project = "da5768aa-fdab-52ab-83a0-a11818c9e9d9";
+        replay(&client, suggest_ok, case_project).await?;
+        let mut actual =
+            suggest_next_task(&client, case_project, &SuggestOptions::default()).await?;
+        let mut expected = recorded(suggest_ok.1)["result"].clone();
+        // Recommended skills come from installed definitions; check only their type.
+        assert!(actual["recommended_skills"].is_array(), "{actual}");
+        for payload in [&mut actual, &mut expected] {
+            payload
+                .as_object_mut()
+                .map(|map| map.remove("recommended_skills"));
+        }
+        assert_eq!(actual, expected);
+
+        // Score is (4 - priority) * 110, +25 leaf, +10 category, + proximity; there is no
+        // complexity bonus (task_readiness.py:353-398, 714-745).
+        let alt =
+            |r: &str, title: &str, score: i64| json!({"ref": r, "title": title, "score": score});
+        let best = suggest_next_task(&client, PROJECT, &SuggestOptions::default()).await?;
+        assert_eq!(best["suggestion"]["id"], CHILD, "{best}");
+        assert_eq!(best["suggestion"]["ref"], "#2");
+        assert_eq!(best["score"], 355);
+        assert_eq!(
+            best["reason"],
+            "Selected because: high priority, actionable leaf task"
+        );
+        assert_eq!(
+            best["alternatives"],
+            json!([
+                alt("#1", "fox trail", 220),
+                alt("#5", "waiting prerequisite", 135)
+            ]),
+        );
+        let flat = SuggestOptions {
+            prefer_subtasks: false,
+            ..SuggestOptions::default()
+        };
+        let best = suggest_next_task(&client, PROJECT, &flat).await?;
+        assert_eq!(best["score"], 330);
+
+        // Parent scope and its reference error (task_readiness.py:244-264).
+        let scoped = SuggestOptions {
+            parent_task_id: Some("#1"),
+            ..SuggestOptions::default()
+        };
+        let best = suggest_next_task(&client, PROJECT, &scoped).await?;
+        assert_eq!(best["suggestion"]["id"], CHILD, "{best}");
+        assert_eq!(best["alternatives"], json!([]));
+        let mut bad = recorded(include_str!(
+            "../../../tests/contracts/v3/tasks_mcp_suggest_next_task_bad_filter.json"
+        ));
+        bad.as_object_mut().map(|map| map.remove("success"));
+        let missing = SuggestOptions {
+            parent_task_id: Some("#9090"),
+            ..SuggestOptions::default()
+        };
+        assert_eq!(suggest_next_task(&client, PROJECT, &missing).await?, bad);
+
+        // A batch skips a task whose files collide and caps nothing below 10 refs
+        // (task_readiness.py:651-696).
+        for task in [CHILD, ROOT] {
+            client
+                .execute(
+                    "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
+                     VALUES ($1::text::uuid, 'src/shared.rs', 'manual')",
+                    &[&task],
+                )
+                .await?;
+        }
+        let batch = SuggestOptions {
+            count: 2,
+            ..SuggestOptions::default()
+        };
+        let mut result = suggest_next_task(&client, PROJECT, &batch).await?;
+        let refs: Vec<Value> = result["suggestions"]
+            .as_array()
+            .map(|rows| rows.iter().map(|row| row["ref"].clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(refs, [json!("#2"), json!("#5")], "{result}");
+        result.as_object_mut().map(|map| map.remove("suggestions"));
+        assert_eq!(
+            result,
+            json!({"total_ready": 3, "count": 2, "conflicts_avoided": 1, "skipped_refs": ["#1"]}),
+        );
+
+        // Claimed work is excluded and its branch earns proximity (task_readiness.py:166-202,
+        // 290-320).
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&CHILD, &SESSION],
+            )
+            .await?;
+        let best = suggest_next_task(&client, PROJECT, &SuggestOptions::default()).await?;
+        assert_eq!(best["suggestion"]["id"], ROOT, "{best}");
+        assert_eq!(best["score"], 270);
+        assert_eq!(
+            best["reason"],
+            "Selected because: same branch as current work"
+        );
+        assert_eq!(
+            best["alternatives"],
+            json!([alt("#5", "waiting prerequisite", 135)])
+        );
+        let scoped = suggest_next_task(
+            &client,
+            PROJECT,
+            &SuggestOptions {
+                parent_task_id: Some("#1"),
+                ..SuggestOptions::default()
+            },
+        )
+        .await?;
+        assert_eq!(scoped["suggestion"], Value::Null, "{scoped}");
+        Ok(())
+    })
+}

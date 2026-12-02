@@ -66,6 +66,9 @@ pub mod ai;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
+#[cfg(feature = "daemon-git")]
+pub mod daemon_git;
+
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
 #[cfg(feature = "postgres-pool")]
