@@ -34,6 +34,10 @@ const FORWARDED_MARKERS: [&str; 3] = [
     "x-gobby-mcp-wrapper-protocol-version",
 ];
 
+/// The largest request body the gateway sends the endpoint.
+pub const REQUEST_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// How long a connect to the endpoint may take before the endpoint is unavailable.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The largest `tools/call` reply the gateway reads.
 pub const CALL_REPLY_MAX_BYTES: usize = 512 * 1024 * 1024;
 /// A reply above this size holds a large-reply permit while it is materialized.
@@ -44,7 +48,8 @@ pub const LARGE_REPLY_PERMITS: usize = 2;
 /// Why a compatibility request gave no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompatError {
-    /// The endpoint could not be reached, and nothing was sent.
+    /// The endpoint could not be reached in time, or the request exceeds its bound, and
+    /// nothing was sent.
     Unavailable,
     /// A request with no effect got no answer in time.
     Timeout,
@@ -194,10 +199,11 @@ pub struct CompatClient {
 
 impl CompatClient {
     /// A client over `caller` reading `tools/call` replies up to `call_reply_max` bytes,
-    /// with `large_reply_permits` large replies at once.
+    /// with `large_reply_permits` large replies at once. Each connect is bounded by
+    /// [`CONNECT_TIMEOUT`].
     pub fn new(caller: InternalCaller, call_reply_max: usize, large_reply_permits: usize) -> Self {
         Self {
-            caller,
+            caller: caller.with_connect_timeout(CONNECT_TIMEOUT),
             slack: Duration::from_secs(5),
             route_deadline: Duration::from_secs(30),
             call_reply_max,
@@ -268,6 +274,11 @@ impl CompatClient {
             ..req
         };
         let body = serde_json::to_value(&req).map_err(|_| CompatError::Decode)?;
+        // The forward adds `,"authority":` and the authority's wire object to the body.
+        let call = serde_json::to_vec(&body).map_err(|_| CompatError::Decode)?;
+        let wire = serde_json::to_vec(&authority.to_wire()).map_err(|_| CompatError::Decode)?;
+        within_request_bound(call.len() + ",\"authority\":".len() + wire.len())?;
+        drop(call);
         self.exchange(
             Effect::Call,
             deadline,
@@ -392,6 +403,14 @@ impl Effect {
     }
 }
 
+/// Refuses a request body of `bytes` above [`REQUEST_MAX_BYTES`] before anything is sent.
+fn within_request_bound(bytes: usize) -> Result<(), CompatError> {
+    if bytes > REQUEST_MAX_BYTES {
+        return Err(CompatError::Unavailable);
+    }
+    Ok(())
+}
+
 /// The outbound `POST` of `req` to `path`, carrying the inbound caller's forwardable
 /// markers. The internal caller adds the verified credential and the proof.
 fn outbound<T: Serialize>(
@@ -400,6 +419,7 @@ fn outbound<T: Serialize>(
     req: &T,
 ) -> Result<OutboundRequest, CompatError> {
     let body = serde_json::to_vec(req).map_err(|_| CompatError::Decode)?;
+    within_request_bound(body.len())?;
     let mut headers = HeaderMap::new();
     for name in FORWARDED_MARKERS {
         for value in inbound.headers.get_all(name) {

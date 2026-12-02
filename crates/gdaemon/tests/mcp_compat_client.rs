@@ -29,7 +29,8 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
 use gobby_daemon::mcp::authority::DaemonOwnedAuthority;
 use gobby_daemon::mcp::compat_client::{
-    CallReq, CompatClient, CompatError, ContextReply, ContextReq, ListReq, SchemaReq,
+    CallReq, CompatClient, CompatError, ContextReply, ContextReq, ListReq, REQUEST_MAX_BYTES,
+    SchemaReq,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -1051,5 +1052,385 @@ async fn a_redirect_is_answered_and_never_followed() {
     assert_eq!(
         (outcome, sent),
         (Ok(Err(CompatError::Status(307, json!({})))), 1)
+    );
+}
+
+/// The session selector and project headers Python's route reads to pick a call's scope.
+const SCOPE_HEADERS: [&str; 6] = [
+    "x-gobby-agent-run-id",
+    "x-gobby-caller-project-id",
+    "x-gobby-managed-execution-id",
+    "x-gobby-project-id",
+    "x-gobby-session-id",
+    "x-gobby-terminal-context",
+];
+const TERMINAL: &str = "{\"session_id\":\"4f000000-0000-4000-8000-0000000000c1\"}";
+const OTHER_SESSION: &str = "4f000000-0000-4000-8000-0000000000c2";
+
+/// The scope headers one received request carried, sorted.
+fn scope_headers(request: &Received) -> Vec<(String, String)> {
+    request
+        .headers
+        .iter()
+        .filter(|(name, _)| SCOPE_HEADERS.contains(&name.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_scope_header_the_inbound_connection_field_nominates_does_not_reach_the_compat_endpoint()
+{
+    let (backend, seen) = recording_backend(CONTEXT_REPLY).await;
+    let client = client(backend);
+    // Python's own route never sees a field `Connection` names, since every hop strips it.
+    let parts = api_key_inbound(&[
+        ("connection", "X-Gobby-Session-Id, keep-alive"),
+        ("x-gobby-session-id", SESSION),
+        ("x-gobby-project-id", PROJECT),
+    ]);
+
+    let outcome = client.context(&parts, context_req()).await.map(|_| ());
+    let scopes: Vec<_> = take(&seen).iter().map(scope_headers).collect();
+
+    assert_eq!(
+        (outcome, scopes),
+        (Ok(()), vec![pairs(&[("x-gobby-project-id", PROJECT)])])
+    );
+}
+
+#[tokio::test]
+async fn a_bearer_bound_selector_the_inbound_connection_field_nominates_does_not_reach_the_compat_endpoint()
+ {
+    let (backend, seen) = recording_backend(CONTEXT_REPLY).await;
+    let caller = caller(backend);
+    // Admission binds the bearer's selectors from the same inbound headers, so the bound set
+    // carries the nominated session; ordinary proxying strips it, and so does compat.
+    let bound = [
+        ("x-gobby-agent-run-id", RUN),
+        ("x-gobby-project-id", PROJECT),
+        ("x-gobby-session-id", SESSION),
+    ];
+    let headers: Vec<(&str, &str)> = [("connection", "X-Gobby-Session-Id, keep-alive")]
+        .into_iter()
+        .chain(bound)
+        .collect();
+    let parts = inbound(
+        &headers,
+        Some(agent_caller()),
+        Some(VerifiedCredential::Bearer {
+            authorization: HeaderValue::from_static(AGENT_BEARER),
+            bound: header_map(&bound),
+        }),
+    );
+
+    let outbound = OutboundRequest {
+        method: Method::POST,
+        path: format!("{PREFIX}/tools/context"),
+        query: None,
+        headers: HeaderMap::new(),
+        body: Body::from("{}"),
+    };
+    let status = caller
+        .forward(&parts, outbound)
+        .await
+        .map(|r| r.status().as_u16());
+    let scopes: Vec<_> = take(&seen).iter().map(scope_headers).collect();
+
+    assert_eq!(
+        (status, scopes),
+        (
+            Ok(200),
+            vec![pairs(&[
+                ("x-gobby-agent-run-id", RUN),
+                ("x-gobby-project-id", PROJECT),
+            ])]
+        )
+    );
+}
+
+#[tokio::test]
+async fn the_inbound_scope_headers_reach_the_compat_endpoint_for_every_class_and_no_other_path() {
+    let (backend, seen) = recording_backend(CONTEXT_REPLY).await;
+    let caller = caller(backend);
+    let selected = [
+        ("x-gobby-session-id", SESSION),
+        ("x-gobby-project-id", PROJECT),
+        ("x-gobby-caller-project-id", PROJECT),
+        ("x-gobby-terminal-context", TERMINAL),
+    ];
+    let bearer_bound = [
+        ("x-gobby-agent-run-id", RUN),
+        ("x-gobby-caller-project-id", PROJECT),
+        ("x-gobby-project-id", PROJECT),
+        ("x-gobby-session-id", SESSION),
+    ];
+    let bearer_headers: Vec<(&str, &str)> = bearer_bound
+        .into_iter()
+        .chain([("x-gobby-terminal-context", TERMINAL)])
+        .collect();
+    let rows = [
+        ("api key", api_key_inbound(&selected)),
+        (
+            "class A cookie",
+            inbound(
+                &selected,
+                Some(Caller::Browser {
+                    user_id: USER.into(),
+                }),
+                Some(VerifiedCredential::BrowserCookie("tok-a".into())),
+            ),
+        ),
+        (
+            "agent token",
+            inbound(
+                &bearer_headers,
+                Some(agent_caller()),
+                Some(VerifiedCredential::Bearer {
+                    authorization: HeaderValue::from_static(AGENT_BEARER),
+                    bound: header_map(&bearer_bound),
+                }),
+            ),
+        ),
+    ];
+    // A family's own selector never stands in for the inbound request's.
+    let family = [("x-gobby-session-id", OTHER_SESSION)];
+
+    let mut actual = Vec::new();
+    for (label, parts) in &rows {
+        for path in [
+            format!("{PREFIX}/tools/context"),
+            "/api/sessions/list".to_owned(),
+        ] {
+            let outbound = OutboundRequest {
+                method: Method::POST,
+                path: path.clone(),
+                query: None,
+                headers: header_map(&family),
+                body: Body::from("{}"),
+            };
+            let status = caller
+                .forward(parts, outbound)
+                .await
+                .map(|r| r.status().as_u16());
+            let scopes: Vec<_> = take(&seen).iter().map(scope_headers).collect();
+            actual.push((*label, path, status, scopes));
+        }
+    }
+
+    let bound_only = pairs(&bearer_bound);
+    let wanted = vec![
+        (
+            "api key",
+            format!("{PREFIX}/tools/context"),
+            Ok(200),
+            vec![pairs(&selected)],
+        ),
+        (
+            "api key",
+            "/api/sessions/list".to_owned(),
+            Ok(200),
+            vec![vec![]],
+        ),
+        (
+            "class A cookie",
+            format!("{PREFIX}/tools/context"),
+            Ok(200),
+            vec![pairs(&selected)],
+        ),
+        (
+            "class A cookie",
+            "/api/sessions/list".to_owned(),
+            Ok(200),
+            vec![vec![]],
+        ),
+        (
+            "agent token",
+            format!("{PREFIX}/tools/context"),
+            Ok(200),
+            vec![pairs(&bearer_headers)],
+        ),
+        (
+            "agent token",
+            "/api/sessions/list".to_owned(),
+            Ok(200),
+            vec![bound_only],
+        ),
+    ];
+    assert_eq!(actual, wanted);
+}
+
+/// One byte over the outbound request bound, as a JSON string's content.
+fn oversized_value() -> Json {
+    Json::String("x".repeat(16 * 1024 * 1024))
+}
+
+#[tokio::test]
+async fn a_request_over_the_request_bound_is_unavailable_and_never_sent() {
+    let (backend, count) = raw_backend(Raw::Hold).await;
+    let client =
+        client(backend).with_deadlines(Duration::from_millis(300), Duration::from_millis(300));
+    let parts = api_key_inbound(&[]);
+    let mut call = call_req(Some(0.0));
+    call.arguments = json!({"value": oversized_value()});
+    let mut context = context_req();
+    context.arguments = json!({"value": oversized_value()});
+    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::Unbound))
+        .expect("a daemon-owned authority");
+
+    let mut actual = Vec::new();
+    actual.push((
+        "call",
+        tokio::time::timeout(Duration::from_secs(10), client.call(&parts, call.clone()))
+            .await
+            .map(|outcome| outcome.map(|r| r.reply)),
+    ));
+    actual.push((
+        "context",
+        tokio::time::timeout(Duration::from_secs(10), client.context(&parts, context))
+            .await
+            .map(|outcome| outcome.map(|_| Json::Null)),
+    ));
+    actual.push((
+        "daemon-owned call",
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.call_daemon_owned(&authority, call),
+        )
+        .await
+        .map(|outcome| outcome.map(|r| r.reply)),
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sent = *count.lock().expect("request count");
+
+    assert_eq!(
+        (actual, sent),
+        (
+            vec![
+                ("call", Ok(Err(CompatError::Unavailable))),
+                ("context", Ok(Err(CompatError::Unavailable))),
+                ("daemon-owned call", Ok(Err(CompatError::Unavailable))),
+            ],
+            0
+        )
+    );
+}
+
+/// `req` with its argument padded so the body the client sends, plus `overhead` bytes the
+/// forward adds, is exactly `total` bytes.
+fn padded_to(req: &CallReq, overhead: usize, total: usize) -> CallReq {
+    let mut sized = req.clone();
+    sized.arguments = json!({"value": ""});
+    let encoded = serde_json::to_vec(&serde_json::to_value(&sized).expect("a call value"))
+        .expect("a call body")
+        .len();
+    sized.arguments = json!({"value": "x".repeat(total - encoded - overhead)});
+    sized
+}
+
+/// The daemon-owned call body the client sends: its surface fixed, no pair and no ticket.
+fn daemon_body(req: &CallReq) -> CallReq {
+    CallReq {
+        surface: "daemon".into(),
+        decided: None,
+        prepared: None,
+        ..req.clone()
+    }
+}
+
+#[tokio::test]
+async fn a_request_of_exactly_the_bound_is_sent_and_the_authority_overhead_alone_refuses_one() {
+    let (backend, seen) = recording_backend("{\"compat\":1}").await;
+    let client = client(backend);
+    let parts = api_key_inbound(&[]);
+    let authority = DaemonOwnedAuthority::from_caller(&daemon_owned(LauncherScope::Unbound))
+        .expect("a daemon-owned authority");
+    let added = ",\"authority\":".len()
+        + serde_json::to_vec(&authority.to_wire())
+            .expect("the authority wire")
+            .len();
+    let bound = REQUEST_MAX_BYTES;
+
+    let exact = padded_to(&call_req(Some(5.0)), 0, bound);
+    let call = client.call(&parts, exact).await.map(|r| r.reply);
+    let call_sent: Vec<usize> = take(&seen).iter().map(|r| r.body.len()).collect();
+
+    let owned_exact = padded_to(&daemon_body(&call_req(Some(5.0))), added, bound);
+    let owned = client
+        .call_daemon_owned(&authority, owned_exact)
+        .await
+        .map(|r| r.reply);
+    let owned_sent: Vec<usize> = take(&seen).iter().map(|r| r.body.len()).collect();
+
+    // The body alone is exactly the bound; only the authority the forward adds passes it.
+    let over = padded_to(&daemon_body(&call_req(Some(5.0))), 0, bound);
+    let refused = client
+        .call_daemon_owned(&authority, over)
+        .await
+        .map(|r| r.reply);
+    let refused_sent = take(&seen).len();
+
+    assert_eq!(
+        (call, call_sent, owned, owned_sent, refused, refused_sent),
+        (
+            Ok(json!({"compat": 1})),
+            vec![bound],
+            Ok(json!({"compat": 1})),
+            vec![bound],
+            Err(CompatError::Unavailable),
+            0
+        )
+    );
+}
+
+/// Whether a connect to `addr` is still unanswered after a short wait.
+async fn connect_stalls(addr: SocketAddr) -> bool {
+    tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr))
+        .await
+        .is_err()
+}
+
+/// A loopback address whose connect stalls in its handshake, with whatever keeps it
+/// stalled. An unconfigured loopback address drops the handshake where the host does that
+/// (macOS); elsewhere a listener whose accept queue is full and never drained drops it
+/// (Linux). The returned streams and listener keep that queue full while they live.
+async fn stalled_backend() -> (SocketAddr, Vec<TcpStream>, Option<TcpListener>) {
+    let unconfigured: SocketAddr = "127.0.0.2:9".parse().expect("a loopback address");
+    if connect_stalls(unconfigured).await {
+        return (unconfigured, Vec::new(), None);
+    }
+    let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("a loopback address"))
+        .expect("a port");
+    let listener = socket.listen(1).expect("a listener");
+    let addr = listener.local_addr().expect("its address");
+    let mut held = Vec::new();
+    for _ in 0..256 {
+        match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => held.push(stream),
+            Ok(Err(error)) => panic!("a connect to a full queue was refused: {error}"),
+            Err(_) => return (addr, held, Some(listener)),
+        }
+    }
+    panic!("the accept queue never filled");
+}
+
+#[tokio::test]
+async fn a_stalled_connect_is_unavailable_at_the_connect_bound_before_the_call_deadline() {
+    let (backend, _held, _listener) = stalled_backend().await;
+    let client = client(backend).with_deadlines(Duration::from_secs(10), Duration::from_secs(10));
+
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.call(&api_key_inbound(&[]), call_req(Some(0.0))),
+    )
+    .await
+    .map(|outcome| outcome.map(|r| r.reply));
+    let within_connect_bound = started.elapsed() < Duration::from_secs(5);
+
+    assert_eq!(
+        (outcome, within_connect_bound),
+        (Ok(Err(CompatError::Unavailable)), true)
     );
 }

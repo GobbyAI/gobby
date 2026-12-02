@@ -6512,6 +6512,7 @@ Contract of the SEAM-FAMILY chunk (#25950), as built on its branch. The frozen t
 
 <!-- gport:kept found:GW-2 -->
 - `crates/gdaemon/src/family_start.rs` installs the native MCP runtime during family context construction, after the initial configuration read and before the family start hooks.
+- `crates/gdaemon/src/lifecycle/worker_exchange.rs` (R4's file) gains the read-only accessor `ExchangeClient::is_open`, so the preflight's effect fence admits a decision only while its exchange is published, open and of the stamped generation. This departs from GW-2 plan.md:738 ("GW-2 adds nothing to R4's lifecycle/worker_exchange.rs"), by coordinator grant 03c3b9da.
 <!-- gport:end found:GW-2 -->
 
 ### CP-MCP-REVIEW

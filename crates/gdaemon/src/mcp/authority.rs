@@ -343,11 +343,14 @@ impl AuthorizedScope {
         self.dispatch_project_id.as_deref()
     }
 
-    /// Whether `dispatched` is exactly the authorized session and dispatch project. A
-    /// missing side matches only a missing side.
+    /// Whether `dispatched` is exactly the authorized session and dispatch project. An
+    /// absent id and an empty one are the same id.
     pub fn check_dispatched(&self, dispatched: &DispatchedPair<'_>) -> Result<(), ScopeMismatch> {
-        if dispatched.session_id == self.session_id()
-            && dispatched.project_id == self.dispatch_project_id()
+        fn present(id: Option<&str>) -> Option<&str> {
+            id.filter(|id| !id.is_empty())
+        }
+        if present(dispatched.session_id) == present(self.session_id())
+            && present(dispatched.project_id) == present(self.dispatch_project_id())
         {
             Ok(())
         } else {
