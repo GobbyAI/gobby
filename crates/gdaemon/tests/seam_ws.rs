@@ -759,17 +759,27 @@ async fn bridged_claims_follow_backend_and_verified_caller() {
             r#"{"tag":"key","type":"fixture_handled"}"#
         );
     }
-    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
-    let (mut unknown, mut unknown_leg) = fixture.open(&[], false).await;
-    unknown.send(wire.clone()).await;
-    assert_eq!(unknown_leg.next("unverified leg frame").await, wire);
-    let (mut contradictory, mut contradictory_leg) = fixture.keyed(true).await;
-    contradictory.send(wire.clone()).await;
+}
+
+async fn assert_untrusted_bridge_blocks_claim(
+    events: &mut mpsc::UnboundedReceiver<BridgeEvent>,
+    mut public: Public,
+    mut leg: Leg,
+) -> String {
+    let claimed = json!({"type": MESSAGE_TYPE, "tag": "untrusted"});
+    public.send(Message::text(claimed.to_string())).await;
+    let refusal = tokio::select! {
+        reply = public.text("untrusted claim refusal") => reply,
+        _ = leg.next("unexpected untrusted claim relay") => panic!("registered claim reached the Python leg without trusted scope"),
+    };
+    let unclaimed = Message::text(r#"{"type":"heartbeat","tag":"unclaimed"}"#);
+    public.send(unclaimed.clone()).await;
     assert_eq!(
-        contradictory_leg.next("contradictory leg frame").await,
-        wire
+        leg.next("unclaimed frame reaches the Python leg").await,
+        unclaimed
     );
-    assert!(fixture.events.try_recv().is_err());
+    assert!(events.try_recv().is_err());
+    refusal
 }
 
 #[tokio::test]
@@ -873,4 +883,24 @@ async fn bridged_lifecycle_follows_welcome_and_cleans_up_once() {
         Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
     );
     assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_registered_claim_fails_closed_on_contradictory_scope() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (public, leg) = fixture.keyed(true).await;
+    assert_eq!(
+        assert_untrusted_bridge_blocks_claim(&mut fixture.events, public, leg).await,
+        confined_refusal_frame()
+    );
+}
+
+#[tokio::test]
+async fn bridged_registered_claim_fails_closed_without_typed_identity() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (public, leg) = fixture.open(&[], false).await;
+    assert_eq!(
+        assert_untrusted_bridge_blocks_claim(&mut fixture.events, public, leg).await,
+        confined_refusal_frame()
+    );
 }
