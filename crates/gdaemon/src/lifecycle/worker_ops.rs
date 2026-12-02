@@ -29,9 +29,12 @@ pub enum OpError {
     UnknownCommand,
     /// The op ran and raised, with the worker's message.
     OpFailed(String),
-    /// The call's deadline passed first.
+    /// The call's frame was written and its deadline passed first; the worker is retired.
     Deadline,
-    /// The exchange cannot take the call: a stop has begun, or it is closed, full or lost.
+    /// No frame was written: the queue was full, or the deadline or the caller went first.
+    /// Nothing reached the worker, so the call may be made again.
+    Unwritten,
+    /// The exchange cannot take the call: a stop has begun, or it is closed or lost.
     Channel,
 }
 
@@ -118,17 +121,21 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 perform_recovery_invoke(channel, session, &op, params).await
             })
         });
-        let reply = self
-            .client
-            .try_request(Request::Lend(sequence))
-            .map_err(|_| OpError::Channel)?;
+        let reply =
+            self.client
+                .try_request(Request::Lend(sequence))
+                .map_err(|error| match error {
+                    ExchangeError::Busy => OpError::Unwritten,
+                    _ => OpError::Channel,
+                })?;
         let Ok(outcome) = timeout_at(deadline, reply).await else {
-            if !guard.0.abandon() {
-                // The frame was written and its outcome is unknown: the worker is replaced.
-                let _ = self.retire.send(Retire {
-                    generation: self.generation,
-                });
+            if guard.0.abandon() {
+                return Err(OpError::Unwritten);
             }
+            // The frame was written and its outcome is unknown: the worker is replaced.
+            let _ = self.retire.send(Retire {
+                generation: self.generation,
+            });
             return Err(OpError::Deadline);
         };
         match outcome {
@@ -138,7 +145,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 "unknown_command" => OpError::UnknownCommand,
                 "not_ready" => OpError::NotServing,
                 // A call abandoned in the queue, by its deadline or its caller.
-                CALLER_GONE => OpError::Deadline,
+                CALLER_GONE => OpError::Unwritten,
                 _ => OpError::Channel,
             }),
             Err(_) => Err(OpError::Channel),

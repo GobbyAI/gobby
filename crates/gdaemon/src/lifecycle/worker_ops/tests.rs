@@ -238,7 +238,7 @@ async fn stop_flag_set_while_queued_refuses_at_dispatch_and_writes_no_frame() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn deadline_before_dispatch_answers_deadline_writes_no_frame_and_sends_no_retire() {
+async fn deadline_before_dispatch_answers_unwritten_writes_no_frame_and_sends_no_retire() {
     let mut rig = rig([
         Answer::Held(json!("first")),
         Answer::Reply(json!("late")),
@@ -250,7 +250,7 @@ async fn deadline_before_dispatch_answers_deadline_writes_no_frame_and_sends_no_
         "the first call is in flight"
     );
     let late = spawn_invoke(&rig.ops, "probe.late", NEAR);
-    assert_eq!(late.await.unwrap(), Err(OpError::Deadline));
+    assert_eq!(late.await.unwrap(), Err(OpError::Unwritten));
     rig.worker.release();
     assert_eq!(first.await.unwrap(), Ok(json!("first")));
     let third = rig
@@ -326,7 +326,7 @@ async fn deadline_passed_at_dispatch_while_the_caller_is_unpolled_writes_no_fram
         vec!["probe.first"],
         "a call whose deadline passed in the queue is not written at dispatch"
     );
-    assert_eq!(expired.await, Err(OpError::Deadline));
+    assert_eq!(expired.await, Err(OpError::Unwritten));
     assert!(
         rig.retires.try_recv().is_err(),
         "a call refused at dispatch retires nothing"
@@ -360,7 +360,7 @@ async fn dropped_invoke_before_dispatch_writes_no_frame() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn closed_or_busy_exchange_answers_channel() {
+async fn busy_exchange_answers_unwritten_and_closed_answers_channel() {
     let busy = rig([Answer::Held(json!("first"))]);
     let first = spawn_invoke(&busy.ops, "probe.first", FAR);
     assert!(
@@ -375,7 +375,11 @@ async fn closed_or_busy_exchange_answers_channel() {
         .ops
         .invoke("probe.over", json!({}), Instant::now() + FAR)
         .await;
-    assert_eq!(over, Err(OpError::Channel), "a full queue answers Channel");
+    assert_eq!(
+        over,
+        Err(OpError::Unwritten),
+        "a full queue answers Unwritten"
+    );
     busy.worker.release();
     let _ = first.await;
     for call in queued {

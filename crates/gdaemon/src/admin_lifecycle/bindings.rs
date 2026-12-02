@@ -48,6 +48,9 @@ const PROOF_POLL: Duration = Duration::from_millis(250);
 /// The whole start proof: Python's 60 s probe and its reply.
 const PROOF_BOUND: Duration = Duration::from_secs(62);
 const PROOF_LATE: &str = "start proof did not finish within 60s";
+const PROOF_MISSED: &str =
+    "start proof call was written and missed its 1s wait; the worker is retired";
+const PROOF_CLOSED: &str = "start proof is unavailable: the worker channel is closed or stopping";
 
 /// The class A cookie, read by the front door's own verifier.
 pub struct SessionCookies(Option<Arc<SessionCookieVerifier>>);
@@ -240,25 +243,46 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
         Self(ops)
     }
 
+    /// One begin or poll under its 1 s wait. A call that wrote no frame reached nothing on the
+    /// worker, so it is made again at the next tick until `end`.
     async fn call(&self, action: &str, proof_id: &str, end: Instant) -> Result<Value, OpError> {
         let params = json!({"action": action, "proof_id": proof_id});
-        let deadline = end.min(Instant::now() + PROOF_CALL);
-        self.0.invoke("restart_start_proof", params, deadline).await
+        loop {
+            let deadline = end.min(Instant::now() + PROOF_CALL);
+            match self
+                .0
+                .invoke("restart_start_proof", params.clone(), deadline)
+                .await
+            {
+                Err(OpError::Unwritten) if Instant::now() < end => {
+                    sleep_until(end.min(Instant::now() + PROOF_POLL)).await;
+                }
+                answer => return answer,
+            }
+        }
     }
 
-    /// Begins the proof and polls it to its answer: None passes.
-    async fn prove(&self) -> Result<Result<Option<String>, PortUnavailable>, OpError> {
+    /// Begins the proof and polls it to its answer: None passes. An error names the call.
+    async fn prove(
+        &self,
+    ) -> Result<Result<Option<String>, PortUnavailable>, (&'static str, OpError)> {
         let end = Instant::now() + PROOF_BOUND;
-        let begun = self.call("begin", "", end).await?;
+        let begun = self
+            .call("begin", "", end)
+            .await
+            .map_err(|e| ("begin", e))?;
         let Some(proof_id) = begun["proof_id"].as_str() else {
             return Ok(Err(PortUnavailable));
         };
         loop {
             sleep_until(end.min(Instant::now() + PROOF_POLL)).await;
             if Instant::now() >= end {
-                return Err(OpError::Deadline);
+                return Err(("poll", OpError::Unwritten));
             }
-            let reply = self.call("poll", proof_id, end).await?;
+            let reply = self
+                .call("poll", proof_id, end)
+                .await
+                .map_err(|e| ("poll", e))?;
             match (reply["done"].as_bool(), reply.get("refusal")) {
                 (Some(false), _) => {}
                 (Some(true), Some(Value::Null)) => return Ok(Ok(None)),
@@ -274,14 +298,21 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
 impl<C: WorkerChannel + Send + 'static> StartProofPort for WorkerStartProof<C> {
     fn refusal(&self) -> BoxFuture<'_, Result<Option<String>, PortUnavailable>> {
         Box::pin(async {
-            match self.prove().await {
-                Ok(answer) => answer,
-                Err(OpError::NotServing) => Err(PortUnavailable),
-                Err(OpError::OpFailed(message)) => Ok(Some(message)),
-                Err(OpError::UnknownCommand) => Ok(Some(
+            let (call, error) = match self.prove().await {
+                Ok(answer) => return answer,
+                Err(failed) => failed,
+            };
+            tracing::warn!(target: "gobby.daemon", call, ?error, "start proof call failed");
+            match error {
+                OpError::NotServing => Err(PortUnavailable),
+                OpError::OpFailed(message) => Ok(Some(message)),
+                OpError::UnknownCommand => Ok(Some(
                     "start proof is unavailable: unknown_command".to_owned(),
                 )),
-                Err(OpError::Deadline | OpError::Channel) => Ok(Some(PROOF_LATE.to_owned())),
+                // Unwritten escapes `call` only at the 62 s bound.
+                OpError::Unwritten => Ok(Some(PROOF_LATE.to_owned())),
+                OpError::Deadline => Ok(Some(PROOF_MISSED.to_owned())),
+                OpError::Channel => Ok(Some(PROOF_CLOSED.to_owned())),
             }
         })
     }
