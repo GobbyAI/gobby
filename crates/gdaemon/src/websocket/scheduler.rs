@@ -10,6 +10,10 @@ use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 use tokio::time::timeout;
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "drained once NativeWs shutdown runs")
+)]
 pub(super) const DURABLE_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Completion = watch::Receiver<()>;
@@ -46,6 +50,10 @@ impl DurableWork {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "drained once NativeWs shutdown runs")
+    )]
     pub(super) async fn drain(&self) {
         let tasks = self.0.lock().expect("durable work lock poisoned").take();
         if let Some(mut tasks) = tasks

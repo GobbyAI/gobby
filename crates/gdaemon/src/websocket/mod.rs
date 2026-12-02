@@ -8,15 +8,14 @@
 //! publish endpoints that prove the backend pair's secret and token.
 
 pub mod broker;
+mod connection;
+mod dispatch;
 pub mod publish;
 pub mod registry;
+mod scheduler;
 pub mod subscriptions;
 pub mod transport;
 mod transport_support;
 
 #[cfg(test)]
-mod connection;
-#[cfg(test)]
 mod connection_tests;
-#[cfg(test)]
-mod scheduler;

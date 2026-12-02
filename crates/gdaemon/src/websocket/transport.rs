@@ -30,7 +30,13 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
+use gobby_core::admission::Caller;
+use gobby_core::family::websocket::WsFrame;
+
 use super::broker::{Batch, BroadcastBroker, ConnectionId, MAX_QUEUED_BYTES, Registration};
+use super::connection::{Connection, ConnectionRuntime};
+use super::dispatch::{self, Claims, Verified};
+use super::registry::WsRegistry;
 use super::subscriptions::EntryMode;
 use super::transport_support::{
     canonical, close_after_upgrade, close_frame, close_leg, close_unregistered, handshake,
@@ -45,7 +51,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(2);
 const BRIDGE_PATH: &str = "/_gobby/ws/bridge";
 
 pub(super) const RESTART: &str = "Service restart";
-const SHUTDOWN: &str = "Server shutting down";
+pub(super) const SHUTDOWN: &str = "Server shutting down";
 const UNAVAILABLE: &str = "WebSocket server unavailable";
 const BRIDGE_GONE: &str = "Bridge unavailable";
 const TOO_BIG: &str = "Message too big";
@@ -155,6 +161,33 @@ struct Captured {
     settings: Settings,
 }
 
+/// A public upgrade the bridge admitted.
+struct Admitted {
+    entry: EntryMode,
+    id: ConnectionId,
+    captured: Captured,
+    confined: bool,
+    native: Native,
+}
+
+/// The selected Native claims the upgrade carried, if any, and the caller agreed for
+/// them. Without an agreed caller every registered claim is refused.
+struct Native {
+    registry: Option<Arc<WsRegistry>>,
+    caller: Option<Caller>,
+}
+
+/// One registered connection's two sides and the signals that end it.
+struct Relay {
+    registration: Registration,
+    public: SplitStream<Public>,
+    leg_tx: SplitSink<Bridge, Message>,
+    leg_rx: SplitStream<Bridge>,
+    settings: Settings,
+    stop: oneshot::Receiver<CloseFrame>,
+    done: oneshot::Receiver<()>,
+}
+
 /// Why a private bind or publish was refused. Nothing was applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Refusal {
@@ -193,6 +226,7 @@ struct Inner {
     gates: Mutex<HashMap<Site, Gate>>,
     state: Mutex<State>,
     next_leg: AtomicU64,
+    connections: Arc<ConnectionRuntime>,
 }
 
 /// The native transport shared by both public entries and the private
@@ -220,6 +254,7 @@ impl NativeWs {
                 gates: Mutex::default(),
                 state: Mutex::default(),
                 next_leg: AtomicU64::new(1),
+                connections: Arc::default(),
             }),
         }
     }
@@ -284,6 +319,8 @@ impl NativeWs {
         let Some(leg_request) = self.leg_request(&request, entry, peer, &captured, id) else {
             return self.unavailable_for(entry, response, upgrade);
         };
+        let registry = request.extensions().get::<Arc<WsRegistry>>().cloned();
+        let caller = dispatch::verified_caller(entry, &request);
         let opened = timeout(
             READY_TIMEOUT,
             self.open_leg(leg_request, &captured, fence.as_ref()),
@@ -293,10 +330,17 @@ impl NativeWs {
             return self.unavailable_for(entry, response, upgrade);
         };
         if ready.admitted {
-            tokio::spawn(
-                self.clone()
-                    .attach(upgrade, leg, entry, id, captured, ready.confined),
-            );
+            let admitted = Admitted {
+                entry,
+                id,
+                captured,
+                confined: ready.confined,
+                native: Native {
+                    registry,
+                    caller: dispatch::agreed(caller, ready.confined),
+                },
+            };
+            tokio::spawn(self.clone().attach(upgrade, leg, admitted));
             return response;
         }
         match entry {
@@ -611,15 +655,14 @@ impl NativeWs {
 
     /// Completes the public upgrade, registers the connection if its generation
     /// is still current, and relays frames until one side ends.
-    async fn attach(
-        self,
-        upgrade: OnUpgrade,
-        leg: Bridge,
-        entry: EntryMode,
-        id: ConnectionId,
-        captured: Captured,
-        confined: bool,
-    ) {
+    async fn attach(self, upgrade: OnUpgrade, leg: Bridge, admitted: Admitted) {
+        let Admitted {
+            entry,
+            id,
+            captured,
+            confined,
+            native,
+        } = admitted;
         let Ok(upgraded) = upgrade.await else {
             return;
         };
@@ -665,27 +708,107 @@ impl NativeWs {
                 }
             }
         };
-        self.pump(registration, stream, leg, captured.settings, stop, done)
-            .await;
+        let (leg_tx, leg_rx): (SplitSink<Bridge, Message>, SplitStream<Bridge>) = leg.split();
+        let relay = Relay {
+            registration,
+            public: stream,
+            leg_tx,
+            leg_rx,
+            settings: captured.settings,
+            stop,
+            done,
+        };
+        match native {
+            Native {
+                registry: Some(registry),
+                caller: Some(caller),
+            } => self.clone().serve_verified(relay, registry, caller).await,
+            Native { registry, .. } => {
+                let claims = Claims {
+                    registry,
+                    verified: None,
+                };
+                self.pump(relay, claims).await;
+            }
+        }
         self.release(&captured.generation, id);
     }
 
-    /// Relays frames between the public and private sides. Every exit path
-    /// either closes or retires the registration itself. None of them calls
-    /// `disconnect` after an ordered close, which would drop the queued close
-    /// frame ahead of the broker's retirement.
-    async fn pump(
-        &self,
-        registration: Registration,
-        mut public: SplitStream<Public>,
-        leg: Bridge,
-        settings: Settings,
-        mut stop: oneshot::Receiver<CloseFrame>,
-        mut done: oneshot::Receiver<()>,
-    ) {
+    /// Serves a connection whose verified caller agrees with the bridge: the leg's first
+    /// frame is the welcome, written through the connection's sender, and the connect
+    /// hooks run once it reaches the socket, before the relay reads a public frame.
+    async fn serve_verified(self, mut relay: Relay, registry: Arc<WsRegistry>, caller: Caller) {
         let broker = &self.inner.broker;
-        let (mut leg_tx, mut leg_rx): (SplitSink<Bridge, Message>, SplitStream<Bridge>) =
-            leg.split();
+        let welcome = loop {
+            tokio::select! {
+                message = relay.leg_rx.next() => match message {
+                    Some(Ok(Message::Text(text))) => break WsFrame::Text(text.as_str().to_owned()),
+                    Some(Ok(Message::Binary(bytes))) => break WsFrame::Binary(bytes.to_vec()),
+                    Some(Ok(Message::Close(frame))) => {
+                        let frame = frame.unwrap_or_else(|| close_frame(CloseCode::Error, ""));
+                        broker.close(&relay.registration, frame);
+                        return;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => {
+                        broker.close(&relay.registration, close_frame(CloseCode::Error, BRIDGE_GONE));
+                        return;
+                    }
+                },
+                frame = &mut relay.stop => {
+                    let frame = frame.unwrap_or_else(|_| close_frame(CloseCode::Error, ""));
+                    close_leg(&mut relay.leg_tx, frame).await;
+                    return;
+                }
+                _ = &mut relay.done => {
+                    close_leg(&mut relay.leg_tx, close_frame(CloseCode::Error, "")).await;
+                    return;
+                }
+            }
+        };
+        let Some(connection) = Connection::new(
+            Arc::clone(&self.inner.connections),
+            broker.clone(),
+            relay.registration.clone(),
+            caller,
+            registry.lifecycle().to_vec(),
+        ) else {
+            close_leg(&mut relay.leg_tx, close_frame(CloseCode::Error, "")).await;
+            return;
+        };
+        let context = Arc::clone(connection.context());
+        // The relay's own exits end the connection, so no writer signal preempts it.
+        connection
+            .run(welcome, std::future::pending::<()>(), move |scheduler| {
+                Box::pin(async move {
+                    let claims = Claims {
+                        registry: Some(registry),
+                        verified: Some(Verified {
+                            scheduler,
+                            connection: context,
+                        }),
+                    };
+                    self.pump(relay, claims).await;
+                })
+            })
+            .await;
+    }
+
+    /// Relays frames between the public and private sides, taking each frame a Native
+    /// family registered. Every exit path either closes or retires the registration
+    /// itself. None of them calls `disconnect` after an ordered close, which would drop
+    /// the queued close frame ahead of the broker's retirement.
+    async fn pump(&self, relay: Relay, mut claims: Claims<'_>) {
+        let Relay {
+            registration,
+            mut public,
+            mut leg_tx,
+            mut leg_rx,
+            settings,
+            mut stop,
+            mut done,
+        } = relay;
+        let broker = &self.inner.broker;
         let period = Duration::from_secs(settings.ping_interval.get());
         let pong_wait = Duration::from_secs(settings.ping_timeout.get());
         let mut keepalive = interval_at(Instant::now() + period, period);
@@ -703,6 +826,7 @@ impl NativeWs {
                 message = public.next() => match message {
                     Some(Ok(Message::Text(text))) => {
                         if let Some(app) = broker.receive(&registration, text.as_str())
+                            && !claims.take(broker, &registration, app.as_bytes()).await
                             && !send_leg(&mut leg_tx, Message::text(app.to_owned())).await
                         {
                             let frame = close_frame(CloseCode::Error, BRIDGE_GONE);
@@ -711,7 +835,9 @@ impl NativeWs {
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
-                        if !send_leg(&mut leg_tx, Message::Binary(bytes)).await {
+                        if !claims.take(broker, &registration, &bytes).await
+                            && !send_leg(&mut leg_tx, Message::Binary(bytes)).await
+                        {
                             broker.close(&registration, close_frame(CloseCode::Error, BRIDGE_GONE));
                             break;
                         }

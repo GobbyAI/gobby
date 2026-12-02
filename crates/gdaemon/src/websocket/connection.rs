@@ -8,17 +8,26 @@ use gobby_core::family::websocket::{
     WsConnection, WsConnectionId, WsDisconnectReason, WsFrame, WsLifecyclePort,
 };
 use gobby_core::route_family::BoxFut;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 use super::broker::{BroadcastBroker, Registration};
 use super::scheduler::{DurableWork, Scheduler};
+use super::transport::SHUTDOWN;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Phase {
     #[default]
     Running,
     Deactivating,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reached once NativeWs shutdown runs it")
+    )]
     Closing,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reached once NativeWs shutdown runs it")
+    )]
     Finished,
 }
 
@@ -49,6 +58,10 @@ impl ConnectionRuntime {
         Scheduler::new(self.durable.clone())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "NativeWs shutdown is not wired yet")
+    )]
     pub(super) async fn shutdown(&self, deactivate: impl Future<Output = ()>) {
         let mut state = self.state.subscribe();
         let started = self.state.send_if_modified(|state| {
@@ -112,7 +125,7 @@ impl Connection {
     pub(super) async fn run(
         mut self,
         welcome: WsFrame,
-        writer_done: oneshot::Receiver<()>,
+        writer_done: impl Future,
         drive: impl for<'a> FnOnce(&'a mut Scheduler) -> BoxFut<'a, ()>,
     ) {
         let mut state = self.runtime.state.subscribe();
@@ -129,10 +142,7 @@ impl Connection {
             } => false,
         };
         if shutdown_close {
-            let close = self
-                .context
-                .sender
-                .close(1001, "Server shutting down".into());
+            let close = self.context.sender.close(1001, SHUTDOWN.into());
             scheduler.cancel().await;
             let _ = close.await;
         } else {

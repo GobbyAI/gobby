@@ -2687,6 +2687,11 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 <!-- gport:kept debt:SEAM-WS -->
 <!-- gport:end debt:SEAM-WS -->
 
+#### Found Work
+
+- **Found Work** (M2) `crates/gdaemon/src/websocket/broker.rs` refused a confined subscribe or unsubscribe with `{"type": "error", "message": "Browser message refused"}`, without Python's `code`. It now sends the exact frame Python sends (`src/gobby/servers/websocket/handlers/core.py:36-61`), `{"type": "error", "code": "ERROR", "message": "Browser message refused"}`, from the one constant the native claim guard also uses.
+- **Found Work** `crates/gdaemon/src/front_door/claims.rs` attaches the selected Native WebSocket claim registry to each upgrade it hands to a claim, as a private request extension that the native transport reads. `crates/gdaemon/src/front_door/routes.rs` holds that registry in an `Arc` so the claim can attach it. Nothing else in either file changes.
+
 ### GW-1: GW-1: native /mcp gateway with per-tool routing
 
 - kind: `seam`

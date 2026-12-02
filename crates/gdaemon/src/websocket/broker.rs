@@ -27,6 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
+use super::dispatch::BROWSER_REFUSED;
 use super::subscriptions::{EntryMode, Inbound, SubscriptionState, parse_control};
 
 /// Pending batches one connection may hold behind its in-flight batch.
@@ -360,9 +361,7 @@ impl BroadcastBroker {
         let mut entries = self.entries();
         let entry = owned(&mut entries, registration)?;
         if entry.confined && matches!(parse_control(text), Ok(Some(_))) {
-            let refusal = Utf8Bytes::from_static(
-                r#"{"type": "error", "message": "Browser message refused"}"#,
-            );
+            let refusal = Utf8Bytes::from_static(BROWSER_REFUSED);
             deliver(&mut entries, registration, Batch::single(refusal), None);
             return None;
         }
@@ -401,6 +400,11 @@ impl BroadcastBroker {
     /// subscription filter.
     pub fn reply(&self, registration: &Registration, batch: Batch) {
         deliver(&mut self.entries(), registration, batch, None);
+    }
+
+    /// Queues one fixed text reply on the connection's writer.
+    pub(super) fn reply_static(&self, registration: &Registration, frame: &'static str) {
+        self.reply(registration, Batch::single(Utf8Bytes::from_static(frame)));
     }
 
     /// Adds server-side subscriptions to one live connection. A retired
@@ -463,9 +467,16 @@ impl BroadcastBroker {
         self.entries().len()
     }
 
-    /// Retires a connection whose peer has gone; it gets no close frame.
+    /// Retires a connection whose peer has gone; it gets no close frame. A registration
+    /// the registry no longer holds is already retired or has an ordered close queued,
+    /// and that close still reaches the peer.
     pub fn disconnect(&self, registration: &Registration) {
-        self.retire_registration(registration, Retirement::Disconnected);
+        let mut entries = self.entries();
+        if owned(&mut entries, registration).is_some() {
+            entries.remove(&registration.id);
+            drop(entries);
+            registration.link.retire(Retirement::Disconnected, None);
+        }
     }
 
     /// Retires `registration` and returns the first recorded reason. The

@@ -12,6 +12,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -123,12 +124,12 @@ fn specificity(path: PathMatch) -> u8 {
 /// The routing table for one listener.
 pub struct RouteTable {
     entries: Vec<Entry>,
-    websocket: WsRegistry,
+    websocket: Arc<WsRegistry>,
 }
 
 impl RouteTable {
     /// WebSocket ports for the selected family entries.
-    pub fn websocket(&self) -> &WsRegistry {
+    pub fn websocket(&self) -> &Arc<WsRegistry> {
         &self.websocket
     }
 
@@ -149,12 +150,12 @@ impl RouteTable {
             .into_iter()
             .map(|family| Entry::new(family, RouteBackend::Native, state));
         let entries: Vec<_> = selected.chain(native_surfaces).collect();
-        let websocket = WsRegistry::new(
+        let websocket = Arc::new(WsRegistry::new(
             entries
                 .iter()
                 .filter(|entry| entry.backend == RouteBackend::Native)
                 .map(|entry| (entry.family.name(), entry.family.websocket(state))),
-        );
+        ));
         Self { entries, websocket }
     }
 
