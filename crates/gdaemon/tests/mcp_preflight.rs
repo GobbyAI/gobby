@@ -11,7 +11,8 @@
 //!   "policy evaluation unavailable". Nothing but an allow dispatches.
 //! - The dispatcher sets one absolute deadline before the pass and answers at exactly that
 //!   instant. The preflight hands the same instant to the exchange, so a request still
-//!   queued when it passes is never written, and a full queue answers at once.
+//!   queued when it passes is never written. A call that meets a full queue waits for space
+//!   until that deadline, and a replaced generation or a closed exchange ends the wait.
 //! - An allow stamps the generation that carried it, and an effect runs only while that
 //!   generation is still the current one; that holds for the dispatch and for the schema
 //!   lease an invalid-call answer latches.
@@ -1009,28 +1010,132 @@ async fn a_queued_call_expires_at_the_dispatcher_deadline_with_no_frame() {
     );
 }
 
-/// A full queue answers unavailable at once, with no frame for the call.
-#[tokio::test(start_paused = true)]
-async fn a_full_queue_answers_unavailable_at_once() {
+/// A worker with one op stalled in flight and the queue behind it full; `then` answers
+/// whatever is written after the stalled op.
+fn full_queue(then: impl IntoIterator<Item = Step>) -> (Worker, Arc<Notify>) {
     let worker = Worker::new(GENERATION);
     let stall = Arc::new(Notify::new());
     worker.script([held(&stall, json!({}))]);
+    worker.script((0..4).map(|_| reply(json!({}))));
+    worker.script(then);
     worker.occupy("synthetic.stall");
+    (worker, stall)
+}
+
+/// Fills `worker`'s queue behind its stalled op.
+async fn fill(worker: &Worker) {
     assert!(worker.framed(1).await, "the stalled op is in flight");
     for _ in 0..4 {
         worker.occupy("synthetic.queued");
     }
+}
+
+/// The op names of every frame `worker` wrote.
+fn ops(worker: &Worker) -> Vec<Json> {
+    worker
+        .script
+        .frames()
+        .iter()
+        .map(|body| body["op"].clone())
+        .collect()
+}
+
+/// A full queue that drains before the deadline: the call waits for space, then the op
+/// evaluates it and the call answers as it normally would.
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_that_drains_before_the_deadline_is_evaluated() {
+    let (worker, stall) = full_queue([reply(allow_as_called())]);
+    fill(&worker).await;
     let gateway = Gateway::new(&worker);
-    let started = Instant::now();
-    let got = gateway.call("native_tool", json!({"a": 1})).await;
+    let call = gateway.spawn("native_tool");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        worker.script.frame_count(),
+        1,
+        "nothing is written while full"
+    );
+    stall.notify_one();
+    let got = call.await.expect("the call task");
     assert_eq!(
         (
             got,
-            Instant::now() - started,
-            worker.script.frame_count(),
-            gateway.dispatched().len()
+            gateway.dispatched().len(),
+            ops(&worker).last().cloned()
         ),
-        (Some(unavailable()), Duration::ZERO, 1, 0)
+        (
+            Some(native_answer("native_tool")),
+            1,
+            Some(json!("mcp_tool_policy"))
+        )
+    );
+}
+
+/// A queue that stays full past the dispatcher's deadline answers unavailable at exactly
+/// that deadline, and no frame is ever written for the call.
+#[tokio::test(start_paused = true)]
+async fn a_queue_full_past_the_deadline_answers_unavailable_with_no_frame() {
+    let (worker, stall) = full_queue([]);
+    fill(&worker).await;
+    let gateway = Gateway::new(&worker);
+    let started = Instant::now();
+    let got = gateway.call("native_tool", json!({"a": 1})).await;
+    let answered = Instant::now() - started;
+    stall.notify_one();
+    assert!(worker.framed(5).await, "the queue drains");
+    tokio::time::sleep(PREFLIGHT_TIMEOUT).await;
+    assert_eq!(
+        (got, answered, gateway.dispatched().len()),
+        (Some(unavailable()), PREFLIGHT_TIMEOUT, 0)
+    );
+    assert!(
+        !ops(&worker).contains(&json!("mcp_tool_policy")),
+        "no frame for the call: {:?}",
+        ops(&worker)
+    );
+}
+
+/// A generation replaced, or an exchange closing its admission, while a call waits for
+/// queue space answers that call unavailable once it happens, well before the deadline:
+/// the waiting request is never written to the replacement or to the old generation.
+#[tokio::test(start_paused = true)]
+async fn a_fence_crossed_while_waiting_for_queue_space_answers_unavailable_with_no_frame() {
+    let fenced_after = Duration::from_secs(5);
+    let mut observed = Vec::new();
+    for label in ["replaced", "closed"] {
+        let (worker, stall) = full_queue([]);
+        fill(&worker).await;
+        let next = Worker::new(NEXT_GENERATION);
+        next.script([reply(allow_as_called())]);
+        let gateway = Gateway::new(&worker);
+        let started = Instant::now();
+        let call = gateway.spawn("native_tool");
+        tokio::time::sleep(fenced_after).await;
+        let waiting = !call.is_finished();
+        match label {
+            "replaced" => {
+                worker.current.send_replace(Some(next.client.clone()));
+            }
+            _ => worker.driver.stop_admission(),
+        }
+        let got = call.await.expect("the call task");
+        let answered = Instant::now() - started;
+        stall.notify_one();
+        tokio::time::sleep(PREFLIGHT_TIMEOUT).await;
+        observed.push((
+            label,
+            got,
+            waiting && answered < PREFLIGHT_TIMEOUT,
+            ops(&worker).contains(&json!("mcp_tool_policy")),
+            next.script.frame_count(),
+            gateway.dispatched().len(),
+        ));
+    }
+    assert_eq!(
+        observed,
+        vec![
+            ("replaced", Some(unavailable()), true, false, 0, 0),
+            ("closed", Some(unavailable()), true, false, 0, 0),
+        ]
     );
 }
 
