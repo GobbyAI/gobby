@@ -345,6 +345,8 @@ where
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
         }
+        // The admin lifecycle claim is live only when the families see Rust mode here.
+        extensions.insert(runner);
         let bin =
             gobby_core::installed_set::native_bin_dir().unwrap_or_else(|| home.join("bin"));
         if let Some(ports) = admin_ports::build(
