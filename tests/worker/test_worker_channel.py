@@ -24,6 +24,8 @@ from gobby.agents.constants import GOBBY_AGENT_API_TOKEN, IDENTITY_ENV_VARS
 from gobby.runner import main, run_gobby
 from gobby.runner_init import StartRefusal
 from gobby.runtime_grants.lease_view import RuntimeLeaseView
+from gobby.storage.hub import write_fence
+from gobby.storage.hub.write_fence import EPOCH_ENV
 from gobby.storage.schema_contract import expected_schema_identity
 from gobby.worker.channel import (
     WORKER_CHANNEL_FD_ENV,
@@ -45,7 +47,8 @@ MIN_WIRE_INTEGER = -(2**63)
 MAX_WIRE_INTEGER = 2**64 - 1
 REPLY_TIMEOUT_SECONDS = 10.0
 FRAME = struct.Struct(">I")
-BOOT_VARIABLES = (WORKER_MARKER_ENV, WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV)
+BOOT_VARIABLES = (WORKER_MARKER_ENV, WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, EPOCH_ENV)
+LAUNCH_EPOCH = 41
 # Far above the lowest free descriptor, so no descriptor opened during the test reuses it.
 UNUSED_DESCRIPTOR = 1023
 # Far above the C int range that os.fstat and os.fdopen accept.
@@ -78,8 +81,11 @@ def test_take_worker_boot_pops_marker_and_reads_credential(monkeypatch: pytest.M
         monkeypatch.setenv(WORKER_MARKER_ENV, "1")
         monkeypatch.setenv(WORKER_CHANNEL_FD_ENV, str(channel_socket.fileno()))
         monkeypatch.setenv(WORKER_CREDENTIAL_FD_ENV, str(credential_fd))
+        monkeypatch.setenv(EPOCH_ENV, str(LAUNCH_EPOCH))
         boot = take_worker_boot()
-        assert boot == WorkerBoot(channel_fd=channel_socket.fileno(), credential=CREDENTIAL)
+        assert boot == WorkerBoot(
+            channel_fd=channel_socket.fileno(), fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+        )
         assert not any(name in os.environ for name in BOOT_VARIABLES)
         with pytest.raises(OSError):
             os.fstat(credential_fd)
@@ -87,6 +93,43 @@ def test_take_worker_boot_pops_marker_and_reads_credential(monkeypatch: pytest.M
         _close_quietly(credential_fd)
         channel_socket.close()
         peer.close()
+
+
+@UNIX_MARKED_START
+@pytest.mark.parametrize("epoch", [None, "", "seven", "-1", " 41", str(2**63)])
+def test_take_worker_boot_refuses_a_marker_without_a_valid_launch_epoch(
+    monkeypatch: pytest.MonkeyPatch, epoch: str | None
+) -> None:
+    """A marked worker that cannot name the lease epoch it was spawned under never starts."""
+    credential_fd = _credential_descriptor(CREDENTIAL.encode("utf-8"))
+    channel_socket, peer = socket.socketpair()
+    try:
+        monkeypatch.setenv(WORKER_MARKER_ENV, "1")
+        monkeypatch.setenv(WORKER_CHANNEL_FD_ENV, str(channel_socket.fileno()))
+        monkeypatch.setenv(WORKER_CREDENTIAL_FD_ENV, str(credential_fd))
+        if epoch is None:
+            monkeypatch.delenv(EPOCH_ENV, raising=False)
+        else:
+            monkeypatch.setenv(EPOCH_ENV, epoch)
+        with pytest.raises(StartRefusal) as refused:
+            take_worker_boot()
+        assert EPOCH_ENV in str(refused.value)
+        assert EPOCH_ENV not in os.environ
+        assert write_fence.armed_epoch() is None
+    finally:
+        _close_quietly(credential_fd)
+        channel_socket.close()
+        peer.close()
+
+
+def test_an_unmarked_start_drops_a_stray_launch_epoch(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in BOOT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(EPOCH_ENV, str(LAUNCH_EPOCH))
+
+    assert take_worker_boot() is None
+    assert EPOCH_ENV not in os.environ
+    assert write_fence.armed_epoch() is None
 
 
 @UNIX_MARKED_START
@@ -218,7 +261,7 @@ def test_take_worker_boot_absent_marker_returns_none(monkeypatch: pytest.MonkeyP
 
 
 def test_worker_boot_repr_omits_credential() -> None:
-    boot = WorkerBoot(channel_fd=3, credential=SECRET)
+    boot = WorkerBoot(channel_fd=3, fencing_epoch=LAUNCH_EPOCH, credential=SECRET)
     assert SECRET not in repr(boot)
 
 
@@ -255,7 +298,11 @@ async def test_serve_worker_answers_a_handshake_over_the_channel() -> None:
     parent, child = socket.socketpair()
     reader, writer = await asyncio.open_connection(sock=parent)
     serve = asyncio.create_task(
-        serve_worker(WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL))
+        serve_worker(
+            WorkerBoot(
+                channel_fd=child.detach(), fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+            )
+        )
     )
     try:
         reply = await _send_and_read_reply(reader, writer, _handshake_request(CREDENTIAL))
@@ -299,7 +346,11 @@ async def test_serve_worker_builds_the_runner_factory(monkeypatch: pytest.Monkey
     parent, child = socket.socketpair()
     reader, writer = await asyncio.open_connection(sock=parent)
     serve = asyncio.create_task(
-        serve_worker(WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL))
+        serve_worker(
+            WorkerBoot(
+                channel_fd=child.detach(), fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+            )
+        )
     )
     try:
         bound = await _send_and_read_reply(reader, writer, _handshake_request(CREDENTIAL))
@@ -345,13 +396,18 @@ async def test_run_gobby_passes_config_path_and_verbose(
     )
     config_path.chmod(0o600)
     monkeypatch.setattr("gobby.worker.channel.serve_worker", recording_serve)
-    boot = WorkerBoot(channel_fd=UNUSED_DESCRIPTOR, credential=CREDENTIAL)
+    boot = WorkerBoot(
+        channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+    )
 
     await run_gobby(config_path=config_path, verbose=True, worker=boot)
 
     assert served == [(boot, config_path, True)]
     assert len(leases) == 1 and isinstance(leases[0], RuntimeLeaseView)
     assert leases[0].database_url == "postgresql://localhost/gobby"
+    # The launch epoch arms the fence and is the one epoch the lease view may bind.
+    assert write_fence.armed_epoch() == LAUNCH_EPOCH
+    assert leases[0].expected_epoch == LAUNCH_EPOCH
 
 
 async def test_a_marked_start_provisions_break_glass_before_serving(
@@ -382,7 +438,9 @@ async def test_a_marked_start_provisions_break_glass_before_serving(
 
     await run_gobby(
         config_path=config_path,
-        worker=WorkerBoot(channel_fd=UNUSED_DESCRIPTOR, credential=CREDENTIAL),
+        worker=WorkerBoot(
+            channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+        ),
     )
 
     assert present_at_serve == [True]

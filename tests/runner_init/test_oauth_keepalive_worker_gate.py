@@ -34,6 +34,7 @@ from gobby.mcp_proxy.oauth_keepalive import cancel_oauth_keepalive
 from gobby.runner import GobbyRunner
 from gobby.runner_init import services
 from gobby.runner_init.config_subscribers import ServiceSubscriber
+from gobby.storage.hub.write_fence import EPOCH_ENV
 from gobby.worker import gate
 from gobby.worker.channel import (
     WORKER_CHANNEL_FD_ENV,
@@ -196,6 +197,7 @@ async def _marked_worker(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Peer
     monkeypatch.setenv(WORKER_MARKER_ENV, "1")
     monkeypatch.setenv(WORKER_CHANNEL_FD_ENV, str(channel_fd))
     monkeypatch.setenv(WORKER_CREDENTIAL_FD_ENV, str(credential_fd))
+    monkeypatch.setenv(EPOCH_ENV, "1")
     boot = take_worker_boot()
     assert boot is not None
     serving = asyncio.create_task(serve_worker(boot))

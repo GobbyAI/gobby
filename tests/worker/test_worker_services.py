@@ -742,7 +742,7 @@ async def test_listener_loss_after_bind_exits_the_worker_one_and_an_announced_st
 
         return serve_worker
 
-    boot = WorkerBoot(channel_fd=UNUSED_DESCRIPTOR, credential="services-test-credential")
+    boot = WorkerBoot(channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=1, credential="services-test-credential")
 
     # Each leg runs in its own task, as the worker's serve task, and the exit code is read
     # inside it: a SystemExit that left a task would escape the test's event loop.

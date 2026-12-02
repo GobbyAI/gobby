@@ -155,7 +155,7 @@ async def test_marked_worker_binds_the_lease_and_front_door_secret_by_ready(
     serve = asyncio.create_task(
         run_gobby(
             config_path=config_path,
-            worker=WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL),
+            worker=WorkerBoot(channel_fd=child.detach(), fencing_epoch=FENCING_EPOCH, credential=CREDENTIAL),
         )
     )
     try:
