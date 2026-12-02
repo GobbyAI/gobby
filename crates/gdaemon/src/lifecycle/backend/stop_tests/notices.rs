@@ -44,15 +44,22 @@ impl MarkerPublish for RecordingPublish {
     }
 }
 
-/// A handoff guard whose release is recorded.
-struct RecordingGuard(Events);
+/// The deadline a handoff guard's release was given, once it ran.
+type Deadline = Arc<Mutex<Option<Instant>>>;
+
+/// A handoff guard whose release, and the deadline it was given, are recorded.
+struct RecordingGuard {
+    events: Events,
+    deadline: Deadline,
+}
 
 impl HeldLease for RecordingGuard {
     fn release(
         self: Box<Self>,
-        _deadline: Instant,
+        deadline: Instant,
     ) -> BoxFuture<'static, Result<(), PortUnavailable>> {
-        lock(&self.0).push("guard");
+        lock(&self.events).push("guard");
+        *lock(&self.deadline) = Some(deadline);
         Box::pin(async { Ok(()) })
     }
 }
@@ -62,12 +69,19 @@ struct Childless {
     events: Vec<&'static str>,
     exit: SupervisorExit,
     markers: [Option<Vec<u8>>; 2],
+    /// The stop's t0.
+    t0: Instant,
+    /// The deadline the handoff guard's release was given.
+    guard_deadline: Option<Instant>,
 }
 
-async fn childless_stop(request: StopRequest, delay: Duration) -> Childless {
+/// One childless lifetime ended by `request`, committed with a t0 `backdate` before the commit,
+/// whose HOLD takes `delay` to answer.
+async fn childless_stop(request: StopRequest, delay: Duration, backdate: Duration) -> Childless {
     let tempdir = tempfile::tempdir().expect("a temporary home");
     let home = tempdir.path();
     let events = Events::default();
+    let deadline = Deadline::default();
     let mut supervisor = stop_supervisor(home, &json!({}))
         .without_child()
         .with_marker_publish(Arc::new(RecordingPublish(Arc::clone(&events))))
@@ -78,33 +92,43 @@ async fn childless_stop(request: StopRequest, delay: Duration) -> Childless {
     let control = supervisor.stop_control();
     let mut status = supervisor.subscribe();
     let life = Lifetime::new();
-    let (exit, ()) = life
+    let (exit, t0) = life
         .run(&mut supervisor, async {
             let held = status.wait_for(|status| matches!(status, BackendStatus::Stopped));
             let held = tokio::time::timeout(ADMIT_WAIT, held).await;
             assert!(held.is_ok_and(|seen| seen.is_ok()), "the lifetime holds");
-            let guard = HandoffGuard::new(Box::new(RecordingGuard(Arc::clone(&events))));
+            let guard = HandoffGuard::new(Box::new(RecordingGuard {
+                events: Arc::clone(&events),
+                deadline: Arc::clone(&deadline),
+            }));
+            let t0 = Instant::now()
+                .checked_sub(backdate)
+                .expect("the clock reaches the backdated t0");
             let reservation = control
-                .begin(Instant::now())
+                .begin(t0)
                 .expect("an idle supervisor's control reserves the stop")
                 .with_guard(guard);
             if reservation.hand_off(request).is_err() {
                 panic!("the running supervisor receives the committed stop");
             }
             life.wait(ADMIT_WAIT, || life.exited()).await;
+            t0
         })
         .await;
     let events = lock(&events).clone();
+    let guard_deadline = *lock(&deadline);
     Childless {
         events,
         exit: exit.expect("the lifetime ends cleanly"),
         markers: marker_files(home),
+        t0,
+        guard_deadline,
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn childless_restart_sends_hold_before_marker_and_teardown() {
-    let restart = childless_stop(http_restart(false), Duration::ZERO).await;
+    let restart = childless_stop(http_restart(false), Duration::ZERO, Duration::ZERO).await;
     assert_eq!(
         restart.events,
         ["hold", "marker", "guard"],
@@ -117,7 +141,7 @@ async fn childless_restart_sends_hold_before_marker_and_teardown() {
 /// starts the marker's clock once HOLD returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_hold_still_writes_the_marker() {
-    let restart = childless_stop(http_restart(false), budget::MARKER_IO * 2).await;
+    let restart = childless_stop(http_restart(false), budget::MARKER_IO * 2, Duration::ZERO).await;
     assert_eq!(restart.events, ["hold", "marker", "guard"]);
     assert!(
         restart.markers.iter().all(Option::is_some),
@@ -125,9 +149,39 @@ async fn slow_hold_still_writes_the_marker() {
     );
 }
 
+/// A HOLD slower than MARKER_IO, inside NOTICE, still writes the marker, and the teardown end
+/// stays t0 + TEARDOWN_END: only the marker's clock starts at HOLD's return. t0 is backdated so
+/// the teardown ends T3_GUARD after the slow HOLD's earliest return. The guard's release, which
+/// runs after HOLD returns, is then capped by the teardown end: it gets t0 + TEARDOWN_END, where
+/// a teardown measured from HOLD's return would leave it now + T3_GUARD.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_hold_keeps_the_teardown_end_at_t0() {
+    let lines = logs();
+    let hold = budget::MARKER_IO * 2;
+    assert!(budget::MARKER_IO < hold && hold < budget::NOTICE);
+    let backdate = budget::TEARDOWN_END - (hold + budget::T3_GUARD);
+    let restart = childless_stop(http_restart(false), hold, backdate).await;
+    assert_eq!(restart.events, ["hold", "marker", "guard"]);
+    let cut: Vec<_> = lines
+        .daemon(tracing::Level::WARN)
+        .into_iter()
+        .filter(|line| line.message.starts_with("HOLD notice cut"))
+        .collect();
+    assert!(cut.is_empty(), "HOLD answered inside its bound: {cut:?}");
+    assert!(
+        restart.markers.iter().all(Option::is_some),
+        "both marker files were published after a slow HOLD"
+    );
+    assert_eq!(
+        restart.guard_deadline,
+        Some(restart.t0 + budget::TEARDOWN_END),
+        "the teardown end is t0 + TEARDOWN_END, not measured from HOLD's return"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn childless_stop_sends_no_hold() {
-    let stop = childless_stop(http_stop(), Duration::ZERO).await;
+    let stop = childless_stop(http_stop(), Duration::ZERO, Duration::ZERO).await;
     assert_eq!(stop.exit, SupervisorExit::Stopped);
     assert_eq!(
         stop.events,
@@ -157,7 +211,10 @@ async fn backoff_restart_sends_hold_before_marker_and_teardown() {
     let (_, (crashed, respawned, seen)) = life
         .run(&mut supervisor, async {
             let crashed = ready_ran(home, 1).await && backoff_entered(&mut status).await;
-            let guard = HandoffGuard::new(Box::new(RecordingGuard(Arc::clone(&events))));
+            let guard = HandoffGuard::new(Box::new(RecordingGuard {
+                events: Arc::clone(&events),
+                deadline: Deadline::default(),
+            }));
             let reservation = control
                 .begin(Instant::now())
                 .expect("the backoff's control reserves the stop")
