@@ -14,6 +14,10 @@ const SCOPED_HISTORY: &str = "SELECT r.*, p.status AS pipeline_status, a.status 
 pub struct Runs;
 
 impl Runs {
+    pub async fn count_running(_db: &Client, _machine_id: Uuid) -> Result<i64, DomainError> {
+        Ok(0)
+    }
+
     pub async fn get(
         db: &Client,
         project_id: Uuid,

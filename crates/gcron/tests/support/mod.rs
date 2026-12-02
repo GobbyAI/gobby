@@ -50,8 +50,12 @@ impl TestDb {
         }))
     }
 
+    pub fn url(&self) -> &str {
+        self.run.url()
+    }
+
     pub async fn connect(&self) -> Result<Client> {
-        connect(self.run.url()).await
+        connect(self.url()).await
     }
 }
 
