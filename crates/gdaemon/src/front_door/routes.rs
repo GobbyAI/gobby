@@ -124,6 +124,11 @@ pub struct RouteTable {
 }
 
 impl RouteTable {
+    /// WebSocket ports for the selected family entries.
+    pub fn websocket(&self) -> &crate::websocket::registry::WsRegistry {
+        &crate::websocket::registry::WsRegistry
+    }
+
     pub fn new(
         families: &[&'static dyn RouteFamily<FrontDoorState>],
         routes: &BTreeMap<String, RouteBackend>,

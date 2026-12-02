@@ -286,6 +286,14 @@ pub struct BroadcastBroker {
 }
 
 impl BroadcastBroker {
+    /// A sender bound to the given registration.
+    pub fn sender(
+        &self,
+        _registration: &Registration,
+    ) -> Arc<dyn gobby_core::family::websocket::WsSender> {
+        Arc::new(UnattachedSender)
+    }
+
     fn entries(&self) -> MutexGuard<'_, Entries> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -429,6 +437,31 @@ impl BroadcastBroker {
         }
         drop(entries);
         registration.link.retire(reason)
+    }
+}
+
+struct UnattachedSender;
+
+impl gobby_core::family::websocket::WsSender for UnattachedSender {
+    fn send(
+        &self,
+        _frame: gobby_core::family::websocket::WsFrame,
+    ) -> gobby_core::route_family::BoxFut<
+        '_,
+        Result<(), gobby_core::family::websocket::WsSendRefused>,
+    > {
+        Box::pin(async { Err(gobby_core::family::websocket::WsSendRefused) })
+    }
+
+    fn close(
+        &self,
+        _code: u16,
+        _reason: String,
+    ) -> gobby_core::route_family::BoxFut<
+        '_,
+        Result<(), gobby_core::family::websocket::WsSendRefused>,
+    > {
+        Box::pin(async { Err(gobby_core::family::websocket::WsSendRefused) })
     }
 }
 

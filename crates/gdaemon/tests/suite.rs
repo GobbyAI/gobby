@@ -218,6 +218,9 @@ mod waivers;
 #[path = "ws_broker.rs"]
 mod ws_broker;
 
+#[path = "seam_ws.rs"]
+mod seam_ws;
+
 #[path = "ws_envelope_golden.rs"]
 mod ws_envelope_golden;
 

@@ -11,6 +11,7 @@ pub mod lifecycle;
 pub mod logger;
 pub mod publisher;
 pub mod status;
+pub mod websocket;
 
 #[cfg(test)]
 mod tests;
