@@ -136,6 +136,50 @@ async fn childless_stop_sends_no_hold() {
     );
 }
 
+/// A restart committed in a crash backoff has no worker alive either: the backoff's
+/// `between_workers` takes it into the worker-less driver, which sends HOLD before the marker and
+/// the guard's release, then respawns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backoff_restart_sends_hold_before_marker_and_teardown() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path();
+    let events = Events::default();
+    let mut supervisor = stop_supervisor(home, &crash_script())
+        .with_marker_publish(Arc::new(RecordingPublish(Arc::clone(&events))))
+        .with_notices(Arc::new(RecordingNotices {
+            events: Arc::clone(&events),
+            delay: Duration::ZERO,
+        }));
+    let control = supervisor.stop_control();
+    let ops = supervisor.worker_ops();
+    let mut status = supervisor.subscribe();
+    let life = Lifetime::new();
+    let (_, (crashed, respawned, seen)) = life
+        .run(&mut supervisor, async {
+            let crashed = ready_ran(home, 1).await && backoff_entered(&mut status).await;
+            let guard = HandoffGuard::new(Box::new(RecordingGuard(Arc::clone(&events))));
+            let reservation = control
+                .begin(Instant::now())
+                .expect("the backoff's control reserves the stop")
+                .with_guard(guard);
+            if reservation.hand_off(http_restart(false)).is_err() {
+                panic!("the backing-off supervisor receives the committed restart");
+            }
+            let respawned = respawned(&life, &ops, home).await;
+            // Before the lifetime's own end, which stops generation 2.
+            let seen = lock(&events).clone();
+            (crashed, respawned, seen)
+        })
+        .await;
+    assert!(crashed, "spawn 1 crashed into the backoff");
+    assert!(respawned, "the restart respawned generation 2");
+    assert_eq!(
+        seen,
+        ["hold", "marker", "guard"],
+        "HOLD is the backoff restart's first effect"
+    );
+}
+
 /// The worker form leaves HOLD to Python: a restart with a worker never calls the port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_restart_leaves_hold_to_python() {
