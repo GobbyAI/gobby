@@ -1907,6 +1907,36 @@ fn a_proxy_rest_call_waits_the_configured_tool_timeout_plus_slack() {
     });
 }
 
+/// A Native call the policy rewrites to a Proxy target carries the configured tool timeout
+/// to the endpoint, and the client waits it out as for a call made to the Proxy tool.
+/// Scaled as above: a 2 s tool timeout over a 1 s route deadline, answered at 1.5 s.
+#[test]
+fn a_native_call_rewritten_to_a_proxy_target_carries_the_configured_tool_timeout() {
+    let hub = Hub::start();
+    hub.configure("mcp_client_proxy.tool_timeout", &json!(2));
+    hub.runtime.block_on(async {
+        let fixture =
+            Fixture::scaled(&hub, Duration::from_millis(100), Duration::from_secs(1)).await;
+        fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+        fixture.endpoint(Ep::Late(
+            Duration::from_millis(1500),
+            json!({"success": true, "late": true}),
+        ));
+        let reply = fixture
+            .send(&Req::call(NATIVE, "native_tool", json!({})).wrapped())
+            .await;
+        assert_eq!(reply, ok(json!({"success": true, "late": true})));
+        let timeouts: Vec<Value> = fixture
+            .log
+            .sends()
+            .iter()
+            .map(|sent| sent["timeout"].clone())
+            .collect();
+        assert_eq!(timeouts, [json!(2.0)]);
+        assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
+    });
+}
+
 /// The per-tool route reads `intent` as Starlette parses a query string: `+` is a space and
 /// percent escapes decode, in keys and values alike, and the last value stands. The decoded
 /// intent reaches the Native handler's context and both completion legs, whose offloaded
