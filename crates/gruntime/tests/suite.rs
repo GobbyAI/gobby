@@ -11,6 +11,10 @@ mod common;
 #[path = "capabilities.rs"]
 mod capabilities;
 
+#[path = "challenge.rs"]
+#[cfg(unix)]
+mod challenge;
+
 #[path = "config.rs"]
 mod config;
 

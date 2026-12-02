@@ -44,6 +44,10 @@ mod admission_isolation;
 #[cfg(unix)]
 mod admission_local;
 
+#[path = "admission_runtime_public.rs"]
+#[cfg(unix)]
+mod admission_runtime_public;
+
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
