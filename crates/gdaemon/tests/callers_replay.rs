@@ -156,7 +156,7 @@ fn admitted_parts(method: &Method, route: &str) -> Parts {
 }
 
 /// The front-door recordings whose method and path name a signed or runtime-grant route.
-const SIGNED_OR_GRANT_CASES: usize = 93;
+const SIGNED_OR_GRANT_CASES: usize = 82;
 
 /// Whether `method` and `path` name a signed route or one of the runtime-grant routes, which no
 /// native family may claim.
@@ -1102,7 +1102,7 @@ fn recorded_callers_cases_replay_through_the_native_front_door() {
         .into_iter()
         .filter(|case| case.target != "backend")
         .collect();
-    assert_eq!(front.len(), 270, "front-door callers cases");
+    assert_eq!(front.len(), 259, "front-door callers cases");
     let (excluded, cases): (Vec<Case>, Vec<Case>) =
         front.into_iter().partition(is_signed_or_grant_case);
     assert_eq!(
