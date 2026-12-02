@@ -2628,13 +2628,18 @@ dependencies = [
 name = "gobby-cron"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "chrono-tz",
  "croner",
+ "gobby-core",
+ "gobby-test-support",
  "rand 0.8.6",
  "regex",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-postgres",
  "uuid",
 ]
 
@@ -4341,8 +4346,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
 dependencies = [
  "bytes",
+ "chrono",
  "fallible-iterator",
  "postgres-protocol",
+ "serde_core",
+ "serde_json",
  "uuid",
 ]
 
