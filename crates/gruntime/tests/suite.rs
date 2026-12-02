@@ -23,5 +23,8 @@ mod handshake;
 #[path = "secrets.rs"]
 mod secrets;
 
+#[path = "validation.rs"]
+mod validation;
+
 #[path = "verify.rs"]
 mod verify;

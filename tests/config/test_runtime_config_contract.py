@@ -18,6 +18,7 @@ from gobby.config.registry import (
     config_structured_reference_fields,
     is_removed_config_store_key,
 )
+from gobby.config.tasks import load_project_task_protection_policy
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_runtime_config_contract.py"
@@ -34,6 +35,9 @@ POLICY_VECTORS = (
     / "tests"
     / "fixtures"
     / "contract_policy_vectors.json"
+)
+VALIDATION_CARRIER = (
+    REPOSITORY_ROOT / "crates" / "gruntime" / "assets" / "runtime_config_validation.json"
 )
 PRIVATE_ENTRY_FIELDS = ("key", "daemonKey", "identityField")
 
@@ -121,3 +125,24 @@ def test_public_schema_is_the_public_contract_projection() -> None:
 def test_checked_in_policy_vectors_match_python() -> None:
     """The Rust policy vectors must equal fresh output from Python's own code paths."""
     assert _generated("--stdout-policy-vectors") == POLICY_VECTORS.read_bytes()
+
+
+def test_checked_in_validation_carrier_matches_registry() -> None:
+    """gruntime's validation carrier must equal fresh output from the registry's schemas."""
+    assert _generated("--stdout-validation-carrier") == VALIDATION_CARRIER.read_bytes()
+
+
+def test_task_protection_validate_roots_still_enforced_by_its_loader(tmp_path: Path) -> None:
+    """validate_roots stays with its loader; DaemonConfig never reaches it (R16)."""
+    marker = tmp_path / ".gobby" / "project.json"
+    marker.parent.mkdir()
+    marker.write_text(
+        json.dumps({"task_protection_policy": {"subtree_roots": ["not-a-root"]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid task_protection_policy"):
+        load_project_task_protection_policy(str(tmp_path))
+    marker.write_text(
+        json.dumps({"task_protection_policy": {"subtree_roots": ["#7"]}}), encoding="utf-8"
+    )
+    assert load_project_task_protection_policy(str(tmp_path)).subtree_roots == ["#7"]
