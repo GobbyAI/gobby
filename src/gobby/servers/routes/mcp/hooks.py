@@ -41,7 +41,7 @@ from gobby.hooks.envelope_dedupe import (
 )
 from gobby.hooks.events import PROVIDER_SESSION_KEYS
 from gobby.hooks.health_gate import DaemonNotReadyError
-from gobby.hooks.inbox import consume_pending_delivery_receipts
+from gobby.hooks.inbox import consume_pending_delivery_receipts, consume_session_delivery_receipts
 from gobby.hooks.receipt_effects import STAGED_EFFECTS_FIELD
 from gobby.hooks.receipt_redelivery import (
     attach_delivery_receipt,
@@ -285,7 +285,7 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
                     ),
                     staged_payload=(staged_payload if isinstance(staged_payload, dict) else None),
                     force_continue_execution_num=execution_num,
-                    skip_empty_receipt=hook_type in ("PreToolUse", "pre-tool-use", "BeforeTool"),
+                    skip_empty_receipt=is_pre_tool,
                 )
             else:
                 response = strip_unbudgeted_force_continue(response)
@@ -373,6 +373,7 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
 
             hook_type = payload.get("hook_type")
             source = payload.get("source")
+            is_pre_tool = hook_type in ("PreToolUse", "pre-tool-use", "pre_tool_use", "BeforeTool")
 
             if not hook_type:
                 raise HTTPException(status_code=400, detail="hook_type required")
@@ -393,7 +394,19 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
             # carry-forward can presume the previous delivery lost and bump
             # the generation those acks would CAS against.
             try:
-                await asyncio.to_thread(consume_pending_delivery_receipts, request.app)
+                if is_pre_tool:
+                    session_id = receipt_session_id(
+                        claim_lease=None,
+                        payload=payload,
+                        platform_session_id=platform_session_id,
+                        envelope_id=envelope_id,
+                    )
+                    if session_id:
+                        await asyncio.to_thread(
+                            consume_session_delivery_receipts, request.app, session_id
+                        )
+                else:
+                    await asyncio.to_thread(consume_pending_delivery_receipts, request.app)
             except Exception:
                 logger.warning(
                     "Pending delivery-receipt sweep failed; the periodic drain remains",

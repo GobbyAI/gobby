@@ -36,7 +36,6 @@ from gobby.config.app import DaemonConfig
 from gobby.config.bootstrap import BootstrapConfig
 from gobby.hooks.envelope_dedupe import ENVELOPE_ID_HEADER
 from gobby.hooks.hook_manager import HookManager
-from gobby.hooks.inbox import consume_pending_delivery_receipts
 from gobby.hooks.receipt_redelivery import DELIVERY_RECEIPT_FIELD
 from gobby.hooks.runtime_compat import (
     SUPPORTED_HOOK_ENVELOPE_SCHEMA_VERSION,
@@ -248,10 +247,10 @@ def _staged_variables(db: HubDatabase, receipt_id: str) -> dict[str, Any]:
     return variables if isinstance(variables, dict) else {}
 
 
-def _write_ack(inbox_dir: Path, receipt: dict[str, Any]) -> None:
+def _write_ack(inbox_dir: Path, envelope_id: str, receipt: dict[str, Any]) -> None:
     """Write the ack file ghook drops for a delivered receipt."""
     inbox_dir.mkdir(parents=True, exist_ok=True)
-    (inbox_dir / f"{uuid4()}.json").write_text(
+    (inbox_dir / f"{envelope_id}.json").write_text(
         json.dumps(
             {
                 "kind": "delivery-receipt",
@@ -276,7 +275,8 @@ def test_delivered_gate_clears_itself_once_its_receipt_is_acknowledged(
         {**_OTHER_HANDOFF_GATES_SATISFIED, "_memory_pending_task_reviews": [{"task_ref": "#42"}]},
     )
 
-    body = _post_set_handoff(hook_client, session_id, f"n-{uuid4()}")
+    envelope_id = f"n-{uuid4()}"
+    body = _post_set_handoff(hook_client, session_id, envelope_id)
 
     assert _blocked(body), body
     receipt = body.get(DELIVERY_RECEIPT_FIELD)
@@ -291,23 +291,25 @@ def test_delivered_gate_clears_itself_once_its_receipt_is_acknowledged(
     assert variables.get_variables(session_id).get(ACK_VARIABLE) is None
 
     inbox = tmp_path / "inbox"
-    _write_ack(inbox, receipt)
+    _write_ack(inbox, envelope_id, receipt)
     assert hook_client.portal is not None
     http_thread = hook_client.portal.call(threading.get_ident)
 
-    def sweep(app: Any) -> int:
-        # The real file/DB sweep must finish before the next hook evaluates,
-        # without occupying the HTTP event loop while it does that work.
+    def inbox_dir() -> Path:
+        # Receipt I/O must finish before evaluation, off the HTTP event loop.
         assert threading.get_ident() != http_thread
-        return consume_pending_delivery_receipts(app, inbox)
+        return inbox
 
     # A second real delivery of the same hook: the gate is satisfied and no
     # longer fires. This is the behavior the fix restores.
-    with patch(
-        "gobby.servers.routes.mcp.hooks.consume_pending_delivery_receipts", side_effect=sweep
-    ) as consume:
+    with (
+        patch("gobby.hooks.inbox_envelopes.get_hook_inbox_dir", side_effect=inbox_dir),
+        patch("gobby.hooks.inbox._iter_inbox_files", return_value=[]) as list_inbox,
+        patch("gobby.hooks.inbox._restore_orphaned_receipt_claims") as scan_claims,
+    ):
         second = _post_set_handoff(hook_client, session_id, f"n-{uuid4()}")
-    consume.assert_called_once()
+    list_inbox.assert_not_called()
+    scan_claims.assert_not_called()
     assert variables.get_variables(session_id).get(ACK_VARIABLE) is True
     assert not _blocked(second), second
 

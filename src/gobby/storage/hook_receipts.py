@@ -170,6 +170,19 @@ def acknowledge_receipt(
     return _row_to_receipt(row)
 
 
+def prepared_receipt_carriers(db: HubDatabase, session_id: str) -> list[tuple[str, str, int]]:
+    """Return the current filename stem and acknowledgment identity for each pending delivery."""
+    rows = db.fetchall(
+        "SELECT current_envelope_id, receipt_id, delivery_generation FROM hook_receipt_effects "
+        "WHERE session_id = %s AND state = 'prepared'",
+        (session_id,),
+    )
+    return [
+        (str(row["current_envelope_id"]), str(row["receipt_id"]), int(row["delivery_generation"]))
+        for row in rows
+    ]
+
+
 def get_receipt(db: HubDatabase, *, receipt_id: str) -> HookReceipt | None:
     """Read one receipt row without changing it."""
 
