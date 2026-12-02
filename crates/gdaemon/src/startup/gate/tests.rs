@@ -58,6 +58,7 @@ pub(crate) mod hub {
     use futures_util::FutureExt as _;
     use gobby_core::deployment::{deployment_token, hub_application_prefix};
     use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_core::write_fence::WriteFence;
     use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
     use tokio::time::{Instant, sleep, timeout};
     use tokio_postgres::{Client, NoTls};
@@ -99,16 +100,36 @@ pub(crate) mod hub {
             hub_application_prefix(&self.token)
         }
 
+        /// The case's scratch schema.
+        pub(crate) fn schema(&self) -> &str {
+            &self.schema
+        }
+
         /// A gdaemon pool over the case's schema.
         pub(crate) fn pool(&self, application_name: &str) -> Result<Arc<Pool>> {
-            Ok(Arc::new(Pool::build(
+            Ok(Arc::new(self.unshared_pool(application_name)?))
+        }
+
+        /// A gdaemon pool over the case's schema, armed with `fence` before its first use.
+        pub(crate) fn armed_pool(
+            &self,
+            application_name: &str,
+            fence: WriteFence,
+        ) -> Result<Arc<Pool>> {
+            Ok(Arc::new(
+                self.unshared_pool(application_name)?.with_fence(fence),
+            ))
+        }
+
+        fn unshared_pool(&self, application_name: &str) -> Result<Pool> {
+            Ok(Pool::build(
                 &self.pool_url,
                 PoolSettings {
                     max_size: 4,
                     application_name: application_name.to_owned(),
                     acquire_timeout: Duration::from_secs(5),
                 },
-            )?))
+            )?)
         }
 
         /// A new, unacquired lease of this case's deployment.
@@ -507,7 +528,8 @@ mod on_hub {
             let _ = opened_rx.recv_timeout(Duration::from_secs(10));
             let mut lease = hub.lease()?;
             assert!(lease.try_acquire().await?, "the case acquires the lease");
-            let pause = Arc::new(GatePause::default());
+            // At the attempt's start, before any termination, every prefixed backend is visible.
+            let pause = Arc::new(GatePause::at(PausePoint::Start));
 
             let seen = {
                 let gate = sever_with(
