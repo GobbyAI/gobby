@@ -39,6 +39,9 @@ mod admission_local;
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
+#[path = "auth_family.rs"]
+mod auth_family;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
