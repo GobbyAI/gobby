@@ -41,7 +41,6 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
-use gobby_core::schema::SchemaRunner;
 use gobby_core::telemetry::{SampleValue, Telemetry};
 use gobby_core::tool_error_text::extract_error_snippet;
 use gobby_core::tool_results::config::OffloadConfig;
@@ -68,7 +67,7 @@ use gobby_daemon::mcp::{serve_completion, serve_proxy};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -79,6 +78,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use crate::fixture_database::migrated_database;
 use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION, FixedKey, auth};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
@@ -539,13 +539,9 @@ impl Hub {
         let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("DATABASE_URL names the isolated test hub");
-        let run = start_run_database(&guard).expect("start a run database");
+        let run = migrated_database(&guard).expect("start a migrated run database");
         let mut client =
             connect_readwrite_without_grant(run.url()).expect("connect the run database");
-        SchemaRunner::new(&mut client, "public")
-            .expect("a schema runner")
-            .apply()
-            .expect("apply the schema");
         client
             .batch_execute(&format!(
                 "INSERT INTO projects (id, name) VALUES ('{CALLER_PROJECT}', 'fixture-caller'), \
