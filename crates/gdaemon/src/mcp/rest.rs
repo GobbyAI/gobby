@@ -507,7 +507,11 @@ async fn call(
             rest_shapes::count(&state.context, Counter::Failed);
             return Outcome::Answer(rest_shapes::internal_error());
         }
-        RestForm::Answered if rest_shapes::names_no_server(&answer.result) => {
+        // Only the call route checks the caller's server first (`execution.py:630-645`); the
+        // per-tool route answers the failure as it stands.
+        RestForm::Answered
+            if !per_tool && rest_shapes::names_no_server(&answer.result, &server) =>
+        {
             let unknown =
                 json!({"success": false, "error": format!("Unknown MCP server: '{server}'")});
             return Outcome::Answer(rest_shapes::ok(&unknown));

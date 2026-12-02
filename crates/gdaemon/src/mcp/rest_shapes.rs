@@ -96,13 +96,16 @@ pub(super) fn internal_error() -> Response<Body> {
     )
 }
 
-/// Whether the endpoint's answer to a call it did not dispatch is Python's
-/// `SERVER_NOT_FOUND`: a server it does not resolve, or its own namespace naming a tool no
-/// server has. Python's call route answers either as an unknown server before any pass
-/// (`execution.py:630-645`).
-pub(super) fn names_no_server(answer: &Value) -> bool {
+/// Whether the answer to a call that was not dispatched is Python's `SERVER_NOT_FOUND` for
+/// `server`, the caller's own. Python's call route answers a caller's server that it neither
+/// resolves nor holds as internal as an unknown server before any pass
+/// (`execution.py:630-645`). An internal server is always dispatchable
+/// (`tool_execution.py:117-121`), so it never answers this. A decision rewritten to another
+/// server names that server instead.
+pub(super) fn names_no_server(answer: &Value, server: &str) -> bool {
     answer.get("success") == Some(&Value::Bool(false))
         && answer.get("error_code").and_then(Value::as_str) == Some("SERVER_NOT_FOUND")
+        && answer.get("server_name").and_then(Value::as_str) == Some(server)
 }
 
 /// The 413 a body over the inbound bound gets.
