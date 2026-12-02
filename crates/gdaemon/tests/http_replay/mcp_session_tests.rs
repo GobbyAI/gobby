@@ -403,26 +403,42 @@ async fn the_recorded_http_case_matches_when_the_session_answers_its_recording()
 }
 
 #[tokio::test]
-async fn a_stdio_mcp_case_is_refused_as_unsupported_and_sends_nothing() {
+async fn an_unbound_stdio_mcp_case_replays_without_daemon_discovery() {
     let (_, case) = v3_case(STDIO_CASE);
-    let (backend, log, task) = session_backend(session_reply(), Framing::Json).await;
+    let (target, trace) = super::mcp_stdio::stub_target(case.response.as_ref().expect("recording"))
+        .await
+        .expect("stdio daemon");
     let mut transports = Transports::recorded();
-    transports.http_backend = Some(backend);
+    transports.http_backend = Some(target.addr);
     let home = tempfile::tempdir().expect("home");
-    let observed = observe(&case, home.path(), &open_window(), &transports).await;
-    task.abort();
-    assert!(
-        matches!(
-            &observed,
-            Err(DriverError::Differential(DifferentialError::Unsupported { case: name, kind: Kind::Mcp }))
-                if *name == case.name
-        ),
-        "a stdio MCP case is refused as unsupported: {observed:?}"
+    let window = open_window();
+    let observed = observe(&case, home.path(), &window, &transports)
+        .await
+        .expect("observe local stdio refusal");
+    target.stop().await.expect("stop stdio daemon");
+    assert_eq!(trace.counts(), (0, 0));
+    assert_eq!(
+        observed.response["result"]["structuredContent"]["error_code"],
+        "session_credential_unbound",
     );
-    assert!(
-        log.lock().expect("session log").is_empty(),
-        "a refused stdio case sends no request"
+    assert_eq!(
+        classify(&case, &no_waivers(), &observed, &window).expect("classify local stdio refusal"),
+        Replay::Match
     );
+    for (pointer, replacement) in [
+        ("/result/resultType", json!("unexpected")),
+        ("/result/content/0/text", json!("different wire text")),
+        ("/result/structuredContent/error", json!("different error")),
+    ] {
+        let mut changed = observed.clone();
+        *changed.response.pointer_mut(pointer).expect("wire field") = replacement;
+        assert_eq!(
+            classify(&case, &no_waivers(), &changed, &window).expect("classify wire drift"),
+            Replay::Diff {
+                pointer: format!("/response{pointer}"),
+            },
+        );
+    }
 }
 
 #[tokio::test]
@@ -458,7 +474,7 @@ async fn a_proxy_leg_sends_an_http_mcp_case_through_a_session() {
 }
 
 #[tokio::test]
-async fn run_differential_admits_only_the_http_transport_of_an_mcp_case() {
+async fn run_differential_admits_the_http_and_stdio_mcp_transports() {
     let (target, _log, task) = session_backend(session_reply(), Framing::Json).await;
     let home = tempfile::tempdir().expect("home");
     let window = open_window();
@@ -466,7 +482,6 @@ async fn run_differential_admits_only_the_http_transport_of_an_mcp_case() {
     for (kind, transport) in [
         (Kind::Mcp, "http"),
         (Kind::Mcp, "rest"),
-        (Kind::Mcp, "stdio"),
         (Kind::Ws, "http"),
         (Kind::Cli, "http"),
     ] {
@@ -494,12 +509,29 @@ async fn run_differential_admits_only_the_http_transport_of_an_mcp_case() {
         vec![
             "no-native-backend",
             "unsupported Mcp",
-            "unsupported Mcp",
             "unsupported Ws",
             "unsupported Cli",
         ],
-        "an http MCP case gets a verdict; every other transport and kind stays unsupported"
+        "HTTP MCP receives a verdict and invalid transports and kinds stay unsupported"
     );
+    let (_, case) = v3_case(STDIO_CASE);
+    let (target, trace) = super::mcp_stdio::stub_target(case.response.as_ref().expect("recording"))
+        .await
+        .expect("stdio daemon");
+    let verdict = run_differential(
+        &case,
+        FAMILIES,
+        target.addr,
+        home.path(),
+        &window,
+        Extras::default(),
+        Extras::default(),
+    )
+    .await
+    .expect("stdio recording comparison");
+    target.stop().await.expect("stop stdio daemon");
+    assert_eq!(trace.counts(), (0, 0));
+    assert_eq!(verdict.outcome(), "match");
 }
 
 /// A test-only family serving `/mcp` natively with the session backend's answers.
@@ -944,6 +976,7 @@ async fn a_large_body_mcp_differential_leg_sends_the_generated_text_and_observes
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn bound_stdio_discovery_replays_and_reports_a_response_mismatch() {
     let (_, mut case) = v3_case("mcp_stdio_gobby_list_tools_bound.json");
@@ -958,12 +991,31 @@ async fn bound_stdio_discovery_replays_and_reports_a_response_mismatch() {
         classify(&case, &no_waivers(), &observed, &window).expect("classify bound discovery"),
         Replay::Match,
     );
-    case.response.as_mut().expect("the fixture records a response")["result"]["structuredContent"] =
-        json!(false);
-    assert_eq!(
-        classify(&case, &no_waivers(), &observed, &window).expect("classify replay difference"),
-        Replay::Diff {
-            pointer: "/response/result/structuredContent".into(),
-        },
+    let (target, trace) = super::mcp_stdio::stub_target(case.response.as_ref().expect("recording"))
+        .await
+        .expect("stdio daemon");
+    case.response
+        .as_mut()
+        .expect("the fixture records a response")["result"]["structuredContent"] = json!(false);
+    let verdict = run_differential(
+        &case,
+        FAMILIES,
+        target.addr,
+        home.path(),
+        &window,
+        Extras::default(),
+        Extras::default(),
+    )
+    .await
+    .expect("report stdio recording mismatch");
+    target.stop().await.expect("stop stdio daemon");
+    assert_eq!(trace.counts(), (1, 1));
+    assert!(
+        matches!(
+            &verdict,
+            super::differential::Verdict::Diff { pointer }
+                if pointer == "/response/result/structuredContent"
+        ),
+        "{verdict:?}"
     );
 }

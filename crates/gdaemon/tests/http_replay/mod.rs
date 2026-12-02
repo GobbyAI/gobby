@@ -45,6 +45,7 @@ mod large_body;
 pub(crate) mod mcp_session;
 #[cfg(test)]
 mod mcp_session_tests;
+mod mcp_stdio;
 #[cfg(test)]
 mod native_answer_tests;
 pub(crate) mod normalize;
@@ -236,7 +237,7 @@ pub async fn observe_on(
             Some("http") => {
                 mcp_session::mcp_session_observe(case, home, window, backend, door).await
             }
-            Some("stdio") => Err(DriverError::Differential(mcp_session::unsupported(case))),
+            Some("stdio") => mcp_stdio::observe(case, window, backend).await,
             _ => {
                 let request = mcp_request(case)?;
                 // The MCP recording is the JSON-RPC body alone, served with a 200 JSON answer.
@@ -263,7 +264,7 @@ pub fn classify(
 ) -> Result<Replay, DriverError> {
     let recorded_db = recorded_db_delta(case).map_err(DriverError::Corpus)?;
     let recorded_side = recorded_side_effects(case).map_err(DriverError::Corpus)?;
-    let (expected_response, waiver) = match case.waiver.as_deref() {
+    let (mut expected_response, waiver) = match case.waiver.as_deref() {
         None => (recorded_response(case)?, None),
         Some(id) => {
             waivers
@@ -278,6 +279,7 @@ pub fn classify(
             (native, Some(id))
         }
     };
+    mcp_stdio::comparison_recording(case, &mut expected_response);
     let expected = masked_recording(
         case,
         &decoded_frames(case, expected_response),
@@ -871,13 +873,10 @@ async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
 async fn v3_cases_proxy_self_replay() {
     let cases = corpus::load_manifest(&v3_manifest()).expect("v3 manifest");
     let listed = manifest_len(&v3_manifest());
-    // The stdio MCP cases are not replayed yet: the driver refuses them rather than replay them
-    // over another transport, whatever family recorded them, until it drives the stdio
-    // transport itself. Adding or removing one moves this list and its count, and the change
-    // that moves it names who replays the case it adds.
-    const STDIO_NOT_YET_REPLAYED: [&str; 11] = [
-        "mcp_stdio_gobby_list_tools",
-        "mcp_stdio_gobby_list_tools_bound",
+    // Other families' cases and unsupported platform bindings keep their pinned refusal.
+    const STDIO_NOT_YET_REPLAYED: &[&str] = &[
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        mcp_stdio::BOUND_CASE,
         "projects_stdio_init_project",
         "projects_stdio_init_project_named",
         "mux_stdio_list_mcp_servers",
@@ -893,7 +892,10 @@ async fn v3_cases_proxy_self_replay() {
     let mut stdio = Vec::new();
     for case in &cases {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded()).await;
-        if case.kind == Kind::Mcp && mcp_session::transport(case) == Some("stdio") {
+        if case.kind == Kind::Mcp
+            && mcp_session::transport(case) == Some("stdio")
+            && !mcp_stdio::admits(case)
+        {
             assert!(
                 matches!(
                     &observed,
@@ -913,10 +915,10 @@ async fn v3_cases_proxy_self_replay() {
         replayed += 1;
     }
     assert_eq!(
-        stdio, STDIO_NOT_YET_REPLAYED,
+        stdio.as_slice(),
+        STDIO_NOT_YET_REPLAYED,
         "the stdio cases not yet replayed are the pinned set"
     );
-    assert_eq!(stdio.len(), 11, "eleven stdio cases are not yet replayed");
     assert_eq!(
         replayed + stdio.len(),
         listed,
