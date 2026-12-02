@@ -368,4 +368,8 @@ async def test_unbound_request_principal_fails_closed(
     assert denied["outcome_class"] == "failed_pre_dispatch"
     assert denied["payload"]["error_code"] == "TOOL_BLOCKED"
     assert "ticket" not in denied
-    assert world.variables(world.spawned_session) == {}
+    variables = world.variables(world.spawned_session)
+    assert set(variables) == {"open_tool_errors"}
+    [tracked_error] = variables["open_tool_errors"]
+    assert tracked_error["count"] == 1
+    assert "request_principal" in tracked_error["error"]
