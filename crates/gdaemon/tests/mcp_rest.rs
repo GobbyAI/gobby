@@ -1940,10 +1940,15 @@ fn an_unexpected_endpoint_failure_answers_500_internal_server_error() {
     });
 }
 
-/// A server Python does not resolve, and Python's own namespace naming a tool no server
-/// has (`SERVER_NOT_FOUND`), answer the call route's 200 "Unknown MCP server" body and move
-/// only the total (`execution.py:630-645`), on the endpoint's answer and on the op's
-/// unresolved answer alike. A dispatched result carrying the same code is the tool's own.
+/// Python's call route answers a caller's server that it neither resolves nor holds as
+/// internal with its 200 "Unknown MCP server" body, moving only the total
+/// (`execution.py:630-645`). Python's own namespace is such a server. Rust reads that from
+/// the undispatched `SERVER_NOT_FOUND` naming the caller's own server, on the endpoint's
+/// answer and on the op's unresolved answer alike. Every other `SERVER_NOT_FOUND` stays the
+/// failed result it is, counted as failed:
+/// - the per-tool route has no such check (`execution.py:747-771`);
+/// - a decision rewritten to a server that does not resolve names that server;
+/// - a dispatched tool may answer the same code itself.
 #[test]
 fn an_unknown_server_answers_pythons_unknown_server_body_and_counts_only_the_total() {
     let hub = Hub::start();
@@ -1967,16 +1972,15 @@ fn an_unknown_server_answers_pythons_unknown_server_body_and_counts_only_the_tot
                 .into(),
         );
         fixture.endpoint(undispatched(missing, "probe", scoped.clone()));
-        fixture.endpoint(undispatched(NAMESPACE, "probe", namespace));
+        fixture.endpoint(undispatched(NAMESPACE, "probe", namespace.clone()));
         let mut unresolved = allow(missing, "probe", json!({}), json!({}));
         unresolved["unresolved"] = scoped.clone();
-        fixture.decide(unresolved);
-        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, scoped.clone()));
+        fixture.decide(unresolved.clone());
         let (replies, counted) = moved(async {
             let mut replies = Vec::new();
             for request in [
                 Req::call(missing, "probe", json!({})),
-                Req::per_tool(NAMESPACE, "probe", json!({})),
+                Req::call(NAMESPACE, "probe", json!({})),
                 Req::call(missing, "probe", json!({})).wrapped(),
             ] {
                 replies.push(fixture.send(&request).await);
@@ -1992,14 +1996,35 @@ fn an_unknown_server_answers_pythons_unknown_server_body_and_counts_only_the_tot
             [unknown(missing), unknown(NAMESPACE), unknown(missing)]
         );
         assert_eq!(counted, [3, 0, 0]);
-        // A tool that ran and answered the same code answers as a failed result.
-        let ran = fixture
-            .send(&Req::call(REMOTE, "remote_tool", json!({})))
-            .await;
-        assert_eq!(ran, ok(scoped));
+        fixture.endpoint(undispatched(NAMESPACE, "probe", namespace.clone()));
+        fixture.decide(unresolved);
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, scoped.clone()));
+        let (replies, counted) = moved(async {
+            let mut replies = Vec::new();
+            for request in [
+                Req::per_tool(NAMESPACE, "probe", json!({})),
+                Req::call(REMOTE, "remote_tool", json!({})).wrapped(),
+                Req::call(REMOTE, "remote_tool", json!({})),
+            ] {
+                replies.push(fixture.send(&request).await);
+            }
+            replies
+        })
+        .await;
+        assert_eq!(replies, [ok(namespace), ok(scoped.clone()), ok(scoped)]);
+        assert_eq!(counted, [3, 0, 3]);
         assert_eq!(
             fixture.log.events(),
-            ["endpoint", "endpoint", "context", "op before", "endpoint"]
+            [
+                "endpoint",
+                "endpoint",
+                "context",
+                "op before",
+                "endpoint",
+                "context",
+                "op before",
+                "endpoint"
+            ]
         );
     });
 }
