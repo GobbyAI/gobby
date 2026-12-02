@@ -1,20 +1,20 @@
 use serde_json::json;
 
-use super::Operation;
-use super::scripted::{Call, Outcome, Script, ScriptError};
+use super::scripted::{Call, Script, ScriptError};
+use super::{Operation, SessionsOperation, WebhooksOperation};
 
 #[test]
 fn scripted_seams_enforce_the_script() {
     let lookup = Call {
-        operation: Operation::GetSession,
-        args: json!({"session_id": "synthetic-1", "project_id": "synthetic-project"}),
+        operation: Operation::Sessions(SessionsOperation::Get),
+        args: Some(json!({"session_id": "synthetic-1", "project_id": "synthetic-project"})),
     };
     let read_config = Call {
-        operation: Operation::WebhookConfig,
-        args: json!({}),
+        operation: Operation::Webhooks(WebhooksOperation::ReadConfig),
+        args: Some(json!({})),
     };
-    let lookup_result = Outcome::Returned(json!({"session_id": "synthetic-1"}));
-    let config_result = Outcome::Failed("synthetic webhook outage".into());
+    let lookup_result = Ok(json!({"session_id": "synthetic-1"}));
+    let config_result = Err("synthetic webhook outage");
     let steps = vec![
         (lookup.clone(), lookup_result.clone()),
         (read_config.clone(), config_result.clone()),
@@ -34,7 +34,7 @@ fn scripted_seams_enforce_the_script() {
     let mut script = Script::new(steps.clone());
     assert_eq!(script.call(&read_config), Err(ScriptError::MismatchedCall));
     let wrong_project = Call {
-        args: json!({"session_id": "synthetic-1", "project_id": "another-project"}),
+        args: Some(json!({"session_id": "synthetic-1", "project_id": "another-project"})),
         ..lookup.clone()
     };
     assert_eq!(

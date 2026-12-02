@@ -4,10 +4,11 @@ mod pipeline;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use gobby_ingress::seams::{Collaborator, Operation};
-use serde_json::Value;
+use gobby_ingress::seams::{Collaborator, Operation, SessionsOperation, WebhooksOperation};
+use serde_json::{Value, json};
 
-use pipeline::{Delivery, project_case, rust_known_bad_expectation};
+use pipeline::scripted::{Call, Script, ScriptError};
+use pipeline::{Delivery, TraceOutcome, project_case, recorded_step, rust_known_bad_expectation};
 
 const MANIFEST: &str = include_str!("../../../tests/contracts/pipeline/manifest.json");
 const KNOWN_BAD: &str = include_str!("../../../tests/contracts/rules_known_bad.json");
@@ -64,6 +65,10 @@ fn every_recorded_collaborator_maps_to_a_seam() {
         Operation::from_recorded_call(Collaborator::CallTool, "__call__"),
         None
     );
+    let unread = manifest["unread_collaborators"]
+        .as_object()
+        .expect("unread collaborators");
+    assert!(unread.contains_key("call_tool"));
 
     let mut mapped_calls = HashMap::new();
     let cases = records();
@@ -74,9 +79,9 @@ fn every_recorded_collaborator_maps_to_a_seam() {
         {
             let name = call["collaborator"].as_str().expect("trace collaborator");
             let method = call["method"].as_str().expect("trace method");
-            let kind = Collaborator::from_recorded_name(name).expect("registered collaborator");
-            let operation = Operation::from_recorded_call(kind, method)
-                .unwrap_or_else(|| panic!("missing operation for {name}.{method}"));
+            let (step, _) = recorded_step(call)
+                .unwrap_or_else(|| panic!("invalid recorded call {name}.{method}: {call}"));
+            let operation = step.operation;
             if let Some(prior) = mapped_calls.insert(operation, (name, method)) {
                 assert_eq!(
                     prior,
@@ -87,6 +92,36 @@ fn every_recorded_collaborator_maps_to_a_seam() {
         }
     }
     assert!(!mapped_calls.is_empty());
+}
+
+#[test]
+fn recorded_script_distinguishes_omitted_arguments_from_null() {
+    let rows = [
+        json!({"collaborator": "session_manager", "method": "get", "outcome": "ok"}),
+        json!({"collaborator": "webhook_dispatcher", "method": "config", "args": null, "outcome": "failed"}),
+    ];
+    let mut script = Script::new(
+        rows.iter()
+            .map(|row| recorded_step(row).expect("script row")),
+    );
+    let lookup = Call {
+        operation: Operation::Sessions(SessionsOperation::Get),
+        args: Some(json!({"session_id": "synthetic"})),
+    };
+    let config = Call {
+        operation: Operation::Webhooks(WebhooksOperation::ReadConfig),
+        args: None,
+    };
+    assert_eq!(script.call(&lookup), Ok(TraceOutcome::Ok));
+    assert_eq!(script.call(&config), Err(ScriptError::MismatchedCall));
+    assert_eq!(
+        script.call(&Call {
+            args: Some(Value::Null),
+            ..config
+        }),
+        Ok(TraceOutcome::Failed)
+    );
+    assert_eq!(script.finish(), Ok(()));
 }
 
 fn assert_delivery(delivery: &Delivery<'_>, row: &Value) {

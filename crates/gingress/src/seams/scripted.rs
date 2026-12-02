@@ -1,37 +1,48 @@
+use std::collections::VecDeque;
+
 use serde_json::Value;
 
 use super::Operation;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Call {
+pub(crate) struct Call {
     pub operation: Operation,
-    pub args: Value,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum Outcome {
-    Returned(Value),
-    Failed(String),
+    /// A missing argument record imposes no comparison. JSON null is explicit.
+    pub args: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ScriptError {
+pub(crate) enum ScriptError {
     UnexpectedCall,
     MismatchedCall,
     UnconsumedCalls,
 }
 
-pub(super) struct Script {
-    steps: Vec<(Call, Outcome)>,
+pub(crate) struct Script<T> {
+    steps: VecDeque<(Call, T)>,
 }
 
-impl Script {
-    pub fn new(steps: Vec<(Call, Outcome)>) -> Self {
-        Self { steps }
+impl<T> Script<T> {
+    pub fn new(steps: impl IntoIterator<Item = (Call, T)>) -> Self {
+        Self {
+            steps: steps.into_iter().collect(),
+        }
     }
 
-    pub fn call(&mut self, _call: &Call) -> Result<Outcome, ScriptError> {
-        Err(ScriptError::UnexpectedCall)
+    pub fn call(&mut self, call: &Call) -> Result<T, ScriptError> {
+        let (expected, _) = self.steps.front().ok_or(ScriptError::UnexpectedCall)?;
+        if expected.operation != call.operation
+            || expected
+                .args
+                .as_ref()
+                .is_some_and(|args| call.args.as_ref() != Some(args))
+        {
+            return Err(ScriptError::MismatchedCall);
+        }
+        self.steps
+            .pop_front()
+            .map(|(_, outcome)| outcome)
+            .ok_or(ScriptError::UnexpectedCall)
     }
 
     pub fn finish(self) -> Result<(), ScriptError> {
