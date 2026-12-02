@@ -1351,12 +1351,17 @@ async def test_rootless_listing_honors_and_resolves_the_breaker_probe(
     breaker.record_failure()
     if outcome != "blocked":
         now = 10.0
+    lister = _RecordingNamespaceLister([])
     context.launch_factory = factory
     context.daemon_config_breaker = breaker
+    context.graph_namespace_lister = lister
 
     await _run_maintenance(context)
 
     assert factory.calls == ([] if outcome == "blocked" else [(target_id, 60)])
+    assert lister.calls == (0 if outcome == "success" else 1), (
+        "only an admitted listing keeps the daemon from listing the namespaces itself"
+    )
     assert breaker.state is (BreakerState.CLOSED if outcome == "success" else BreakerState.OPEN)
     assert breaker.retry_after_seconds() == expected_backoff
     assert gateway.rootless_graph_projects_calls == (

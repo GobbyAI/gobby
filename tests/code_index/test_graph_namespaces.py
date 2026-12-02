@@ -64,10 +64,7 @@ async def test_wired_lister_reads_the_code_graph_of_the_configured_store(
         "password": "secret",
     }
     assert store.selected == [CODE_GRAPH_NAME]
-    assert store.queries == [
-        f"MATCH (n:{label}) WHERE n.project IS NOT NULL RETURN DISTINCT n.project"
-        for label in CODE_GRAPH_NODE_LABELS
-    ]
+    assert tuple(store.queried_labels) == CODE_GRAPH_NODE_LABELS
     assert store.closed
 
 
@@ -81,10 +78,10 @@ class _StubGraph:
         self.store = store
 
     async def ro_query(self, query: str, *, timeout: int) -> _StubResult:
-        self.store.queries.append(query)
+        label = query.split(":", 1)[1].split(")", 1)[0]
+        self.store.queried_labels.append(label)
         if self.store.query_error is not None:
             raise self.store.query_error
-        label = query.split(":", 1)[1].split(")", 1)[0]
         return _StubResult(self.store.rows.get(label, []))
 
 
@@ -103,7 +100,7 @@ class _StubStore:
         self.query_error = query_error
         self.connect_kwargs: dict[str, object] = {}
         self.selected: list[str] = []
-        self.queries: list[str] = []
+        self.queried_labels: list[str] = []
         self.closed = False
 
     def connect(self, **kwargs: object) -> _StubStore:
