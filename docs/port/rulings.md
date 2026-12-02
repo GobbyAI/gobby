@@ -729,7 +729,8 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     - Prepare every chunk now. A chunk may be claimed and built when every CODE
       dependency whose symbols or wire it compiles or tests against has landed on
       `0.9.0` or is in flight on the branch it stacks on.
-    - This lifts ruling 37's "after CP-TEMPLATE-CUT" condition for preparation and
-      build only. An ORDER dependency gates the cut that activates the chunk.
+    - The coordinator reads Josh's words as lifting ruling 37's condition for
+      preparation and build only; open with Josh. The condition was "after
+      CP-TEMPLATE-CUT". An ORDER dependency gates the cut that activates the chunk.
       Josh retains ownership of activation order, reviews and cutovers. Existing
       review and cutover prerequisites and any explicit landing conditions still apply.
