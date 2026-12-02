@@ -149,10 +149,7 @@ impl CallerSessions for FixtureSessions {
     ) -> BoxFut<'a, Option<CallContext>> {
         Box::pin(async move {
             (reference == CALLER_REF && project.is_none_or(|project| project == CALLER_PROJECT))
-                .then(|| CallContext {
-                    session_id: CALLER_SESSION.into(),
-                    project_id: Some(CALLER_PROJECT.into()),
-                })
+                .then(|| CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into())))
         })
     }
 }
