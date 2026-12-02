@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_spawn_missing_reasoning_effort",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby agents spawn",
+  "invocation": {
+    "argv": [
+      "agents",
+      "spawn",
+      "Inspect the fixture",
+      "--session",
+      "synthetic-missing",
+      "--reasoning-required",
+      "--no-claim"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby panes",
+  "invocation": {
+    "argv": [
+      "panes",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby panes [OPTIONS] COMMAND [ARGS]...\n\n  Arrange workspace panes and drive their terminals.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  close   Close PANE and kill the terminal it owns.\n  move    Move PANE into another tab, beside the pane a direction names.\n  read    Read the last lines of PANE's screen.\n  rename  Rename what REF names; omit NAME to clear a tab title or pane...\n  send    Type TEXT into PANE, or press it as a key with --key.\n  split   Split PANE, opening a shell or adopting a terminal.\n  swap    Swap PANE and OTHER in their tab.\n  wait    Wait until PANE's screen matches the PATTERN regex.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

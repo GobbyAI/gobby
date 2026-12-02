@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_doctor_auth_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "tags": [
+    "head:f7fbd52e2061a6e159917f03970f7e00c99a2b89"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

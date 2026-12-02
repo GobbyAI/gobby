@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_cleanup_stale",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby agents cleanup",
+  "invocation": {
+    "argv": [
+      "agents",
+      "cleanup"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_agent_cleanup.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Cleaned up 1 stale agent runs.\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "a3110000-0000-4000-8000-000000000002"
+            },
+            "column": "status",
+            "before": "running",
+            "after": "timeout"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

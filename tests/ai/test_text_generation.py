@@ -306,7 +306,7 @@ async def test_successful_text_generation_logs_feature_llm_call_at_info(
 
 @pytest.mark.parametrize(
     "capability",
-    [AICapability.TEXT_GENERATE, AICapability.VISION_EXTRACT],
+    [AICapability.TEXT_GENERATE],
 )
 def test_successful_openai_compatible_feature_call_logs_at_info(
     capability: AICapability,

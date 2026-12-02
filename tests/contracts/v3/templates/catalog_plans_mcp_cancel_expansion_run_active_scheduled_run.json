@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_cancel_expansion_run_active_scheduled_run",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "held_expansion",
+  "ledger_key": "MCP gobby-tasks-ops:cancel_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "cancel_expansion_run",
+    "arguments": {"run_id": "8437176b-6f15-4096-bc22-6201485975b5"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller", "agent": "synthetic-plain"}},
+    {"sql": "catalog_plans_mcp_cancel_expansion_run_active_scheduled_run.sql"},
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-tasks-ops/tools/resume_expansion_run",
+        "credential": "session:caller",
+        "body": {"run_id": "8437176b-6f15-4096-bc22-6201485975b5"}
+      }
+    },
+    {"wait_held": {"fake": "synthetic-expansion", "count": 1, "timeout_seconds": 30}}
+  ],
+  "db_delta": [
+    {
+      "table": "expansion_runs",
+      "key": ["id"],
+      "columns": ["id", "status", "error"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "provider_loopback", "match": {"fakes": ["synthetic-expansion"]}}
+  ],
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at",
+    "/response/result/run/logs/0/timestamp"
+  ]
+}

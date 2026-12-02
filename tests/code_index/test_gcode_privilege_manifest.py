@@ -33,6 +33,8 @@ def _postgres_call_inventory() -> dict[str, dict[str, int]]:
                 # External modules enabled only for tests/test support.
                 or relative
                 in {
+                    "crates/gcode/src/graph/code_graph/read/support/falkor_store.rs",
+                    "crates/gcode/src/visibility/grant_fixture.rs",
                     "crates/gcode/src/visibility/pin_fixture.rs",
                     "crates/gcode/src/test_env.rs",
                 }
@@ -145,6 +147,26 @@ def test_manifest_privileges_match_the_managed_relation_set() -> None:
         "DELETE",
     ]
     assert relations["code_inheritance"]["scope_column"] == "project_id"
+    assert manifest["functions"] == [
+        {
+            "function": "gobby_agent_auth.code_index_project_is_orphan(uuid)",
+            "operations": ["EXECUTE"],
+            "result": "boolean",
+            "scope_note": (
+                "active rootless maintenance binding for the requested project; "
+                "checks selectors on every machine"
+            ),
+        },
+        {
+            "function": "gobby_agent_auth.code_overlay_retirement_pin_hashes(uuid, text)",
+            "operations": ["EXECUTE"],
+            "result": "setof text",
+            "scope_note": (
+                "active binding for the requested overlay; "
+                "returns only the requested path's pinned hashes across machines"
+            ),
+        },
+    ]
     sequences = {entry["sequence"]: entry["operations"] for entry in manifest["sequences"]}
     assert sequences == {
         "code_imports_id_seq": ["USAGE", "SELECT"],

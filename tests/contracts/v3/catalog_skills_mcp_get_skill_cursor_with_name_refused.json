@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_cursor_with_name_refused",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill",
+    "arguments": {
+      "name": "syn-a-ea628ba0dc",
+      "cursor": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error_code": "invalid_cursor",
+    "message": "Cursor continuation cannot include initial lookup arguments",
+    "restart": "Call get_skill again without cursor to restart."
+  },
+  "mask": []
+}

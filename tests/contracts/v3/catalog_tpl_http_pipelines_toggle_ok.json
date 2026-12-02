@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_toggle_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/pipelines/definitions/{definition_id}/toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/pipelines/definitions/aec3ebc1-bc07-58b1-a471-a4288946b919/toggle",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_toggle_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "definition": {
+        "id": "aec3ebc1-bc07-58b1-a471-a4288946b919",
+        "name": "synthetic-tpl-pl-toggle",
+        "kind": "pipeline",
+        "description": "Synthetic seeded row.",
+        "version": "1.0",
+        "enabled": false,
+        "source": "custom",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null,
+        "definition_json": "{\"name\": \"synthetic-tpl-pl-toggle\", \"steps\": [{\"exec\": \"true\", \"id\": \"step-1\"}], \"type\": \"pipeline\"}",
+        "canvas_json": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@mask@",
+        "deleted_at": null
+      }
+    }
+  },
+  "mask": [
+    "/response/body/definition/updated_at"
+  ]
+}

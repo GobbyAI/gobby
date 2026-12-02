@@ -1,0 +1,2 @@
+-- A job with no run.
+INSERT INTO cron_jobs (id, project_id, name, display_name, description, schedule_type, cron_expr, interval_seconds, run_at, timezone, action_type, action_config, enabled, is_system, next_run_at, created_at, updated_at) VALUES ('fa25d442-ecdb-5351-8021-58aaa9a293c0', 'e3b8f1cf-94be-5c9d-af21-a451ec2a95ab', 'catalog-cron-mcp_list_runs_empty.job', NULL, NULL, 'cron', '0 2 * * *', NULL, NULL, 'UTC', 'shell', '{"args": ["ok"], "command": "printf"}'::jsonb, true, false, '2027-01-01T02:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

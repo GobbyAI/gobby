@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_agent_definitions_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "MCP gobby-workflows:list_agent_definitions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_agent_definitions",
+    "arguments": {}
+  },
+  "mask": [],
+  "normalizers": {
+    "/response/result/agents/0/id": "uuid_ordinal",
+    "/response/result/agents/1/id": "uuid_ordinal",
+    "/response/result/agents/2/id": "uuid_ordinal"
+  }
+}

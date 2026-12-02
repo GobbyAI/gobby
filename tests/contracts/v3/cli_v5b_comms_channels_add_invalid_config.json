@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_add_invalid_config",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby comms channels add",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "add",
+      "cli-v5b-custom",
+      "cli-v5b-bad-config"
+    ],
+    "stdin": "not-json\n"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Configuring cli-v5b-custom channel: cli-v5b-bad-config\nEnter raw JSON configuration for this channel type:\nConfig JSON [{}]: Error: Invalid JSON configuration.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

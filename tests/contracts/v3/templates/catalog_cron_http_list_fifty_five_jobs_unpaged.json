@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_list_fifty_five_jobs_unpaged",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {
+      "project_id": "f5d58ea5-3514-5a75-9ed2-b783b193252b"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_list_fifty_five_jobs_unpaged.sql"
+    }
+  ],
+  "mask": []
+}

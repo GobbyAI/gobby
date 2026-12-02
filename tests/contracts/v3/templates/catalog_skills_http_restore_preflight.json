@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_restore_preflight",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/skills/{skill_id}/restore",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/skills/1aa24721-0336-5600-a8e1-a5d5a07db721/restore",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "bfa537c6-a190-5d45-8e6c-7f23798c258d",
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_restore_preflight.sql"
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

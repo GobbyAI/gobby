@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_list_generated_display_name",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {
+      "project_id": "606a2402-abd4-51e2-856f-236b6c836c6c"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_list_generated_display_name.sql"
+    }
+  ],
+  "mask": []
+}

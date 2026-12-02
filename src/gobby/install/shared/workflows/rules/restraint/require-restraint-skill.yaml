@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [restraint, gobby, default]
 
 rules:
@@ -50,7 +50,7 @@ rules:
       )
     effects:
       - type: inject_context
-        template: "Restraint reminder ({{ restraint_level }}): Use the least mechanism that fully solves the problem; walk the ladder before new code, rung 1 first."
+        template: "Restraint reminder ({{ restraint_level }}): Use the least mechanism that fully solves the problem; walk the ladder before new code, new tests, a test run or added scope, rung 1 first."
       - type: set_variable
         variable: restraint_reminder_turn
         value: "variables.get('turns_since_compact') or 0"

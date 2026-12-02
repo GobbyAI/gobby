@@ -6,12 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use postgres::error::SqlState;
 
-use super::{HUB_STATEMENTS, PinSource, apply_pin, derive_gaps, persisted_gaps, replace_pins};
+use super::{
+    HUB_STATEMENTS, PinSource, apply_pin, derive_gaps, persisted_gaps, replace_pins,
+    try_retire_unpinned_copies,
+};
+use crate::config::FalkorConfig;
 use crate::db;
 use crate::index::api;
 use crate::models::{IndexedFile, IndexedProject};
+use crate::projection::retire;
 use crate::test_env::seed_test_checkout;
 use crate::visibility::catalog::EffectiveSelector;
+use crate::visibility::pin_fixture::PinFixture;
 
 const MISSING_COMMIT: &str = "0000000000000000000000000000000000000001";
 const MISMATCHED_BLOB: &str = "ffffffffffffffffffffffffffffffffffffffff";
@@ -949,4 +955,43 @@ fn replace_pins_issues_a_constant_statement_count() {
         persisted_gaps(&mut fx.conn, &machine_id, &overlay).expect("read gaps"),
         gaps
     );
+}
+
+/// A retirement of the unpinned copies that fails before it reaches any path (here the graph
+/// store refuses the credentials, so no graph session opens) is rendered by the pin as the
+/// failure's message alone, with no path and no leading separator.
+#[test]
+#[serial_test::serial(serial_db)]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+fn a_pathless_unpin_retire_failure_renders_as_its_message_alone() -> anyhow::Result<()> {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+        return Ok(());
+    };
+    let mut fixture = PinFixture::new()?;
+    fixture.ctx.falkordb = Some(FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some("not-the-store-password".to_string()),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_pin_pathless"),
+    });
+    let unpinned = vec!["src/unpinned.rs".to_string()];
+
+    let failure = retire::retire_overlay_paths(&fixture.ctx, &unpinned, db::connect_readwrite)
+        .expect_err("a graph store that refuses the credentials fails the retirement");
+    assert_eq!(
+        failure.file_path, None,
+        "the failure reached no path: {failure:?}"
+    );
+
+    let rendered = try_retire_unpinned_copies(&fixture.ctx, &unpinned)
+        .expect_err("the pin's retirement of its unpinned copies fails the same way");
+    assert_eq!(
+        format!("{rendered:#}"),
+        failure.message,
+        "the pin renders a pathless failure as its message alone"
+    );
+    Ok(())
 }

@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_refresh_verification_outside_project",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby projects refresh-verification",
+  "invocation": {
+    "argv": [
+      "projects",
+      "refresh-verification",
+      "--ai",
+      "off"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "No .gobby/project.json found in @root:sandbox@/cwd.\nRun 'gobby init -C @root:cwd@' to initialize this project.\n"
+  },
+  "mask": []
+}

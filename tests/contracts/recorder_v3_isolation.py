@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
@@ -31,11 +31,14 @@ from psycopg import sql
 
 from tests.contracts import pilot_teardown
 from tests.contracts.pilot_lifeline import daemon_lifeline
+from tests.contracts.recorder_v3_support import RecorderError
 from tests.fixtures.build_timeout import outside_test_timeout
 
 if TYPE_CHECKING:
+    from tests.contracts.catalog.fakes.stubs import StubExecutable
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
     from tests.contracts.recorder_v3 import RunDatabase
+    from tests.contracts.recorder_v3_stores import RunStores
     from tests.e2e import conftest as e2e
     from tests.fixtures import external_write_audit
 
@@ -92,6 +95,37 @@ def require_provider_edge[Edge](edge: Edge | None, what: str) -> Edge:
     if edge is None:
         raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
     return edge
+
+
+def issued_vector_urls(stores: Iterable[RunStores], loopback_urls: Iterable[str]) -> frozenset[str]:
+    """The vector store URLs a run issued: each store's Qdrant URL when the store has one, and
+    the run's loopback fakes and disposable Qdrant proxy by their exact base URLs."""
+    return frozenset((*(store.qdrant_url for store in stores if store.has_qdrant), *loopback_urls))
+
+
+def stores_issued_since(
+    before: Sequence[RunStores], after: Sequence[RunStores]
+) -> tuple[RunStores, ...]:
+    """The stores issued between two reads of the process's issue log: one run's own.
+
+    The log only grows, so ``before`` must be its prefix. Daemons start one at a time in a
+    recording process; a concurrent start would add its stores to this run's tail.
+    """
+    if tuple(after[: len(before)]) != tuple(before):
+        raise RecorderError("the process's store issue log changed other than by appending")
+    return tuple(after[len(before) :])
+
+
+def refuse_unissued_vector_url(url: object, issued: Collection[str]) -> str:
+    """Return ``url`` when it is exactly one the run issued; refuse anything else.
+
+    An unset URL is refused too: the daemon would then reach whatever Qdrant its defaults find.
+    """
+    if not isinstance(url, str) or url not in issued:
+        raise RecorderError(
+            f"the daemon's vector store {url!r} is not one the run issued: {sorted(issued)}"
+        )
+    return url
 
 
 class RoleProvenanceError(RuntimeError):
@@ -162,6 +196,30 @@ def _path_bin(run_root: Path, own_entries: Sequence[str] = ()) -> Path:
         if target and not link.is_symlink():
             link.symlink_to(target)
     return directory
+
+
+def stub_call_log(run_root: Path) -> Path:
+    """Where the run's stub executables log the calls they receive."""
+    from tests.contracts.catalog.fakes.stubs import STUB_LOG_NAME
+
+    return run_root / STUB_LOG_NAME
+
+
+def install_stub_executables(run_root: Path, stubs: Sequence[StubExecutable]) -> tuple[Path, ...]:
+    """Write ``stubs`` into the run's own PATH directory, beside its linked tools.
+
+    A stub may not take the name of a linked tool (``PATH_TOOLS`` or ``python3``) or of a binary
+    in the system PATH directories. The daemon's PATH is unchanged: the stubs are found in the
+    run's ``path-bin``, which already leads it.
+    """
+    from tests.contracts.catalog.fakes.stubs import write_stubs
+
+    return write_stubs(
+        run_root / PATH_BIN_NAME,
+        stubs,
+        log=stub_call_log(run_root),
+        reserved=(*PATH_TOOLS, "python3"),
+    )
 
 
 def _owner_pair() -> tuple[str, str]:
@@ -540,19 +598,27 @@ def isolated_recorder_daemon(
     ``audit_root`` aims the daemon's write audit; by default it watches the real ``~/.gobby``.
     ``edge`` is the provider edge the daemon's outbound HTTPS goes through; without one the
     daemon is refused before it starts.
+    The startup's catalog harness keys (stubs, loopback fakes) are applied here, before the
+    start, and the started fakes ride on the yielded daemon.
     """
+    from tests.contracts.catalog.daemon_cases import harness_startup, with_fakes
     from tests.contracts.recorder_daemon_v3 import isolated_daemon
 
     require_provider_edge(edge, "a recorder daemon")
-    with isolated_daemon(
-        run.url,
-        run.base_url,
-        startup,
-        edge,
-        run_root=run_root,
-        audit_root=audit_root,
-    ) as daemon:
-        yield daemon
+    with (
+        harness_startup(startup, run_root.resolve()) as (applied, fakes),
+        isolated_daemon(
+            run.url,
+            run.base_url,
+            applied,
+            edge,
+            run_root=run_root,
+            audit_root=audit_root,
+            path_bin_entries=fakes.stub_names,
+            loopback_urls=fakes.loopback_urls,
+        ) as daemon,
+    ):
+        yield with_fakes(daemon, fakes)
 
 
 @contextmanager

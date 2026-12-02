@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_unpin_missing_generation",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rollback unpin",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "unpin"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

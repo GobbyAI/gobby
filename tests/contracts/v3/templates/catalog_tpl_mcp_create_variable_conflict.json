@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_create_variable_conflict",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:create_variable",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "create_variable",
+    "arguments": {
+      "name": "synthetic_tpl_mv_taken",
+      "value": "1"
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_create_variable_conflict.sql"
+    }
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_apply_git_commit_failed",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_offline",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_apply",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_apply",
+    "arguments": {
+      "resolution_id": "6f1bb758-1f0f-59f3-b3e3-1725397a47ec"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict",
+      "hooks": {
+        "pre-commit": "#!/bin/sh\nprintf '%s\\n' 'Synthetic commit refused.' >&2\nexit 1\n"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_merge_apply_git_commit_failed.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-merge/tools/merge_start",
+        "credential": "operator",
+        "body": {
+          "worktree_id": "d1000235-4000-4f00-8a01-000000000001",
+          "source_branch": "trunk",
+          "target_branch": "synthetic-incoming"
+        },
+        "expect": "tool_failure"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_merge_apply_git_commit_failed_after.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "git commit failed: Synthetic commit refused."
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {
+            "files": {
+              "before": {
+                "README.md": "1683cded5574a17c59c85f981eb54a99d72d2910c95cbab2c7cfc62f32a879e2",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              },
+              "after": {
+                "README.md": "c0afe402e82e0e920ba99582559d9f3355d5d4f345c67aacf557b1ba44d28c82",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              }
+            },
+            "status": {
+              "before": [
+                "UU README.md"
+              ],
+              "after": [
+                "M  README.md"
+              ]
+            },
+            "unmerged": {
+              "before": [
+                "100644 d2790bdb946d1095347ac0aa3c82f4c3de744b1f 1\tREADME.md",
+                "100644 128f1b44eae7f3378b938018a2029c03d658b319 2\tREADME.md",
+                "100644 8ab0cf68270345fdb73f6d09cf101bb604818117 3\tREADME.md"
+              ],
+              "after": []
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

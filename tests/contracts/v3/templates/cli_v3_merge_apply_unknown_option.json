@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_apply_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby merge apply",
+  "invocation": {
+    "argv": [
+      "merge",
+      "apply",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

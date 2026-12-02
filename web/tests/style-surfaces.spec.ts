@@ -661,7 +661,6 @@ const CONFIG_VALUES = {
           model: "qwen3-coder",
           api_key: null,
           tool_chat: true,
-          vision_extract: false,
         },
       },
       profile_defaults: { feature_mid: ["claude/sonnet", "codex/gpt-5"] },

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_system_alias_default_profile",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_wire",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture.",
+      "system": "Treat the fixture as synthetic."
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "answer"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

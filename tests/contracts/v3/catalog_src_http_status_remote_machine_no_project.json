@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_remote_machine_no_project",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "machine_id": "69a93bdf-02f4-5003-be6b-59ebc9c9dfae"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_http_status_remote_machine_no_project.sql"
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "project_id_required"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_pack_archive",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby pack",
+  "invocation": {
+    "argv": [
+      "pack",
+      "@root:cwd@/cli-v1a-pack.tar.gz",
+      "--no-docker",
+      "--no-transcripts"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Packing Gobby data to @root:cwd@/cli-v1a-pack.tar.gz...\n  Creating PostgreSQL logical backup...\n",
+    "stderr": "Error: PostgreSQL backup and restore require the Gobby-managed production database or protected @run:hub_user@ database; got host=127.0.0.1, port=60892, user=@run:hub_user@, database=@run:database@.\n"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker"
+        ]
+      },
+      "recorded": []
+    },
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": "*.tar.gz"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

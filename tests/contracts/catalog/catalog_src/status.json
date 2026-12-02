@@ -1,0 +1,569 @@
+{
+  "schema_version": 1,
+  "family": "catalog_src",
+  "cases": [
+    {
+      "id": "catalog_src_inproc_status_git_exit_failure",
+      "kind": "call_log",
+      "target": "status_local",
+      "kwargs": {
+        "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0011",
+        "git": [
+          {
+            "status": "failed",
+            "returncode": 1,
+            "stdout": "",
+            "stderr": "fatal: synthetic failure\n"
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:git_run"
+        }
+      ],
+      "expect": {
+        "raises": {
+          "type": "HTTPException",
+          "message": "503: Branch status unavailable: fatal: synthetic failure"
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:git_run",
+            "args": [
+              [
+                "for-each-ref",
+                "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)",
+                "refs/heads/"
+              ]
+            ],
+            "kwargs": {
+              "cwd": "/synthetic/repo",
+              "timeout": 10
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_src_inproc_status_git_not_started",
+      "kind": "call_log",
+      "target": "status_local",
+      "kwargs": {
+        "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0012",
+        "git": [
+          {
+            "status": "failed",
+            "returncode": null,
+            "stdout": "",
+            "stderr": "synthetic spawn failure"
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:git_run"
+        }
+      ],
+      "expect": {
+        "raises": {
+          "type": "HTTPException",
+          "message": "503: Git status unavailable: synthetic spawn failure"
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:git_run",
+            "args": [
+              [
+                "for-each-ref",
+                "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)",
+                "refs/heads/"
+              ]
+            ],
+            "kwargs": {
+              "cwd": "/synthetic/repo",
+              "timeout": 10
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_src_inproc_status_git_timeout",
+      "kind": "call_log",
+      "target": "status_local",
+      "kwargs": {
+        "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0013",
+        "git": [
+          {
+            "status": "timeout",
+            "timeout": 10
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:git_run"
+        }
+      ],
+      "expect": {
+        "raises": {
+          "type": "HTTPException",
+          "message": "504: Git status timed out"
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:git_run",
+            "args": [
+              [
+                "for-each-ref",
+                "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)",
+                "refs/heads/"
+              ]
+            ],
+            "kwargs": {
+              "cwd": "/synthetic/repo",
+              "timeout": 10
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_src_inproc_status_not_a_repository",
+      "kind": "call_log",
+      "target": "status_local",
+      "kwargs": {
+        "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0018",
+        "git": [
+          {
+            "status": "failed",
+            "returncode": 128,
+            "stdout": "",
+            "stderr": "fatal: not a git repository (or any of the parent directories): .git\n"
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:git_run"
+        }
+      ],
+      "expect": {
+        "result": {
+          "current_branch": null,
+          "branch_count": 0,
+          "worktree_count": 0,
+          "clone_count": 0,
+          "repo_path": "/synthetic/repo",
+          "ahead": null,
+          "behind": null
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:git_run",
+            "args": [
+              [
+                "for-each-ref",
+                "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)",
+                "refs/heads/"
+              ]
+            ],
+            "kwargs": {
+              "cwd": "/synthetic/repo",
+              "timeout": 10
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_src_inproc_remote_status_reply",
+      "kind": "call_log",
+      "target": "status_remote",
+      "kwargs": {
+        "machine_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0021",
+        "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0014",
+        "node": {
+          "connected": true,
+          "root": "/synthetic/remote/checkout",
+          "send": {
+            "reply": {
+              "current_branch": "trunk",
+              "branch_count": 2,
+              "ahead": 1,
+              "behind": 0,
+              "repo_path": "/synthetic/node/ignored"
+            }
+          },
+          "rows": {
+            "worktree": [
+              {
+                "id": "synthetic-worktree"
+              }
+            ],
+            "clone": []
+          }
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:node_connected"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:node_send"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:checkout_root"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:remote_rows"
+        }
+      ],
+      "expect": {
+        "result": {
+          "current_branch": "trunk",
+          "branch_count": 2,
+          "ahead": 1,
+          "behind": 0,
+          "worktree_count": 1,
+          "clone_count": 0,
+          "repo_path": "/synthetic/remote/checkout"
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:checkout_root",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0021",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0014"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:node_connected",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0021"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:node_send",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0021",
+              "checkout.status",
+              {
+                "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0014",
+                "root_path": "/synthetic/remote/checkout"
+              }
+            ],
+            "kwargs": {
+              "timeout_ms": 15000
+            },
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:remote_rows",
+            "args": [
+              "worktree",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0021",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0014"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:remote_rows",
+            "args": [
+              "clone",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0021",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0014"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_src_inproc_remote_status_refusal",
+      "kind": "call_log",
+      "target": "status_remote",
+      "kwargs": {
+        "machine_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0022",
+        "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0015",
+        "node": {
+          "connected": true,
+          "root": "/synthetic/remote/checkout",
+          "send": {
+            "error": {
+              "code": "checkout_unavailable",
+              "message": "synthetic refusal",
+              "stage": "node"
+            }
+          },
+          "rows": {
+            "worktree": [],
+            "clone": [
+              {
+                "id": "synthetic-clone"
+              }
+            ]
+          }
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:node_connected"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:node_send"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:checkout_root"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:remote_rows"
+        }
+      ],
+      "expect": {
+        "result": {
+          "current_branch": null,
+          "branch_count": 0,
+          "ahead": null,
+          "behind": null,
+          "worktree_count": 0,
+          "clone_count": 1,
+          "repo_path": "/synthetic/remote/checkout"
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:checkout_root",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0022",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0015"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:node_connected",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0022"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:node_send",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0022",
+              "checkout.status",
+              {
+                "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0015",
+                "root_path": "/synthetic/remote/checkout"
+              }
+            ],
+            "kwargs": {
+              "timeout_ms": 15000
+            },
+            "outcome": "failed"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:remote_rows",
+            "args": [
+              "worktree",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0022",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0015"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:remote_rows",
+            "args": [
+              "clone",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0022",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0015"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_src_inproc_remote_status_reply_lost_after_timeout",
+      "kind": "call_log",
+      "target": "status_remote",
+      "kwargs": {
+        "machine_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0023",
+        "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0016",
+        "node": {
+          "connected": true,
+          "root": "/synthetic/remote/checkout",
+          "send": {
+            "error": {
+              "code": "node_reply_lost",
+              "message": "Node reply lost after the command timeout",
+              "stage": null
+            }
+          },
+          "rows": {
+            "worktree": [],
+            "clone": []
+          }
+        }
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:node_connected"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:node_send"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:checkout_root"
+        },
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:remote_rows"
+        }
+      ],
+      "expect": {
+        "result": {
+          "current_branch": null,
+          "branch_count": 0,
+          "ahead": null,
+          "behind": null,
+          "worktree_count": 0,
+          "clone_count": 0,
+          "repo_path": "/synthetic/remote/checkout"
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:checkout_root",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0023",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0016"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:node_connected",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0023"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:node_send",
+            "args": [
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0023",
+              "checkout.status",
+              {
+                "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0016",
+                "root_path": "/synthetic/remote/checkout"
+              }
+            ],
+            "kwargs": {
+              "timeout_ms": 15000
+            },
+            "outcome": "failed"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:remote_rows",
+            "args": [
+              "worktree",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0023",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0016"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:remote_rows",
+            "args": [
+              "clone",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0023",
+              "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0016"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "catalog_src_inproc_status_debounce_within_window",
+      "kind": "call_log",
+      "target": "status_debounced",
+      "kwargs": {
+        "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0017",
+        "git": [
+          {
+            "status": "ok",
+            "stdout": "*\ttrunk\t\t\n \tsynthetic-side\t\t\n",
+            "stderr": ""
+          },
+          {
+            "status": "ok",
+            "stdout": " \ttrunk\t\t\n*\tsynthetic-side\t\t\n \tsynthetic-new\t\t\n",
+            "stderr": ""
+          }
+        ]
+      },
+      "capture": [
+        {
+          "target": "tests.contracts.catalog.catalog_src.targets:git_run"
+        }
+      ],
+      "expect": {
+        "result": {
+          "first": {
+            "current_branch": "trunk",
+            "branch_count": 2,
+            "worktree_count": 0,
+            "clone_count": 0,
+            "repo_path": "/synthetic/repo",
+            "ahead": null,
+            "behind": null
+          },
+          "second": {
+            "current_branch": "trunk",
+            "branch_count": 2,
+            "worktree_count": 0,
+            "clone_count": 0,
+            "repo_path": "/synthetic/repo",
+            "ahead": null,
+            "behind": null
+          },
+          "unused_git_replies": 1
+        },
+        "calls": [
+          {
+            "target": "tests.contracts.catalog.catalog_src.targets:git_run",
+            "args": [
+              [
+                "for-each-ref",
+                "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)",
+                "refs/heads/"
+              ]
+            ],
+            "kwargs": {
+              "cwd": "/synthetic/repo",
+              "timeout": 10
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    }
+  ]
+}

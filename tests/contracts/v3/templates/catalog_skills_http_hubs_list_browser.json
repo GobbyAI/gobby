@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_list_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/skills/hubs",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/hubs",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "f17d84d0-b9cc-5f03-ac84-7f2cf5d9a695"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/hubs/0/type",
+    "/response/body/hubs/1/type"
+  ]
+}

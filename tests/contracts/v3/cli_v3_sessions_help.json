@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby sessions",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...\n\n  Manage Gobby sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths       Let SESSION_REF write exactly PATHS, dirty...\n  backfill-context-windows  Recompute under-counted session context...\n  delete                    Delete a session.\n  list                      List sessions with optional filtering.\n  messages                  Show messages for a session.\n  renumber                  Compact per-project session refs.\n  restore                   Restore session transcript(s) from gzip...\n  show                      Show details for a session.\n  stats                     Show session statistics.\n  summarize                 Create a transcript-based archival summary...\n  terminate-terminal        Terminate a daemon-tracked terminal by...\n",
+    "stderr": ""
+  },
+  "mask": []
+}

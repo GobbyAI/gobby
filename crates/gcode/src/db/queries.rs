@@ -277,6 +277,47 @@ pub fn reset_graph_sync_for_project(
     )?)
 }
 
+/// The code overlay this session's own managed binding claims, read once from the database.
+///
+/// `None` when the binding claims no overlay, and for a session that is no managed principal at
+/// all (its role is not a direct member of the gcode capability role, so it has no binding to
+/// read; a superuser counts as a member of every role, hence the direct membership test).
+pub fn session_overlay_claim(conn: &mut impl GenericClient) -> anyhow::Result<Option<uuid::Uuid>> {
+    Ok(conn
+        .query_one(
+            "SELECT CASE WHEN EXISTS (
+                         SELECT 1
+                         FROM pg_catalog.pg_auth_members AS membership
+                         JOIN pg_catalog.pg_roles AS member ON member.oid = membership.member
+                         WHERE member.rolname = session_user
+                           AND membership.roleid = 'gobby_gcode_capability'::regrole
+                     )
+                     THEN gobby_agent_auth.current_code_overlay_project_id()
+                END",
+            &[],
+        )?
+        .get(0))
+}
+
+/// Mark every pin of `overlay_project_id` on `machine_id` as not projected into the graph.
+///
+/// A graph clear empties the overlay's namespace, pinned copies included, so its pins must stop
+/// claiming a projection or the pending-pin worker would never project them again.
+pub fn reset_pin_graph_projection(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    overlay_project_id: &str,
+) -> anyhow::Result<u64> {
+    let machine_id = id_param(machine_id)?;
+    let overlay_project_id = id_param(overlay_project_id)?;
+    Ok(conn.execute(
+        "UPDATE code_overlay_pins
+         SET graph_projected = false, graph_attempted_at = NULL
+         WHERE machine_id = $1 AND overlay_project_id = $2",
+        &[&machine_id, &overlay_project_id],
+    )?)
+}
+
 pub fn mark_vector_sync_attempted(
     conn: &mut impl GenericClient,
     project_id: &str,

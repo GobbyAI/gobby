@@ -53,18 +53,70 @@ SELECTORS = (
 )
 PROOF_SHAPE_PINS = {
     ("tests/contracts/v3/grant_encoding.json", "/header"): (
-        "aa3451ede2e19ba57149def717deb625a7468853885c7316062d6516879f0941"
+        "dd032705599a1c51965159a1cb8b517d5b36195aa47246451dbde45dd6ab8a49"
     ),
     ("tests/contracts/comms/edge/teams.json", "/routes/0/body/keys/0/n"): (
         "65d77d62b015eec21694341a2da40b5b510482088e48d26209fca7e2db0263e3"
     ),
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box.json",
+        "/seed/2/file/content_base64",
+    ): "f6f080eff0aa9036287c6a5e5c9b1aba0fa929d7a6cec4e113c2d335214a3e32",
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box.json",
+        "/side_effects/0/recorded/0/body/questions/logo/instructions/1/image_url/url",
+    ): "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box.json",
+        "/side_effects/0/recorded/0/body/questions/button/instructions/1/image_url/url",
+    ): "2ff9ee26df9ee8261f72c295f9c017d5360a6cf82957076290158e877cb93284",
+    (
+        "tests/contracts/v3/templates/catalog_ai_decisions_box.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/templates/catalog_ai_decisions_box.json",
+        "/seed/2/file/content_base64",
+    ): "f6f080eff0aa9036287c6a5e5c9b1aba0fa929d7a6cec4e113c2d335214a3e32",
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box_dimensions.json",
+        "/seed/1/file/content_base64",
+    ): "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
+    (
+        "tests/contracts/v3/templates/catalog_ai_decisions_box_dimensions.json",
+        "/seed/1/file/content_base64",
+    ): "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
+}
+# The content_base64 archive seed of each skills ZIP and scanner-companion install, in its
+# template and its recording (tests/contracts/catalog/catalog_skills/zip_seeds.py).
+ARCHIVE_SEED_PINS = {
+    "zip_valid": "b5649c73e63d5d55b68afe58636ff53faed0135c1facf2da3c2ac47ccba7a8ba",
+    "zip_traversal": "c1521f03a3fdec0d5de8a5802934f23697c65c34338b499f375f78ebc78cbca2",
+    "zip_absolute": "edea88aef7e7bb326fa34e9fe2657ecf00341bab0964e542fdaadae58fcace8d",
+    "zip_symlink": "955c3c28084fed7329d351ae361bf92ccc85356e22cee8f64a7a8f2bc28a5790",
+    "zip_many_members": "4e7537b53c3dd11fbf781eeb6245175407e01f977b9fd6f941de3bacb67026bc",
+    "zip_ratio": "a317fd39c275d98e7fa3800dd9c0163a9398514de0052e9abc452f05606e23bd",
+    "zip_failure_cleanup": "e06749e95e84344adca7e45a6ca954623fef76ee8f61eaf50d4625cb8493a4ac",
+    "scanner_companion": "d841fcf404de3618b992bf9a73929e34427475786a455ac7924772331a77b999",
+}
+PROOF_SHAPE_PINS |= {
+    (
+        f"tests/contracts/v3/{folder}catalog_skills_mcp_install_skill_{scenario}.json",
+        "/seed/2/file/content_base64",
+    ): digest
+    for scenario, digest in ARCHIVE_SEED_PINS.items()
+    for folder in ("", "templates/")
 }
 ROUTE_COUNTS = {
     "tasks_http": 17,
     "gateway": 9,
-    "matrix_get": 18,
+    "matrix_get": 17,
     "matrix_post_safe": 11,
-    "matrix_post_refusal_only": 8,
+    "matrix_post_refusal_only": 7,
     "activation": 2,
     "hooks": 1,
     "recipes": 3,
@@ -643,7 +695,9 @@ def test_refusal_only_grant_status_row_refuses_admitting_credential(tmp_path: Pa
         "reason": "synthetic row",
         "read": [],
     }
-    policy = {**pilot_policy.load_policy(), "grant_status": [status_row]}
+    pilot = pilot_policy.load_policy()
+    kept = [row for row in pilot["grant_status"] if row["route"] != status_row["route"]]
+    policy = {**pilot, "grant_status": [*kept, status_row]}
     admitting = _case("synthetic_status", "grant_for:holder", "GET", "/api/embeddings/status")
     counting, error = _send(tmp_path / "grant", admitting, policy=policy)
     _assert_refused(counting, error, "an admitting grant on a refusal-only row")
@@ -687,7 +741,7 @@ def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
 ) -> None:
     policy = pilot_policy.load_policy()
     rows = _refusal_only_rows(policy)
-    assert len(rows) == 11, f"{len(rows)} refusal-only rows, not 8 POST and 3 grant status rows"
+    assert len(rows) == 9, f"{len(rows)} refusal-only rows, not 7 POST and 2 grant status rows"
     sends = itertools.count()
     admitting: list[str] = []
     for method, route in rows:
@@ -743,6 +797,7 @@ GRANT_FORMS = (
     "grant_stale_epoch",
     "grant_expired",
     "grant_revoked",
+    "grant_wrong_capability",
 )
 GRANT_CONFIG_ROUTE = "/api/runtime/config"
 

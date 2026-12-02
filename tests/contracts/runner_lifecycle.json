@@ -3577,13 +3577,6 @@
       "debt": null
     },
     {
-      "key": "task|gobby.servers.routes.llm:start_vision_temp_cleanup_task|gobby.servers.routes.llm:_vision_temp_cleanup_loop",
-      "stop_owner": "gobby.servers.routes.llm:stop_vision_temp_cleanup_task",
-      "debt": null,
-      "request_driven": false,
-      "timing_dependent": false
-    },
-    {
       "key": "task|gobby.servers.websocket.chat.backends.codex:CodexWebChatBackend.start|gobby.servers.websocket.chat.backends.codex:CodexWebChatBackend._start_inner",
       "stop_owner": "gobby.servers.websocket.chat.backends.codex:CodexWebChatBackend.stop",
       "request_driven": true,

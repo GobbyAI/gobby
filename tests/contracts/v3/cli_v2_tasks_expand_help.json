@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks expand",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby tasks expand [OPTIONS] COMMAND [ARGS]...\n\n  Compile and apply task expansion runs.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  apply          Apply a compiled expansion run.\n  compile        Compile a task into a stored expansion run.\n  reset          Delete generated expansion output for a task.\n  resume         Resume a compiled or failed expansion run.\n  status         Show expansion run status.\n  validate-plan  Validate a Plan-Coverage Contract plan file.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

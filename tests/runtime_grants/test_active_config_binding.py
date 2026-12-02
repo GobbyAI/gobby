@@ -5,16 +5,19 @@ from __future__ import annotations
 import pytest
 
 from gobby.config.ai import GenerationEndpointConfig
+from gobby.config.app import DaemonConfig
 from gobby.runtime_grants import DeploymentGrantContext, GrantBundle, GrantService
 from gobby.runtime_grants.schema import (
     AIDaemonCapability,
     AIUnavailableCapability,
     BrokeredCapability,
     FalkorDirect,
+    GrantCapabilities,
     GrantPrincipal,
     PostgresDirect,
     QdrantDirect,
 )
+from gobby.runtime_grants.service import capabilities_from_snapshot
 from tests.runtime_grants.support import (
     DEPLOYMENT_TOKEN,
     FENCING_EPOCH,
@@ -217,36 +220,42 @@ def test_issue_expires_at_never_exceeds_postgres_valid_until() -> None:
     assert grant.expires_at == now + 10
 
 
-@pytest.mark.unit
-def test_vision_and_audio_follow_configured_bindings() -> None:
-    now = 1_700_000_000
+def _image_endpoint_config(input_modalities: list[str] | None) -> DaemonConfig:
     config = daemon_config()
-    config = config.model_copy(
+    return config.model_copy(
         update={
             "ai": config.ai.model_copy(
                 update={
                     "generation": config.ai.generation.model_copy(
                         update={
                             "endpoints": {
-                                "vision": GenerationEndpointConfig(
+                                "multimodal": GenerationEndpointConfig(
                                     api_base="http://127.0.0.1:9/v1",
-                                    model="vision-model",
-                                    probed_model="vision-model",
-                                    input_modalities=["text", "image"],
+                                    model="multimodal-model",
+                                    probed_model="multimodal-model",
+                                    input_modalities=input_modalities,
                                 )
                             }
                         }
                     )
                 }
             ),
-            "voice": config.voice.model_copy(update={"enabled": True, "stt_enabled": True}),
         }
+    )
+
+
+@pytest.mark.unit
+def test_audio_follows_configured_binding_beside_an_image_endpoint() -> None:
+    now = 1_700_000_000
+    config = _image_endpoint_config(["text", "image"])
+    config = config.model_copy(
+        update={"voice": config.voice.model_copy(update={"enabled": True, "stt_enabled": True})}
     )
     snapshot = config_snapshot(config, revision=41)
     grant = _issue(SuccessiveCaptureRuntime(snapshot, snapshot), now=now)
-    assert isinstance(grant.capabilities.vision_extract, AIDaemonCapability)
     assert isinstance(grant.capabilities.audio_transcribe, AIDaemonCapability)
     assert isinstance(grant.capabilities.text_generate, AIDaemonCapability)
+    assert "vision_extract" not in grant.capabilities.model_dump(mode="json")
 
 
 @pytest.mark.unit
@@ -260,90 +269,22 @@ def test_text_generate_stays_daemon_when_embeddings_model_missing() -> None:
 
 
 @pytest.mark.unit
-def test_vision_grant_follows_probe_evidence() -> None:
+@pytest.mark.parametrize("input_modalities", [["text", "image"], ["text"], None])
+def test_image_endpoint_grants_no_image_extraction_capability(
+    input_modalities: list[str] | None,
+) -> None:
     now = 1_700_000_000
-    image_config = daemon_config()
-    image_config = image_config.model_copy(
-        update={
-            "ai": image_config.ai.model_copy(
-                update={
-                    "generation": image_config.ai.generation.model_copy(
-                        update={
-                            "endpoints": {
-                                "vision": GenerationEndpointConfig(
-                                    api_base="http://127.0.0.1:9/v1",
-                                    model="vision-model",
-                                    probed_model="vision-model",
-                                    input_modalities=["text", "image"],
-                                )
-                            }
-                        }
-                    )
-                }
-            )
-        }
-    )
-    image_grant = _issue(
-        SuccessiveCaptureRuntime(
-            config_snapshot(image_config, revision=41),
-            config_snapshot(image_config, revision=41),
-        ),
-        now=now,
-    )
-    assert isinstance(image_grant.capabilities.vision_extract, AIDaemonCapability)
-
-    degraded_config = image_config.model_copy(
-        update={
-            "ai": image_config.ai.model_copy(
-                update={
-                    "generation": image_config.ai.generation.model_copy(
-                        update={
-                            "endpoints": {
-                                "vision": GenerationEndpointConfig(
-                                    api_base="http://127.0.0.1:9/v1",
-                                    model="vision-model",
-                                    probed_model="vision-model",
-                                    input_modalities=["text"],
-                                )
-                            }
-                        }
-                    )
-                }
-            )
-        }
-    )
-    degraded_grant = _issue(
-        SuccessiveCaptureRuntime(
-            config_snapshot(degraded_config, revision=42),
-            config_snapshot(degraded_config, revision=42),
-        ),
-        now=now,
-    )
-    assert isinstance(degraded_grant.capabilities.vision_extract, AIUnavailableCapability)
-
-    cleared_config = image_config.model_copy(
-        update={
-            "ai": image_config.ai.model_copy(
-                update={
-                    "generation": image_config.ai.generation.model_copy(
-                        update={
-                            "endpoints": {
-                                "vision": GenerationEndpointConfig(
-                                    api_base="http://127.0.0.1:9/v1",
-                                    model="vision-model",
-                                )
-                            }
-                        }
-                    )
-                }
-            )
-        }
-    )
-    cleared_grant = _issue(
-        SuccessiveCaptureRuntime(
-            config_snapshot(cleared_config, revision=43),
-            config_snapshot(cleared_config, revision=43),
-        ),
-        now=now,
-    )
-    assert isinstance(cleared_grant.capabilities.vision_extract, AIUnavailableCapability)
+    snapshot = config_snapshot(_image_endpoint_config(input_modalities), revision=41)
+    assert "vision_extract" not in GrantCapabilities.model_fields
+    capabilities = capabilities_from_snapshot(snapshot, _postgres(now))
+    assert "vision_extract" not in capabilities.model_dump(mode="json")
+    assert set(capabilities.model_dump(mode="json")) == {
+        "postgres",
+        "falkordb",
+        "qdrant",
+        "embed",
+        "text_generate",
+        "tool_chat",
+        "audio_transcribe",
+        "broker_operations",
+    }

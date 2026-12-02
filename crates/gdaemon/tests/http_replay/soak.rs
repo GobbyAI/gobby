@@ -27,6 +27,7 @@ use tokio::net::TcpStream;
 use crate::common::close_read_client;
 
 use super::backend::{Backends, Leg, native_family, read_records, start_listener_task};
+use super::body_placeholders::holds_body_placeholders;
 use super::corpus::{Case, Kind, parse_case};
 use super::differential::recorded_target_task;
 
@@ -41,6 +42,10 @@ pub const REASON_NO_NATIVE: &str = "no native family claims the request path";
 pub const REASON_NOT_HTTP: &str = "not an HTTP case: Compare has no route for its kind";
 /// The case has no recorded response to compare the native answer with.
 pub const REASON_NO_RECORDING: &str = "the case has no recorded response";
+/// The case holds a base64url-JSON or large-body placeholder. A soak leg sends the request and
+/// serves the recording as held and observes no answer to contract, so it never runs such a case.
+pub const REASON_BODY_PLACEHOLDER: &str =
+    "the case holds a body placeholder, which a soak leg would send as held";
 
 /// The longest one request of a leg may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -290,8 +295,11 @@ fn exclusion(
     if !claimed {
         return Some(REASON_NO_NATIVE);
     }
-    if case.response.is_none() {
+    let (Some(request), Some(recording)) = (&case.request, &case.response) else {
         return Some(REASON_NO_RECORDING);
+    };
+    if holds_body_placeholders(request, recording) {
+        return Some(REASON_BODY_PLACEHOLDER);
     }
     None
 }
@@ -536,6 +544,58 @@ fn a_post_to_a_native_family_is_excluded_as_skipped() {
             family: "health".to_owned(),
             reason: REASON_NON_GET,
         }]
+    );
+}
+
+/// The placeholder of the shared base64url-JSON vector `id` (`tests/contracts/b64json_vectors.json`).
+fn b64json_placeholder(id: &str) -> Value {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/b64json_vectors.json");
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read vectors")).expect("json");
+    file["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .find(|vector| vector["id"] == id)
+        .map(|vector| vector["placeholder"].clone())
+        .expect("the vector is present")
+}
+
+#[test]
+fn a_case_holding_a_body_placeholder_is_excluded_as_held() {
+    // A scored GET, once with a large-body placeholder in its query and once with a
+    // base64url-JSON placeholder in its recorded body: the soak sends the request and serves the
+    // recording as held, so neither is scored.
+    let health = corpus()
+        .into_iter()
+        .find(|case| case.name == "health_ok")
+        .expect("health_ok");
+    let mut queried = health.clone();
+    queried.name = "health_large_query".to_owned();
+    if let Some(request) = queried.request.as_mut() {
+        request["query"] = json!({"probe": super::large_body::placeholder(40)});
+    }
+    let mut answered = health;
+    answered.name = "health_b64json_answer".to_owned();
+    if let Some(response) = answered.response.as_mut() {
+        response["body"]["probe"] = b64json_placeholder("RT_PREFIX");
+    }
+
+    let (scored, excluded) = partition(&[queried, answered], FAMILIES);
+
+    let names: Vec<&str> = scored.iter().map(|case| case.name.as_str()).collect();
+    assert!(names.is_empty(), "placeholder cases were scored: {names:?}");
+    let reasons: Vec<(&str, &str)> = excluded
+        .iter()
+        .map(|entry| (entry.case.as_str(), entry.reason))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            ("health_large_query", REASON_BODY_PLACEHOLDER),
+            ("health_b64json_answer", REASON_BODY_PLACEHOLDER),
+        ]
     );
 }
 

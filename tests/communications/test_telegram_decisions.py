@@ -171,7 +171,6 @@ def _manager(decision: _Decision, adapter: TelegramAdapter) -> MagicMock:
         identity=decision.identity, session_id=decision.session_id
     )
     manager.get_voice_transcriber.return_value = None
-    manager.get_vision_extract_service.return_value = None
     manager.handle_session_action = AsyncMock(return_value=False)
     manager.event_callback = None
     manager.reaction_handler = None

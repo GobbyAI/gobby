@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby sessions",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

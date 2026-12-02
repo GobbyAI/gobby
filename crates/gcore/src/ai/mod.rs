@@ -7,7 +7,7 @@ use reqwest::header::{AUTHORIZATION, RETRY_AFTER};
 use serde::Serialize;
 
 use crate::ai_context::AiContext;
-use crate::ai_types::{AiError, TextResult, TranscriptionResult, VisionResult};
+use crate::ai_types::{AiError, TextResult, TranscriptionResult};
 use crate::config::{AiCapability, AiRouting, CapabilityBinding};
 
 pub mod daemon;
@@ -20,9 +20,8 @@ pub use grant_gate::{require_modality, require_modality_ready};
 
 // Local reasoning models decode long, large-prompt generations at tens of
 // tokens per second; a shared 60s budget timed out the biggest codewiki
-// prompts (repo overview, top-level subsystems) while vision stays snappy.
+// prompts (repo overview, top-level subsystems).
 const TEXT_GENERATE_TIMEOUT: Duration = Duration::from_secs(1200);
-const VISION_TIMEOUT: Duration = Duration::from_secs(60);
 const EMBEDDINGS_TIMEOUT: Duration = Duration::from_secs(10);
 const STT_CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RETRIES: usize = 2;
@@ -139,10 +138,6 @@ impl<'a> AiTransport<'a> {
         TranscriptionResult::from_wire_json(value)
     }
 
-    pub fn parse_vision(&self, value: serde_json::Value) -> Result<VisionResult, AiError> {
-        VisionResult::from_wire_json(value)
-    }
-
     pub fn parse_text(&self, value: serde_json::Value) -> Result<TextResult, AiError> {
         TextResult::from_wire_json(value)
     }
@@ -210,9 +205,8 @@ pub(crate) fn timeout_for(capability: AiCapability) -> Duration {
     match capability {
         AiCapability::AudioTranscribe | AiCapability::AudioTranslate => STT_CHUNK_TIMEOUT,
         AiCapability::Embed => EMBEDDINGS_TIMEOUT,
-        AiCapability::VisionExtract => VISION_TIMEOUT,
         // Each tool-chat turn is a full reasoning generation; share the
-        // text-generation budget rather than the snappy vision/embedding one.
+        // text-generation budget rather than the snappy embedding one.
         AiCapability::TextGenerate | AiCapability::ToolChat => TEXT_GENERATE_TIMEOUT,
     }
 }
@@ -547,7 +541,6 @@ mod tests {
     fn embeddings_use_shorter_timeout_than_generation() {
         assert_eq!(timeout_for(AiCapability::Embed), EMBEDDINGS_TIMEOUT);
         assert!(timeout_for(AiCapability::Embed) < timeout_for(AiCapability::TextGenerate));
-        assert!(timeout_for(AiCapability::Embed) < timeout_for(AiCapability::VisionExtract));
     }
 
     #[test]
@@ -560,8 +553,6 @@ mod tests {
             timeout_for(AiCapability::ToolChat),
             Duration::from_secs(1200)
         );
-        assert_eq!(timeout_for(AiCapability::VisionExtract), VISION_TIMEOUT);
-        assert!(timeout_for(AiCapability::VisionExtract) < timeout_for(AiCapability::TextGenerate));
     }
 
     #[test]

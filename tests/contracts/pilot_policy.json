@@ -209,10 +209,6 @@
       },
       {
         "method": "GET",
-        "route": "/api/llm/vision/status"
-      },
-      {
-        "method": "GET",
         "route": "/api/voice/status"
       },
       {
@@ -318,10 +314,6 @@
       {
         "method": "POST",
         "route": "/api/llm/chat/completions"
-      },
-      {
-        "method": "POST",
-        "route": "/api/llm/vision/extract"
       },
       {
         "method": "POST",
@@ -1256,7 +1248,7 @@
     {
       "file": "tests/contracts/v3/grant_encoding.json",
       "pointer": "/header",
-      "sha256": "aa3451ede2e19ba57149def717deb625a7468853885c7316062d6516879f0941",
+      "sha256": "dd032705599a1c51965159a1cb8b517d5b36195aa47246451dbde45dd6ab8a49",
       "reason": "the canonical encoding vector of a fixture grant: base64url of public JSON"
     },
     {
@@ -1264,6 +1256,150 @@
       "pointer": "/routes/0/body/keys/0/n",
       "sha256": "65d77d62b015eec21694341a2da40b5b510482088e48d26209fca7e2db0263e3",
       "reason": "the modulus of a fixture JWKS public key"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "f6f080eff0aa9036287c6a5e5c9b1aba0fa929d7a6cec4e113c2d335214a3e32",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box.json",
+      "pointer": "/side_effects/0/recorded/0/body/questions/logo/instructions/1/image_url/url",
+      "sha256": "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box.json",
+      "pointer": "/side_effects/0/recorded/0/body/questions/button/instructions/1/image_url/url",
+      "sha256": "2ff9ee26df9ee8261f72c295f9c017d5360a6cf82957076290158e877cb93284",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_decisions_box.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_decisions_box.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "f6f080eff0aa9036287c6a5e5c9b1aba0fa929d7a6cec4e113c2d335214a3e32",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box_dimensions.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_decisions_box_dimensions.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_skills_mcp_install_skill_zip_valid.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "b5649c73e63d5d55b68afe58636ff53faed0135c1facf2da3c2ac47ccba7a8ba",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_skills_mcp_install_skill_zip_traversal.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "c1521f03a3fdec0d5de8a5802934f23697c65c34338b499f375f78ebc78cbca2",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_skills_mcp_install_skill_zip_absolute.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "edea88aef7e7bb326fa34e9fe2657ecf00341bab0964e542fdaadae58fcace8d",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_skills_mcp_install_skill_zip_symlink.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "955c3c28084fed7329d351ae361bf92ccc85356e22cee8f64a7a8f2bc28a5790",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_skills_mcp_install_skill_zip_many_members.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "4e7537b53c3dd11fbf781eeb6245175407e01f977b9fd6f941de3bacb67026bc",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_skills_mcp_install_skill_zip_ratio.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "a317fd39c275d98e7fa3800dd9c0163a9398514de0052e9abc452f05606e23bd",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_skills_mcp_install_skill_zip_failure_cleanup.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "e06749e95e84344adca7e45a6ca954623fef76ee8f61eaf50d4625cb8493a4ac",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_skills_mcp_install_skill_scanner_companion.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "d841fcf404de3618b992bf9a73929e34427475786a455ac7924772331a77b999",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_skills_mcp_install_skill_zip_valid.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "b5649c73e63d5d55b68afe58636ff53faed0135c1facf2da3c2ac47ccba7a8ba",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_skills_mcp_install_skill_zip_traversal.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "c1521f03a3fdec0d5de8a5802934f23697c65c34338b499f375f78ebc78cbca2",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_skills_mcp_install_skill_zip_absolute.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "edea88aef7e7bb326fa34e9fe2657ecf00341bab0964e542fdaadae58fcace8d",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_skills_mcp_install_skill_zip_symlink.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "955c3c28084fed7329d351ae361bf92ccc85356e22cee8f64a7a8f2bc28a5790",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_skills_mcp_install_skill_zip_many_members.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "4e7537b53c3dd11fbf781eeb6245175407e01f977b9fd6f941de3bacb67026bc",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_skills_mcp_install_skill_zip_ratio.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "a317fd39c275d98e7fa3800dd9c0163a9398514de0052e9abc452f05606e23bd",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_skills_mcp_install_skill_zip_failure_cleanup.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "e06749e95e84344adca7e45a6ca954623fef76ee8f61eaf50d4625cb8493a4ac",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_skills_mcp_install_skill_scanner_companion.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "d841fcf404de3618b992bf9a73929e34427475786a455ac7924772331a77b999",
+      "reason": "synthetic skill ZIP archive (content_base64 file seed, tests/contracts/catalog/catalog_skills/zip_seeds.py); not a credential"
     }
   ],
   "after_pass_observation": {
@@ -1294,15 +1430,15 @@
       "read": [
         "src/gobby/servers/routes/embeddings.py:73-76",
         "src/gobby/servers/routes/embeddings.py:180-249",
-        "src/gobby/ai/registry.py:224-245",
-        "src/gobby/ai/registry.py:289-337",
-        "src/gobby/ai/registry.py:364-382",
-        "src/gobby/ai/registry.py:485-506",
-        "src/gobby/ai/registry_builder.py:44-175",
-        "src/gobby/ai/registry_builder.py:196-215",
-        "src/gobby/ai/registry_builder.py:299-330",
-        "src/gobby/ai/registry_builder.py:370-400",
-        "src/gobby/ai/registry_builder.py:731-825",
+        "src/gobby/ai/registry.py:223-244",
+        "src/gobby/ai/registry.py:288-336",
+        "src/gobby/ai/registry.py:363-381",
+        "src/gobby/ai/registry.py:484-505",
+        "src/gobby/ai/registry_builder.py:44-166",
+        "src/gobby/ai/registry_builder.py:187-206",
+        "src/gobby/ai/registry_builder.py:290-321",
+        "src/gobby/ai/registry_builder.py:361-391",
+        "src/gobby/ai/registry_builder.py:625-715",
         "src/gobby/ai/embeddings.py:648-670",
         "src/gobby/ai/embeddings.py:822-838",
         "src/gobby/providers/registry.py:29-31",
@@ -1318,27 +1454,14 @@
       "status": "refusal_only",
       "reason": "the answer carries every capability's bindings, and each provider binding's available field re-probes the provider CLI on the daemon PATH under a TTL, so it names host state",
       "read": [
-        "src/gobby/servers/routes/llm.py:231-235",
-        "src/gobby/ai/registry.py:224-245",
-        "src/gobby/ai/registry.py:376-382",
-        "src/gobby/ai/registry_builder.py:370-400",
-        "src/gobby/ai/registry_builder.py:731-825",
+        "src/gobby/servers/routes/llm.py:215-219",
+        "src/gobby/ai/registry.py:223-244",
+        "src/gobby/ai/registry.py:375-381",
+        "src/gobby/ai/registry_builder.py:361-391",
+        "src/gobby/ai/registry_builder.py:625-715",
         "src/gobby/providers/registry.py:29-31",
         "src/gobby/providers/version_gate.py:80-91",
         "src/gobby/providers/version_gate.py:119-134"
-      ]
-    },
-    {
-      "method": "GET",
-      "route": "/api/llm/vision/status",
-      "status": "refusal_only",
-      "reason": "the vision bindings of the CLI providers carry an availability probe that looks the provider CLI up on the daemon PATH, so the answer names host state",
-      "read": [
-        "src/gobby/servers/routes/llm.py:397-401",
-        "src/gobby/ai/registry.py:224-245",
-        "src/gobby/ai/registry.py:364-374",
-        "src/gobby/ai/registry_builder.py:460-500",
-        "src/gobby/providers/registry.py:29-31"
       ]
     },
     {
@@ -2329,7 +2452,6 @@
       "owner": "SEAM-CALLERS for the grant admission; the row's own family for the status body",
       "rows": [
         "GET /api/llm/status",
-        "GET /api/llm/vision/status",
         "GET /api/voice/status"
       ]
     },

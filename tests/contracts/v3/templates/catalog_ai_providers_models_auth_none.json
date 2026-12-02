@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_models_auth_none",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "none",
+  "group": "models_matrix",
+  "ledger_key": "HTTP GET /api/providers/models",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/models",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_providers_models_auth_none.sql"
+    }
+  ],
+  "mask": []
+}

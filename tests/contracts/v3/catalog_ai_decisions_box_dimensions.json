@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_box_dimensions",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_binary_images",
+  "tags": [
+    "head:e9a9f0d6c6dcac7771d64a103162b09b158ed6e6"
+  ],
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic shapes"
+      },
+      "questions": {
+        "logo": {
+          "type": "box",
+          "instructions": "Find the synthetic logo.",
+          "image_path": "@checkout@/small.jpg"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "file": {
+        "path": "small.jpg",
+        "content_base64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAgACABAREA/8QAFQABAQAAAAAAAAAAAAAAAAAAAAH/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/AIAAAAA//9k=",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "reason": "invalid_request",
+    "detail": "image is 32x32 px; Box takes 280 to 1568 px per side",
+    "error": "invalid_request: image is 32x32 px; Box takes 280 to 1568 px per side",
+    "answers": {
+      "logo": {
+        "type": "box",
+        "success": false,
+        "reason": "invalid_request",
+        "detail": "image is 32x32 px; Box takes 280 to 1568 px per side"
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "decision"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

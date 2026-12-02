@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_auth_agent_expired_bound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:agent_expired",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "0601faed-255e-5d3a-aae6-5712566d814b"
+    },
+    "body": {
+      "input": "catalog ai matrix agent_expired_bound"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

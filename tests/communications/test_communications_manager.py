@@ -1427,9 +1427,6 @@ async def test_stop_shuts_down_all_adapters() -> None:
     mock_adapter = make_adapter()
     mock_adapter.shutdown.side_effect = lambda: events.append("adapter")
     mock_adapter_cls = MagicMock(return_value=mock_adapter)
-    vision_service = MagicMock()
-    vision_service.stop = AsyncMock(side_effect=lambda: events.append("vision"))
-    manager.set_vision_extract_service(vision_service)
 
     with patch("gobby.communications.manager.get_adapter_class", return_value=mock_adapter_cls):
         await manager.start()
@@ -1439,8 +1436,7 @@ async def test_stop_shuts_down_all_adapters() -> None:
         await manager.stop()
 
     mock_adapter.shutdown.assert_called_once()
-    vision_service.stop.assert_awaited_once_with()
-    assert events == ["responder", "adapter", "vision"]
+    assert events == ["responder", "adapter"]
     assert len(manager._adapters) == 0
     assert len(manager._channel_by_name) == 0
 
@@ -2582,44 +2578,48 @@ async def test_voice_transcription_timeout_preserves_message_and_marks_failed(
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_handle_inbound_describes_sticker_before_event(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("format_flags", "filename", "content_type"),
+    [
+        pytest.param({}, "sticker.webp", "image/webp", id="static"),
+        pytest.param(
+            {"is_animated": True}, "sticker.tgs", "application/x-tgsticker", id="animated"
+        ),
+    ],
+)
+async def test_handle_inbound_stores_sticker_with_fallback_text(
+    tmp_path: Path, format_flags: dict[str, object], filename: str, content_type: str
+) -> None:
     channel = make_channel(webhook_secret=None)
     store = make_store([channel])
     manager = CommunicationsManager(make_config(), store, make_secret_store(), MagicMock())
-    image_path = tmp_path / "sticker.webp"
-    image_path.write_bytes(b"telegram sticker image")
-    parsed_msg = CommsMessage(
-        id="sticker-message",
-        channel_id="",
-        direction="inbound",
-        content="",
-        content_type="attachment",
-        metadata_json={
-            "telegram_sticker": {
-                "format": "static",
-                "emoji": "🦡",
-                "set_name": "quartz_badger",
-                "type": "regular",
-            }
+    sticker_path = tmp_path / filename
+    sticker_path.write_bytes(b"telegram sticker file")
+    [parsed_msg] = TelegramAdapter().parse_webhook(
+        {
+            "update_id": 10001,
+            "message": {
+                "message_id": 1366,
+                "from": {"id": 1111111, "username": "testuser"},
+                "chat": {"id": 2222222, "type": "private"},
+                "sticker": {
+                    "file_id": "sticker-id",
+                    "file_unique_id": "sticker-unique",
+                    "emoji": "🦡",
+                    **format_flags,
+                },
+            },
         },
-        created_at=datetime(2024, 1, 1, tzinfo=UTC),
+        {},
     )
     attachment = CommsAttachment(
         id="sticker-attachment",
         message_id="",
-        filename="sticker.webp",
-        content_type="image/webp",
-        size_bytes=22,
-        local_path=str(image_path),
+        filename=filename,
+        content_type=content_type,
+        size_bytes=21,
+        local_path=str(sticker_path),
     )
-    vision_result = MagicMock(
-        text="A badger holding a sparkling quartz crystal.",
-        provider="claude",
-        model="sonnet",
-    )
-    vision_service = MagicMock()
-    vision_service.extract = AsyncMock(return_value=vision_result)
-    manager.set_vision_extract_service(vision_service)
     manager.event_callback = AsyncMock()
     mock_adapter = make_adapter()
     mock_adapter.parse_webhook.return_value = [parsed_msg]
@@ -2638,12 +2638,8 @@ async def test_handle_inbound_describes_sticker_before_event(tmp_path: Path) -> 
         raw_body=b'{"data":"payload"}',
     )
 
-    assert stored[0].content == (
-        "Telegram sticker 🦡: A badger holding a sparkling quartz crystal."
-    )
-    assert stored[0].metadata_json["sticker_vision_status"] == "completed"
-    request = vision_service.extract.await_args.args[0]
-    assert request.image_path == str(image_path)
+    assert stored[0].content == "Telegram sticker 🦡"
+    assert not [key for key in stored[0].metadata_json if key.startswith("sticker_vision")]
     assert attachment.message_id == stored[0].id
     store.create_message_with_attachments.assert_called_once_with(stored[0], [attachment])
     manager.event_callback.assert_awaited_once_with(

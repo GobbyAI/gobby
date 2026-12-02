@@ -1,0 +1,549 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_files_next_after_path",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill_files",
+    "arguments": {
+      "name": "syn-a-ce7f16b537"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_files_next_after_path.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "skill_id": "4438d7f8-abf2-58cd-8942-0cb7688d8325",
+      "name": "syn-a-ce7f16b537",
+      "files": [
+        {
+          "file_type": "reference",
+          "path": "references/page-001.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-002.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-003.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-004.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-005.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-006.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-007.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-008.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-009.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-010.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-011.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-012.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-013.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-014.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-015.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-016.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-017.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-018.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-019.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-020.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-021.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-022.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-023.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-024.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-025.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-026.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-027.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-028.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-029.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-030.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-031.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-032.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-033.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-034.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-035.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-036.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-037.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-038.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-039.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-040.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-041.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-042.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-043.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-044.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-045.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-046.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-047.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-048.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-049.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-050.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-051.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-052.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-053.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-054.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-055.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-056.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-057.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-058.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-059.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-060.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-061.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-062.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-063.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-064.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-065.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-066.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-067.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-068.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-069.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-070.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-071.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-072.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-073.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-074.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-075.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-076.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-077.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-078.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-079.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-080.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-081.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-082.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-083.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-084.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-085.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-086.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-087.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-088.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-089.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-090.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-091.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-092.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-093.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-094.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-095.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-096.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-097.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-098.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-099.md",
+          "size_bytes": 5
+        },
+        {
+          "file_type": "reference",
+          "path": "references/page-100.md",
+          "size_bytes": 5
+        }
+      ],
+      "total_files": 105,
+      "remaining_file_count": 5,
+      "next_after_path": "references/page-100.md",
+      "omitted_oversized_path_count": 0
+    }
+  },
+  "mask": []
+}

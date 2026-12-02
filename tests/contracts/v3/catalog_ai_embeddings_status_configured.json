@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_status_configured",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_one",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "embedding_enabled": true,
+      "capability": "embed",
+      "available": true,
+      "state": "available",
+      "provider": "local",
+      "model": "synthetic-embed",
+      "dim": 2,
+      "reason": null,
+      "endpoint": "@pattern@/v1",
+      "api_base_configured": true,
+      "api_key_configured": false,
+      "metadata": {
+        "api_base_configured": true,
+        "dim": 2,
+        "endpoint": "@pattern@/v1",
+        "api_key_configured": false
+      },
+      "bindings": [
+        {
+          "capability": "embed",
+          "provider": "local",
+          "adapter_style": "openai_compatible",
+          "available": true,
+          "reason": null,
+          "models": [
+            "synthetic-embed"
+          ],
+          "strict_models": false,
+          "metadata": {
+            "api_base_configured": true,
+            "dim": 2
+          }
+        }
+      ]
+    }
+  },
+  "normalizers": {
+    "/response/body/endpoint": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    },
+    "/response/body/metadata/endpoint": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    }
+  },
+  "mask": []
+}

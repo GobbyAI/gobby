@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_restart_production",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby ui restart",
+  "invocation": {
+    "argv": [
+      "ui",
+      "restart"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_production.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Production mode UI is served by the daemon automatically.\nEnsure the daemon is running with 'gobby start'.\n",
+    "stderr": "stop_ui_server called during test - skipping\n"
+  },
+  "mask": []
+}

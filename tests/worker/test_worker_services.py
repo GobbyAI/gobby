@@ -37,7 +37,7 @@ from gobby.worker.ops import OPS, resolve
 
 pytestmark = pytest.mark.unit
 
-LIFESPAN = ("pending_interaction_expire", "vision_temp_sweep")
+LIFESPAN = ("pending_interaction_expire", "interactive_attention_monitor")
 # A delivery that a stub never makes is waited for this long before the test asserts.
 SETTLE_SECONDS = 1.0
 # The serve loop's wait for its next frame in the run_gobby tests.

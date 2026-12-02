@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_remove_server",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "daemon": "own",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy remove-server",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "remove-server",
+      "cli-v5b-retired-server",
+      "--global",
+      "--yes"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Removed MCP server: cli-v5b-retired-server\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "mcp_servers",
+      "key": [
+        "name",
+        "project_id"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "transport",
+        "command",
+        "enabled",
+        "description"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "name": "cli-v5b-retired-server",
+            "project_id": "00000000-0000-0000-0000-000000000002",
+            "transport": "stdio",
+            "command": "cli-v5b-absent-command",
+            "enabled": false,
+            "description": "Synthetic server for remove."
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

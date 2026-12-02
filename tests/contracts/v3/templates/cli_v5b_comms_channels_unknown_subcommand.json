@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms channels",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

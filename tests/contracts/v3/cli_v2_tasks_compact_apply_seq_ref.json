@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_compact_apply_seq_ref",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks compact apply",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "compact",
+      "apply",
+      "--id",
+      "#4",
+      "--summary",
+      "Synthetic compacted summary"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "",
+    "stderr": "Error compacting task: invalid input syntax for type uuid: \"#4\"\nCONTEXT:  unnamed portal parameter $4 = '...'\n"
+  },
+  "mask": []
+}

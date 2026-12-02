@@ -549,7 +549,6 @@ def _signed_grant_from_credential(
             embed=AIUnavailableCapability(),
             text_generate=AIDaemonCapability(),
             tool_chat=AIDaemonCapability(),
-            vision_extract=AIUnavailableCapability(),
             audio_transcribe=AIUnavailableCapability(),
             broker_operations=(),
         )

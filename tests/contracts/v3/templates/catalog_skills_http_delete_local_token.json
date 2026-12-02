@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_delete_local_token",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/skills/{skill_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/skills/3471be1d-f857-55aa-8184-4b0ffed8c72b",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "161a11c1-803a-5f28-bd3e-e118deaf13a5"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_delete_local_token.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": []
+}

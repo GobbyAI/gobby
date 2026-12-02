@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "generate_breaker_opens",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_more_targets:generation_breaker",
+      "kwargs": {
+        "retry_after": false
+      },
+      "expect": {
+        "result": {
+          "edge_calls": 8,
+          "failures": [
+            "RuntimeError",
+            "RuntimeError",
+            "RuntimeError",
+            "RuntimeError",
+            "RuntimeError",
+            "RuntimeError",
+            "RuntimeError",
+            "RuntimeError",
+            "_CircuitOpenError"
+          ]
+        }
+      }
+    },
+    {
+      "id": "generate_retry_after_breaker",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_more_targets:generation_breaker",
+      "kwargs": {
+        "retry_after": true
+      },
+      "expect": {
+        "result": {
+          "edge_calls": 1,
+          "failures": [
+            "ClaudeSDKRateLimited",
+            "_CircuitOpenError"
+          ]
+        }
+      }
+    },
+    {
+      "id": "generate_claude_usage",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_more_targets:generation_claude_usage",
+      "expect": {
+        "result": {
+          "text": "A synthetic answer.",
+          "usage": {
+            "input_tokens": 6,
+            "output_tokens": 4
+          },
+          "provider": "claude",
+          "model": "synthetic-claude-model",
+          "profile": null,
+          "applied_reasoning_effort": null
+        }
+      }
+    },
+    {
+      "id": "generate_agy_models",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_more_targets:generation_agy_model_refusal",
+      "expect": {
+        "result": {
+          "default_argv": [
+            "agy",
+            "--sandbox",
+            "--print-timeout",
+            "16s",
+            "--print",
+            "Inspect the synthetic fixture."
+          ],
+          "invalid_model": "Unsupported Antigravity model 'synthetic-unknown-model'.",
+          "supported_models_listed": true
+        }
+      }
+    },
+    {
+      "id": "decisions_workers_choice",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_more_targets:decision_workers_envelopes",
+      "expect": {
+        "result": {
+          "accepted": {
+            "model": "synthetic-workers-model",
+            "answers": {
+              "selection": {
+                "type": "choice"
+              }
+            }
+          },
+          "reason": "parse",
+          "detail": "workers-ai envelope did not succeed"
+        }
+      }
+    },
+    {
+      "id": "switch_start_journal_round_trip",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_more_targets:switch_journal_round_trip",
+      "expect": {
+        "result": {
+          "key": "ai.embeddings.switch_run",
+          "journal": {
+            "run_id": "1024-0a1b2c3d",
+            "catalog_key": "qwen3-0.6b-q8",
+            "target_dim": 1024,
+            "target_model": "synthetic-switch-model",
+            "target_query_prefix": null,
+            "target_api_base": null,
+            "provider": "vllm",
+            "phase": "flipping",
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "old_catalog_id": null,
+            "old_dim": null,
+            "old_physical_names": {
+              "memories": "synthetic-old"
+            },
+            "physical_names": {
+              "memories": "synthetic-new"
+            },
+            "caught_up_watermark": 0,
+            "error": null
+          }
+        }
+      }
+    },
+    {
+      "id": "switch_abort_running_staging",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_more_targets:switch_abort_running_staging",
+      "expect": {
+        "result": {
+          "started": {
+            "run_id": "1024-0a1b2c3d",
+            "status": "resumed",
+            "message": "Embedding switch resumed"
+          },
+          "duplicate": "Embedding switch 1024-0a1b2c3d is already active",
+          "result": {
+            "run_id": "1024-0a1b2c3d",
+            "status": "aborted",
+            "message": "Embedding switch aborted safely"
+          },
+          "signals": [
+            "staging",
+            "cleanup"
+          ]
+        }
+      }
+    },
+    {
+      "id": "config_switch_mutation_blocked",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_more_targets:config_switch_mutation_blocked",
+      "expect": {
+        "result": {
+          "error": "EmbeddingConfigMutationBlocked",
+          "message": "Embedding switch 1024-0a1b2c3d is active; config mutation is blocked"
+        }
+      }
+    }
+  ]
+}

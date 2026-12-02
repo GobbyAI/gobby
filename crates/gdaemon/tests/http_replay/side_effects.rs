@@ -74,12 +74,22 @@ fn glob_bytes(pattern: &[u8], path: &[u8]) -> bool {
 pub type FileSnapshot = BTreeMap<String, String>;
 
 /// Hash every regular file under `<home>/files`. A missing `files` directory is an empty
-/// snapshot.
+/// snapshot, since the daemon creates it on its first write. A `files` that is a symbolic link
+/// or not a directory is an error, never followed or skipped, as `home_files_root` of the Python
+/// recorder refuses it.
 pub fn files_home_snapshot(home: &Path) -> io::Result<FileSnapshot> {
     let files = home.join("files");
     let mut snapshot = FileSnapshot::new();
-    if files.is_dir() {
-        collect_files(&files, &files, &mut snapshot)?;
+    match files.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => collect_files(&files, &files, &mut snapshot)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the files capture root is not a directory of its own",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     Ok(snapshot)
 }
@@ -129,8 +139,9 @@ fn capture_root(capture_match: &Value) -> &str {
 }
 
 /// Hash every regular file under the root a capture names (`match.root`, `files` by default).
-/// An unknown root, or a root that resolves outside the run home, is refused. A missing root is
-/// an empty snapshot.
+/// An unknown root, a root that resolves outside the run home, and a root that is a symbolic link
+/// (dangling or not) or not a directory are refused, as `home_files_root` of the Python recorder
+/// refuses them. A missing root is an empty snapshot.
 pub fn home_root_snapshot(home: &Path, capture_match: &Value) -> io::Result<FileSnapshot> {
     let root = capture_root(capture_match);
     if !HOME_CAPTURE_ROOTS.contains(&root) {
@@ -141,22 +152,31 @@ pub fn home_root_snapshot(home: &Path, capture_match: &Value) -> io::Result<File
     }
     let target = home.join(root);
     let mut snapshot = FileSnapshot::new();
-    if std::fs::symlink_metadata(&target).is_err() {
-        return Ok(snapshot);
-    }
-    let resolved = match target.canonicalize() {
+    let metadata = match std::fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(snapshot),
-        result => result?,
+        Err(error) => return Err(error),
     };
-    if !resolved.starts_with(home.canonicalize()?) {
+    // A dangling link resolves to nothing here; the link check below refuses it.
+    match target.canonicalize() {
+        Ok(resolved) if !resolved.starts_with(home.canonicalize()?) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the {root} capture root lies outside the run home"),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // `symlink_metadata` describes the link itself, so a linked root is never a directory here.
+    if !metadata.is_dir() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("the {root} capture root lies outside the run home"),
+            io::ErrorKind::InvalidData,
+            format!("the {root} capture root is not a directory of its own"),
         ));
     }
-    if resolved.is_dir() {
-        collect_files(&resolved, &resolved, &mut snapshot)?;
-    }
+    collect_files(&target, &target, &mut snapshot)?;
     Ok(snapshot)
 }
 
@@ -370,6 +390,27 @@ mod tests {
         assert_eq!(snapshot, expected);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_files_root_that_is_a_link_or_not_a_directory_is_refused() {
+        let linked = tempfile::tempdir().expect("home");
+        let elsewhere = linked.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(elsewhere.join("a.json"), b"a").expect("write a");
+        std::os::unix::fs::symlink(&elsewhere, linked.path().join("files")).expect("root link");
+        let plain = tempfile::tempdir().expect("home");
+        std::fs::write(plain.path().join("files"), b"not a directory").expect("write files");
+        for (label, home) in [("a linked", &linked), ("a plain-file", &plain)] {
+            let refused = files_home_snapshot(home.path());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("capture root")),
+                "{label} files root is not refused: {refused:?}"
+            );
+        }
+    }
+
     fn capture_vectors() -> Vec<Value> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/contracts/home_capture_vectors.json");
@@ -445,12 +486,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_dangling_capture_root_has_an_empty_snapshot() {
+    fn a_capture_root_that_is_a_link_or_not_a_directory_is_refused() {
+        let dangling = tempfile::tempdir().expect("home");
+        std::os::unix::fs::symlink(
+            dangling.path().join("missing"),
+            dangling.path().join("files"),
+        )
+        .expect("dangling link");
+        let linked = tempfile::tempdir().expect("home");
+        std::fs::create_dir_all(linked.path().join("elsewhere")).expect("elsewhere");
+        std::os::unix::fs::symlink(linked.path().join("elsewhere"), linked.path().join("files"))
+            .expect("inside link");
+        let plain = tempfile::tempdir().expect("home");
+        std::fs::write(plain.path().join("files"), b"not a directory").expect("write files");
+        for (label, home) in [
+            ("a dangling", &dangling),
+            ("a linked", &linked),
+            ("a plain-file", &plain),
+        ] {
+            let refused = home_root_snapshot(home.path(), &json!({"root": "files"}));
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("capture root")),
+                "{label} capture root is not refused: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_capture_root_has_an_empty_snapshot() {
         let home = tempfile::tempdir().expect("home");
-        std::os::unix::fs::symlink(home.path().join("missing"), home.path().join("files"))
-            .expect("root link");
-        let snapshot = home_root_snapshot(home.path(), &json!({"root": "files"}))
-            .expect("dangling root is empty");
+        let snapshot =
+            home_root_snapshot(home.path(), &json!({"root": "backups"})).expect("missing root");
         assert!(snapshot.is_empty());
     }
 

@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_file_symbol_validation",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:validate_plan_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "validate_plan_file",
+    "arguments": {
+      "plan_file": ".gobby/plans/task-1-synthetic.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: code]\n`kind: deliverable`\n\nTarget: `src/synthetic/module.py::synthetic_function`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — The function exists. file: `src/synthetic/module.py`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_file_symbol_validation.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "valid": false,
+      "errors": [
+        "No code index is available for project ef11cc38-3ca6-5314-b2f8-7698a7a1f014"
+      ],
+      "warnings": [
+        "consumer-coverage skipped: project code index is unavailable"
+      ],
+      "semantic_lint": {
+        "valid": true,
+        "issues": []
+      },
+      "symbol_validation": {
+        "status": "failed",
+        "checked_targets": [],
+        "checked_symbols": [],
+        "issues": [
+          {
+            "code": "symbol_index_unavailable",
+            "message": "No code index is available for project ef11cc38-3ca6-5314-b2f8-7698a7a1f014",
+            "blocking": true
+          },
+          {
+            "code": "consumer-coverage",
+            "message": "consumer-coverage skipped: project code index is unavailable",
+            "blocking": false
+          }
+        ]
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": []
+}

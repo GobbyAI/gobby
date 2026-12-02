@@ -416,12 +416,15 @@ def test_pre_push_exports_test_stack_settings_before_home_isolation(
         "GOBBY_FALKORDB_PASSWORD",
     ):
         assert f'{name}="$PYTEST_FALKORDB_{name.removeprefix("GOBBY_FALKORDB_")}"' in script
-        assert f'"{name}"' in dream_e2e
     assert 'GOBBY_TEST_FALKOR_HOST="$PYTEST_FALKORDB_HOST"' in script
     assert 'GOBBY_TEST_FALKOR_PORT="$PYTEST_FALKORDB_PORT"' in script
     assert 'GOBBY_TEST_FALKOR_PASSWORD="$PYTEST_FALKORDB_PASSWORD"' in script
     assert 'GOBBY_TEST_QDRANT_URL="$PYTEST_QDRANT_URL"' in script
-    assert "os.environ.get(name)" in dream_e2e
+    # The dream e2e takes its store from the isolated-store helper (GOBBY_TEST_FALKOR_*,
+    # live ports refused), never from the live daemon's own GOBBY_FALKORDB_* names.
+    assert "isolated_falkor_or_skip()" in dream_e2e
+    assert '"GOBBY_FALKORDB_HOST"' not in dream_e2e
+    assert '"GOBBY_FALKORDB_PORT"' not in dream_e2e
     _assert_before(
         script,
         "elif ! load_pytest_falkordb_settings; then",
@@ -761,13 +764,17 @@ def test_pre_push_uses_test_stack_falkordb_and_qdrant_services(repo_root: Path) 
 
 
 def test_falkor_live_tests_default_to_the_test_stack_port(repo_root: Path) -> None:
+    helper = (repo_root / "tests/fixtures/falkor_store.py").read_text()
+    assert "ISOLATED_FALKOR_PORT = 26379" in helper
+    assert '"GOBBY_TEST_FALKOR_PORT", str(ISOLATED_FALKOR_PORT)' in helper
     for relative in (
         "tests/memory/test_recall_benchmark.py",
         "tests/memory/test_recall_benchmark_e2e.py",
         "tests/memory/test_graph_traversal_live.py",
     ):
         text = (repo_root / relative).read_text()
-        assert '"GOBBY_TEST_FALKOR_PORT", "26379"' in text, relative
+        assert "isolated_falkor_or_skip()" in text, relative
+        assert 'os.environ.get("GOBBY_TEST_FALKOR_PORT"' not in text, relative
         assert "16379" not in text, relative
 
 

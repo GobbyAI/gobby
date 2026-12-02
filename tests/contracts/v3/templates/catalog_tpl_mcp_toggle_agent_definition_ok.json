@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_toggle_agent_definition_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:toggle_agent_definition",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "toggle_agent_definition",
+    "arguments": {
+      "name": "synthetic-tpl-ma-toggle",
+      "enabled": false
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_toggle_agent_definition_ok.sql"
+    }
+  ]
+}

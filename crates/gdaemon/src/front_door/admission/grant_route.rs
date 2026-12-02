@@ -28,8 +28,6 @@ pub const GRANT_ROUTES: &[GrantRoute] = &[
     grant("GET", "/api/llm/status"),
     grant("POST", "/api/llm/generate"),
     grant("POST", "/api/llm/chat/completions"),
-    grant("GET", "/api/llm/vision/status"),
-    grant("POST", "/api/llm/vision/extract"),
     grant("GET", "/api/voice/status"),
     grant("POST", "/api/voice/transcribe"),
     grant("POST", "/api/code-index/graph/clear"),

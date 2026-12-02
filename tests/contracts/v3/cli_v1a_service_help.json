@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_help",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby service",
+  "invocation": {
+    "argv": [
+      "service",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby service [OPTIONS] COMMAND [ARGS]...\n\n  Manage the Gobby daemon as an OS-level service.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  disable    Temporarily stop the service without uninstalling.\n  enable     Re-enable the service after it was disabled.\n  install    Install Gobby as a system service for auto-start on boot.\n  status     Show OS service status.\n  uninstall  Remove the Gobby system service.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

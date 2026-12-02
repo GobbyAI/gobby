@@ -1,0 +1,1536 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "capacity_get_fresh",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "reporters": {
+          "agy": [
+            {
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 30,
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ]
+            }
+          ]
+        },
+        "support": {
+          "agy": {
+            "installed_version": "1.1.20",
+            "supported": true,
+            "reason": "supported"
+          }
+        },
+        "steps": [
+          {
+            "op": "get",
+            "provider": "agy"
+          },
+          {
+            "op": "get",
+            "provider": "agy",
+            "at": "2026-08-30T12:00:59+00:00"
+          },
+          {
+            "op": "get",
+            "provider": "agy",
+            "at": "2026-08-30T12:01:00+00:00"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "get",
+                "provider": "agy"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "available",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 30.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": null,
+                "source_version": "1.1.20",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": "agy",
+                "at": "2026-08-30T12:00:59+00:00"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "available",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 30.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": null,
+                "source_version": "1.1.20",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": "agy",
+                "at": "2026-08-30T12:01:00+00:00"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "available",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 30.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": null,
+                "source_version": "1.1.20",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "reporter_calls": {
+            "agy": 1
+          },
+          "writes": [
+            {
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "written": true
+            }
+          ],
+          "rows": {
+            "agy": {
+              "state": "available",
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 30.0,
+                  "limit": 100.0,
+                  "unit": "percent",
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ],
+              "reason": null,
+              "source_version": "1.1.20",
+              "details": {
+                "quota_components": {
+                  "agy|provider|weekly|window:percent": {
+                    "provider": "agy",
+                    "limit_id": "weekly",
+                    "scope": "provider",
+                    "scope_known": true,
+                    "state": "available",
+                    "source_observed_at": "2026-08-30T12:00:00+00:00",
+                    "occurrence": "91d09ee4589046a7bd9ab5f83046927a26ee18af3fa878c677fbf5fd25bd919d",
+                    "resets_at": "2026-09-06T12:00:00+00:00",
+                    "window": {
+                      "label": "weekly",
+                      "used": 30.0,
+                      "limit": 100.0,
+                      "unit": "percent",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    },
+                    "verified_recovery": false,
+                    "metadata": {}
+                  }
+                },
+                "pane_hints": {},
+                "quota_alerts": {
+                  "windows": {
+                    "agy|provider|weekly|window:percent": {
+                      "scope": "provider",
+                      "level": "ok",
+                      "epoch": "2026-09-06T12:00:00+00:00",
+                      "exhausted": false,
+                      "observed_at": "2026-08-30T12:00:00+00:00"
+                    }
+                  },
+                  "credits": {}
+                },
+                "pane_hint_alerts": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "capacity_get_stale_refresh",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "reporters": {
+          "agy": [
+            {
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 30,
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ]
+            },
+            {
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 100,
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ]
+            }
+          ]
+        },
+        "support": {
+          "agy": {
+            "installed_version": "1.1.20",
+            "supported": true,
+            "reason": "supported"
+          }
+        },
+        "steps": [
+          {
+            "op": "get",
+            "provider": "agy"
+          },
+          {
+            "op": "get",
+            "provider": "agy",
+            "at": "2026-08-30T12:02:00+00:00"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "get",
+                "provider": "agy"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "available",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 30.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": null,
+                "source_version": "1.1.20",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": "agy",
+                "at": "2026-08-30T12:02:00+00:00"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "exhausted",
+                "observed_at": "2026-08-30T12:02:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": "one or more usage windows exhausted",
+                "source_version": "1.1.20",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:02:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "reporter_calls": {
+            "agy": 2
+          },
+          "writes": [
+            {
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "written": true
+            },
+            {
+              "observed_at": "2026-08-30T12:02:00+00:00",
+              "written": true
+            }
+          ],
+          "rows": {
+            "agy": {
+              "state": "exhausted",
+              "observed_at": "2026-08-30T12:02:00+00:00",
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 100.0,
+                  "limit": 100.0,
+                  "unit": "percent",
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ],
+              "reason": "one or more usage windows exhausted",
+              "source_version": "1.1.20",
+              "details": {
+                "quota_components": {
+                  "agy|provider|weekly|window:percent": {
+                    "provider": "agy",
+                    "limit_id": "weekly",
+                    "scope": "provider",
+                    "scope_known": true,
+                    "state": "exhausted",
+                    "source_observed_at": "2026-08-30T12:02:00+00:00",
+                    "occurrence": "ab2d6468edf00b2567fa49da7dda796cf863ba1dfe8f66ae0954b983c96bfcf2",
+                    "resets_at": "2026-09-06T12:00:00+00:00",
+                    "window": {
+                      "label": "weekly",
+                      "used": 100.0,
+                      "limit": 100.0,
+                      "unit": "percent",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    },
+                    "verified_recovery": false,
+                    "metadata": {}
+                  }
+                },
+                "pane_hints": {},
+                "quota_alerts": {
+                  "windows": {
+                    "agy|provider|weekly|window:percent": {
+                      "scope": "provider",
+                      "level": "exhausted",
+                      "epoch": "2026-09-06T12:00:00+00:00",
+                      "exhausted": true,
+                      "observed_at": "2026-08-30T12:02:00+00:00"
+                    }
+                  },
+                  "credits": {}
+                },
+                "pane_hint_alerts": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "capacity_get_no_reporter_persisted",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "steps": [
+          {
+            "op": "observe",
+            "provider": "codex",
+            "source_version": "0.150.0",
+            "windows": [
+              {
+                "limit_id": "five_hour",
+                "used": 40,
+                "resets_at": "2026-08-30T17:00:00+00:00"
+              },
+              {
+                "limit_id": "weekly",
+                "used": 100,
+                "resets_at": "2026-09-06T12:00:00+00:00"
+              }
+            ]
+          },
+          {
+            "op": "get",
+            "provider": "codex",
+            "at": "2026-08-30T15:00:00+00:00"
+          },
+          {
+            "op": "refresh",
+            "provider": "codex",
+            "at": "2026-08-30T15:00:01+00:00"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "observe",
+                "provider": "codex",
+                "source_version": "0.150.0",
+                "windows": [
+                  {
+                    "limit_id": "five_hour",
+                    "used": 40,
+                    "resets_at": "2026-08-30T17:00:00+00:00"
+                  },
+                  {
+                    "limit_id": "weekly",
+                    "used": 100,
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ]
+              },
+              "answer": {
+                "provider": "codex",
+                "supported": true,
+                "state": "exhausted",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "five_hour",
+                    "used": 40.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-08-30T17:00:00+00:00"
+                  },
+                  {
+                    "label": "weekly",
+                    "used": 100.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": "one or more usage windows exhausted",
+                "source_version": "0.150.0",
+                "details": {
+                  "components": {
+                    "codex|provider|five_hour|window:percent": {
+                      "limit_id": "five_hour",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-08-30T17:00:00+00:00"
+                    },
+                    "codex|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": "codex",
+                "at": "2026-08-30T15:00:00+00:00"
+              },
+              "answer": {
+                "provider": "codex",
+                "supported": true,
+                "state": "stale",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [],
+                "reason": "quota observation is stale",
+                "source_version": "0.150.0",
+                "details": {
+                  "components": {
+                    "codex|provider|five_hour|window:percent": {
+                      "limit_id": "five_hour",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": false,
+                      "stale_reason": "source_older_than_900s",
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-08-30T17:00:00+00:00"
+                    },
+                    "codex|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": false,
+                      "stale_reason": "source_older_than_900s",
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "step": {
+                "op": "refresh",
+                "provider": "codex",
+                "at": "2026-08-30T15:00:01+00:00"
+              },
+              "answer": {
+                "provider": "codex",
+                "supported": true,
+                "state": "stale",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [],
+                "reason": "quota observation is stale",
+                "source_version": "0.150.0",
+                "details": {
+                  "components": {
+                    "codex|provider|five_hour|window:percent": {
+                      "limit_id": "five_hour",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": false,
+                      "stale_reason": "source_older_than_900s",
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-08-30T17:00:00+00:00"
+                    },
+                    "codex|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "exhausted",
+                      "fresh": false,
+                      "stale_reason": "source_older_than_900s",
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "reporter_calls": {},
+          "writes": [
+            {
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "written": true
+            }
+          ],
+          "rows": {
+            "codex": {
+              "state": "exhausted",
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "windows": [
+                {
+                  "label": "five_hour",
+                  "used": 40.0,
+                  "limit": 100.0,
+                  "unit": "percent",
+                  "resets_at": "2026-08-30T17:00:00+00:00"
+                },
+                {
+                  "label": "weekly",
+                  "used": 100.0,
+                  "limit": 100.0,
+                  "unit": "percent",
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ],
+              "reason": "one or more usage windows exhausted",
+              "source_version": "0.150.0",
+              "details": {
+                "quota_components": {
+                  "codex|provider|five_hour|window:percent": {
+                    "provider": "codex",
+                    "limit_id": "five_hour",
+                    "scope": "provider",
+                    "scope_known": true,
+                    "state": "available",
+                    "source_observed_at": "2026-08-30T12:00:00+00:00",
+                    "occurrence": "five_hour@2026-08-30T12:00:00+00:00:40",
+                    "resets_at": "2026-08-30T17:00:00+00:00",
+                    "window": {
+                      "label": "five_hour",
+                      "used": 40.0,
+                      "limit": 100.0,
+                      "unit": "percent",
+                      "resets_at": "2026-08-30T17:00:00+00:00"
+                    },
+                    "verified_recovery": false,
+                    "metadata": {}
+                  },
+                  "codex|provider|weekly|window:percent": {
+                    "provider": "codex",
+                    "limit_id": "weekly",
+                    "scope": "provider",
+                    "scope_known": true,
+                    "state": "exhausted",
+                    "source_observed_at": "2026-08-30T12:00:00+00:00",
+                    "occurrence": "weekly@2026-08-30T12:00:00+00:00:100",
+                    "resets_at": "2026-09-06T12:00:00+00:00",
+                    "window": {
+                      "label": "weekly",
+                      "used": 100.0,
+                      "limit": 100.0,
+                      "unit": "percent",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    },
+                    "verified_recovery": false,
+                    "metadata": {}
+                  }
+                },
+                "pane_hints": {},
+                "quota_alerts": {
+                  "windows": {
+                    "codex|provider|five_hour|window:percent": {
+                      "scope": "provider",
+                      "level": "ok",
+                      "epoch": "2026-08-30T17:00:00+00:00",
+                      "exhausted": false,
+                      "observed_at": "2026-08-30T12:00:00+00:00"
+                    },
+                    "codex|provider|weekly|window:percent": {
+                      "scope": "provider",
+                      "level": "exhausted",
+                      "epoch": "2026-09-06T12:00:00+00:00",
+                      "exhausted": true,
+                      "observed_at": "2026-08-30T12:00:00+00:00"
+                    }
+                  },
+                  "credits": {}
+                },
+                "pane_hint_alerts": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "capacity_get_no_reporter_empty",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "steps": [
+          {
+            "op": "get",
+            "provider": "codex"
+          },
+          {
+            "op": "get",
+            "provider": " Claude "
+          },
+          {
+            "op": "get",
+            "provider": "   "
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "get",
+                "provider": "codex"
+              },
+              "answer": {
+                "provider": "codex",
+                "supported": false,
+                "state": "unknown",
+                "observed_at": null,
+                "windows": [],
+                "reason": "no codex quota observation",
+                "source_version": null,
+                "details": {}
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": " Claude "
+              },
+              "answer": {
+                "provider": "claude",
+                "supported": false,
+                "state": "unknown",
+                "observed_at": null,
+                "windows": [],
+                "reason": "no claude quota observation",
+                "source_version": null,
+                "details": {}
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": "   "
+              },
+              "raised": {
+                "type": "ValueError",
+                "message": "provider must be non-empty"
+              }
+            }
+          ],
+          "reporter_calls": {},
+          "writes": [],
+          "rows": {
+            "   ": null,
+            " Claude ": null,
+            "codex": null
+          }
+        }
+      }
+    },
+    {
+      "id": "capacity_refresh_transient_stale",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "reporters": {
+          "agy": [
+            {
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 30,
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ]
+            },
+            {
+              "transient": {
+                "code": "timeout",
+                "reason": "timed out after 15 seconds"
+              }
+            }
+          ]
+        },
+        "support": {
+          "agy": {
+            "installed_version": "1.1.20",
+            "supported": true,
+            "reason": "supported"
+          }
+        },
+        "steps": [
+          {
+            "op": "refresh",
+            "provider": "agy"
+          },
+          {
+            "op": "refresh",
+            "provider": "agy",
+            "at": "2026-08-30T12:05:00+00:00"
+          },
+          {
+            "op": "get",
+            "provider": "agy",
+            "at": "2026-08-30T12:06:00+00:00"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "refresh",
+                "provider": "agy"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "available",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 30.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": null,
+                "source_version": "1.1.20",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "step": {
+                "op": "refresh",
+                "provider": "agy",
+                "at": "2026-08-30T12:05:00+00:00"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "stale",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 30.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": "timed out after 15 seconds",
+                "source_version": "1.1.20",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": "agy",
+                "at": "2026-08-30T12:06:00+00:00"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": true,
+                "state": "stale",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 30.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": "timed out after 15 seconds",
+                "source_version": "1.1.20",
+                "details": {
+                  "components": {
+                    "agy|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "reporter_calls": {
+            "agy": 3
+          },
+          "writes": [
+            {
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "written": true
+            }
+          ],
+          "rows": {
+            "agy": {
+              "state": "available",
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 30.0,
+                  "limit": 100.0,
+                  "unit": "percent",
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ],
+              "reason": null,
+              "source_version": "1.1.20",
+              "details": {
+                "quota_components": {
+                  "agy|provider|weekly|window:percent": {
+                    "provider": "agy",
+                    "limit_id": "weekly",
+                    "scope": "provider",
+                    "scope_known": true,
+                    "state": "available",
+                    "source_observed_at": "2026-08-30T12:00:00+00:00",
+                    "occurrence": "91d09ee4589046a7bd9ab5f83046927a26ee18af3fa878c677fbf5fd25bd919d",
+                    "resets_at": "2026-09-06T12:00:00+00:00",
+                    "window": {
+                      "label": "weekly",
+                      "used": 30.0,
+                      "limit": 100.0,
+                      "unit": "percent",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    },
+                    "verified_recovery": false,
+                    "metadata": {}
+                  }
+                },
+                "pane_hints": {},
+                "quota_alerts": {
+                  "windows": {
+                    "agy|provider|weekly|window:percent": {
+                      "scope": "provider",
+                      "level": "ok",
+                      "epoch": "2026-09-06T12:00:00+00:00",
+                      "exhausted": false,
+                      "observed_at": "2026-08-30T12:00:00+00:00"
+                    }
+                  },
+                  "credits": {}
+                },
+                "pane_hint_alerts": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "capacity_refresh_transient_unknown",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "reporters": {
+          "agy": [
+            {
+              "transient": {
+                "code": "command_failed",
+                "reason": "agy exited with status 2"
+              }
+            }
+          ]
+        },
+        "support": {
+          "agy": {
+            "installed_version": "1.1.20",
+            "supported": true,
+            "reason": "supported"
+          }
+        },
+        "steps": [
+          {
+            "op": "refresh",
+            "provider": "agy"
+          },
+          {
+            "op": "get",
+            "provider": "agy"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "refresh",
+                "provider": "agy"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": false,
+                "state": "unknown",
+                "observed_at": null,
+                "windows": [],
+                "reason": "agy exited with status 2",
+                "source_version": null,
+                "details": {}
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": "agy"
+              },
+              "answer": {
+                "provider": "agy",
+                "supported": false,
+                "state": "unknown",
+                "observed_at": null,
+                "windows": [],
+                "reason": "agy exited with status 2",
+                "source_version": null,
+                "details": {}
+              }
+            }
+          ],
+          "reporter_calls": {
+            "agy": 2
+          },
+          "writes": [],
+          "rows": {
+            "agy": null
+          }
+        }
+      }
+    },
+    {
+      "id": "capacity_single_flight",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "reporters": {
+          "agy": [
+            {
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 70,
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ]
+            }
+          ]
+        },
+        "support": {
+          "agy": {
+            "installed_version": "1.1.20",
+            "supported": true,
+            "reason": "supported"
+          }
+        },
+        "steps": [
+          {
+            "op": "concurrent_get",
+            "provider": "agy",
+            "callers": 3
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "concurrent_get",
+                "provider": "agy",
+                "callers": 3
+              },
+              "answer": {
+                "reporter_calls_while_waiting": 1,
+                "results": [
+                  {
+                    "provider": "agy",
+                    "supported": true,
+                    "state": "available",
+                    "observed_at": "2026-08-30T12:00:00+00:00",
+                    "windows": [
+                      {
+                        "label": "weekly",
+                        "used": 70.0,
+                        "limit": 100.0,
+                        "unit": "percent",
+                        "resets_at": "2026-09-06T12:00:00+00:00"
+                      }
+                    ],
+                    "reason": null,
+                    "source_version": "1.1.20",
+                    "details": {
+                      "components": {
+                        "agy|provider|weekly|window:percent": {
+                          "limit_id": "weekly",
+                          "scope": "provider",
+                          "state": "available",
+                          "fresh": true,
+                          "stale_reason": null,
+                          "source_observed_at": "2026-08-30T12:00:00+00:00",
+                          "resets_at": "2026-09-06T12:00:00+00:00"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "provider": "agy",
+                    "supported": true,
+                    "state": "available",
+                    "observed_at": "2026-08-30T12:00:00+00:00",
+                    "windows": [
+                      {
+                        "label": "weekly",
+                        "used": 70.0,
+                        "limit": 100.0,
+                        "unit": "percent",
+                        "resets_at": "2026-09-06T12:00:00+00:00"
+                      }
+                    ],
+                    "reason": null,
+                    "source_version": "1.1.20",
+                    "details": {
+                      "components": {
+                        "agy|provider|weekly|window:percent": {
+                          "limit_id": "weekly",
+                          "scope": "provider",
+                          "state": "available",
+                          "fresh": true,
+                          "stale_reason": null,
+                          "source_observed_at": "2026-08-30T12:00:00+00:00",
+                          "resets_at": "2026-09-06T12:00:00+00:00"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "provider": "agy",
+                    "supported": true,
+                    "state": "available",
+                    "observed_at": "2026-08-30T12:00:00+00:00",
+                    "windows": [
+                      {
+                        "label": "weekly",
+                        "used": 70.0,
+                        "limit": 100.0,
+                        "unit": "percent",
+                        "resets_at": "2026-09-06T12:00:00+00:00"
+                      }
+                    ],
+                    "reason": null,
+                    "source_version": "1.1.20",
+                    "details": {
+                      "components": {
+                        "agy|provider|weekly|window:percent": {
+                          "limit_id": "weekly",
+                          "scope": "provider",
+                          "state": "available",
+                          "fresh": true,
+                          "stale_reason": null,
+                          "source_observed_at": "2026-08-30T12:00:00+00:00",
+                          "resets_at": "2026-09-06T12:00:00+00:00"
+                        }
+                      }
+                    }
+                  }
+                ],
+                "identical": true
+              }
+            }
+          ],
+          "reporter_calls": {
+            "agy": 1
+          },
+          "writes": [
+            {
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "written": true
+            }
+          ],
+          "rows": {
+            "agy": {
+              "state": "available",
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 70.0,
+                  "limit": 100.0,
+                  "unit": "percent",
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ],
+              "reason": null,
+              "source_version": "1.1.20",
+              "details": {
+                "quota_components": {
+                  "agy|provider|weekly|window:percent": {
+                    "provider": "agy",
+                    "limit_id": "weekly",
+                    "scope": "provider",
+                    "scope_known": true,
+                    "state": "available",
+                    "source_observed_at": "2026-08-30T12:00:00+00:00",
+                    "occurrence": "8b96d68f2e4fb0a03d458bf423ec7a6ca548a01fbf3838bcc1e850c6faa2efda",
+                    "resets_at": "2026-09-06T12:00:00+00:00",
+                    "window": {
+                      "label": "weekly",
+                      "used": 70.0,
+                      "limit": 100.0,
+                      "unit": "percent",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    },
+                    "verified_recovery": false,
+                    "metadata": {}
+                  }
+                },
+                "pane_hints": {},
+                "quota_alerts": {
+                  "windows": {
+                    "agy|provider|weekly|window:percent": {
+                      "scope": "provider",
+                      "level": "ok",
+                      "epoch": "2026-09-06T12:00:00+00:00",
+                      "exhausted": false,
+                      "observed_at": "2026-08-30T12:00:00+00:00"
+                    }
+                  },
+                  "credits": {}
+                },
+                "pane_hint_alerts": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "capacity_cas_retry",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "lose_races": 2,
+        "steps": [
+          {
+            "op": "observe",
+            "provider": "codex",
+            "source_version": "0.150.0",
+            "windows": [
+              {
+                "limit_id": "weekly",
+                "used": 55,
+                "resets_at": "2026-09-06T12:00:00+00:00"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "observe",
+                "provider": "codex",
+                "source_version": "0.150.0",
+                "windows": [
+                  {
+                    "limit_id": "weekly",
+                    "used": 55,
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ]
+              },
+              "answer": {
+                "provider": "codex",
+                "supported": true,
+                "state": "available",
+                "observed_at": "2026-08-30T12:00:00+00:00",
+                "windows": [
+                  {
+                    "label": "weekly",
+                    "used": 55.0,
+                    "limit": 100.0,
+                    "unit": "percent",
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ],
+                "reason": null,
+                "source_version": "0.150.0",
+                "details": {
+                  "components": {
+                    "codex|provider|weekly|window:percent": {
+                      "limit_id": "weekly",
+                      "scope": "provider",
+                      "state": "available",
+                      "fresh": true,
+                      "stale_reason": null,
+                      "source_observed_at": "2026-08-30T12:00:00+00:00",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "reporter_calls": {},
+          "writes": [
+            {
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "written": false
+            },
+            {
+              "observed_at": "2026-08-30T12:00:00.000001+00:00",
+              "written": false
+            },
+            {
+              "observed_at": "2026-08-30T12:00:00.000002+00:00",
+              "written": true
+            }
+          ],
+          "rows": {
+            "codex": {
+              "state": "available",
+              "observed_at": "2026-08-30T12:00:00.000002+00:00",
+              "windows": [
+                {
+                  "label": "weekly",
+                  "used": 55.0,
+                  "limit": 100.0,
+                  "unit": "percent",
+                  "resets_at": "2026-09-06T12:00:00+00:00"
+                }
+              ],
+              "reason": null,
+              "source_version": "0.150.0",
+              "details": {
+                "quota_components": {
+                  "codex|provider|weekly|window:percent": {
+                    "provider": "codex",
+                    "limit_id": "weekly",
+                    "scope": "provider",
+                    "scope_known": true,
+                    "state": "available",
+                    "source_observed_at": "2026-08-30T12:00:00+00:00",
+                    "occurrence": "weekly@2026-08-30T12:00:00+00:00:55",
+                    "resets_at": "2026-09-06T12:00:00+00:00",
+                    "window": {
+                      "label": "weekly",
+                      "used": 55.0,
+                      "limit": 100.0,
+                      "unit": "percent",
+                      "resets_at": "2026-09-06T12:00:00+00:00"
+                    },
+                    "verified_recovery": false,
+                    "metadata": {}
+                  }
+                },
+                "pane_hints": {},
+                "quota_alerts": {
+                  "windows": {
+                    "codex|provider|weekly|window:percent": {
+                      "scope": "provider",
+                      "level": "ok",
+                      "epoch": "2026-09-06T12:00:00+00:00",
+                      "exhausted": false,
+                      "observed_at": "2026-08-30T12:00:00+00:00"
+                    }
+                  },
+                  "credits": {}
+                },
+                "pane_hint_alerts": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "capacity_cas_contention",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.capacity_targets:capacity_scenario",
+      "kwargs": {
+        "start": "2026-08-30T12:00:00+00:00",
+        "lose_races": 5,
+        "steps": [
+          {
+            "op": "observe",
+            "provider": "codex",
+            "source_version": "0.150.0",
+            "windows": [
+              {
+                "limit_id": "weekly",
+                "used": 55,
+                "resets_at": "2026-09-06T12:00:00+00:00"
+              }
+            ]
+          },
+          {
+            "op": "get",
+            "provider": "codex"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "steps": [
+            {
+              "step": {
+                "op": "observe",
+                "provider": "codex",
+                "source_version": "0.150.0",
+                "windows": [
+                  {
+                    "limit_id": "weekly",
+                    "used": 55,
+                    "resets_at": "2026-09-06T12:00:00+00:00"
+                  }
+                ]
+              },
+              "raised": {
+                "type": "QuotaWriteContentionError",
+                "message": "provider capacity write for 'codex' kept losing compare-and-set"
+              }
+            },
+            {
+              "step": {
+                "op": "get",
+                "provider": "codex"
+              },
+              "answer": {
+                "provider": "codex",
+                "supported": false,
+                "state": "unknown",
+                "observed_at": null,
+                "windows": [],
+                "reason": "no codex quota observation",
+                "source_version": null,
+                "details": {}
+              }
+            }
+          ],
+          "reporter_calls": {},
+          "writes": [
+            {
+              "observed_at": "2026-08-30T12:00:00+00:00",
+              "written": false
+            },
+            {
+              "observed_at": "2026-08-30T12:00:00.000001+00:00",
+              "written": false
+            },
+            {
+              "observed_at": "2026-08-30T12:00:00.000002+00:00",
+              "written": false
+            },
+            {
+              "observed_at": "2026-08-30T12:00:00.000003+00:00",
+              "written": false
+            },
+            {
+              "observed_at": "2026-08-30T12:00:00.000004+00:00",
+              "written": false
+            }
+          ],
+          "rows": {
+            "codex": {
+              "state": "available",
+              "observed_at": "2026-08-30T12:00:00.000004+00:00",
+              "windows": [],
+              "reason": null,
+              "source_version": "concurrent",
+              "details": {}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

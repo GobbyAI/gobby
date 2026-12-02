@@ -1,0 +1,6 @@
+{
+  "GOBBY_E2E_ISOLATED_HOME": "@root:home@",
+  "GOBBY_HOME": "@root:home@",
+  "GOBBY_TEST_PROTECT": "1",
+  "HOME": "@root:home@"
+}

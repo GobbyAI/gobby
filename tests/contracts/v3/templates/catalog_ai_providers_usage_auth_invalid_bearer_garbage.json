@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_usage_auth_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "ledger_key": "HTTP GET /api/providers/{provider}/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/claude/usage",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

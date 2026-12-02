@@ -15,13 +15,23 @@ use std::path::Path;
 use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
+use super::body_placeholders::holds_body_placeholders;
 use super::corpus_pilot::check_multipart;
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
+use super::corpus_pilot::{
+    check_catalog_seed, check_git_delta, check_provider_loopback, check_qdrant_state,
+    check_stub_calls,
+};
 use super::corpus_pilot::{
     check_pilot_keys, check_seed_capture, check_seed_capture_edge, check_seed_expect,
     is_known_credential, is_seed_step, target_of,
 };
 use super::normalize::{PATTERN, parse_pattern, parse_unordered};
+
+#[path = "corpus_cli_files.rs"]
+mod cli_files;
+#[path = "corpus_startup.rs"]
+mod startup;
 
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
 pub const ACCEPTED_SCHEMAS: [u64; 2] = [2, 3];
@@ -46,12 +56,18 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 5] = [
+const CHANNELS: [&str; 11] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
+    "external_argv",
+    "cli_files_write",
+    "provider_loopback",
+    "git_delta",
     "llm_edge",
+    "qdrant_state",
+    "stub_calls",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 /// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
@@ -89,6 +105,8 @@ pub struct Case {
     /// The invocation of an MCP, WS or CLI case.
     pub invocation: Option<Value>,
     pub response: Option<Value>,
+    /// Seed steps retained for the live CLI checkout fixture.
+    pub cli_seed: Vec<Value>,
     /// Each declared `db_delta` entry as written, including its `recorded` value.
     pub db_delta: Vec<Value>,
     /// Each declared `side_effects` entry as written, including its `recorded` value.
@@ -102,6 +120,9 @@ pub struct Case {
     pub mask: Value,
     pub waiver: Option<String>,
     pub native_response: Option<Value>,
+    /// The comparison-document pointers whose base64url-JSON answers contract back to their clear
+    /// form (the case's `b64json_answers` key, see `b64_json.rs`).
+    pub b64json_answers: Vec<String>,
 }
 
 /// A case file that the loader refuses.
@@ -239,9 +260,11 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
     if let Some(response) = &response
         && !is_rest_call(kind, invocation.as_ref())
     {
-        check_response(&name, kind, response)?;
+        check_response(&name, kind, response, "response")?;
     }
+    check_held_transport(&name, kind, invocation.as_ref(), response.as_ref())?;
     if schema_version == 3 {
+        check_native_response(&name, kind, value, invocation.as_ref())?;
         check_pilot_keys(value)?;
         check_v3_optional(value, &name)?;
         check_mask_resolves(value, &name)?;
@@ -261,6 +284,11 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         request,
         invocation,
         response,
+        cli_seed: if kind == Kind::Cli {
+            entries(value, &name, "seed")?
+        } else {
+            Vec::new()
+        },
         db_delta: entries(value, &name, "db_delta")?,
         side_effects: entries(value, &name, "side_effects")?,
         cors_headers: schema_version == 3 && value.get("cors_headers") == Some(&Value::Bool(true)),
@@ -270,6 +298,8 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         mask,
         waiver,
         native_response: value.get("native_response").cloned(),
+        b64json_answers: super::b64_json::declared_answers(value)
+            .map_err(|detail| shape(&name, detail))?,
         name,
     })
 }
@@ -314,6 +344,8 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
             check_seed_expect(step).map_err(|detail| shape(case, detail))?;
             check_seed_capture(step, &mut bound).map_err(|detail| shape(case, detail))?;
             check_seed_capture_edge(step, &mut bound).map_err(|detail| shape(case, detail))?;
+            check_catalog_seed(step, value.get("daemon").and_then(Value::as_str))
+                .map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {
@@ -324,11 +356,47 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         check_normalizers(normalizers, case, false, true, pattern_kind)?;
         check_pointer_keys(normalizers, case)?;
     }
+    use super::post_answer_wait::{WAIT_KEY, wait_problem};
+    if let Some(problem) = value.get(WAIT_KEY).and_then(wait_problem) {
+        return Err(shape(case, problem));
+    }
     for entry in entries(value, case, "db_delta")? {
         check_db_delta(case, &entry)?;
     }
     for effect in entries(value, case, "side_effects")? {
         check_side_effect(case, &effect)?;
+        check_external_argv(case, value.get("kind").and_then(Value::as_str), &effect)?;
+        cli_files::check_cli_files(case, value.get("kind").and_then(Value::as_str), &effect)?;
+    }
+    Ok(())
+}
+
+/// An `external_argv` side effect (Python `_check_external_argv`) belongs to a cli case and its
+/// `match.tools` names at least one tool, each a non-empty string.
+fn check_external_argv(case: &str, kind: Option<&str>, effect: &Value) -> Result<(), CorpusError> {
+    if effect.get("channel").and_then(Value::as_str) != Some("external_argv") {
+        return Ok(());
+    }
+    if kind != Some("cli") {
+        return Err(shape(
+            case,
+            "an external_argv side effect is only for kind cli",
+        ));
+    }
+    let named = effect
+        .pointer("/match/tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            !tools.is_empty()
+                && tools
+                    .iter()
+                    .all(|tool| tool.as_str().is_some_and(|name| !name.is_empty()))
+        });
+    if !named {
+        return Err(shape(
+            case,
+            "an external_argv side effect needs a tools list",
+        ));
     }
     Ok(())
 }
@@ -413,6 +481,16 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
     if let Some(normalizers) = object.and_then(|map| map.get("normalizers")) {
         check_normalizers(normalizers, case, false, false, false)?;
         check_pointer_keys(normalizers, case)?;
+    }
+    check_provider_loopback(case, effect)?;
+    check_git_delta(case, effect)?;
+    if effect["channel"] == "qdrant_state" {
+        check_qdrant_state(&effect["match"])
+            .map_err(|detail| shape(case, format!("a qdrant_state capture {detail}")))?;
+    }
+    if effect["channel"] == "stub_calls" {
+        check_stub_calls(&effect["match"])
+            .map_err(|detail| shape(case, format!("a stub_calls capture {detail}")))?;
     }
     Ok(())
 }
@@ -661,7 +739,8 @@ fn kind_label(kind: Kind) -> &'static str {
 }
 
 /// The parts of one ledger key (Python `_KEY_PATTERNS`, matched whole): the HTTP method, the MCP
-/// transport token (`HTTP` or `stdio`), server and tool, the WS frame type and the CLI verb.
+/// transport token (`HTTP` or `stdio`), server and tool, the WS frame type and the CLI command
+/// words.
 #[derive(Debug, PartialEq, Eq)]
 enum KeyParts<'a> {
     Http {
@@ -676,7 +755,7 @@ enum KeyParts<'a> {
         frame_type: &'a str,
     },
     Cli {
-        verb: &'a str,
+        words: &'a str,
     },
 }
 
@@ -685,8 +764,8 @@ enum KeyParts<'a> {
 const ANY_METHOD: &str = "*";
 
 /// Parses a ledger key of `kind`: `HTTP <METHOD> <template>` (the method may be `*`),
-/// `MCP <server>:<tool>` or
-/// `MCP HTTP|stdio <server>:<tool>`, `WS message <type>` and `CLI gobby <verb>`. A keyed MCP name
+/// `MCP <server>:<tool>` or `MCP HTTP|stdio <server>:<tool>`, `WS message <type>` and
+/// `CLI gobby <word> [<word> ...]`, the CLI words separated by single spaces. A keyed MCP name
 /// other than `gobby` is refused (Python `_check_ledger_key`).
 fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, CorpusError> {
     let bad = || {
@@ -742,11 +821,11 @@ fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, C
             Ok(KeyParts::Ws { frame_type })
         }
         Kind::Cli => {
-            let verb = key
+            let words = key
                 .strip_prefix("CLI gobby ")
-                .filter(|rest| plain(rest))
+                .filter(|rest| rest.split(' ').all(plain))
                 .ok_or_else(&bad)?;
-            Ok(KeyParts::Cli { verb })
+            Ok(KeyParts::Cli { words })
         }
     }
 }
@@ -785,7 +864,7 @@ fn check_ledger_key(
 
 /// A non-HTTP invocation against its ledger key (Python `_check_invocation`): the MCP server, tool
 /// and transport name the keyed ones; the WS frames carry the keyed type; the CLI argv starts with
-/// the keyed verb.
+/// every keyed command word, in order.
 fn check_invocation(
     case: &str,
     kind: Kind,
@@ -867,19 +946,13 @@ fn check_invocation(
                 }
             }
         }
-        KeyParts::Cli { verb } => {
+        KeyParts::Cli { words } => {
             let argv = object
                 .get("argv")
                 .and_then(Value::as_array)
                 .filter(|argv| !argv.is_empty() && argv.iter().all(Value::is_string))
                 .ok_or_else(|| shape(case, "invocation.argv must be a non-empty string list"))?;
-            let first = argv[0].as_str().unwrap_or_default();
-            if first != verb {
-                return Err(shape(
-                    case,
-                    format!("argv[0] {first:?} differs from ledger_key verb {verb:?}"),
-                ));
-            }
+            check_argv_prefix(case, key, words, argv)?;
             match object.get("stdin") {
                 None | Some(Value::Null | Value::String(_)) => {}
                 Some(_) => return Err(shape(case, "invocation.stdin must be text or null")),
@@ -890,10 +963,45 @@ fn check_invocation(
     Ok(())
 }
 
+/// A cli argv starts with every word of its ledger key, in order (Python `_check_argv_prefix`).
+fn check_argv_prefix(
+    case: &str,
+    key: &str,
+    words: &str,
+    argv: &[Value],
+) -> Result<(), CorpusError> {
+    let expected: Vec<&str> = words.split(' ').collect();
+    if argv.len() < expected.len() {
+        return Err(shape(
+            case,
+            format!(
+                "argv {} is shorter than the {} words of ledger_key {key:?}",
+                Value::Array(argv.to_vec()),
+                expected.len()
+            ),
+        ));
+    }
+    for (index, (arg, word)) in argv.iter().zip(&expected).enumerate() {
+        let arg = arg.as_str().unwrap_or_default();
+        if arg != *word {
+            return Err(shape(
+                case,
+                format!("argv[{index}] {arg:?} differs from ledger_key word {word:?} of {key:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The response shape of one kind (Python `_check_response`): WS frames are text, CLI results carry
 /// an exit and two streams, MCP results are JSON-RPC 2.0 messages with exactly one of `result` and
 /// `error`, and HTTP answers carry an integer status.
-fn check_response(case: &str, kind: Kind, response: &Value) -> Result<(), CorpusError> {
+fn check_response(
+    case: &str,
+    kind: Kind,
+    response: &Value,
+    subject: &str,
+) -> Result<(), CorpusError> {
     let valid = match kind {
         Kind::Ws => response
             .as_array()
@@ -915,9 +1023,61 @@ fn check_response(case: &str, kind: Kind, response: &Value) -> Result<(), Corpus
     } else {
         Err(shape(
             case,
-            format!("response has the wrong shape for kind {}", kind_label(kind)),
+            format!(
+                "{subject} has the wrong shape for kind {}",
+                kind_label(kind)
+            ),
         ))
     }
+}
+
+/// The native-answer rule (Python `_check_native_response`): a case carries a `native_response`
+/// exactly when it cites a waiver, and that answer has its kind's response shape.
+fn check_native_response(
+    case: &str,
+    kind: Kind,
+    value: &Value,
+    invocation: Option<&Value>,
+) -> Result<(), CorpusError> {
+    match (value.get("waiver").is_some(), value.get("native_response")) {
+        (false, None) => Ok(()),
+        (false, Some(_)) => Err(shape(
+            case,
+            "native_response is only for a case that cites a waiver",
+        )),
+        (true, None) => Err(shape(
+            case,
+            "a case that cites a waiver requires a native_response",
+        )),
+        (true, Some(_)) if is_rest_call(kind, invocation) => Ok(()),
+        (true, Some(native)) => check_response(case, kind, native, "native_response"),
+    }
+}
+
+/// A ws or cli case without a body placeholder: those legs send the invocation and compare the
+/// response as held, outside the body-placeholder pair, so a placeholder there would reach the
+/// wire unexpanded.
+fn check_held_transport(
+    case: &str,
+    kind: Kind,
+    invocation: Option<&Value>,
+    response: Option<&Value>,
+) -> Result<(), CorpusError> {
+    if !matches!(kind, Kind::Ws | Kind::Cli) {
+        return Ok(());
+    }
+    let invocation = invocation.unwrap_or(&Value::Null);
+    let response = response.unwrap_or(&Value::Null);
+    if holds_body_placeholders(invocation, response) {
+        return Err(shape(
+            case,
+            format!(
+                "a body placeholder is not admitted on kind {}: its leg sends the case as held",
+                kind_label(kind)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A kind mcp case on the REST transport: its answer is the tool's JSON body, which is any value.
@@ -978,6 +1138,7 @@ pub fn load_manifest(path: &Path) -> Result<Vec<Case>, CorpusError> {
             )));
         }
     }
+    startup::check_startup(&manifest).map_err(manifest_error)?;
     let listed: Vec<&str> = manifest
         .get("cases")
         .and_then(Value::as_array)
@@ -1575,6 +1736,40 @@ mod loader_rule_tests {
         );
         let error = refused(&value);
         assert!(error.to_string().contains("frame type"), "{error}");
+    }
+
+    #[test]
+    fn a_ws_case_refuses_a_body_placeholder() {
+        // The ws leg sends its frames as held, outside the body-placeholder pair.
+        let value = kind_case(
+            "ws",
+            "WS message terminal_list",
+            json!({"frames": ["{\"type\": \"terminal_list\", \"text\": \"@large_body:64@\"}"]}),
+            json!(["{\"type\": \"terminal_list\"}"]),
+        );
+        let error = refused(&value);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
+    }
+
+    #[test]
+    fn a_cli_case_refuses_a_body_placeholder() {
+        // The cli leg runs its argv and stdin as held, outside the body-placeholder pair.
+        let large = kind_case(
+            "cli",
+            "CLI gobby schema",
+            json!({"argv": ["schema", "--help"], "stdin": "@large_body:64@"}),
+            json!({"exit": 0, "stdout": "", "stderr": ""}),
+        );
+        let error = refused(&large);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
+        let encoded = kind_case(
+            "cli",
+            "CLI gobby schema",
+            json!({"argv": ["schema", "--help"], "stdin": null}),
+            json!({"exit": 0, "stdout": "", "stderr": "", "probe": {"@b64json": {"k": 1}}}),
+        );
+        let error = refused(&encoded);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
     }
 
     #[test]

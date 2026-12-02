@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_force_revoke_run_unknown_execution",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby postgres force-revoke-run",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "force-revoke-run",
+      "00000000-0000-4000-8000-0000000000a1",
+      "--yes"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Revoked 0 scoped roles.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

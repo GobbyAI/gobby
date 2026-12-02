@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_auth_session_unbound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "session_unbound:caller",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "mask": []
+}

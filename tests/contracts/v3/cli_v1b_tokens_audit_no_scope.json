@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_audit_no_scope",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby tokens audit",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "audit"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tokens audit [OPTIONS]\nTry 'gobby tokens audit --help' for help.\n\nError: Provide --session or --all\n"
+  },
+  "mask": []
+}

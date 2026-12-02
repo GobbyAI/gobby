@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_profile_candidate_combinations",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_wire",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture.",
+      "candidates": [
+        "endpoint:synthetic-bad/synthetic-bad-model",
+        "endpoint:synthetic-answer/synthetic-answer-model"
+      ],
+      "profile": "feature_low"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "bad",
+          "answer"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

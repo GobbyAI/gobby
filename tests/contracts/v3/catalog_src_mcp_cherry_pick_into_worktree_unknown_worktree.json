@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_cherry_pick_into_worktree_unknown_worktree",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:cherry_pick_into_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "cherry_pick_into_worktree",
+    "arguments": {
+      "worktree_id": "009ca0d1-221b-4f36-9a41-f431ef90a101",
+      "commits": [
+        "trunk"
+      ]
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Worktree '009ca0d1-221b-4f36-9a41-f431ef90a101' not found"
+  },
+  "mask": []
+}

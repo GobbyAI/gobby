@@ -845,6 +845,57 @@ fn unknown_grant_field_with_matching_contract_is_payload_skew() {
     );
 }
 
+fn sorted_json(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, sorted_json(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(sorted_json).collect()),
+        other => other,
+    }
+}
+
+/// The fixture grant as wire JSON that also carries `capabilities.vision_extract`, with
+/// the payload checksum recomputed over the edited payload so only the key can fail.
+fn grant_json_with_image_extraction_capability(grant: &GrantBundle) -> Vec<u8> {
+    let mut value = serde_json::to_value(grant).expect("json");
+    value["capabilities"]
+        .as_object_mut()
+        .expect("capabilities")
+        .insert("vision_extract".into(), json!({"mode": "daemon"}));
+    let mut payload = value.clone();
+    let object = payload.as_object_mut().expect("object");
+    object.remove("payload_checksum");
+    object.remove("signature");
+    let canonical = serde_json::to_vec(&sorted_json(payload)).expect("canonical");
+    value["payload_checksum"] = json!(hex_encode(&sha256(&canonical)));
+    serde_json::to_vec(&value).expect("serialize")
+}
+
+#[test]
+fn image_extraction_capability_with_matching_contract_is_payload_skew() {
+    let raw =
+        grant_json_with_image_extraction_capability(&fixture_grant(PrincipalKind::Interactive));
+    let error = parse_grant_json(&raw)
+        .err()
+        .unwrap_or_else(|| panic!("a grant carrying vision_extract must not parse"));
+    let GrantError::PayloadSkew { detail } = &error else {
+        panic!("expected PayloadSkew, got {error:?}");
+    };
+    assert!(
+        detail.contains("vision_extract"),
+        "the skew must name the refused capability: {detail}"
+    );
+    assert_eq!(error.cli_code(), "payload_skew");
+}
+
 #[test]
 fn wrong_api_contract_parses_to_enriched_mismatch() {
     let mut grant = fixture_grant(PrincipalKind::Interactive);
@@ -3255,31 +3306,210 @@ fn managed_grant_file_parse_failure_names_source() {
     );
 }
 
-#[test]
-fn interactive_cache_parse_failure_names_source() {
-    let harness = Harness::new();
-    let grant = fixture_grant(PrincipalKind::Interactive);
-    write_binding_for(&harness, "http://127.0.0.1:1", &grant.deployment.token);
+fn cache_rehandshake_fixture(harness: &Harness) -> (GrantBundle, PathBuf) {
+    let mut grant = fixture_grant(PrincipalKind::Interactive);
+    grant.deployment.token = deployment_token(&harness.home);
+    grant.config_revision = 2;
+    grant = grant.with_checksum();
     let path = interactive_cache_path(&harness.home, &grant.deployment.token, PROJECT, None);
     fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+    (grant, path)
+}
+
+fn assert_cache_rehandshakes(harness: &Harness, grant: &GrantBundle, path: &Path) {
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(grant.clone()),
+        },
+        Step::Config { revision: 2 },
+    ]);
+    write_binding_for(harness, &scripted.url, &grant.deployment.token);
+    let acquired = acquire_with(&harness.request(Some(scripted.url.clone()))).expect("rehandshake");
+    let _ = join(scripted);
+    assert_eq!(acquired.source, GrantSource::Handshake);
+    match super::cache::inspect_cache_pair(path).expect("rewritten cache must parse") {
+        Some(_) => {}
+        None => panic!("handshake must rewrite a valid cache"),
+    }
+}
+
+#[test]
+fn a_cached_grant_with_an_unknown_field_is_replaced_by_a_fresh_handshake() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
     fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
+    assert_cache_rehandshakes(&harness, &grant, &path);
+}
+
+#[test]
+fn a_cached_grant_from_another_api_contract_is_replaced_by_a_fresh_handshake() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_without_api_contract(&grant)).expect("write");
+    assert_cache_rehandshakes(&harness, &grant, &path);
+}
+
+#[test]
+fn a_skewed_handshake_after_a_discarded_cache_fails_loudly_without_a_second_try() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
+    let skewed: Value =
+        serde_json::from_slice(&grant_json_with_unknown_field(&grant)).expect("skewed");
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Reject {
+            status: 200,
+            body: json!({
+                "grant": skewed,
+                "deployment_token": grant.deployment.token,
+                "fencing_epoch": grant.deployment.fencing_epoch,
+            })
+            .to_string(),
+        },
+    ]);
+    write_binding_for(&harness, &scripted.url, &grant.deployment.token);
+    let error = acquire_with(&harness.request(Some(scripted.url.clone())))
+        .err()
+        .unwrap_or_else(|| panic!("a skewed handshake must fail"));
+    match error {
+        GrantError::PayloadSkew { detail } => assert!(
+            detail.starts_with("daemon handshake response:") && detail.contains("unknown field"),
+            "the handshake skew must name its source and serde cause: {detail}"
+        ),
+        other => panic!("expected PayloadSkew from the handshake, got {other:?}"),
+    }
+    let requests = join(scripted);
+    assert_eq!(requests.len(), 2, "exactly one challenge and one handshake");
+    assert!(!path.exists(), "the skewed cache must stay discarded");
+}
+
+#[test]
+fn a_skewed_cached_grant_offline_is_discarded_and_needs_the_daemon() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
+    write_binding_for(&harness, "http://127.0.0.1:1", &grant.deployment.token);
     let error = acquire_with(&harness.request(Some("http://127.0.0.1:1".into())))
         .err()
-        .unwrap_or_else(|| panic!("cache parse"));
-    let source = format!("interactive grant cache {}", path.display());
-    match error {
-        GrantError::PayloadSkew { detail } => {
-            assert!(
-                detail.starts_with(&format!("{source}:")),
-                "detail must name the cache file"
-            );
-            assert!(
-                detail.contains("credential_generation") || detail.contains("unknown field"),
-                "detail must keep the inner serde cause"
-            );
-        }
-        _ => panic!("expected PayloadSkew"),
-    }
+        .unwrap_or_else(|| panic!("offline acquisition must fail"));
+    assert_eq!(error, GrantError::DaemonRequired);
+    assert!(!path.exists(), "the skewed cache must be discarded");
+}
+
+#[test]
+fn a_rehandshake_over_a_skewed_cached_grant_handshakes_and_rewrites_it() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(grant.clone()),
+        },
+        Step::Config { revision: 2 },
+    ]);
+    write_binding_for(&harness, &scripted.url, &grant.deployment.token);
+    let acquired = rehandshake(&harness.request(Some(scripted.url.clone()))).expect("rehandshake");
+    let _ = join(scripted);
+    assert_eq!(acquired.source, GrantSource::Handshake);
+    assert!(
+        super::cache::inspect_cache_pair(&path)
+            .expect("rewritten cache must parse")
+            .is_some(),
+        "the handshake must rewrite the skewed cache"
+    );
+}
+
+#[test]
+fn a_valid_higher_generation_cache_from_a_concurrent_acquire_is_kept() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    let mut newer = grant.clone();
+    newer.capabilities.postgres = PostgresCapability::Unavailable {};
+    newer.deployment.fencing_epoch = grant.deployment.fencing_epoch + 10;
+    let newer = newer.with_checksum();
+    write_grant_file(&path, &newer).expect("write");
+    let ctx = super::AcquireCtx::from_request(&harness.request(None)).expect("ctx");
+    let acquired = super::persist_interactive(&ctx, grant, TOKEN).expect("keep");
+    assert_eq!(acquired.source, GrantSource::Cache);
+    assert_eq!(acquired.bundle, newer);
+    assert_eq!(load_grant_file(&path).expect("cache"), newer);
+}
+
+#[test]
+fn a_shared_cache_from_another_deployment_is_not_served() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    let mut foreign = grant.clone();
+    foreign.deployment.token = "another-deployment".into();
+    write_grant_file(&path, &foreign.with_checksum()).expect("write");
+    let ctx = super::AcquireCtx::from_request(&harness.request(None)).expect("ctx");
+    let shared = super::fresh_shared_grant(&ctx, &path, &grant.deployment.token).expect("read");
+    assert!(
+        shared.is_none(),
+        "a cache at this deployment's path must carry this deployment's token"
+    );
+}
+
+fn config_retry_with(harness: &Harness, retried: GrantBundle) -> (GrantError, PathBuf) {
+    let (grant, path) = cache_rehandshake_fixture(harness);
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(grant.clone()),
+        },
+        Step::Config { revision: 3 },
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(retried),
+        },
+    ]);
+    write_binding_for(harness, &scripted.url, &grant.deployment.token);
+    let error = acquire_with(&harness.request(Some(scripted.url.clone())))
+        .err()
+        .unwrap_or_else(|| panic!("an unvalidated retried grant must be refused"));
+    let _ = join(scripted);
+    (error, path)
+}
+
+#[test]
+fn a_config_retry_grant_for_another_project_is_refused_and_not_cached() {
+    let harness = Harness::new();
+    let (mut retried, _) = cache_rehandshake_fixture(&harness);
+    retried.principal.project_id = "another-project".into();
+    let (error, path) = config_retry_with(&harness, retried.with_checksum());
+    assert_eq!(
+        error,
+        GrantError::Malformed("grant project does not match local project".into())
+    );
+    assert!(!path.exists(), "a refused grant must not be cached");
+}
+
+#[test]
+fn a_config_retry_grant_from_another_deployment_is_refused_and_not_cached() {
+    let harness = Harness::new();
+    let (mut retried, _) = cache_rehandshake_fixture(&harness);
+    retried.deployment.token = "another-deployment".into();
+    let (error, path) = config_retry_with(&harness, retried.with_checksum());
+    assert_eq!(error, GrantError::DeploymentMismatch);
+    assert!(!path.exists(), "a refused grant must not be cached");
 }
 
 #[test]
@@ -3337,6 +3567,59 @@ fn refresh_or_fail_reread_names_cached_grant_source() {
         }
         _ => panic!("expected PayloadSkew"),
     }
+}
+
+/// A refresh rereads a cache file that now holds a checksummed grant for
+/// another project. With a higher generation than the daemon's reply, the
+/// handshake would not overwrite it, so the reply must still win.
+fn assert_refresh_never_serves_a_foreign_cache(higher_generation: bool) {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    let mut foreign = grant.clone();
+    foreign.principal.project_id = "another-project".into();
+    if higher_generation {
+        foreign.capabilities.postgres = PostgresCapability::Unavailable {};
+        foreign.deployment.fencing_epoch = grant.deployment.fencing_epoch + 10;
+    }
+    write_grant_file(&path, &foreign.with_checksum()).expect("write");
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(grant.clone()),
+        },
+        Step::Config { revision: 2 },
+    ]);
+    write_binding_for(&harness, &scripted.url, &grant.deployment.token);
+    let ctx =
+        super::AcquireCtx::from_request(&harness.request(Some(scripted.url.clone()))).expect("ctx");
+    let acquired = super::refresh_or_fail(
+        &ctx,
+        Some(&grant),
+        GrantSource::Cache,
+        path.clone(),
+        false,
+        true,
+        None,
+    )
+    .expect("refresh");
+    assert_eq!(acquired.bundle.principal.project_id, PROJECT);
+    assert_eq!(acquired.source, GrantSource::Handshake);
+    let _ = join(scripted);
+    let cached = load_grant_file(&path).expect("the handshake grant is cached");
+    assert_eq!(cached.principal.project_id, PROJECT);
+}
+
+#[test]
+fn a_replaced_interactive_cache_for_another_project_is_not_served_by_a_refresh() {
+    assert_refresh_never_serves_a_foreign_cache(false);
+}
+
+#[test]
+fn a_foreign_cache_with_a_higher_generation_is_not_served_by_a_refresh() {
+    assert_refresh_never_serves_a_foreign_cache(true);
 }
 
 #[test]

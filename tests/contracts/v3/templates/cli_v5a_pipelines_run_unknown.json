@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_run_unknown",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby pipelines run",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "run",
+      "cli-v5a-absent-pipeline"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "mask": []
+}

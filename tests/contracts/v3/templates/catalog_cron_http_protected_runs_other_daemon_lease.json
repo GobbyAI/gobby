@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_protected_runs_other_daemon_lease",
+  "kind": "http",
+  "family": "catalog_cron",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/cron/protected-runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/cron/protected-runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_protected_runs_other_daemon_lease.sql"
+    }
+  ],
+  "mask": []
+}

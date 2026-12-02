@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_status_unknown_option",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby status",
+  "invocation": {
+    "argv": [
+      "status",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

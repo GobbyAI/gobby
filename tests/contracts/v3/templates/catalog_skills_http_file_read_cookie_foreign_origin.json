@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_read_cookie_foreign_origin",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/428768d0-953c-5b6f-8535-e61b515677f7/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "ec0261d9-c88f-5149-9aab-9f51c11e7d16",
+      "Origin": "http://foreign.corpus.test"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_read_cookie_foreign_origin.sql"
+    }
+  ],
+  "mask": []
+}

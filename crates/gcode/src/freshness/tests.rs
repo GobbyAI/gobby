@@ -1852,3 +1852,30 @@ fn admitted_leaf_marker_resolves_overlay_and_serves_symbol_at_without_checkout_r
     invalidate_test_project(&overlay_ctx);
     invalidate_test_project(&main_ctx);
 }
+
+/// The degraded detail of a retirement that failed on one path names that path; a retirement
+/// that failed before it reached any path (its hub connection refused) names the deselected
+/// paths as a whole and attributes the failure to none of them.
+#[test]
+fn retire_failure_detail_attributes_a_path_only_to_a_path_failure() {
+    let path_failure = retire::RetireFailure {
+        file_path: Some("kept.rs".to_string()),
+        message: "graph write failed".to_string(),
+    };
+    assert_eq!(
+        retire_failure_detail(path_failure).to_string(),
+        "retire the graph versions of deselected kept.rs: graph write failed",
+        "a failure on one path names it"
+    );
+
+    let connection_failure = retire::RetireFailure {
+        file_path: None,
+        message: "open the hub connection: connection refused".to_string(),
+    };
+    assert_eq!(
+        retire_failure_detail(connection_failure).to_string(),
+        "retire the graph versions of the deselected paths: \
+         open the hub connection: connection refused",
+        "a connection failure names the connection and no path"
+    );
+}

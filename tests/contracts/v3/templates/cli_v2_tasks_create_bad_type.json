@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_create_bad_type",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks create",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "create",
+      "Synthetic typed task",
+      "-t",
+      "synthetic-absent"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "mask": []
+}

@@ -10,7 +10,7 @@ use super::corpus::CorpusError;
 use super::platform_http::PYTHON_BASE64;
 
 /// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
-pub const V3_KEY_ORDER: [&str; 23] = [
+pub const V3_KEY_ORDER: [&str; 25] = [
     "schema_version",
     "name",
     "kind",
@@ -28,16 +28,18 @@ pub const V3_KEY_ORDER: [&str; 23] = [
     "response",
     "db_delta",
     "side_effects",
+    super::post_answer_wait::WAIT_KEY,
     "cors_headers",
     "platform_http",
     "normalizers",
+    "b64json_answers",
     "mask",
     "waiver",
     "native_response",
 ];
 
 /// The field normalizers a pointer may name (Python `FIELD_NORMALIZERS`).
-pub const FIELD_NORMALIZERS: [&str; 10] = [
+pub const FIELD_NORMALIZERS: [&str; 11] = [
     "uuid_ordinal",
     "monotonic",
     "timestamp",
@@ -47,6 +49,7 @@ pub const FIELD_NORMALIZERS: [&str; 10] = [
     "seq_rank",
     "alias",
     "run_home",
+    super::normalize::SKILL_REFERENCE,
     "seconds_text",
 ];
 
@@ -77,7 +80,7 @@ pub const CREDENTIAL_KINDS: [&str; 16] = [
 ];
 
 /// The `<form>` of an `invalid:<form>` credential.
-pub const INVALID_FORMS: [&str; 19] = [
+pub const INVALID_FORMS: [&str; 20] = [
     "bearer_garbage",
     "bearer_empty",
     "basic",
@@ -97,17 +100,23 @@ pub const INVALID_FORMS: [&str; 19] = [
     "grant_stale_epoch",
     "grant_expired",
     "grant_revoked",
+    "grant_wrong_capability",
 ];
 
 /// The per-case seed step kinds (Python `SEED_KINDS`).
-pub const SEED_KINDS: [&str; 7] = [
+pub const SEED_KINDS: [&str; 12] = [
     "http",
     "sql",
     "project",
     "principal",
     "git",
     "team",
+    "file",
+    "symlink",
+    "wait_held",
     "files",
+    "hold_qdrant",
+    "restart_daemon",
 ];
 
 const TARGETS: [&str; 2] = ["front_door", "backend"];
@@ -140,8 +149,16 @@ fn is_label(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// The keys a `git` seed step may carry beside `git`.
-const GIT_STEP_KEYS: [&str; 3] = ["git", "worktrees", "dirty"];
+/// The keys a `git` seed step may carry beside `git` (Python `corpus_v3.GIT_STEP_KEYS`).
+const GIT_STEP_KEYS: [&str; 7] = [
+    "git",
+    "worktrees",
+    "dirty",
+    "staged",
+    "removed",
+    "origin",
+    "hooks",
+];
 
 /// Whether one seed step is a single object of a known seed kind, or a `git` step with its
 /// `worktrees` and `dirty` keys.
@@ -152,6 +169,174 @@ pub fn is_seed_step(step: &Value) -> bool {
             map.contains_key("git") && map.keys().all(|key| GIT_STEP_KEYS.contains(&key.as_str()));
         single || git
     })
+}
+
+fn has_exact_keys(value: &Value, keys: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key)))
+}
+
+/// Validate Qdrant holds and owned daemon restarts with the Python recorder's seed rules.
+pub fn check_catalog_seed(step: &Value, daemon: Option<&str>) -> Result<(), String> {
+    if let Some(hold) = step.get("hold_qdrant") {
+        return check_qdrant_hold(hold).map_err(|detail| format!("hold_qdrant {detail}"));
+    }
+    if let Some(restart) = step.get("restart_daemon") {
+        if daemon != Some("own") {
+            return Err("restart_daemon requires \"daemon\": \"own\"".to_owned());
+        }
+        return check_restart(restart).map_err(|detail| format!("restart_daemon {detail}"));
+    }
+    Ok(())
+}
+
+fn check_qdrant_hold(hold: &Value) -> Result<(), &'static str> {
+    if !hold.is_object() {
+        return Err("must be an object");
+    }
+    if !has_exact_keys(hold, &["method", "path_prefix", "nth"]) {
+        return Err("needs exactly method, path_prefix and nth");
+    }
+    if !matches!(
+        hold["method"].as_str(),
+        Some("GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS")
+    ) {
+        return Err("method must name a supported uppercase HTTP method");
+    }
+    if !hold["path_prefix"]
+        .as_str()
+        .is_some_and(|path| path.starts_with('/'))
+    {
+        return Err("path_prefix must start with '/'");
+    }
+    if !hold["nth"].as_u64().is_some_and(|nth| nth > 0) {
+        return Err("nth must be a positive integer");
+    }
+    Ok(())
+}
+
+fn check_restart(restart: &Value) -> Result<(), &'static str> {
+    let qdrant = has_exact_keys(restart, &["qdrant", "timeout_seconds"]);
+    if !qdrant && !has_exact_keys(restart, &["fake", "count", "timeout_seconds"]) {
+        return Err("needs fake, count and timeout_seconds, or qdrant and timeout_seconds");
+    }
+    if !restart["timeout_seconds"]
+        .as_f64()
+        .is_some_and(|seconds| 0.0 < seconds && seconds <= 30.0)
+    {
+        return Err("timeout_seconds must be greater than 0 and at most 30");
+    }
+    if qdrant {
+        return if restart["qdrant"].as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err("qdrant must be true")
+        };
+    }
+    if !restart["fake"]
+        .as_str()
+        .is_some_and(|name| !name.is_empty())
+    {
+        return Err("fake must be a nonempty name");
+    }
+    if !restart["count"].as_u64().is_some_and(|count| count > 0) {
+        return Err("count must be a positive integer");
+    }
+    Ok(())
+}
+
+/// Validate a `stub_calls` capture match (Python `stubs.stub_calls_problem`): a non-empty list
+/// of distinct bare stub names and an optional `order` of `"argv"`.
+pub fn check_stub_calls(matched: &Value) -> Result<(), String> {
+    let Some(map) = matched.as_object() else {
+        return Err("needs a match object".to_owned());
+    };
+    let unknown: BTreeSet<_> = map
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "stubs" | "order"))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!("has unknown match keys {unknown:?}"));
+    }
+    let Some(stubs) = map
+        .get("stubs")
+        .and_then(Value::as_array)
+        .filter(|stubs| !stubs.is_empty())
+    else {
+        return Err("needs a stubs list".to_owned());
+    };
+    let mut seen = BTreeSet::new();
+    for stub in stubs {
+        let bare = stub
+            .as_str()
+            .filter(|name| !name.is_empty() && !name.contains('/') && !matches!(*name, "." | ".."));
+        let Some(name) = bare else {
+            return Err(format!("stub {stub} is not a bare executable name"));
+        };
+        if !seen.insert(name) {
+            return Err("lists a stub twice".to_owned());
+        }
+    }
+    match map.get("order") {
+        None => Ok(()),
+        Some(order) if order.as_str() == Some("argv") => Ok(()),
+        Some(order) => Err(format!("order is absent or \"argv\", not {order}")),
+    }
+}
+
+/// Validate Qdrant capture matches with Python's collection-absence and graph rules.
+pub fn check_qdrant_state(matched: &Value) -> Result<(), String> {
+    let Some(map) = matched.as_object() else {
+        return Err("needs a match object".to_owned());
+    };
+    let unknown: BTreeSet<_> = map
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "wait_for_absent" | "switch_graph"))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!("has unknown match keys {unknown:?}"));
+    }
+    if let Some(state) = map.get("switch_graph") {
+        if !matches!(state.as_str(), Some("staged" | "promoted")) {
+            return Err("switch_graph must be staged or promoted".to_owned());
+        }
+        if !map.contains_key("wait_for_absent") {
+            return Err("switch_graph requires wait_for_absent".to_owned());
+        }
+    }
+    let Some(wait) = map.get("wait_for_absent") else {
+        return Ok(());
+    };
+    if !has_exact_keys(wait, &["collection", "deadline_seconds"]) {
+        return Err("wait_for_absent needs exactly collection and deadline_seconds".to_owned());
+    }
+    if !wait["collection"]
+        .as_str()
+        .is_some_and(is_qdrant_collection)
+    {
+        return Err("wait_for_absent needs a valid collection name".to_owned());
+    }
+    if !wait["deadline_seconds"]
+        .as_f64()
+        .is_some_and(|seconds| seconds.is_finite() && seconds > 0.0)
+    {
+        return Err("wait_for_absent deadline_seconds must be a finite positive number".to_owned());
+    }
+    Ok(())
+}
+
+fn is_qdrant_collection(name: &str) -> bool {
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    match name.split_once('@') {
+        Some((base, suffix)) => valid(base) && valid(suffix),
+        None => valid(name),
+    }
 }
 
 /// The REST tool route, the one path on which an `http` seed step may expect a tool failure.
@@ -380,6 +565,83 @@ fn shape_error(case: &str, detail: impl Into<String>) -> CorpusError {
         case: case.to_owned(),
         detail: detail.into(),
     }
+}
+
+/// A `git_delta` side effect lists the repositories it snapshots, each a relative path with no
+/// `..` part, so it stays under the run root (Python `corpus_v3._check_git_delta`).
+pub fn check_git_delta(case: &str, effect: &Value) -> Result<(), CorpusError> {
+    if effect.get("channel").and_then(Value::as_str) != Some("git_delta") {
+        return Ok(());
+    }
+    let named = effect
+        .pointer("/match/repos")
+        .and_then(Value::as_array)
+        .is_some_and(|repos| {
+            !repos.is_empty()
+                && repos
+                    .iter()
+                    .all(|repo| repo.as_str().is_some_and(is_run_relative))
+        });
+    if !named {
+        return Err(shape_error(
+            case,
+            "a git_delta side effect needs a repos list of paths under the run root",
+        ));
+    }
+    if let Some(paths) = effect.pointer("/match/paths")
+        && !paths.as_array().is_some_and(|paths| {
+            paths
+                .iter()
+                .all(|path| path.as_str().is_some_and(is_run_relative))
+        })
+    {
+        return Err(shape_error(
+            case,
+            "a git_delta side effect's paths are relative paths in the repository",
+        ));
+    }
+    Ok(())
+}
+
+fn is_run_relative(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path.split('/').all(|part| part != "..")
+}
+
+/// A `provider_loopback` side effect lists the loopback fakes it captures (Python
+/// `corpus_v3._check_provider_loopback`).
+pub fn check_provider_loopback(case: &str, effect: &Value) -> Result<(), CorpusError> {
+    if effect.get("channel").and_then(Value::as_str) != Some("provider_loopback") {
+        return Ok(());
+    }
+    let named = effect
+        .pointer("/match/fakes")
+        .and_then(Value::as_array)
+        .is_some_and(|fakes| {
+            !fakes.is_empty()
+                && fakes
+                    .iter()
+                    .all(|fake| fake.as_str().is_some_and(|name| !name.is_empty()))
+        });
+    if !named {
+        return Err(shape_error(
+            case,
+            "a provider_loopback side effect needs a fakes list",
+        ));
+    }
+    if let Some(order) = effect.pointer("/match/order")
+        && order.as_str() != Some("request")
+    {
+        return Err(shape_error(
+            case,
+            format!(
+                "a provider_loopback side effect's order is absent or \"request\", not {order}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A request's `multipart` key (Python `http_corpus.check_multipart`): no body beside it, and each

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_clean_unconfirmed",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks clean",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "clean"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "This will remove orphaned dependencies. Are you sure? [y/N]: ",
+    "stderr": "Aborted!\n"
+  },
+  "mask": []
+}

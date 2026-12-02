@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_update_title_priority",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks update",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "update",
+      "#3",
+      "-T",
+      "Synthetic renamed blocker",
+      "--priority",
+      "1"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Updated task #3\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "seq_num"
+      ],
+      "columns": [
+        "seq_num",
+        "title",
+        "priority",
+        "task_type",
+        "state_bucket",
+        "labels"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "seq_num": 3
+            },
+            "column": "priority",
+            "before": 2,
+            "after": 1
+          },
+          {
+            "key": {
+              "seq_num": 3
+            },
+            "column": "title",
+            "before": "Synthetic blocker task",
+            "after": "Synthetic renamed blocker"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

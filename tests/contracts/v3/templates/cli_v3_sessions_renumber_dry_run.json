@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_renumber_dry_run",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby sessions renumber",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "renumber",
+      "--project",
+      "00000000-0000-0000-0000-000000000e2e"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_list_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "HTTP GET /api/pipelines/definitions",
+  "request": {
+    "method": "GET",
+    "path": "/api/pipelines/definitions",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/definitions/0/created_at",
+    "/response/body/definitions/0/updated_at"
+  ],
+  "normalizers": {
+    "/response/body/definitions/0/id": "uuid_ordinal"
+  }
+}

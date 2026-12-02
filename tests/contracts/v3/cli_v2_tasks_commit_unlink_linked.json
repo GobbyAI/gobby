@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_commit_unlink_linked",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks commit unlink",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "commit",
+      "unlink",
+      "c2000000-0000-4000-8000-000000000004",
+      "26ef6873dd35f86efbc5cd66a5849f88ba4f2d73",
+      "--reason",
+      "Moved"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_tasks_no_checkout.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Unlinked commit @sha:1@ from task @uuid:1@\nNo commits linked\n",
+    "stderr": ""
+  },
+  "mask": []
+}

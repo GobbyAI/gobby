@@ -49,15 +49,6 @@ from gobby.ai.tool_chat import (
     ToolPolicy,
     build_daemon_tool_chat_service,
 )
-from gobby.ai.vision import (
-    ClaudeVisionExtractAdapter,
-    LocalVisionExtractAdapter,
-    VisionExtractAdapter,
-    VisionExtractRequest,
-    VisionExtractResult,
-    VisionExtractService,
-    build_daemon_vision_extract_service,
-)
 
 __all__ = [
     "AudioCapabilityAdapter",
@@ -79,13 +70,11 @@ __all__ = [
     "CapabilityStatus",
     "CapabilityUnavailableError",
     "ClaudeTextGenerateAdapter",
-    "ClaudeVisionExtractAdapter",
     "CodexCLITextGenerateAdapter",
     "DroidCLITextGenerateAdapter",
     "EmbeddingGenerationError",
     "EmbeddingService",
     "LocalTextGenerateAdapter",
-    "LocalVisionExtractAdapter",
     "InvocationRecord",
     "OpenAICompatibleAudioAdapter",
     "TextGenerateAdapter",
@@ -98,15 +87,10 @@ __all__ = [
     "ToolLoopConfigurationError",
     "ToolLoopLimits",
     "ToolPolicy",
-    "VisionExtractAdapter",
-    "VisionExtractRequest",
-    "VisionExtractResult",
-    "VisionExtractService",
     "WhisperAudioAdapter",
     "build_daemon_ai_capability_registry",
     "build_daemon_audio_service",
     "build_daemon_text_generation_service",
     "build_daemon_tool_chat_service",
-    "build_daemon_vision_extract_service",
     "normalize_capability",
 ]

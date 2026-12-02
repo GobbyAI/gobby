@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_create_unknown_dependency",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks create",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "create",
+      "Synthetic orphan task",
+      "-D",
+      "#99"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "mask": []
+}

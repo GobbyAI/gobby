@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_login_no_hub",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby auth login",
+  "invocation": {
+    "argv": [
+      "auth",
+      "login",
+      "--email",
+      "cli-v1b@example.invalid",
+      "--label",
+      "cli-v1b"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_variables_set_unknown_session",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby variables set",
+  "invocation": {
+    "argv": [
+      "variables",
+      "set",
+      "cli_v5a_flag",
+      "true",
+      "--session",
+      "c5a00000-0000-4000-8000-0000000000fe"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

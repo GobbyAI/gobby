@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_delete_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/agents/definitions/{definition_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/agents/definitions/c828903d-0bee-5e38-b0f3-09457c83fcdd",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

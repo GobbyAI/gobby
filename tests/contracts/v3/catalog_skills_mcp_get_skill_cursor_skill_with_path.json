@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_cursor_skill_with_path",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c92d1fd38e3464e54b0fe87a5f9723f1cbbdc84a"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill",
+    "arguments": {
+      "cursor": {
+        "@b64json": {
+          "version": 1,
+          "kind": "skill",
+          "view": "full",
+          "skill_id": "1ef0342b-c4a2-5c1e-8409-1cfc4ccd0030",
+          "path": "references/area/guide.md",
+          "level": null,
+          "content_hash": "43f481bb7682c8bc40f377c398f7142f94da9e6b942d932d569a439accc2596b",
+          "offset": 20
+        }
+      },
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_cursor_skill_with_path.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error_code": "invalid_cursor",
+    "message": "Skill cursor cannot contain a file path",
+    "restart": "Call get_skill again without cursor to restart."
+  },
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

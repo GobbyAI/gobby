@@ -45,7 +45,12 @@ from gobby.config.embedding_keys import (
 )
 from gobby.config.persistence import QdrantConfig
 from gobby.memory.collection_names import CollectionNameResolver
-from gobby.storage.config_mutations import ConfigMutations, ConfigPatch, SecretUpdate
+from gobby.storage.config_mutations import (
+    ConfigMutations,
+    ConfigPatch,
+    SecretUpdate,
+    config_key_to_secret_name,
+)
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
 
@@ -75,22 +80,18 @@ _SWITCH_CONFIG = {
     "code_index": "code_index.enabled",
     "web_chat_sandbox": "web_chat_sandbox.enabled",
 }
-# Keys the engines own; a family's own config naming one is refused, so one source sets each.
-_ENGINE_CONFIG_PREFIXES = (
-    "ai.embeddings.",
-    "databases.falkordb.",
-    "databases.qdrant.",
-    f"ai.generation.endpoints.{EDGE_ENDPOINT}.",
-    *_SWITCH_CONFIG.values(),
-    *COMPLETION_FEATURE_KEYS,
-)
 
 
 class EngineStartupError(ValueError):
-    """An engines block is malformed, or a family's config names a key the engines own."""
+    """An engines block is malformed, or startup names a key the engines own."""
 
 
-def refuse_engine_owned_keys(block: Mapping[str, Any]) -> None:
+def uses_vector_store(switches: Mapping[str, bool]) -> bool:
+    """Whether the selected engines use the harness embedding edge and Qdrant."""
+    return switches.get("memory", False) or switches.get("code_index", False)
+
+
+def refuse_engine_owned_keys(block: Mapping[str, Any], *, seed_dir: Path | None = None) -> None:
     """Refuse a startup block with ``engines`` that also declares what the engines own.
 
     The run-time key and every engine-owned config key come from the harness alone, so a
@@ -100,10 +101,45 @@ def refuse_engine_owned_keys(block: Mapping[str, Any]) -> None:
         return
     if ENGINE_RUN_KEY in block:
         raise EngineStartupError(f"{ENGINE_RUN_KEY} is added at run time, never declared")
-    config = block.get("config", {}) or {}
-    owned = sorted(key for key in config if key.startswith(_ENGINE_CONFIG_PREFIXES))
-    if owned:
-        raise EngineStartupError(f"the family config names {owned[0]!r}, which the engines own")
+    switches = _switches(block[ENGINES_KEY])
+    exact_keys = {key for switch, key in _SWITCH_CONFIG.items() if switch in switches}
+    prefixes: list[str] = []
+    if uses_vector_store(switches):
+        prefixes.extend(("ai.embeddings.", "databases.qdrant."))
+    if switches.get("graph"):
+        prefixes.append("databases.falkordb.")
+    if switches.get("completions"):
+        prefixes.append(f"ai.generation.endpoints.{EDGE_ENDPOINT}.")
+        exact_keys.update(COMPLETION_FEATURE_KEYS)
+    namespaces = tuple(prefixes)
+
+    def owns_key(key: str) -> bool:
+        return key in exact_keys or key.startswith(namespaces)
+
+    for key in sorted(block.get("config") or {}):
+        if owns_key(key):
+            raise EngineStartupError(f"the family config names {key!r}, which the engines own")
+
+    secret_names = (
+        {config_key_to_secret_name(FALKOR_PASSWORD_KEY)} if switches.get("graph") else set()
+    )
+    for name in sorted(block.get("secrets") or []):
+        if name in secret_names or owns_key(name):
+            raise EngineStartupError(f"the family secrets names {name!r}, which the engines own")
+
+    if sql := block.get("sql"):
+        from tests.contracts.corpus_v3 import V3_DIR
+        from tests.contracts.recorder_v3_startup import _startup_sql_paths
+
+        if seed_dir is None or "code_index_project" in block:
+            seed_dir = V3_DIR / "seeds"
+        for name, path in _startup_sql_paths(sql, seed_dir):
+            # Startup SQL may name a key in a SQL literal or inside a JSON value.
+            for key in re.findall(r"[\w.-]+", path.read_text(encoding="utf-8")):
+                if key in secret_names or owns_key(key):
+                    raise EngineStartupError(
+                        f"the startup sql file {name} names {key!r}, which the engines own"
+                    )
 
 
 @dataclass(frozen=True)
@@ -118,6 +154,8 @@ class RunStores:
     collection_prefix: str
     memory_collection: str
     tool_collection: str
+    has_qdrant: bool = True
+    has_graph: bool = True
 
 
 def new_run_token() -> str:
@@ -190,7 +228,7 @@ def engine_startup_entry(
         if switch in switches:
             config[key] = switches[switch]
     run: dict[str, Any] = {}
-    if switches.get("memory") or switches.get("code_index"):
+    if uses_vector_store(switches):
         config["databases.qdrant.url"] = stores.qdrant_url
         config["databases.qdrant.collection_prefix"] = stores.collection_prefix
         run["embeddings"] = {

@@ -1,0 +1,221 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_models_ollama_group",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "models_ollama",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers/models",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/models",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_providers_models_ollama_group.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "providers": [
+        {
+          "provider": "claude",
+          "available": false,
+          "startup_error": "claude CLI not found in PATH",
+          "display_name": "Claude Code",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "codex",
+          "available": false,
+          "startup_error": "codex CLI not found in PATH",
+          "display_name": "Codex",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          },
+          "execution_provider": "codex"
+        },
+        {
+          "provider": "droid",
+          "available": false,
+          "startup_error": "droid CLI not found in PATH",
+          "display_name": "Droid",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "grok",
+          "available": false,
+          "startup_error": null,
+          "display_name": "Grok",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": null,
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "agy",
+          "available": false,
+          "startup_error": "Installed Antigravity version none does not meet required version 1.1.18.",
+          "display_name": "Antigravity",
+          "installed": false,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": true,
+          "supports_agent_spawn": true,
+          "unavailable_reason": "Installed Antigravity version none does not meet required version 1.1.18.",
+          "models": [],
+          "refresh": {
+            "generation": 0,
+            "sources": [
+              {
+                "source_key": "local",
+                "state": "pending"
+              }
+            ]
+          }
+        },
+        {
+          "provider": "endpoint:synthetic-ollama",
+          "available": false,
+          "models": [
+            {
+              "value": "endpoint:synthetic-ollama",
+              "label": "Default (synthetic-ollama-chat:latest)",
+              "canonical_id": "synthetic-ollama-chat:latest",
+              "is_default": true,
+              "input_modalities": [
+                "text"
+              ]
+            },
+            {
+              "value": "endpoint:synthetic-ollama/synthetic-ollama-chat:latest",
+              "label": "synthetic-ollama-chat:latest",
+              "canonical_id": "synthetic-ollama-chat:latest",
+              "capabilities": {
+                "family": "synthetic"
+              },
+              "input_modalities": [
+                "text"
+              ]
+            }
+          ],
+          "source": "live",
+          "startup_error": null,
+          "display_name": "Ollama",
+          "provider_type": "ollama",
+          "installed": true,
+          "deprecated": false,
+          "deprecation_message": null,
+          "supports_web_chat": false,
+          "supports_agent_spawn": false,
+          "unavailable_reason": "Codex CLI is required to run local models in web chat"
+        }
+      ]
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "ollamamodels"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "ollamamodels",
+          "method": "GET",
+          "path": "/api/tags",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "ollamamodels",
+          "method": "GET",
+          "path": "/api/ps",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "ollamamodels",
+          "method": "POST",
+          "path": "/api/show",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-ollama-chat:latest"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

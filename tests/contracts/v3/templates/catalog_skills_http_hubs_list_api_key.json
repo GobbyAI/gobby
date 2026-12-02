@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_list_api_key",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /api/skills/hubs",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/hubs",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "a5ad7767-78cd-5d41-9011-e4dd78194d0f"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/hubs/0/type",
+    "/response/body/hubs/1/type"
+  ]
+}

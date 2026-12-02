@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_default_model",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_pair",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": [
+        "catalog ai default one",
+        "catalog ai default two"
+      ]
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embed"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

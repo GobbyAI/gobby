@@ -6,18 +6,18 @@ import asyncio
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol, TypeVar, cast
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
-from gobby.code_index import maintenance_log
 from gobby.code_index.context import CodeIndexContext
-from gobby.code_index.eligibility import resolve_indexed_project
+from gobby.code_index.eligibility import code_index_id_for_root, resolve_indexed_project
 from gobby.code_index.gcode_gateway import (
     GcodeCommandResult,
     GcodeDaemonConfigUnavailableError,
@@ -26,26 +26,17 @@ from gobby.code_index.maintenance import (
     _registry_state,
     _run_maintenance,
     _summarize_unsummarized,
+    _sweep_orphaned_index_projects,
     _update_symbol_summaries,
 )
-from gobby.code_index.models import IndexedProject
+from gobby.code_index.models import IndexedFile, IndexedProject, IndexWriteMode
+from gobby.code_index.storage import CodeIndexStorage
 from gobby.code_index.sync_breaker import BreakerState, SyncCircuitBreaker
 from gobby.runtime_grants.launch import ManagedLaunch
+from gobby.storage.projects import CHECKOUT_FREE_PROJECT_IDS
+from gobby.utils.machine_id import require_machine_id
 
-pytestmark = pytest.mark.unit
-
-
-@pytest.fixture(autouse=True)
-def isolate_maintenance_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Keep dedicated orphan diagnostics in this test's temporary home."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-    yield
-    for path in list(maintenance_log._LOGGERS):
-        if Path(path).is_relative_to(tmp_path):
-            configured_logger = maintenance_log._LOGGERS.pop(path)
-            for handler in tuple(configured_logger.handlers):
-                configured_logger.removeHandler(handler)
-                handler.close()
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("isolate_maintenance_logs")]
 
 
 T = TypeVar("T")
@@ -130,7 +121,15 @@ class RecordingGcodeGateway:
         vector_clear_result: dict[str, Any] | None = None,
         maintenance_result: GcodeCommandResult | None = None,
         maintenance_exception: BaseException | None = None,
+        graph_clear_failures: frozenset[str] = frozenset(),
+        graph_clear_result: dict[str, Any] | None = None,
+        graph_project_ids: list[str] | None = None,
     ) -> None:
+        self.graph_clear_failures = graph_clear_failures
+        self.graph_clear_result = graph_clear_result or {"success": True}
+        self.graph_project_ids = graph_project_ids or []
+        self.graph_projects_calls: list[tuple[Path, dict[str, str] | None]] = []
+        self.rootless_graph_projects_calls: list[tuple[str, dict[str, str] | None]] = []
         self.vector_sync_result = vector_sync_result or {"success": True}
         self.vector_clear_result = vector_clear_result or {"success": True}
         self.maintenance_result = maintenance_result
@@ -173,9 +172,10 @@ class RecordingGcodeGateway:
         *,
         project_id: str | None = None,
         drop_collection: bool = False,
+        orphan_only: bool = False,
         env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        del env
+        del env, orphan_only
         if project_root is not None:
             self.vector_cleared_roots.append(project_root)
         if project_id is not None:
@@ -185,11 +185,29 @@ class RecordingGcodeGateway:
         return self.vector_clear_result
 
     async def graph_clear(
-        self, project_id: str, *, env: dict[str, str] | None = None
+        self,
+        project_id: str,
+        *,
+        orphan_only: bool = False,
+        env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        del env
+        del env, orphan_only
         self.graph_cleared.append(project_id)
-        return {"success": True}
+        if project_id in self.graph_clear_failures:
+            return {"success": False, "error": "graph clear timed out"}
+        return self.graph_clear_result
+
+    async def graph_projects(
+        self, project_root: Path, *, env: dict[str, str] | None = None
+    ) -> list[str]:
+        self.graph_projects_calls.append((project_root, env))
+        return list(self.graph_project_ids)
+
+    async def graph_projects_for_id(
+        self, project_id: str, *, env: dict[str, str] | None = None
+    ) -> list[str]:
+        self.rootless_graph_projects_calls.append((project_id, env))
+        return list(self.graph_project_ids)
 
 
 @pytest.mark.asyncio
@@ -237,6 +255,7 @@ async def test_maintenance_purges_indexed_project_after_missing_threshold(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -288,6 +307,7 @@ async def test_maintenance_leaves_live_worktree_overlay_selectors_alone(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -342,6 +362,7 @@ async def test_run_maintenance_offloads_resolve_indexed_project(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -378,6 +399,9 @@ async def test_maintenance_retries_pending_vector_projection_cleanup(tmp_path: P
 
         def list_orphaned_index_projects(self) -> list[str]:
             return []
+
+        def graph_listing_maintenance_targets(self, _active_local_ids: list[str]) -> list[str]:
+            return ["proj-retry"]
 
         def get_project_stats(self, project_id: str) -> IndexedProject:
             assert project_id == "proj-retry"
@@ -422,6 +446,7 @@ async def test_maintenance_retries_pending_vector_projection_cleanup(tmp_path: P
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -501,6 +526,7 @@ async def test_maintenance_purges_indexed_project_when_gcode_rejects_existing_ro
             maintenance_index_timeout_seconds=30,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
@@ -577,6 +603,7 @@ async def test_maintenance_logs_unexpected_reindex_failure_at_error(
             maintenance_index_timeout_seconds=30,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.ERROR, logger="gobby.code_index.maintenance"):
@@ -645,6 +672,7 @@ async def test_maintenance_lock_busy_is_expected_and_continues_summaries(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING):
@@ -714,6 +742,7 @@ async def test_maintenance_rls_failure_is_logged_at_error(
             maintenance_index_timeout_seconds=30,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.ERROR, logger="gobby.code_index.maintenance"):
@@ -772,6 +801,7 @@ async def test_maintenance_daemon_config_failure_opens_shared_breaker_once(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING):
@@ -822,6 +852,7 @@ async def test_maintenance_calls_delete_project_index_once_on_unexpected_delete_
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -860,6 +891,7 @@ def _orphan_sweep_context(
                 maintenance_log_file="~/.gobby/logs/code-index-maintenance.log",
             ),
             run_db=run_db,
+            graph_namespace_lister=None,
         ),
     )
 
@@ -930,16 +962,35 @@ async def test_maintenance_retains_orphaned_index_project_when_projection_cleanu
     assert "qdrant unavailable" in caplog.text
 
 
-async def test_maintenance_orphan_sweep_skips_when_a_projection_store_is_disabled() -> None:
+async def test_maintenance_orphan_sweep_skips_when_both_projection_stores_are_disabled() -> None:
     storage = _orphan_storage(["orphan-1"])
     gcode_gateway = RecordingGcodeGateway()
 
-    await _run_maintenance(_orphan_sweep_context(storage, gcode_gateway, graph_enabled=False))
+    await _run_maintenance(
+        _orphan_sweep_context(storage, gcode_gateway, graph_enabled=False, embedding_enabled=False)
+    )
 
     storage.list_orphaned_index_projects.assert_not_called()
     storage.purge_index_project.assert_not_called()
     assert gcode_gateway.graph_cleared == []
     assert gcode_gateway.dropped_collections == []
+
+
+async def test_orphan_sweep_clears_vectors_and_keeps_the_row_when_the_graph_is_disabled() -> None:
+    """Vector clear needs only the embedding store; the purge waits for both stores."""
+    storage = _orphan_storage(["orphan-1"])
+    gcode_gateway = RecordingGcodeGateway()
+
+    purged = await _sweep_orphaned_index_projects(
+        _orphan_sweep_context(storage, gcode_gateway, graph_enabled=False)
+    )
+
+    assert gcode_gateway.graph_cleared == ["vector:orphan-1"], (
+        "no graph clear runs while the graph store is disabled"
+    )
+    assert gcode_gateway.dropped_collections == ["orphan-1"]
+    storage.purge_index_project.assert_not_called()
+    assert purged == 0
 
 
 async def test_reconciling_unregistered_selector_purges_the_orphan_in_the_same_pass(
@@ -969,6 +1020,628 @@ async def test_reconciling_unregistered_selector_purges_the_orphan_in_the_same_p
     assert gcode_gateway.graph_cleared == ["overlay-1", "vector:overlay-1"]
     assert gcode_gateway.dropped_collections == ["overlay-1"]
     assert gcode_gateway.maintenance_calls == []
+
+
+def _pin_count(storage: CodeIndexStorage, overlay_project_id: str) -> int:
+    row = storage.db.fetchone(
+        "SELECT COUNT(*) AS cnt FROM code_overlay_pins WHERE overlay_project_id = %s",
+        (overlay_project_id,),
+    )
+    return int(row["cnt"]) if row else -1
+
+
+async def test_orphan_sweep_deletes_a_purged_overlays_pins_and_keeps_a_failed_clears(
+    code_storage: CodeIndexStorage,
+) -> None:
+    """A dead overlay's pin rows go once its graph clear succeeded; a failed clear keeps them.
+
+    Pins have no foreign key to the overlay's hub row, so purging that row alone leaves them
+    behind, still naming the parent's content version.
+    """
+    parent_id = str(uuid.uuid4())
+    purged_id = str(uuid.uuid4())
+    failed_id = str(uuid.uuid4())
+    code_storage.upsert_project_stats(
+        IndexedProject(id=parent_id, root_path="/tmp/gobby-orphan-pin-parent"),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    code_storage.upsert_file(
+        IndexedFile(
+            id=IndexedFile.make_id(parent_id, "src/pinned.py", "pinned-hash"),
+            project_id=parent_id,
+            file_path="src/pinned.py",
+            language="python",
+            content_hash="pinned-hash",
+        ),
+        root_path="/tmp/gobby-orphan-pin-parent",
+        mode=IndexWriteMode.OVERLAY,
+    )
+    with code_storage.db.transaction() as conn:
+        for overlay_id in (purged_id, failed_id):
+            conn.execute("INSERT INTO code_indexed_projects (id) VALUES (%s)", (overlay_id,))
+            conn.execute(
+                """INSERT INTO code_overlay_pins
+                   (machine_id, overlay_project_id, file_path, source_project_id, content_hash)
+                   VALUES (%s, %s, %s, %s, %s)""",
+                (require_machine_id(), overlay_id, "src/pinned.py", parent_id, "pinned-hash"),
+            )
+    gcode_gateway = RecordingGcodeGateway(graph_clear_failures=frozenset({failed_id}))
+
+    purged = await _sweep_orphaned_index_projects(
+        _orphan_sweep_context(code_storage, gcode_gateway)
+    )
+
+    assert purged == 1
+    assert code_storage.list_orphaned_index_projects() == [failed_id]
+    assert _pin_count(code_storage, failed_id) == 1, (
+        "an overlay whose graph clear failed keeps its pins for the retry"
+    )
+    assert _pin_count(code_storage, purged_id) == 0, (
+        "the purged overlay's pin rows are deleted with its hub row"
+    )
+
+
+def _gap_count(storage: CodeIndexStorage, overlay_project_id: str) -> int:
+    row = storage.db.fetchone(
+        "SELECT COUNT(*) AS cnt FROM code_overlay_pin_gaps WHERE overlay_project_id = %s",
+        (overlay_project_id,),
+    )
+    return int(row["cnt"]) if row else -1
+
+
+@pytest.mark.parametrize("failing_step", ["vector_clear", "purge"])
+async def test_orphan_sweep_converges_after_a_failed_step_following_the_graph_clear(
+    code_storage: CodeIndexStorage, failing_step: str
+) -> None:
+    """A pass whose graph clear succeeded but whose vector clear or purge failed is retried.
+
+    The overlay stays an orphan with its pins still flagged projected; the next pass clears
+    it again, purges it and removes its pin and gap rows.
+    """
+    parent_id = str(uuid.uuid4())
+    overlay_id = str(uuid.uuid4())
+    code_storage.upsert_project_stats(
+        IndexedProject(id=parent_id, root_path="/tmp/gobby-orphan-retry-parent"),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    code_storage.upsert_file(
+        IndexedFile(
+            id=IndexedFile.make_id(parent_id, "src/pinned.py", "pinned-hash"),
+            project_id=parent_id,
+            file_path="src/pinned.py",
+            language="python",
+            content_hash="pinned-hash",
+        ),
+        root_path="/tmp/gobby-orphan-retry-parent",
+        mode=IndexWriteMode.OVERLAY,
+    )
+    with code_storage.db.transaction() as conn:
+        conn.execute("INSERT INTO code_indexed_projects (id) VALUES (%s)", (overlay_id,))
+        conn.execute(
+            """INSERT INTO code_overlay_pins
+               (machine_id, overlay_project_id, file_path, source_project_id, content_hash,
+                graph_projected)
+               VALUES (%s, %s, %s, %s, %s, true)""",
+            (require_machine_id(), overlay_id, "src/pinned.py", parent_id, "pinned-hash"),
+        )
+        conn.execute(
+            """INSERT INTO code_overlay_pin_gaps (machine_id, overlay_project_id, file_path)
+               VALUES (%s, %s, %s)""",
+            (require_machine_id(), overlay_id, "src/unpinned.py"),
+        )
+    if failing_step == "vector_clear":
+        gateway = RecordingGcodeGateway(
+            vector_clear_result={"success": False, "error": "qdrant unavailable"}
+        )
+        context = _orphan_sweep_context(code_storage, gateway)
+        assert await _sweep_orphaned_index_projects(context) == 0
+        gateway.vector_clear_result = {"success": True}
+    else:
+        gateway = RecordingGcodeGateway()
+        context = _orphan_sweep_context(code_storage, gateway)
+        with patch.object(
+            code_storage,
+            "purge_index_project",
+            side_effect=RuntimeError("purge transaction failed"),
+        ):
+            assert await _sweep_orphaned_index_projects(context) == 0
+    assert gateway.graph_cleared[0] == overlay_id, "the first pass's graph clear ran"
+    assert _hub_row_exists(code_storage, overlay_id), "the failed pass keeps the hub row"
+    assert _pin_count(code_storage, overlay_id) == 1, "the failed pass keeps the pins"
+    assert _gap_count(code_storage, overlay_id) == 1, "the failed pass keeps the gaps"
+
+    purged = await _sweep_orphaned_index_projects(context)
+
+    assert purged == 1
+    assert gateway.graph_cleared.count(overlay_id) == 2, "the next pass clears the graph again"
+    assert not _hub_row_exists(code_storage, overlay_id), "the next pass purges the hub row"
+    assert _pin_count(code_storage, overlay_id) == 0, "the next pass deletes the pin rows"
+    assert _gap_count(code_storage, overlay_id) == 0, (
+        "the next pass deletes the overlay's gap rows with its pin rows"
+    )
+
+
+_LAUNCH_ENV = {"GOBBY_MANAGED_EXECUTION_BOOTSTRAP": "/tmp/grant.json"}
+
+
+def _active_registry_project(storage: CodeIndexStorage, root: Path) -> str:
+    project_id = str(uuid.uuid4())
+    storage.db.execute(
+        "INSERT INTO projects (id, name, created_at) VALUES (%s, %s, NOW())",
+        (project_id, f"registry-{project_id}"),
+    )
+    root.mkdir(parents=True)
+    _write_project_marker(root, project_id)
+    storage.upsert_project_stats(
+        IndexedProject(id=project_id, root_path=str(root)), mode=IndexWriteMode.OVERLAY
+    )
+    return project_id
+
+
+def _hub_row_exists(storage: CodeIndexStorage, project_id: str) -> bool:
+    row = storage.db.fetchone(
+        "SELECT 1 AS present FROM code_indexed_projects WHERE id = %s", (project_id,)
+    )
+    return row is not None
+
+
+async def test_adopts_graph_ids_unknown_to_hub(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    """A graph namespace the hub has no row for is adopted, cleared and purged.
+
+    The graph is listed once per pass, inside the first active project's launch. Listed ids
+    that are alive (a registry project, a live worktree overlay) are never cleared.
+    """
+    root = tmp_path / "repo"
+    project_id = _active_registry_project(code_storage, root)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    overlay_id = code_index_id_for_root(worktree)
+    code_storage.upsert_project_stats(
+        IndexedProject(id=overlay_id, root_path=str(worktree)), mode=IndexWriteMode.OVERLAY
+    )
+    unknown_id = str(uuid.uuid4())
+    gcode_gateway = RecordingGcodeGateway(graph_project_ids=[project_id, overlay_id, unknown_id])
+
+    await _run_maintenance(_orphan_sweep_context(code_storage, gcode_gateway))
+
+    assert unknown_id in gcode_gateway.graph_cleared, (
+        "a graph project id unknown to the hub is cleared in the pass that lists it"
+    )
+    assert gcode_gateway.graph_projects_calls == [(root, _LAUNCH_ENV)]
+    assert gcode_gateway.rootless_graph_projects_calls == []
+    assert project_id not in gcode_gateway.graph_cleared
+    assert overlay_id not in gcode_gateway.graph_cleared
+    assert gcode_gateway.dropped_collections == [unknown_id]
+    assert not _hub_row_exists(code_storage, unknown_id), (
+        "the adopted row is purged after its clear"
+    )
+    assert code_storage.get_project_stats(overlay_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_kind", ["live_overlay", "stale_selector", "deleted_registry"])
+async def test_adopts_unknown_graph_id_with_only_a_rootless_listing_target(
+    code_storage: CodeIndexStorage, tmp_path: Path, target_kind: str
+) -> None:
+    root = tmp_path / "root"
+    if target_kind == "live_overlay":
+        _live_registry_row(code_storage)  # the overlay's parent project
+        root.mkdir()
+        target_id = code_index_id_for_root(root)
+    else:
+        target_id = str(uuid.uuid4())
+        code_storage.db.execute(
+            """INSERT INTO projects (id, name, created_at, deleted_at)
+               VALUES (%s, %s, NOW(), CASE WHEN %s THEN NOW() END)""",
+            (target_id, f"registry-{target_id}", target_kind == "deleted_registry"),
+        )
+    if target_kind != "deleted_registry":
+        code_storage.upsert_project_stats(
+            IndexedProject(id=target_id, root_path=str(root)), mode=IndexWriteMode.OVERLAY
+        )
+    unknown_id = str(uuid.uuid4())
+    gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+
+    await _run_maintenance(_orphan_sweep_context(code_storage, gateway))
+
+    assert gateway.rootless_graph_projects_calls == [(target_id, _LAUNCH_ENV)]
+    assert gateway.graph_projects_calls == []
+    assert gateway.maintenance_calls == []
+    assert unknown_id in gateway.graph_cleared
+    assert gateway.dropped_collections == [unknown_id]
+    assert not _hub_row_exists(code_storage, unknown_id)
+
+
+def _soft_deleted_listing_target(storage: CodeIndexStorage, project_id: str) -> str:
+    storage.db.execute(
+        "INSERT INTO projects (id, name, created_at, deleted_at) VALUES (%s, %s, NOW(), NOW())",
+        (project_id, f"registry-{project_id}"),
+    )
+    return project_id
+
+
+class _RecordingListingLaunchFactory(DummyLaunchFactory):
+    def __init__(self, errors: dict[str, Exception] | None = None) -> None:
+        self.errors = errors or {}
+        self.calls: list[tuple[str, float]] = []
+
+    def open(
+        self,
+        project_id: str,
+        *,
+        timeout_seconds: float,
+        code_overlay_project_id: str | None = None,
+    ) -> AbstractContextManager[ManagedLaunch]:
+        self.calls.append((project_id, timeout_seconds))
+        if project_id in self.errors:
+            raise self.errors[project_id]
+        return super().open(
+            project_id,
+            timeout_seconds=timeout_seconds,
+            code_overlay_project_id=code_overlay_project_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_rootless_listing_excludes_the_active_project_after_reindex_error(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    root = tmp_path / "repo"
+    active_id = _active_registry_project(code_storage, root)
+    target_id = _soft_deleted_listing_target(code_storage, str(uuid.UUID(int=2**128 - 1)))
+    gateway = RecordingGcodeGateway(maintenance_exception=RuntimeError("reindex did not start"))
+    factory = _RecordingListingLaunchFactory()
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+
+    await _run_maintenance(context)
+
+    assert factory.calls == [(active_id, 900), (target_id, 60)]
+    assert gateway.rootless_graph_projects_calls == [(target_id, _LAUNCH_ENV)]
+
+
+@pytest.mark.asyncio
+async def test_rootless_listing_tries_the_next_target_when_the_first_launch_fails(
+    code_storage: CodeIndexStorage,
+) -> None:
+    refused, admitted = sorted(str(uuid.uuid4()) for _ in range(2))
+    for project_id in (refused, admitted):
+        _soft_deleted_listing_target(code_storage, project_id)
+    gateway = RecordingGcodeGateway()
+    factory = _RecordingListingLaunchFactory({refused: RuntimeError("candidate grant refused")})
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+
+    await _run_maintenance(context)
+
+    assert factory.calls == [(refused, 60), (admitted, 60)]
+    assert gateway.rootless_graph_projects_calls == [(admitted, _LAUNCH_ENV)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected_backoff"),
+    [("blocked", 10.0), ("success", 0.0), ("unavailable", 20.0), ("inconclusive", 10.0)],
+)
+async def test_rootless_listing_honors_and_resolves_the_breaker_probe(
+    code_storage: CodeIndexStorage, outcome: str, expected_backoff: float
+) -> None:
+    target_id = _soft_deleted_listing_target(code_storage, str(uuid.uuid4()))
+    errors: dict[str, Exception] = {}
+    if outcome == "unavailable":
+        errors[target_id] = GcodeDaemonConfigUnavailableError(
+            ("gcode", "graph", "projects"), 1, DAEMON_CONFIG_STDERR
+        )
+    elif outcome == "inconclusive":
+        errors[target_id] = RuntimeError("candidate grant refused")
+    gateway = RecordingGcodeGateway()
+    factory = _RecordingListingLaunchFactory(errors)
+    context = _orphan_sweep_context(code_storage, gateway)
+    now = 0.0
+    breaker = SyncCircuitBreaker(
+        name="test",
+        probe_target="daemon config",
+        operation="maintenance",
+        failure_threshold=1,
+        base_backoff_seconds=10.0,
+        monotonic=lambda: now,
+    )
+    breaker.record_failure()
+    if outcome != "blocked":
+        now = 10.0
+    lister = _RecordingNamespaceLister([])
+    context.launch_factory = factory
+    context.daemon_config_breaker = breaker
+    context.graph_namespace_lister = lister
+
+    await _run_maintenance(context)
+
+    assert factory.calls == ([] if outcome == "blocked" else [(target_id, 60)])
+    assert lister.calls == (0 if outcome == "success" else 1), (
+        "only an admitted listing keeps the daemon from listing the namespaces itself"
+    )
+    assert breaker.state is (BreakerState.CLOSED if outcome == "success" else BreakerState.OPEN)
+    assert breaker.retry_after_seconds() == expected_backoff
+    assert gateway.rootless_graph_projects_calls == (
+        [(target_id, _LAUNCH_ENV)] if outcome == "success" else []
+    )
+
+
+@pytest.mark.asyncio
+async def test_graph_discovery_without_an_admitted_target_adopts_unknown_namespace(
+    code_storage: CodeIndexStorage,
+) -> None:
+    unknown_id = str(uuid.uuid4())
+    _live_registry_row(code_storage)
+    gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+    factory = _RecordingListingLaunchFactory()
+    lister = _RecordingNamespaceLister([unknown_id])
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+    context.graph_namespace_lister = lister
+
+    await _run_maintenance(context)
+
+    assert lister.calls == 1, "the daemon lists the namespaces itself"
+    assert all(project_id for project_id, _ in factory.calls), "no project-less gcode launch"
+    assert gateway.rootless_graph_projects_calls == []
+    assert gateway.graph_projects_calls == []
+    assert gateway.graph_cleared == [unknown_id, f"vector:{unknown_id}"]
+    assert gateway.dropped_collections == [unknown_id]
+    assert not _hub_row_exists(code_storage, unknown_id)
+
+
+@pytest.mark.asyncio
+async def test_failed_daemon_namespace_listing_adopts_nothing(
+    code_storage: CodeIndexStorage, caplog: pytest.LogCaptureFixture
+) -> None:
+    _live_registry_row(code_storage)
+    gateway = RecordingGcodeGateway(graph_project_ids=[str(uuid.uuid4())])
+    lister = _RecordingNamespaceLister(ConnectionError("graph store down"))
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.graph_namespace_lister = lister
+
+    with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
+        await _run_maintenance(context)
+
+    assert lister.calls == 1
+    assert gateway.graph_cleared == []
+    assert gateway.dropped_collections == []
+    assert "graph store down" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_every_refused_listing_launch_falls_back_to_the_daemon_listing(
+    code_storage: CodeIndexStorage,
+) -> None:
+    first, second = sorted(str(uuid.uuid4()) for _ in range(2))
+    for project_id in (first, second):
+        _soft_deleted_listing_target(code_storage, project_id)
+    unknown_id = str(uuid.uuid4())
+    gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+    factory = _RecordingListingLaunchFactory(
+        {
+            first: RuntimeError("candidate grant refused"),
+            second: RuntimeError("candidate grant refused"),
+        }
+    )
+    lister = _RecordingNamespaceLister([unknown_id])
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+    context.graph_namespace_lister = lister
+
+    await _run_maintenance(context)
+
+    assert factory.calls == [(first, 60), (second, 60), (unknown_id, 60)], (
+        "both listing launches are refused, then the adopted orphan is swept"
+    )
+    assert gateway.rootless_graph_projects_calls == []
+    assert lister.calls == 1, "no launch was admitted, so the daemon lists the namespaces"
+    assert gateway.graph_cleared == [unknown_id, f"vector:{unknown_id}"]
+    assert gateway.dropped_collections == [unknown_id]
+    assert not _hub_row_exists(code_storage, unknown_id)
+
+
+@pytest.mark.asyncio
+async def test_empty_registry_adopts_and_clears_nothing(code_storage: CodeIndexStorage) -> None:
+    seeded = code_storage.db.fetchall("SELECT id::text AS id FROM projects")
+    assert {row["id"] for row in seeded} <= CHECKOUT_FREE_PROJECT_IDS, (
+        "a fresh hub holds only its seeded system projects"
+    )
+    unknown_id = str(uuid.uuid4())
+    gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+    lister = _RecordingNamespaceLister([unknown_id])
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.graph_namespace_lister = lister
+
+    await _run_maintenance(context)
+
+    assert lister.calls == 1, "the graph store does hold a namespace"
+    assert gateway.graph_cleared == []
+    assert gateway.dropped_collections == []
+    assert not _hub_row_exists(code_storage, unknown_id)
+
+
+class _RecordingNamespaceLister:
+    def __init__(self, outcome: list[str] | Exception) -> None:
+        self.outcome = outcome
+        self.calls = 0
+
+    async def __call__(self) -> list[str]:
+        self.calls += 1
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return list(self.outcome)
+
+
+def _live_registry_row(storage: CodeIndexStorage) -> str:
+    project_id = str(uuid.uuid4())
+    storage.db.execute(
+        "INSERT INTO projects (id, name, created_at) VALUES (%s, %s, NOW())",
+        (project_id, f"registry-{project_id}"),
+    )
+    return project_id
+
+
+class _ListingFailsGcodeGateway(RecordingGcodeGateway):
+    async def graph_projects(
+        self, project_root: Path, *, env: dict[str, str] | None = None
+    ) -> list[str]:
+        self.graph_projects_calls.append((project_root, env))
+        raise RuntimeError("unrecognized subcommand 'projects'")
+
+    async def graph_projects_for_id(
+        self, project_id: str, *, env: dict[str, str] | None = None
+    ) -> list[str]:
+        self.rootless_graph_projects_calls.append((project_id, env))
+        raise RuntimeError("graph namespace query failed")
+
+
+@pytest.mark.asyncio
+async def test_rootless_listing_failure_does_not_try_another_listing(
+    code_storage: CodeIndexStorage, caplog: pytest.LogCaptureFixture
+) -> None:
+    first, second = sorted(str(uuid.uuid4()) for _ in range(2))
+    for project_id in (first, second):
+        _soft_deleted_listing_target(code_storage, project_id)
+    gateway = _ListingFailsGcodeGateway()
+    factory = _RecordingListingLaunchFactory()
+    lister = _RecordingNamespaceLister([str(uuid.uuid4())])
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+    context.graph_namespace_lister = lister
+
+    with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
+        await _run_maintenance(context)
+
+    assert factory.calls == [(first, 60)]
+    assert gateway.rootless_graph_projects_calls == [(first, _LAUNCH_ENV)]
+    assert lister.calls == 0, "an admitted listing that fails stays fail-closed"
+    assert gateway.graph_cleared == []
+    assert "graph namespace query failed" in caplog.text
+
+
+async def test_graph_listing_failure_adopts_nothing_and_keeps_the_reindex_healthy(
+    code_storage: CodeIndexStorage, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A gcode without the listing costs one warning; the reindex and its breaker are untouched."""
+    root = tmp_path / "repo"
+    _active_registry_project(code_storage, root)
+    _soft_deleted_listing_target(code_storage, str(uuid.uuid4()))
+    gcode_gateway = _ListingFailsGcodeGateway()
+    context = _orphan_sweep_context(code_storage, gcode_gateway)
+
+    with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
+        await _run_maintenance(context)
+
+    assert gcode_gateway.maintenance_calls == [(root, 900)]
+    assert gcode_gateway.graph_projects_calls == [(root, _LAUNCH_ENV)]
+    assert gcode_gateway.rootless_graph_projects_calls == []
+    assert context.daemon_config_breaker.state is BreakerState.CLOSED
+    assert gcode_gateway.graph_cleared == []
+    assert code_storage.list_orphaned_index_projects() == []
+    assert "Listing code-index graph projects failed" in caplog.text
+    assert "Maintenance reindex failed" not in caplog.text
+
+
+async def test_adopted_graph_id_is_purged_only_after_its_graph_clear_succeeds(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    """A failed clear keeps the adopted hub row, so the next pass retries and then purges it."""
+    project_id = _active_registry_project(code_storage, tmp_path / "repo")
+    failing_id = str(uuid.uuid4())
+    cleared_id = str(uuid.uuid4())
+    first = RecordingGcodeGateway(
+        graph_project_ids=[project_id, failing_id, cleared_id],
+        graph_clear_failures=frozenset({failing_id}),
+    )
+
+    await _run_maintenance(_orphan_sweep_context(code_storage, first))
+
+    assert cleared_id in first.graph_cleared, "the unknown id whose clear succeeds is cleared"
+    assert failing_id in first.graph_cleared
+    assert not _hub_row_exists(code_storage, cleared_id)
+    assert code_storage.list_orphaned_index_projects() == [failing_id], (
+        "an adopted id whose graph clear failed keeps its hub row for the retry"
+    )
+
+    second = RecordingGcodeGateway(graph_project_ids=[project_id, failing_id])
+    await _run_maintenance(_orphan_sweep_context(code_storage, second))
+
+    assert failing_id in second.graph_cleared
+    assert code_storage.list_orphaned_index_projects() == []
+
+
+async def test_dead_root_overlay_loses_selector_and_graph_with_embeddings_disabled(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    """A gone worktree's selector is dropped and its graph cleared though vectors are off.
+
+    The hub row stays (its vectors were never cleared), so a later pass can finish the purge.
+    """
+    gone = tmp_path / "gone-worktree"
+    overlay_id = code_index_id_for_root(gone)
+    code_storage.upsert_project_stats(
+        IndexedProject(id=overlay_id, root_path=str(gone)), mode=IndexWriteMode.OVERLAY
+    )
+    gcode_gateway = RecordingGcodeGateway()
+    context = _orphan_sweep_context(code_storage, gcode_gateway, embedding_enabled=False)
+
+    await _run_maintenance(context)
+    await _run_maintenance(context)
+
+    assert code_storage.get_project_stats(overlay_id) is None
+    assert overlay_id in gcode_gateway.graph_cleared, (
+        "the dead overlay's graph namespace is cleared with embeddings disabled"
+    )
+    assert [entry for entry in gcode_gateway.graph_cleared if entry.startswith("vector:")] == []
+    assert code_storage.list_orphaned_index_projects() == [overlay_id]
+
+
+async def test_orphan_sweep_clears_graph_when_embeddings_disabled() -> None:
+    """Graph clear needs only the graph store; the purge waits for both stores."""
+    storage = _orphan_storage(["orphan-1"])
+    gcode_gateway = RecordingGcodeGateway()
+
+    purged = await _sweep_orphaned_index_projects(
+        _orphan_sweep_context(storage, gcode_gateway, embedding_enabled=False)
+    )
+
+    assert gcode_gateway.graph_cleared == ["orphan-1"], (
+        "the orphan's graph is cleared while the embedding store is disabled"
+    )
+    assert gcode_gateway.dropped_collections == []
+    storage.purge_index_project.assert_not_called()
+    assert purged == 0
+
+
+async def test_reconcile_keeps_selector_when_graph_clear_reports_failure(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    """A graph clear that answers success=false leaves the selector and records the retry."""
+    project_id = str(uuid.uuid4())
+    code_storage.db.execute(
+        "INSERT INTO projects (id, name, created_at, deleted_at) VALUES (%s, %s, NOW(), NOW())",
+        (project_id, f"deleted-{project_id}"),
+    )
+    code_storage.upsert_project_stats(
+        IndexedProject(id=project_id, root_path=str(tmp_path / "deleted-project")),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    gcode_gateway = RecordingGcodeGateway(
+        graph_clear_result={"success": False, "error": "graph clear failed"}
+    )
+
+    await _run_maintenance(_orphan_sweep_context(code_storage, gcode_gateway))
+
+    assert gcode_gateway.graph_cleared[:1] == [project_id]
+    assert code_storage.get_project_stats(project_id) is not None, (
+        "a failed graph clear keeps the selector, so a later pass retries the clear"
+    )
+    pending = code_storage.list_projection_cleanup_pending(100)
+    assert [(marker.project_id, marker.store) for marker in pending] == [(project_id, "graph")]
 
 
 async def test_summary_updates_are_concurrency_limited() -> None:
@@ -1086,6 +1759,7 @@ async def test_summarize_unsummarized_marks_failures_and_logs_aggregate(
         gcode_gateway=None,
         config=SimpleNamespace(graph_enabled=True, embedding_enabled=True),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
@@ -1120,6 +1794,7 @@ async def test_summary_update_logs_per_symbol_failures(caplog: pytest.LogCapture
         gcode_gateway=None,
         config=SimpleNamespace(graph_enabled=True, embedding_enabled=True),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
@@ -1187,6 +1862,7 @@ async def test_maintenance_labels_unlabeled_communities(tmp_path: Path) -> None:
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(

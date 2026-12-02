@@ -67,7 +67,6 @@ def test_production_middleware_does_not_import_test_admit_barrier() -> None:
 
 PROTECTED_PATHS = [
     "/api/llm/generate",
-    "/api/llm/vision/extract",
     "/api/embeddings",
     "/api/voice/transcribe",
     "/api/sessions/session-id/variables/set",

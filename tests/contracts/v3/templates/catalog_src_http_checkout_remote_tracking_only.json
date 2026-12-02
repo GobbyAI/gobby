@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_checkout_remote_tracking_only",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/source-control/branches/checkout",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/branches/checkout",
+    "query": {
+      "project_id": "907dd41e-9677-52be-bfe7-5c531d64d756"
+    },
+    "headers": {},
+    "body": {
+      "branch_name": "published"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_upstream",
+      "origin": {
+        "dir": "origins/catalog_src_http_checkout_remote_tracking_only",
+        "push": {
+          "trunk": "incoming",
+          "published": "incoming"
+        }
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/incoming.txt"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_add_invalid_config",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms channels add",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "add",
+      "cli-v5b-custom",
+      "cli-v5b-bad-config"
+    ],
+    "stdin": "not-json\n"
+  },
+  "mask": []
+}

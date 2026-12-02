@@ -25,6 +25,8 @@
 //! the case, the path and `uv sync --frozen`, never a bare I/O error; an entry point whose `#!`
 //! interpreter is absent names that interpreter, a bare-name interpreter included, and the Debug
 //! form the replay loops print carries the same hint. The replayed CLI sees `GOBBY_TEST_PROTECT=1`.
+//! Each of these names [`PROBE_DAEMON_URL`], because a CLI case runs its entry point only against a
+//! daemon its replay names.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -34,6 +36,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::front_door::waivers::WaiverManifest;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -47,10 +51,11 @@ use tokio::net::TcpListener;
 use super::backend::WsHop;
 use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
+use super::differential::{DifferentialError, Extras, run_leg};
 use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
-    Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
-    frame, no_waivers, observe, open_window, v3_case,
+    Case, DriverError, Observation, PROBE_RUN_DATABASE_URL, Replay, TEXT_FIN, Transports, classify,
+    expand_token, expanded, frame, no_waivers, observe, open_window, v3_case,
 };
 use crate::common::TIMEOUT;
 
@@ -60,6 +65,11 @@ const LATE_GAP: Duration = Duration::from_secs(1);
 
 /// The shape error of a WS replay whose client leg differs from the invocation frames.
 const CLIENT_LEG_REFUSAL: &str = "client leg changed the invocation frames";
+
+/// The daemon the entry-point tests name, so their CLI case runs its entry point instead of being
+/// answered from its recording. Nothing listens there, and the help case never dials it. Its port
+/// is not one the probes print, so the run's port alias leaves their output alone.
+const PROBE_DAEMON_URL: &str = "http://127.0.0.1:9";
 
 /// Flips the first byte of each client chunk: a rewrite that keeps the length of the bytes.
 fn flip_first_byte(bytes: &mut [u8]) {
@@ -180,6 +190,9 @@ async fn a_cli_case_observes_the_stdout_of_its_entry_point() {
     let dir = tempfile::tempdir().expect("probe dir");
     let mut transports = Transports::recorded();
     transports.gobby = probe_script(dir.path(), "probe output");
+    // A CLI case runs its entry point only against a named daemon; nothing listens at port 1.
+    transports.cli_daemon_url = Some("http://127.0.0.1:1".to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let observed = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -201,6 +214,8 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_the_case_and_the_path
     let absent = dir.path().join(".venv/bin/gobby");
     let mut transports = Transports::recorded();
     transports.gobby = absent.clone();
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -235,6 +250,8 @@ async fn an_entry_point_whose_interpreter_is_gone_is_a_typed_error_naming_the_in
     std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let mut transports = Transports::recorded();
     transports.gobby = entry;
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -263,6 +280,8 @@ async fn an_entry_point_whose_bare_name_interpreter_is_gone_names_that_interpret
     std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let mut transports = Transports::recorded();
     transports.gobby = entry;
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -290,6 +309,8 @@ async fn the_debug_form_of_a_missing_entry_point_carries_the_sync_hint() {
     let absent = dir.path().join(".venv/bin/gobby");
     let mut transports = Transports::recorded();
     transports.gobby = absent.clone();
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -318,6 +339,8 @@ async fn the_replayed_cli_runs_with_test_protection_set() {
     std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let mut transports = Transports::recorded();
     transports.gobby = entry;
+    transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let observed = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -463,18 +486,27 @@ async fn a_client_frame_sent_long_after_the_reply_is_refused() {
 #[test]
 fn a_waiver_surface_of_another_kind_is_a_waiver_error() {
     // A WS case cited by an HTTP-shaped surface, and a CLI case cited by an HTTP-shaped surface.
-    for (file, key) in [
-        ("ws_terminal_list.json", "WS message terminal_list"),
-        ("cli_schema_help.json", "CLI gobby schema"),
+    // Each carries a native answer of its own kind's shape, which the loader requires.
+    for (file, key, native) in [
+        (
+            "ws_terminal_list.json",
+            "WS message terminal_list",
+            json!([]),
+        ),
+        (
+            "cli_schema_help.json",
+            "CLI gobby schema",
+            json!({"exit": 0, "stdout": "", "stderr": ""}),
+        ),
     ] {
         let (case, waivers) = cited(
             file,
             "probe.foreign.waived",
             "HTTP GET /api/terminals",
-            json!([]),
+            native.clone(),
             false,
         );
-        let observed = observation(json!([]));
+        let observed = observation(native);
         let error =
             classify(&case, &waivers, &observed, &open_window()).expect_err("foreign surface");
         assert!(
@@ -579,10 +611,10 @@ async fn a_document_seq_rank_pointer_self_replays() {
     );
 }
 
-/// The length of the last request body a backend read, if any request reached it.
-type Received = Arc<Mutex<Option<usize>>>;
+/// The last request body a backend read, if any request reached it.
+type Received = Arc<Mutex<Option<Vec<u8>>>>;
 
-/// An HTTP backend that reads each request's whole body, keeps its length, and answers the status
+/// An HTTP backend that reads each request's whole body, keeps its bytes, and answers the status
 /// and JSON body of `answer`.
 async fn reading_backend(answer: &Value) -> (SocketAddr, Received) {
     let status = u16::try_from(answer["status"].as_u64().expect("answer status")).expect("u16");
@@ -601,7 +633,7 @@ async fn reading_backend(answer: &Value) -> (SocketAddr, Received) {
                     let (kept, body) = (kept.clone(), body.clone());
                     async move {
                         let read = request.into_body().collect().await.map(|b| b.to_bytes());
-                        *kept.lock().expect("received") = read.ok().map(|bytes| bytes.len());
+                        *kept.lock().expect("received") = read.ok().map(|bytes| bytes.to_vec());
                         let response = Response::builder()
                             .status(status)
                             .header("content-type", "application/json")
@@ -638,7 +670,7 @@ async fn a_large_body_case_sends_the_generated_text_and_observes_its_placeholder
     let observed = observe(&case, home.path(), &window, &transports)
         .await
         .expect("observe");
-    let read = *received.lock().expect("received");
+    let read = received.lock().expect("received").as_ref().map(Vec::len);
     let description = observed.response["body"]["description"]
         .as_str()
         .unwrap_or_default()
@@ -659,4 +691,89 @@ async fn a_large_body_case_sends_the_generated_text_and_observes_its_placeholder
         matches!(replay, Ok(Replay::Match)),
         "the large body case replays: {replay:?}"
     );
+}
+
+/// The large-body tasks case, in the platform response form when `platform` is set: the loader
+/// admits a large-body placeholder in a platform case as it does in any other HTTP case.
+fn large_body_case(platform: bool) -> Case {
+    let (mut value, _) = v3_case("tasks_http_create_large_body.json");
+    if platform {
+        value["platform_http"] = Value::Bool(true);
+    }
+    let ordered: Map<String, Value> = V3_KEY_ORDER
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), value.get(*key)?.clone())))
+        .collect();
+    let case = parse_case(&Value::Object(ordered)).expect("the large-body case loads");
+    assert_eq!(
+        case.platform_http, platform,
+        "the loader did not keep the form"
+    );
+    case
+}
+
+/// One proxy differential leg of `case` against a backend that answers the case's recording with
+/// its placeholders expanded, as the daemon echoes the text it stored, and the request body the
+/// backend read.
+async fn large_body_leg(case: &Case) -> (Result<Observation, DifferentialError>, Option<Vec<u8>>) {
+    let answer = expanded(
+        expand(case.response.clone().expect("a response")),
+        &open_window(),
+    );
+    let (backend, received) = reading_backend(&answer).await;
+    let home = tempfile::tempdir().expect("home");
+    let leg = run_leg(
+        case,
+        FAMILIES,
+        RouteBackend::Proxy,
+        backend,
+        home.path(),
+        Extras::default(),
+    )
+    .await;
+    let read = received.lock().expect("received").clone();
+    (leg, read)
+}
+
+/// The leg of the large-body case sends the expanded request body byte for byte and observes the
+/// echoed generated text as its placeholder again.
+async fn assert_large_body_leg(platform: bool) {
+    let case = large_body_case(platform);
+    let request = case.request.clone().expect("a request");
+    let sent =
+        serde_json::to_vec(&expand(request["body"].clone())).expect("serialize the expanded body");
+
+    let (leg, read) = large_body_leg(&case).await;
+    let shown = read
+        .as_deref()
+        .map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(120)]).into_owned());
+
+    assert!(
+        read.as_deref() == Some(sent.as_slice()),
+        "the leg's backend read {:?} body bytes beginning {shown:?}; the expanded request body is \
+         {} bytes",
+        read.as_ref().map(Vec::len),
+        sent.len()
+    );
+    let leg = leg.expect("the proxy leg");
+    let description = leg.response["body"]["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        description == placeholder(LARGE_BODY_BYTES),
+        "the leg's observed description is {} characters, not its placeholder",
+        description.len()
+    );
+}
+
+#[tokio::test]
+async fn a_large_body_differential_leg_sends_the_generated_text_and_observes_its_placeholder() {
+    assert_large_body_leg(false).await;
+}
+
+#[tokio::test]
+async fn a_large_body_platform_differential_leg_sends_the_generated_text_and_observes_its_placeholder()
+ {
+    assert_large_body_leg(true).await;
 }

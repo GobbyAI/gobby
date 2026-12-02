@@ -1,0 +1,82 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_apply_plan_handoff_manifest_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:alpha",
+  "ledger_key": "MCP gobby-plans:apply_plan_handoff_manifest",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "apply_plan_handoff_manifest",
+    "arguments": {
+      "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+      "routing_decisions": {},
+      "project": "4f059487-bb63-521b-ba24-342fc4e9a67b",
+      "source_plan_hash": "8c1ce5e3939dda7c136a010f670b2ee8b60f995b7ccdf737a337e6d844166ff1",
+      "rendered_plan_hash": "d497720daf13f67f1e0843faf080dd2b6209356101209023d6aa5dad41957e6b",
+      "manifest_digest": "2708611ae4549da39dcd4c7b0fecade28f25dc81dcd3b4db28133da50126b090"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_apply_plan_handoff_manifest_ok.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

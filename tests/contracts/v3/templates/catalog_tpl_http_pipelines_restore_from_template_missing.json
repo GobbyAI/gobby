@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_restore_from_template_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/restore-from-template",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/6fd881e7-d856-5a3c-bca1-661171a59333/restore-from-template",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

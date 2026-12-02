@@ -70,6 +70,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use crate::http_replay::body_placeholders::expand_body_placeholders;
+
 /// An origin Python's default CORS configuration allows.
 const ORIGIN: &str = "http://localhost:5173";
 
@@ -1311,16 +1313,36 @@ fn landed_cases() -> Vec<(String, Value)> {
         if case["kind"] != "mcp" || invocation["transport"] != "http" {
             continue;
         }
-        let call = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": invocation["tool"], "arguments": invocation["arguments"]}
-        });
+        let call = landed_call(invocation);
         cases.push((case["name"].as_str().unwrap_or_default().to_owned(), call));
     }
     cases.sort_by(|left, right| left.0.cmp(&right.0));
     cases
+}
+
+/// The `tools/call` a landed case's invocation sends, every body placeholder expanded.
+fn landed_call(invocation: &Value) -> Value {
+    let (invocation, _, _) = expand_body_placeholders(invocation, Value::Null)
+        .expect("the invocation's placeholders expand");
+    json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": invocation["tool"], "arguments": invocation["arguments"]}
+    })
+}
+
+#[test]
+fn a_landed_call_carries_its_body_placeholders_expanded() {
+    let call = landed_call(&json!({
+        "tool": "synthetic_tool",
+        "arguments": {"cursor": {"@b64json": {"p": "x"}}, "text": "@large_body:40@"},
+    }));
+
+    assert_eq!(
+        call["params"]["arguments"],
+        json!({"cursor": "eyJwIjoieCJ9", "text": "synthetic large body text. synthetic lar"})
+    );
 }
 
 /// The recorder's three requests for one call, with `credential` on each.

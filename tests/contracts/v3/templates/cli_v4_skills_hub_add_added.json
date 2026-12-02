@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_hub_add_added",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "CLI gobby skills hub add",
+  "invocation": {
+    "argv": [
+      "skills",
+      "hub",
+      "add",
+      "synthetic-fixture-hub",
+      "--type",
+      "clawdhub"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

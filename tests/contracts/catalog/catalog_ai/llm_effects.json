@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "chat_claude_tool_callback",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_targets:tool_callback",
+      "kwargs": {
+        "provider": "claude"
+      },
+      "expect": {
+        "result": {
+          "exposed_names": [
+            "mcp__repo__gcode_search"
+          ],
+          "reply": {
+            "content": [
+              {
+                "type": "text",
+                "text": "Synthetic callback output."
+              }
+            ]
+          },
+          "calls": [
+            [
+              "gcode",
+              "search",
+              "synthetic-symbol"
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "chat_droid_tool_callback",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_targets:tool_callback",
+      "kwargs": {
+        "provider": "droid"
+      },
+      "expect": {
+        "result": {
+          "reply": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Synthetic callback output."
+                }
+              ],
+              "isError": false
+            }
+          },
+          "calls": [
+            [
+              "gcode",
+              "search",
+              "synthetic-symbol"
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "switch_lmstudio_missing_base",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_targets:switch_lmstudio_missing_base",
+      "expect": {
+        "result": {
+          "calls": [
+            "http://localhost:1234/api/v1/models"
+          ],
+          "error": "Cannot list LM Studio models at http://localhost:1234/api/v1/models: Synthetic connection refused."
+        }
+      }
+    },
+    {
+      "id": "decisions_malformed_reply",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_targets:decision_wire_observation",
+      "kwargs": {
+        "malformed": true,
+        "long_context": false
+      },
+      "expect": {
+        "result": {
+          "reason": "parse",
+          "detail": "response body is not JSON",
+          "calls": [
+            {
+              "path": "/v1/systemone",
+              "long_context": null
+            }
+          ],
+          "telemetry_logged": true,
+          "state_logged": false
+        }
+      }
+    },
+    {
+      "id": "decisions_log_state_redaction",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.llm_targets:decision_wire_observation",
+      "kwargs": {
+        "malformed": false,
+        "long_context": true
+      },
+      "expect": {
+        "result": {
+          "reason": null,
+          "detail": null,
+          "calls": [
+            {
+              "path": "/v1/systemone",
+              "long_context": "true"
+            }
+          ],
+          "telemetry_logged": true,
+          "state_logged": false
+        }
+      }
+    }
+  ]
+}

@@ -38,7 +38,6 @@ fn granted(capabilities: &GrantCapabilities, capability: AiCapability) -> &grant
         AiCapability::Embed => &capabilities.embed,
         AiCapability::TextGenerate => &capabilities.text_generate,
         AiCapability::ToolChat => &capabilities.tool_chat,
-        AiCapability::VisionExtract => &capabilities.vision_extract,
         AiCapability::AudioTranscribe | AiCapability::AudioTranslate => {
             &capabilities.audio_transcribe
         }

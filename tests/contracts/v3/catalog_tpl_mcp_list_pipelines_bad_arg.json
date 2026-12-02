@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_pipelines_bad_arg",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:list_pipelines",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_pipelines",
+    "arguments": {
+      "enabled": "synthetic-not-bool"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'enabled'. Valid parameters: ['tag']\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'enabled'. Valid parameters: ['tag']"
+    ],
+    "server_name": "gobby-workflows",
+    "tool_name": "list_pipelines",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "tag": {
+          "type": "string"
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

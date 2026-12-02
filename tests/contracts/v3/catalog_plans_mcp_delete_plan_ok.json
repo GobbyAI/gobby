@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_delete_plan_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:delete_plan",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "delete_plan",
+    "arguments": {
+      "plan_id": "task-1-synthetic",
+      "project": "9351860f-c91c-5c58-9f14-d1192872ec78"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_delete_plan_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "deleted": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "plans",
+      "key": [
+        "project_id",
+        "plan_id"
+      ],
+      "columns": [
+        "project_id",
+        "plan_id",
+        "plan_path",
+        "plan_hash",
+        "plan_kind",
+        "state",
+        "root_task_ref"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "project_id": "9351860f-c91c-5c58-9f14-d1192872ec78",
+            "plan_id": "task-1-synthetic",
+            "plan_path": ".gobby/plans/task-1-synthetic.md",
+            "plan_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "plan_kind": "implementation",
+            "state": "active",
+            "root_task_ref": "1"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

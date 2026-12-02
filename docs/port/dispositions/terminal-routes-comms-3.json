@@ -330,7 +330,7 @@
    "ref": "#25093",
    "disposition": "chunk",
    "target": "REC-CATALOG",
-   "rationale": "Audit: keep, unblocked today (the 0.1 corpus of the family's 19 rows). It sits under #25084, which REC-CATALOG owns, and REC-CATALOG records it from tests/ only.",
+   "rationale": "Audit: keep, unblocked today (the 0.1 corpus of the family's rows, 17 since the two vision routes were removed). It sits under #25084, which REC-CATALOG owns, and REC-CATALOG records it from tests/ only.",
    "prefill_disposition": "chunk",
    "prefill_target": "REC-CATALOG",
    "changed": false
@@ -357,7 +357,7 @@
    "ref": "#25094",
    "disposition": "chunk",
    "target": "AI-1A",
-   "rationale": "Audit: keep, as planned. AI-1A's goal names the crate, the three family shells, the configuration snapshot and the status reads, with the LLM and vision status reads served from the capability snapshot.",
+   "rationale": "Audit: keep, as planned. AI-1A's goal names the crate, the three family shells, the configuration snapshot and the status reads, with the LLM status reads served from the capability snapshot.",
    "prefill_disposition": "chunk",
    "prefill_target": "AI-1A",
    "changed": false
@@ -366,7 +366,7 @@
    "ref": "#25095",
    "disposition": "chunk",
    "target": "AI-1A",
-   "rationale": "map review: D51: AI-1A owns #25095 through #25085 once AI-2's tree_nodes drop it, and its goal names native embedding generation (1.2, POST /api/embeddings). 1.2 depends only on 1.1, and AI-1B's 2.1 depends on 1.2; AI-1B's 5.1.1 (#25106) and 5.2.1-5.2.2 (#25107) cover POST /api/embeddings as one of the eight ai rows, and AI-1B depends on AI-1A but does not reach AI-2. AI-1A also owns the ai family's embeddings status and doctor rows, which its 1.1 builds.",
+   "rationale": "map review: D51: AI-1A owns #25095 through #25085 once AI-2's tree_nodes drop it, and its goal names native embedding generation (1.2, POST /api/embeddings). 1.2 depends only on 1.1, and AI-1B's 2.1 depends on 1.2; AI-1B's 5.1.1 (#25106) and 5.2.1-5.2.2 (#25107) cover POST /api/embeddings as one of the six ai rows, and AI-1B depends on AI-1A but does not reach AI-2. AI-1A also owns the ai family's embeddings status and doctor rows, which its 1.1 builds.",
    "prefill_disposition": "chunk",
    "prefill_target": "AI-2",
    "changed": true,

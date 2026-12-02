@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_export_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/export",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/e830a9a9-6d6d-5ccd-b13d-ad29ec1df7f8/export",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "8fdadc2f-9a5a-51fd-a662-7053a8bbbe95"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_export_browser.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "skill_id": "e830a9a9-6d6d-5ccd-b13d-ad29ec1df7f8",
+      "name": "syn-a-a438262698",
+      "filename": "syn-a-a438262698/SKILL.md",
+      "content": "---\ndescription: Synthetic skill a for a corpus case.\nname: syn-a-a438262698\nversion: 1.0.0\n---\n\n# Synthetic a\n\nStep one.\n"
+    }
+  },
+  "mask": []
+}

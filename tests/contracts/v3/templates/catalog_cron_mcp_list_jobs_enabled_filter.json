@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_list_jobs_enabled_filter",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:list_cron_jobs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "list_cron_jobs",
+    "arguments": {
+      "project_id": "9dcde726-a42c-5859-8609-15889059e5d0",
+      "enabled": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_list_jobs_enabled_filter.sql"
+    }
+  ],
+  "mask": []
+}

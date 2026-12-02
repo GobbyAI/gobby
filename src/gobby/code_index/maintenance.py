@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from gobby.code_index.cleanup import purge_missing_project
 from gobby.code_index.eligibility import resolve_indexed_project
+from gobby.code_index.gcode_errors import GcodeProjectNoLongerOrphanedError
 from gobby.code_index.gcode_gateway import (
     GcodeDaemonConfigUnavailableError,
     GcodeProjectNotFoundError,
@@ -124,8 +125,14 @@ async def _run_maintenance(
     if gcode_gateway is not None and factory is None:
         logger.error("Maintenance reindex skipped: launch factory is not configured")
 
-    active_project_ids = {str(project.id) for project in projects}
-    for stale_project_id in set(missing_root_observations) - active_project_ids:
+    # List namespaces once per pass. Prefer an active project's launch and otherwise use
+    # a maintenance target that can be opened without a checkout.
+    list_graph_projects = bool(context.config.graph_enabled)
+    graph_project_ids: list[str] = []
+
+    indexed_project_ids = {str(project.id) for project in projects}
+    active_local_ids: list[str] = []
+    for stale_project_id in set(missing_root_observations) - indexed_project_ids:
         missing_root_observations.pop(stale_project_id, None)
 
     for project in projects:
@@ -160,6 +167,7 @@ async def _run_maintenance(
             await _reconcile_stale_selector(context, project_id, "missing_root")
             continue
 
+        active_local_ids.append(project_id)
         if (
             gcode_gateway is not None
             and factory is not None
@@ -173,6 +181,9 @@ async def _run_maintenance(
                     result = await gcode_gateway.maintenance_index(
                         root, timeout=index_timeout, env=launch.env
                     )
+                    if list_graph_projects:
+                        list_graph_projects = False
+                        graph_project_ids = await _list_graph_projects(context, root, launch.env)
                 daemon_config_breaker.record_success()
                 if result.returncode == 3:
                     logger.debug(
@@ -232,6 +243,97 @@ async def _run_maintenance(
                 community_label_batch_size,
             )
 
+    if list_graph_projects:
+        graph_project_ids = await _list_graph_projects_without_root(context, active_local_ids)
+    if graph_project_ids:
+        await _adopt_unknown_graph_projects(context, graph_project_ids)
+
+
+async def _list_graph_projects_without_root(
+    context: CodeIndexContext, active_local_ids: list[str]
+) -> list[str]:
+    targets = await context.run_db(
+        context.storage.graph_listing_maintenance_targets, active_local_ids
+    )
+    if not targets:
+        return await _list_graph_namespaces_in_daemon(context)
+    gateway = context.gcode_gateway
+    factory = context.launch_factory
+    if gateway is None or factory is None:
+        return []
+    breaker = context.daemon_config_breaker
+    for project_id in targets:
+        if not breaker.should_attempt():
+            break
+        listing_started = False
+        graph_project_ids: list[str] = []
+        try:
+            async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
+                listing_started = True
+                graph_project_ids = await gateway.graph_projects_for_id(project_id, env=launch.env)
+        except Exception as error:
+            if isinstance(error, GcodeDaemonConfigUnavailableError):
+                breaker.record_failure()
+            else:
+                breaker.record_inconclusive()
+            if listing_started:
+                # An admitted listing that fails stays fail-closed: no fallback this pass.
+                logger.warning(
+                    "Listing code-index graph projects failed; adopting none this pass: %s", error
+                )
+                return []
+            logger.warning("Graph namespace listing launch failed for %s: %s", project_id, error)
+        else:
+            breaker.record_success()
+            return graph_project_ids
+    # No launch was admitted this pass, so the daemon reads the namespaces itself.
+    return await _list_graph_namespaces_in_daemon(context)
+
+
+async def _list_graph_namespaces_in_daemon(context: CodeIndexContext) -> list[str]:
+    """With no admitted launch to run gcode under, the daemon reads the namespaces itself."""
+    lister = context.graph_namespace_lister
+    if lister is None:
+        return []
+    try:
+        return await lister()
+    except Exception as error:
+        logger.warning(
+            "Listing code-index graph namespaces failed; adopting none this pass: %s", error
+        )
+        return []
+
+
+async def _list_graph_projects(
+    context: CodeIndexContext, root: Path, env: dict[str, str]
+) -> list[str]:
+    """The graph's project namespaces, or none when gcode cannot list them this pass."""
+    gateway = context.gcode_gateway
+    if gateway is None:
+        return []
+    try:
+        return await gateway.graph_projects(root, env=env)
+    except Exception as error:
+        logger.warning(
+            "Listing code-index graph projects failed; adopting none this pass: %s", error
+        )
+        return []
+
+
+async def _adopt_unknown_graph_projects(
+    context: CodeIndexContext, graph_project_ids: list[str]
+) -> None:
+    """Give graph namespaces the hub does not know a hub row, then sweep them as orphans.
+
+    The graph was read before the hub, so an id a live index is writing already has its
+    state row and is never adopted.
+    """
+    adopted = await context.run_db(context.storage.adopt_unknown_graph_projects, graph_project_ids)
+    if not adopted:
+        return
+    logger.info("Adopted %d code-index graph project(s) unknown to the hub", len(adopted))
+    await _sweep_orphaned_index_projects(context)
+
 
 async def _registry_state(context: CodeIndexContext, project_id: str) -> tuple[bool, bool]:
     raw = await context.run_db(context.storage.get_registry_project, project_id)
@@ -246,7 +348,9 @@ async def _reconcile_stale_selector(context: CodeIndexContext, project_id: str, 
     if exists and factory is not None and gateway is not None:
         try:
             async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
-                await gateway.graph_clear(project_id, env=launch.env)
+                graph = await gateway.graph_clear(project_id, env=launch.env)
+                if graph.get("success", True) is False:
+                    raise RuntimeError(graph.get("error", "gcode graph clear failed"))
                 await gateway.vector_clear(project_id=project_id, env=launch.env)
         except Exception:
             logger.exception(
@@ -274,33 +378,49 @@ async def _reconcile_stale_selector(context: CodeIndexContext, project_id: str, 
 async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
     """Purge indexed projects that no machine selects and no registry row owns.
 
-    Projections go first under a per-project maintenance grant; the hub row (and
-    its cascaded files, symbols, calls, chunks, imports) goes only after both
-    stores confirmed. A disabled or unavailable store retains the row for a later
-    pass rather than stranding projections nothing references.
+    Projections go first under a per-project maintenance grant: the graph clear
+    when the graph store is enabled, the vector clear when the embedding store is.
+    Each enabled store is cleared even while the other is disabled. The hub row
+    (and its cascaded files, symbols, calls, chunks, imports, and its overlay pins)
+    goes only after both stores confirmed; a disabled or failing store retains
+    the row for a later pass rather than stranding projections nothing references.
+    A failed clear or purge is logged to the maintenance log, keeps that orphan for
+    the next pass, and never stops the sweep or the pass; the sweep's warning
+    counts every orphan that failed.
     """
     gateway = context.gcode_gateway
     factory = context.launch_factory
     if gateway is None or factory is None:
         logger.debug("Orphaned code-index sweep skipped: gcode launch path unavailable")
         return 0
-    if not context.config.graph_enabled or not context.config.embedding_enabled:
-        logger.debug("Orphaned code-index sweep skipped: a projection store is disabled")
+    graph_enabled = context.config.graph_enabled
+    embedding_enabled = context.config.embedding_enabled
+    if not graph_enabled and not embedding_enabled:
+        logger.debug("Orphaned code-index sweep skipped: both projection stores are disabled")
         return 0
 
     orphan_ids = await context.run_db(context.storage.list_orphaned_index_projects)
     purged = 0
+    failed = 0
     for project_id in orphan_ids:
         try:
             async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
-                graph = await gateway.graph_clear(project_id, env=launch.env)
-                if graph.get("success", True) is False:
-                    raise RuntimeError(graph.get("error", "gcode graph clear failed"))
-                vectors = await gateway.vector_clear(
-                    project_id=project_id, drop_collection=True, env=launch.env
-                )
-                if vectors.get("success", True) is False:
-                    raise RuntimeError(vectors.get("error", "gcode vector clear failed"))
+                if graph_enabled:
+                    graph = await gateway.graph_clear(project_id, orphan_only=True, env=launch.env)
+                    if graph.get("success", True) is False:
+                        raise RuntimeError(graph.get("error", "gcode graph clear failed"))
+                if embedding_enabled:
+                    vectors = await gateway.vector_clear(
+                        project_id=project_id,
+                        drop_collection=True,
+                        orphan_only=True,
+                        env=launch.env,
+                    )
+                    if vectors.get("success", True) is False:
+                        raise RuntimeError(vectors.get("error", "gcode vector clear failed"))
+        except GcodeProjectNoLongerOrphanedError:
+            logger.info("Orphaned code-index project %s came back alive; clear refused", project_id)
+            continue
         except Exception as error:
             logger.warning(
                 "Orphaned code-index project %s projection cleanup failed; retaining for retry",
@@ -313,8 +433,33 @@ async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
                 project_id=project_id,
                 error=error,
             )
+            failed += 1
             continue
-        counts = await context.run_db(context.storage.purge_index_project, project_id)
+        if not (graph_enabled and embedding_enabled):
+            logger.debug(
+                "Orphaned code-index project %s kept: a projection store is disabled",
+                project_id,
+            )
+            continue
+        try:
+            counts = await context.run_db(context.storage.purge_index_project, project_id)
+        except Exception as error:
+            logger.warning(
+                "Orphaned code-index project %s purge failed; retaining for retry",
+                project_id,
+                exc_info=True,
+            )
+            log_gcode_maintenance_exception(
+                log_file=context.config.maintenance_log_file,
+                event="orphan_purge",
+                project_id=project_id,
+                error=error,
+            )
+            failed += 1
+            continue
+        if not counts.get("projects", 0):
+            logger.info("Orphaned code-index project %s came back alive; purge refused", project_id)
+            continue
         purged += 1
         logger.info(
             "Purged orphaned code-index project %s (files=%s symbols=%s calls=%s chunks=%s)",
@@ -326,6 +471,12 @@ async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
         )
     if purged:
         logger.info("Purged %d orphaned code-index project(s)", purged)
+    if failed:
+        logger.warning(
+            "%d orphaned code-index project(s) failed cleanup or purge this pass; "
+            "retaining them for retry",
+            failed,
+        )
     return purged
 
 

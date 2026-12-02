@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_update_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/rules/{name}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/rules/synthetic-tpl-rule-update",
+    "query": {},
+    "headers": {},
+    "body": {
+      "description": "Synthetic updated description.",
+      "priority": 50
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_rules_update_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "rule": {
+        "id": "78a650fc-797b-51f3-902c-c7f25b6395f7",
+        "name": "synthetic-tpl-rule-update",
+        "event": "task_close",
+        "effects": [
+          {
+            "reason": "synthetic-tpl",
+            "type": "block"
+          }
+        ],
+        "group": null,
+        "when": "False",
+        "match": null,
+        "enabled": true,
+        "priority": 50,
+        "description": "Synthetic updated description.",
+        "source": "installed",
+        "tags": [
+          "synthetic"
+        ],
+        "warnings": []
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_project_without_checkout",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "b2756012-b6ec-5876-99e3-93c9e702a4a7"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_http_status_project_without_checkout.sql"
+    }
+  ],
+  "mask": []
+}

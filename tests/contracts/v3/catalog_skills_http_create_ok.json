@@ -1,0 +1,153 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_create_ok",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP POST /api/skills",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "a98856d9-2548-5d02-b91c-d8ea1c1ecbee"
+    },
+    "body": {
+      "name": "syn-a-4dc5fa45b5",
+      "description": "Synthetic skill created by a corpus case.",
+      "content": "# S\n\nOne.\n",
+      "version": "1.2.0",
+      "license": "MIT",
+      "allowed_tools": [
+        "Read"
+      ],
+      "metadata": {
+        "category": "synthetic"
+      },
+      "project_id": "a98856d9-2548-5d02-b91c-d8ea1c1ecbee"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "4bafffad-4cbe-58d6-816f-37c599c22422",
+      "name": "syn-a-4dc5fa45b5",
+      "description": "Synthetic skill created by a corpus case.",
+      "content": "# S\n\nOne.\n",
+      "version": "1.2.0",
+      "license": "MIT",
+      "compatibility": null,
+      "allowed_tools": [
+        "Read"
+      ],
+      "metadata": {
+        "category": "synthetic"
+      },
+      "source_path": null,
+      "source_type": "local",
+      "source_ref": null,
+      "hub_name": null,
+      "hub_slug": null,
+      "hub_version": null,
+      "enabled": true,
+      "always_apply": false,
+      "injection_format": "summary",
+      "project_id": "a98856d9-2548-5d02-b91c-d8ea1c1ecbee",
+      "source": "project",
+      "deleted_at": null,
+      "created_at": "@ts:1@",
+      "updated_at": "@ts:1@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "4bafffad-4cbe-58d6-816f-37c599c22422",
+            "name": "syn-a-4dc5fa45b5",
+            "description": "Synthetic skill created by a corpus case.",
+            "content": "# S\n\nOne.\n",
+            "version": "1.2.0",
+            "license": "MIT",
+            "compatibility": null,
+            "allowed_tools": [
+              "Read"
+            ],
+            "metadata": {
+              "category": "synthetic"
+            },
+            "source_type": "local",
+            "enabled": true,
+            "always_apply": false,
+            "injection_format": "summary",
+            "project_id": "a98856d9-2548-5d02-b91c-d8ea1c1ecbee",
+            "source": "project"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "skill_event",
+          "event": "skill_created",
+          "skill_id": "4bafffad-4cbe-58d6-816f-37c599c22422",
+          "timestamp": "@ts:1@"
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/created_at": "ts_rank",
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

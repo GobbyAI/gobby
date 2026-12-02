@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_file_cursor_skipped_prefix",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c92d1fd38e3464e54b0fe87a5f9723f1cbbdc84a"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill_file",
+    "arguments": {
+      "cursor": {
+        "@b64json": {
+          "version": 1,
+          "kind": "file",
+          "view": "full",
+          "skill_id": "1ef0342b-c4a2-5c1e-8409-1cfc4ccd0033",
+          "path": "references/area/guide.md",
+          "level": null,
+          "content_hash": "a1db19631a81b326226558063d274fdf4b5ea31903c13a49c611f2cabdfa0141",
+          "offset": 5
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_file_cursor_skipped_prefix.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "view": "full",
+      "file": {
+        "skill_id": "1ef0342b-c4a2-5c1e-8409-1cfc4ccd0033",
+        "skill_name": "syn-cursor-51",
+        "path": "references/area/guide.md",
+        "file_type": "reference",
+        "size_bytes": 43,
+        "content_hash": "a1db19631a81b326226558063d274fdf4b5ea31903c13a49c611f2cabdfa0141",
+        "content": "thetic reference\n\nA synthetic detail.\n"
+      },
+      "page": {
+        "start_byte": 5,
+        "end_byte": 43,
+        "total_bytes": 43,
+        "complete": true,
+        "next_cursor": null,
+        "content_hash": "a1db19631a81b326226558063d274fdf4b5ea31903c13a49c611f2cabdfa0141"
+      }
+    }
+  },
+  "mask": []
+}

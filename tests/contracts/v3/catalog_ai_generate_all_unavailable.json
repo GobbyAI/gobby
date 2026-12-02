@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_all_unavailable",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_baseline",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture.",
+      "candidates": [
+        "endpoint:synthetic-empty/synthetic-missing",
+        "endpoint:synthetic-other/synthetic-missing"
+      ]
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "code": "capability_unavailable",
+      "capability": "text_generate",
+      "provider": null,
+      "model": null,
+      "reason": "All text generation candidates unavailable: endpoint:synthetic-empty/synthetic-missing: CapabilityUnavailableError: No text_generate binding registered for provider 'endpoint:synthetic-empty'. (provider=endpoint:synthetic-empty) (model=synthetic-missing); endpoint:synthetic-other/synthetic-missing: CapabilityUnavailableError: No text_generate binding registered for provider 'endpoint:synthetic-other'. (provider=endpoint:synthetic-other) (model=synthetic-missing)"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_list_default",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "6e974f44-3a87-55d5-850b-8b45a4cc4309"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_list_default.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "skills": [
+        {
+          "id": "810020b2-7bc3-5333-8c20-e266483e3dc5",
+          "name": "syn-g-f99fc1ef8d",
+          "description": "Synthetic skill g for a corpus case.",
+          "content": "# Synthetic g\n\nStep one.\n",
+          "version": "1.0.0",
+          "license": null,
+          "compatibility": null,
+          "allowed_tools": null,
+          "metadata": null,
+          "source_path": null,
+          "source_type": "local",
+          "source_ref": null,
+          "hub_name": null,
+          "hub_slug": null,
+          "hub_version": null,
+          "enabled": true,
+          "always_apply": false,
+          "injection_format": "summary",
+          "project_id": null,
+          "source": "installed",
+          "deleted_at": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_template_put_stale",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP PUT /api/config/template",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 999999,
+      "content": "{}\n"
+    }
+  },
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "revision_conflict",
+        "message": "Configuration revision is stale",
+        "path": [
+          "expected_revision"
+        ],
+        "retryable": true,
+        "expected_revision": 999999,
+        "actual_revision": 1
+      }
+    }
+  },
+  "mask": []
+}

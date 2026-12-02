@@ -895,11 +895,7 @@ def test_app_lifecycle_starts_are_censused() -> None:
         if not isinstance(node, ast.Call):
             continue
         leaf = _call_leaf(node.func)
-        if leaf in {
-            "start",
-            "start_vision_temp_cleanup_task",
-            *CREATE_CALLS,
-        } or _is_hook_manager_construction(node):
+        if leaf in {"start", *CREATE_CALLS} or _is_hook_manager_construction(node):
             sites.add(f"src/gobby/servers/_app_lifecycle.py:{node.lineno}")
     assert sites == cites
 

@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_auth_bootstrap_key",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "catalog ai matrix bootstrap_key"
+    }
+  },
+  "mask": []
+}

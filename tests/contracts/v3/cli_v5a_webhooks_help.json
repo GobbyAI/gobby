@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_webhooks_help",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby webhooks",
+  "invocation": {
+    "argv": [
+      "webhooks",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby webhooks [OPTIONS] COMMAND [ARGS]...\n\n  Manage webhook endpoints.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list  List configured webhook endpoints.\n  test  Test a webhook endpoint by sending a test event.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

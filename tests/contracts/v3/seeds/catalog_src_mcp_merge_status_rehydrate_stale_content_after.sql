@@ -1,0 +1,1 @@
+UPDATE merge_conflicts SET ours_content = 'Stale synthetic ours', theirs_content = 'Stale synthetic theirs' WHERE resolution_id = (SELECT id FROM merge_resolutions WHERE worktree_id = 'd1000217-4000-4f00-8a01-000000000001');

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_mcp_expose_funnel_bad_port",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui mcp-expose",
+  "invocation": {
+    "argv": [
+      "ui",
+      "mcp-expose",
+      "--funnel",
+      "--port",
+      "8000"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_reset.sql"
+    }
+  ],
+  "mask": []
+}

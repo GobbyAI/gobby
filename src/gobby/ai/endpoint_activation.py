@@ -26,7 +26,6 @@ from gobby.ai.codex_endpoint import (
     codex_endpoint_provider_id,
     codex_event_text,
 )
-from gobby.ai.vision import CodexEndpointVisionExtractAdapter, VisionExtractRequest
 from gobby.config.ai import GenerationEndpointConfig
 from gobby.config.app import DaemonConfig
 from gobby.llm.local_provider_adapters import create_local_provider_adapter
@@ -90,17 +89,12 @@ def _activation_result(
             "probed_tools": probed_tools,
         }
     )
-    return EndpointActivationResult(
-        endpoint=updated,
-        vision_enabled="image" in input_modalities,
-        diagnostics=diagnostics,
-    )
+    return EndpointActivationResult(endpoint=updated, diagnostics=diagnostics)
 
 
 @dataclass(frozen=True)
 class EndpointActivationResult:
     endpoint: GenerationEndpointConfig
-    vision_enabled: bool
     diagnostics: dict[str, str] = field(default_factory=dict)
 
 
@@ -263,11 +257,7 @@ async def _probe_tool_context_and_resume(
         await resumed.stop()
 
 
-async def _probe_vision(
-    endpoint_name: str,
-    endpoint: GenerationEndpointConfig,
-    daemon_config: DaemonConfig,
-) -> None:
+async def _probe_vision(endpoint_name: str, endpoint: GenerationEndpointConfig) -> None:
     color, image_bytes = _probe_color()
     with tempfile.TemporaryDirectory(prefix="gobby-endpoint-vision-") as temp_dir:
         image_path = Path(temp_dir) / "probe.png"
@@ -290,21 +280,6 @@ async def _probe_vision(
             _check_vision_probe_reply("Responses", text, color)
         finally:
             await client.stop()
-
-        adapter = CodexEndpointVisionExtractAdapter(daemon_config, endpoint_name)
-        try:
-            extracted = await adapter.extract(
-                VisionExtractRequest(
-                    image_path=str(image_path),
-                    provider=f"endpoint:{endpoint_name}",
-                    model=endpoint.model,
-                    context="Describe the solid-color image.",
-                )
-            )
-            if not extracted:
-                raise EndpointActivationError("Daemon vision extraction returned no text")
-        finally:
-            await adapter.stop()
 
 
 def _redact(message: str, api_key: str) -> str:
@@ -379,7 +354,7 @@ async def probe_responses_endpoint(
 
         input_modalities = ["text"]
         try:
-            await _retry_activation(lambda: _probe_vision(endpoint_name, endpoint, daemon_config))
+            await _retry_activation(lambda: _probe_vision(endpoint_name, endpoint))
             input_modalities = ["text", "image"]
         except Exception as exc:
             input_modalities = ["text"]

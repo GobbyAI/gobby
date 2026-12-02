@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_health_not_running",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby health",
+  "invocation": {
+    "argv": [
+      "health"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

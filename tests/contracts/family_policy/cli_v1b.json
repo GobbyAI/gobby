@@ -1,0 +1,16 @@
+{
+  "family": "cli_v1b",
+  "cannot_record": [
+    {"item": "CLI gobby auth key success path", "reason": "--show, --rotate and --mint need an api_key_id in bootstrap.yaml, which the sealed CLI bootstrap does not carry, so each stops at 'no API key is enrolled'; --rotate and --mint would also print or publish a newly minted key", "owner": "V1B native tests"},
+    {"item": "CLI gobby auth key list success path", "reason": "Lists keys only for an enrolled api_key_id, which the sealed CLI bootstrap does not carry", "owner": "V1B native tests"},
+    {"item": "CLI gobby auth key revoke success path", "reason": "Revokes only for an enrolled api_key_id, which the sealed CLI bootstrap does not carry, and needs a second key minted first", "owner": "V1B native tests"},
+    {"item": "CLI gobby auth login success path", "reason": "Enrolls a remote-mode node against a hub and mints an API key, which no golden may carry; the sealed bootstrap is datastore_mode local, and V1B records the row as dropped", "owner": "V1B native tests"},
+    {"item": "CLI gobby ui build success path", "reason": "Needs a web/ source tree with package.json, which no CLI cwd fixture provides and ui.web_dir cannot name from a seed", "owner": "V1B native tests"},
+    {"item": "CLI gobby ui dev success path", "reason": "Needs a web/ source tree with package.json, which no CLI cwd fixture provides and ui.web_dir cannot name from a seed", "owner": "V1B native tests"},
+    {"item": "CLI gobby ui install-deps success path", "reason": "Needs a web/ source tree with package.json, which no CLI cwd fixture provides and ui.web_dir cannot name from a seed", "owner": "V1B native tests"},
+    {"item": "CLI gobby ui expose success path", "reason": "Changes Tailscale Serve state, whose mutations GOBBY_TEST_PROTECT refuses, and the tailscale stub answers no serve status", "owner": "V1B native tests"},
+    {"item": "CLI gobby ui mcp-expose success path", "reason": "Changes Tailscale Serve or Funnel state, whose mutations GOBBY_TEST_PROTECT refuses, and the tailscale stub answers no serve status", "owner": "V1B native tests"},
+    {"item": "CLI gobby ui sign-in-link success path", "reason": "Prints a minted one-time browser sign-in URL, a credential no golden may carry", "owner": "V1B native tests"}
+  ],
+  "admits": []
+}

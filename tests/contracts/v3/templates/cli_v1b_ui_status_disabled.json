@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_status_disabled",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui status",
+  "invocation": {
+    "argv": [
+      "ui",
+      "status"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_reset.sql"
+    }
+  ],
+  "mask": []
+}

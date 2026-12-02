@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_render_synthetic_template_missing_variable",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "daemon": "own",
+  "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "start_expansion_run",
+    "arguments": {
+      "task_id": "#1",
+      "project": "22fdae0e-b7ed-5411-8b14-e0fc3617e9b7",
+      "subscribe_caller": false
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller", "agent": "synthetic-plain"}},
+    {"git": "synthetic-plan"},
+    {
+      "http": {
+        "method": "PUT",
+        "path": "/api/config/prompts/expansion/system",
+        "credential": "operator",
+        "body": {"content": "Synthetic expansion instructions."}
+      }
+    },
+    {
+      "http": {
+        "method": "PUT",
+        "path": "/api/config/prompts/expansion/user",
+        "credential": "operator",
+        "body": {"content": "Synthetic expansion template for {{ synthetic_missing_variable }}."}
+      }
+    },
+    {"sql": "catalog_plans_mcp_render_synthetic_template_missing_variable.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "expansion_runs",
+      "key": ["parent_task_id"],
+      "columns": ["parent_task_id", "status", "error", "plan_file"],
+      "order": "set"
+    }
+  ],
+  "post_answer_wait": {
+    "row": {
+      "table": "expansion_runs",
+      "where": {"project_id": "22fdae0e-b7ed-5411-8b14-e0fc3617e9b7"},
+      "column": "status",
+      "in": ["failed", "completed", "cancelled"]
+    },
+    "deadline_seconds": 30
+  },
+  "side_effects": [],
+  "normalizers": {
+    "/response/result/run_id": "uuid_ordinal",
+    "/response/result/run/id": "uuid_ordinal",
+    "/response/result/run/run_id": "uuid_ordinal",
+    "/response/result/run/triggering_session_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_checkout_free_project",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "00000000-0000-0000-0000-000000000002"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

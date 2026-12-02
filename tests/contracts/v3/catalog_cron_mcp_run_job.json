@@ -1,0 +1,84 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_run_job",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:run_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "run_cron_job",
+    "arguments": {
+      "job_id": "ed280b09-dedc-5d5f-a092-5bc63469bfe3"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_run_job.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run": {
+        "id": "@uuid:1@",
+        "cron_job_id": "ed280b09-dedc-5d5f-a092-5bc63469bfe3",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "triggered_at": "@ts@",
+        "started_at": null,
+        "completed_at": null,
+        "status": "pending",
+        "output": null,
+        "error": null,
+        "agent_run_id": null,
+        "pipeline_execution_id": null,
+        "scheduler_owner": "@uuid:2@",
+        "child": null,
+        "created_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "cron_job_id",
+        "machine_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "cron_job_id": "ed280b09-dedc-5d5f-a092-5bc63469bfe3",
+            "machine_id": "21000000-0000-4000-8000-000000000002"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/run/id": "uuid_ordinal",
+    "/response/result/run/triggered_at": "timestamp",
+    "/response/result/run/created_at": "timestamp",
+    "/response/result/run/scheduler_owner": "uuid_ordinal"
+  },
+  "mask": []
+}

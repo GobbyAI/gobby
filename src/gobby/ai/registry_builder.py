@@ -57,7 +57,6 @@ def build_daemon_ai_capability_registry(
     ]
     bindings.extend(_generation_endpoint_text_bindings(config, feature_models_by_provider))
     bindings.extend(_generation_endpoint_tool_bindings(config, feature_models_by_provider))
-    bindings.extend(_generation_endpoint_vision_bindings(config, feature_models_by_provider))
     bindings.extend(_audio_bindings(config, whisper_runtime_available))
 
     for entry in provider_metadata():
@@ -79,14 +78,6 @@ def build_daemon_ai_capability_registry(
             bindings.append(tool_chat_binding)
         if entry.provider == "agy":
             continue
-        vision_binding = _vision_extract_binding(
-            entry,
-            installed,
-            feature_models_by_provider,
-            provider_install_probe_ttl_seconds,
-        )
-        if vision_binding is not None:
-            bindings.append(vision_binding)
         bindings.append(
             _provider_binding(
                 AICapability.AGENT_SPAWN,
@@ -457,91 +448,6 @@ def _generation_endpoint_models(
     return tuple(models)
 
 
-def _vision_extract_binding(
-    entry: ProviderMetadata,
-    provider_installed: Callable[[ProviderMetadata], bool],
-    feature_models_by_provider: Mapping[str, tuple[str, ...]],
-    provider_install_probe_ttl_seconds: float,
-) -> CapabilityBinding | None:
-    metadata = _metadata_for_generation_binding(entry)
-    models = feature_models_by_provider.get(_normalize_provider(entry.provider), ())
-
-    adapter_style = _vision_extract_adapter_style(entry.provider)
-    if adapter_style is None:
-        return None
-
-    if entry.provider != "claude":
-        return CapabilityBinding.unavailable(
-            AICapability.VISION_EXTRACT,
-            entry.provider,
-            adapter_style=adapter_style,
-            reason=(
-                "No daemon vision_extract adapter has proven image payload support for "
-                f"{entry.display_name}."
-            ),
-            models=models,
-            metadata=metadata,
-        )
-
-    installed = provider_installed(entry)
-    return CapabilityBinding(
-        capability=AICapability.VISION_EXTRACT,
-        provider=entry.provider,
-        adapter_style=adapter_style,
-        available=installed,
-        reason=f"{entry.display_name} CLI is not installed.",
-        models=models,
-        metadata=metadata,
-        availability_probe=partial(provider_installed, entry),
-        availability_probe_ttl_seconds=provider_install_probe_ttl_seconds,
-    )
-
-
-def _generation_endpoint_vision_bindings(
-    config: DaemonConfig | None,
-    feature_models_by_provider: Mapping[str, tuple[str, ...]],
-) -> tuple[CapabilityBinding, ...]:
-    if config is None:
-        return ()
-    endpoints = config.ai.generation.endpoints
-    bindings: list[CapabilityBinding] = []
-    for name, endpoint in endpoints.items():
-        if endpoint.input_modalities is None or "image" not in endpoint.input_modalities:
-            continue
-        provider = endpoint_provider(name)
-        bindings.append(
-            CapabilityBinding(
-                capability=AICapability.VISION_EXTRACT,
-                provider=provider,
-                adapter_style=(
-                    AIAdapterStyle.DAEMON
-                    if endpoint.wire_api == "responses"
-                    else AIAdapterStyle.OPENAI_COMPATIBLE
-                ),
-                available=True,
-                models=_generation_endpoint_models(
-                    provider,
-                    endpoint.model,
-                    feature_models_by_provider,
-                ),
-                metadata={
-                    "display_name": name,
-                    "api_base": endpoint.api_base,
-                    "endpoint": name,
-                    "execution_provider": (
-                        "codex" if endpoint.wire_api == "responses" else provider
-                    ),
-                    "protocol": endpoint.protocol,
-                    "wire_api": endpoint.wire_api,
-                    "model": endpoint.model,
-                    "probed_model": endpoint.probed_model,
-                    "input_modalities": list(endpoint.input_modalities),
-                },
-            )
-        )
-    return tuple(bindings)
-
-
 def _metadata_for_generation_binding(entry: ProviderMetadata) -> dict[str, object]:
     return {
         "display_name": entry.display_name,
@@ -583,7 +489,7 @@ _TOOL_CHAT_EXECUTABLE_STYLES: frozenset[AIAdapterStyle] = frozenset(
 
 
 def _tool_chat_adapter_style(provider: str) -> AIAdapterStyle | None:
-    # tool_chat is an agentic capability, so it mirrors vision_extract's
+    # tool_chat is an agentic capability, so it uses each provider's agentic
     # transport classification, NOT text_generate's. grok drives its own
     # loop over ACP; droid via its CLI; codex via the app-server daemon; claude
     # via the Agent SDK. AGY can spawn agents, but its global-only MCP config
@@ -716,18 +622,6 @@ def _tool_chat_endpoint_unavailable_reason(
     return None
 
 
-def _vision_extract_adapter_style(provider: str) -> AIAdapterStyle | None:
-    if provider == "claude":
-        return AIAdapterStyle.LLM_PROVIDER
-    if provider == "codex":
-        return AIAdapterStyle.DAEMON
-    if provider == "grok":
-        return AIAdapterStyle.ACP
-    if provider == "droid":
-        return AIAdapterStyle.CLI
-    return None
-
-
 def _provider_binding(
     capability: AICapability,
     entry: ProviderMetadata,
@@ -815,10 +709,6 @@ def _agy_unavailable_bindings() -> tuple[CapabilityBinding, ...]:
                 AICapability.TOOL_CHAT,
                 "Antigravity configures MCP servers only globally; a per-request controlled-tool set "
                 "cannot be confined to one process",
-            ),
-            (
-                AICapability.VISION_EXTRACT,
-                "Antigravity accepts no image input; vision requires the model to open a file path itself",
             ),
         )
     )

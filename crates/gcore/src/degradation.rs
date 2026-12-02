@@ -135,12 +135,12 @@ fn is_run(text: &str, base: fn(&char) -> bool, extra: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| base(&c) || extra.contains(c))
 }
 
-/// Why a modality capability (transcription, translation, vision, or a daemon
+/// Why a modality capability (transcription, translation, or a daemon
 /// capability probe) degraded.
 ///
 /// The serialized snake_case names double as the marker strings written into
-/// vault frontmatter (`transcription_degradation`, `vision_degradation`,
-/// `media_degradation`) and daemon capability reports, so variants must keep
+/// vault frontmatter (`transcription_degradation`, `media_degradation`) and
+/// daemon capability reports, so variants must keep
 /// their names stable; use [`Self::as_str`] when embedding a marker in text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -163,8 +163,6 @@ pub enum ModalityDegradationReason {
     TranslationError,
     /// Translation is not compiled in or configured.
     TranslationUnavailable,
-    /// Vision extraction was attempted and failed.
-    VisionError,
 }
 
 impl ModalityDegradationReason {
@@ -180,7 +178,6 @@ impl ModalityDegradationReason {
             Self::TranscriptionError => "transcription_error",
             Self::TranslationError => "translation_error",
             Self::TranslationUnavailable => "translation_unavailable",
-            Self::VisionError => "vision_error",
         }
     }
 }
@@ -245,7 +242,6 @@ mod tests {
             ModalityDegradationReason::TranscriptionError,
             ModalityDegradationReason::TranslationError,
             ModalityDegradationReason::TranslationUnavailable,
-            ModalityDegradationReason::VisionError,
         ] {
             let serialized = serde_json::to_value(reason).expect("serialize reason");
             assert_eq!(

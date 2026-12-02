@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_search_unknown_hub",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635",
+    "known_bad_candidate:cli-skills-search-hides-unknown-hub"
+  ],
+  "ledger_key": "CLI gobby skills search",
+  "invocation": {
+    "argv": [
+      "skills",
+      "search",
+      "synthetic-orchard",
+      "--hub",
+      "synthetic-missing"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "No skills found matching your query.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

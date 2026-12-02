@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_rebalance_tab_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby workspaces rebalance-tab",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "rebalance-tab",
+      "a3110000-0000-4000-8000-000000000012",
+      "--columns",
+      "120",
+      "--rows",
+      "24"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_workspace.sql"
+    },
+    {
+      "sql": "cli_v3_workspace_layout.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "workspace_tabs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "layout"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

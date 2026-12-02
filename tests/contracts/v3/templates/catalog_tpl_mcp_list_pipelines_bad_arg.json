@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_pipelines_bad_arg",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "ledger_key": "MCP gobby-workflows:list_pipelines",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_pipelines",
+    "arguments": {
+      "enabled": "synthetic-not-bool"
+    }
+  },
+  "mask": []
+}

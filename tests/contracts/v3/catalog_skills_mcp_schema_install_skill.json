@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_schema_install_skill",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "install_skill",
+      "project_id": "a3b8bdcd-e8e6-56fb-a2d6-22953350f003"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "@mask@",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "install_skill",
+          "description": "@mask@",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string"
+              },
+              "project_scoped": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": [
+    "/response/result/content/0/text",
+    "/response/result/structuredContent/tool/description"
+  ]
+}

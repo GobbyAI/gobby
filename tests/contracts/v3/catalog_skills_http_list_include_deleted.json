@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_list_include_deleted",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills",
+    "query": {
+      "project_id": "76b8f565-e944-5227-92b2-cfe4bccbc2eb",
+      "include_deleted": "true",
+      "category": "syn-c-192434c989"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "76b8f565-e944-5227-92b2-cfe4bccbc2eb"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_list_include_deleted.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "skills": [
+        {
+          "id": "e479cdf3-2a7e-500a-a60a-215355ff5d4d",
+          "name": "syn-gone-d17f63a3dd",
+          "description": "Synthetic skill gone for a corpus case.",
+          "content": "# Synthetic gone\n\nStep one.\n",
+          "version": "1.0.0",
+          "license": null,
+          "compatibility": null,
+          "allowed_tools": null,
+          "metadata": {
+            "category": "syn-c-192434c989"
+          },
+          "source_path": null,
+          "source_type": "local",
+          "source_ref": null,
+          "hub_name": null,
+          "hub_slug": null,
+          "hub_version": null,
+          "enabled": true,
+          "always_apply": false,
+          "injection_format": "summary",
+          "project_id": "76b8f565-e944-5227-92b2-cfe4bccbc2eb",
+          "source": "project",
+          "deleted_at": "2026-01-02T00:00:00+00:00",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        },
+        {
+          "id": "441de16a-b0de-5efd-8d7f-4453c27b5f60",
+          "name": "syn-live-43643326ce",
+          "description": "Synthetic skill live for a corpus case.",
+          "content": "# Synthetic live\n\nStep one.\n",
+          "version": "1.0.0",
+          "license": null,
+          "compatibility": null,
+          "allowed_tools": null,
+          "metadata": {
+            "category": "syn-c-192434c989"
+          },
+          "source_path": null,
+          "source_type": "local",
+          "source_ref": null,
+          "hub_name": null,
+          "hub_slug": null,
+          "hub_version": null,
+          "enabled": true,
+          "always_apply": false,
+          "injection_format": "summary",
+          "project_id": "76b8f565-e944-5227-92b2-cfe4bccbc2eb",
+          "source": "project",
+          "deleted_at": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

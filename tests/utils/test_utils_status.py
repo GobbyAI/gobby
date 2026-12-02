@@ -227,6 +227,37 @@ class TestFormatStatusMessage:
 
         assert "MCP: server1 — 2 consecutive failures: Connection reset" in result
 
+    def test_an_mcp_server_nothing_has_observed_raises_no_health_issue(self) -> None:
+        result = format_status_message(
+            running=True,
+            api_data={
+                "mcp_servers": {
+                    "never-connected": {"health": "unknown", "consecutive_failures": 0},
+                    "failing": {"health": "unhealthy", "consecutive_failures": 5},
+                }
+            },
+        )
+
+        issues = result.split("Health Issues:")[1]
+        assert "MCP: failing — unhealthy" in issues
+        assert "never-connected" not in issues, "an unobserved server was reported as an issue"
+
+    def test_an_unobserved_mcp_server_with_failures_reports_its_failure_count(self) -> None:
+        result = format_status_message(
+            running=True,
+            api_data={
+                "mcp_servers": {
+                    "server1": {
+                        "health": "unknown",
+                        "consecutive_failures": 2,
+                        "last_error": "Connection refused",
+                    }
+                }
+            },
+        )
+
+        assert "MCP: server1 — 2 consecutive failures: Connection refused" in result
+
     def test_sessions_in_active_work(self) -> None:
         result = format_status_message(
             running=True,

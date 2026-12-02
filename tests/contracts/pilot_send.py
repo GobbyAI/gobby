@@ -125,17 +125,22 @@ class PolicyTransport(httpx.BaseTransport):
 
         A seed step or a recipe-minting request is declared under the owning case's name with
         its own method, path and credential, so it passes the same checks as the case request.
+        A step's ``multipart`` parts are declared with it, so the multipart check admits a
+        binary part the step itself lists, never one only the owning case lists.
         """
         owner = self._case
+        request: dict[str, Any] = {
+            "method": step.get("method"),
+            "path": step.get("path"),
+            "headers": dict(step.get("headers") or {}),
+        }
+        if step.get("multipart") is not None:
+            request["multipart"] = [dict(part) for part in step["multipart"]]
         declared = {
             "name": owner.get("name"),
             "target": owner.get("target"),
             "credential": credential if credential is not None else step.get("credential"),
-            "request": {
-                "method": step.get("method"),
-                "path": step.get("path"),
-                "headers": dict(step.get("headers") or {}),
-            },
+            "request": request,
         }
         if owner.get("family") is not None:
             declared["family"] = owner.get("family")

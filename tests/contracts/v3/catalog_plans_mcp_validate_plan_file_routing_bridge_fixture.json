@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_file_routing_bridge_fixture",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:validate_plan_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "validate_plan_file",
+    "arguments": {
+      "plan_file": ".gobby/plans/task-1-synthetic.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Overview\n`kind: framing`\n\nThe manifest pins the section's routing.\n\n## P2 Implementation\n`kind: framing`\n\n### 2.1 Synthetic Panel [category: code]\n`kind: deliverable`\n\nBuild a synthetic panel.\n\n**Acceptance:**\n- 2.1.1 - The panel renders. file: `web/src/SyntheticPanel.tsx`\n\n## M1 Task Manifest\n`kind: manifest`\n\n```yaml\n- title: \"Build Synthetic Panel\"\n  category: code\n  implementation_domain: backend\n  task_type: feature\n  depends_on: []\n  validation_criteria: \"web/src/SyntheticPanel.tsx exists\"\n  labels:\n    - \"covers:task-1-synthetic:2.1:2.1.1\"\n  assigned_agent: synthetic-plain\n  tdd: true\n  source_section: \"2.1\"\n```\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_file_routing_bridge_fixture.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "valid": false,
+      "errors": [
+        "target-coverage: section 2.1: line 11: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: web/src/SyntheticPanel.tsx. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'."
+      ],
+      "warnings": [],
+      "semantic_lint": {
+        "valid": false,
+        "issues": [
+          {
+            "code": "target-coverage",
+            "section_id": "2.1",
+            "message": "concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: web/src/SyntheticPanel.tsx. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+            "line": 11,
+            "details": {
+              "missing_paths": [
+                "web/src/SyntheticPanel.tsx"
+              ],
+              "targets": []
+            }
+          }
+        ]
+      },
+      "symbol_validation": {
+        "status": "skipped",
+        "checked_targets": [],
+        "checked_symbols": [],
+        "issues": []
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": []
+}

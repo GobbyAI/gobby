@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_remove_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills remove",
+  "invocation": {
+    "argv": [
+      "skills",
+      "remove",
+      "synthetic-orchard"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_skills.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "deleted_at"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after"
+  ]
+}

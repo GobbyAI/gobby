@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_install_no_tty",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby install",
+  "invocation": {
+    "argv": [
+      "install"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

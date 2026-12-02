@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_list_skills_invalid_filter",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:list_skills",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "list_skills",
+    "arguments": {
+      "limit": "many"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid type for parameter 'limit': expected integer, got string\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid type for parameter 'limit': expected integer, got string"
+    ],
+    "server_name": "gobby-skills",
+    "tool_name": "list_skills",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer",
+          "default": 50
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "include_internal": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

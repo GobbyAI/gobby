@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_key_revoke_not_a_uuid",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
+  ],
+  "ledger_key": "CLI gobby auth key revoke",
+  "invocation": {
+    "argv": [
+      "auth",
+      "key",
+      "revoke",
+      "x"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby auth key revoke [OPTIONS] KEY_ID\nTry 'gobby auth key revoke --help' for help.\n\nError: Invalid value for 'KEY_ID': 'x' is not a valid UUID.\n"
+  },
+  "mask": []
+}

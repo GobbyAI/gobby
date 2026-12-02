@@ -175,6 +175,7 @@ fn probe_cases() -> Vec<Case> {
             json!({"method": "GET", "path": path, "query": {}, "headers": {}, "body": null}),
         ),
         invocation: None,
+        cli_seed: Vec::new(),
         response: Some(json!({
             "status": 200,
             "headers": {"content-type": "text/plain; charset=utf-8"},
@@ -188,6 +189,7 @@ fn probe_cases() -> Vec<Case> {
         mask: json!([]),
         waiver: None,
         native_response: None,
+        b64json_answers: Vec::new(),
     };
     vec![
         probe("probe_native", "/probe/native"),

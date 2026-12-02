@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_search_skills_invalid_mode",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:search_skills",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "search_skills",
+    "arguments": {
+      "query": "lantern",
+      "top_k": "many"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid type for parameter 'top_k': expected integer, got string\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid type for parameter 'top_k': expected integer, got string"
+    ],
+    "server_name": "gobby-skills",
+    "tool_name": "search_skills",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "tags_any": {
+          "type": "array"
+        },
+        "tags_all": {
+          "type": "array"
+        },
+        "top_k": {
+          "type": "integer",
+          "default": 10
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "include_internal": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  "mask": []
+}

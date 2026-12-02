@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_runs_list_unknown_status",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby pipelines runs list",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "runs",
+      "list",
+      "--status",
+      "no-such-status"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Invalid status 'no-such-status'. Valid: pending, running, waiting_approval, completed, failed, cancelled, interrupted\n"
+  },
+  "mask": []
+}

@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_oauth_shape_unknown_server",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy oauth-shape",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "oauth-shape",
+      "cli-v5b-absent-server",
+      "--global"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: No MCP server 'cli-v5b-absent-server' in global scope\n"
+  },
+  "mask": []
+}

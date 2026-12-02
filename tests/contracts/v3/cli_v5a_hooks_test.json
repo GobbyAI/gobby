@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_test",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9",
+    "known_bad_candidate:cli-hooks-test-envelope-names-no-machine"
+  ],
+  "ledger_key": "CLI gobby hooks test",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "test",
+      "notification"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: {\"code\":\"hook_machine_mismatch\"}\nFailed to execute test hook\n"
+  },
+  "mask": []
+}

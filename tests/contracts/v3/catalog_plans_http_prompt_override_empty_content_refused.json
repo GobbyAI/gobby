@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_http_prompt_override_empty_content_refused",
+  "kind": "http",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:0fb9cd700517d89a715252073920dc69f37ff9f9"
+  ],
+  "ledger_key": "HTTP PUT /api/config/prompts/{path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/prompts/synthetic/expansion",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "---\ndescription: Synthetic empty\n---\n"
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Prompt content must not be empty"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "prompts",
+      "key": [
+        "name",
+        "scope"
+      ],
+      "columns": [
+        "name",
+        "description",
+        "content",
+        "version",
+        "variables",
+        "scope",
+        "enabled"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "normalizers": {},
+  "mask": []
+}

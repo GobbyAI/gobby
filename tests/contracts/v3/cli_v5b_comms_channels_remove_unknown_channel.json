@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_remove_unknown_channel",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby comms channels remove",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "remove",
+      "cli-v5b-absent-channel",
+      "--yes"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Error: Channel 'cli-v5b-absent-channel' not found.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

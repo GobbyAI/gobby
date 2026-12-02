@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_search_tools_bad_top_k",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby mcp-proxy search-tools",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "search-tools",
+      "cli-v5b echo",
+      "--top-k",
+      "many"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

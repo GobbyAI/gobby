@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_sign_in_link_unknown_option",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui sign-in-link",
+  "invocation": {
+    "argv": [
+      "ui",
+      "sign-in-link",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

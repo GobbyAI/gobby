@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_compact_apply_closed_task",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks compact apply",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "compact",
+      "apply",
+      "--id",
+      "c2000000-0000-4000-8000-000000000004",
+      "--summary",
+      "Synthetic compacted summary"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_import",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rules import",
+  "invocation": {
+    "argv": [
+      "rules",
+      "import",
+      "git-histories/cli-v5a-files/cli-v5a-rules.yaml"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "db_delta": [
+    {
+      "table": "rule_definitions",
+      "key": [
+        "name",
+        "project_id"
+      ],
+      "columns": [
+        "name",
+        "project_id",
+        "enabled",
+        "source",
+        "definition_json"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

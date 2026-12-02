@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_backup_refused",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby postgres backup",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "backup",
+      "--output",
+      "@root:home@/backups/postgres"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

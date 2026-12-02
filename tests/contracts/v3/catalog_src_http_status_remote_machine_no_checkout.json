@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_remote_machine_no_checkout",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "9f5f1ab2-9ff7-55b5-9186-dbf74e8da8af",
+      "machine_id": "db4f36f2-db3b-5c79-8afa-dc0376aae51e"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_http_status_remote_machine_no_checkout.sql"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "checkout_unresolved"
+    }
+  },
+  "mask": []
+}

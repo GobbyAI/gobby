@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_delete_confirmed",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks delete",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "delete",
+      "#6",
+      "--yes"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "seq_num"
+      ],
+      "columns": [
+        "seq_num",
+        "title",
+        "priority",
+        "task_type",
+        "state_bucket",
+        "labels"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "seq_num"
+      ]
+    }
+  ],
+  "mask": []
+}

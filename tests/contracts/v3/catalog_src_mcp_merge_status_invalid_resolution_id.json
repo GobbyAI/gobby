@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_status_invalid_resolution_id",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_status",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_status",
+    "arguments": {
+      "resolution_id": "synthetic-invalid"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "invalid input syntax for type uuid: \"synthetic-invalid\"\nCONTEXT:  unnamed portal parameter $1 = '...'",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "invalid input syntax for type uuid: \"synthetic-invalid\"\nCONTEXT:  unnamed portal parameter $1 = '...'"
+    ],
+    "server_name": "gobby-merge",
+    "tool_name": "merge_status",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "resolution_id": {
+          "type": "string"
+        },
+        "include_content": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "resolution_id"
+      ]
+    },
+    "fallback_suggestions": []
+  },
+  "mask": []
+}

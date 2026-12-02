@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_subset_commit_failure_case",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_subset",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_subset",
+    "arguments": {
+      "worktree_id": "d1000269-4000-4f00-8a01-000000000001",
+      "source_branch": "synthetic-side",
+      "paths": [
+        "synthetic/change.txt"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base",
+      "hooks": {
+        "pre-commit": "#!/bin/sh\nprintf '%s\\n' 'Synthetic commit refused.' >&2\nexit 1\n"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_merge_subset_commit_failure_case.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

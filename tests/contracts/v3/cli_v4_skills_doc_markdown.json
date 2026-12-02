@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_doc_markdown",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby skills doc",
+  "invocation": {
+    "argv": [
+      "skills",
+      "doc"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_skills.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "# Installed Skills\n\n| Name | Description | Category | Enabled |\n|------|-------------|----------|---------|\n| synthetic-orchard | Inspect a synthetic orchard. | - | ✓ |\n",
+    "stderr": ""
+  },
+  "mask": []
+}

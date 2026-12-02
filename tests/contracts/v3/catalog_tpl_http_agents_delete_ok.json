@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_delete_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP DELETE /api/agents/definitions/{definition_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/agents/definitions/0acb2264-b0b7-5f0d-b370-29166f79d4d8",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_agents_delete_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "deleted": true
+    }
+  },
+  "mask": []
+}

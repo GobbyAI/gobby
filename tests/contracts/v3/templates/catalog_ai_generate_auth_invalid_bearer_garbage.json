@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_auth_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture."
+    }
+  },
+  "mask": []
+}

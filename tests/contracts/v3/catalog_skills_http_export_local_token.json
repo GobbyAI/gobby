@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_export_local_token",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/export",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/26b7384d-8abb-5805-8f38-744418799412/export",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "ac3a4f45-f6a2-5bdd-8fdd-86d793da2159"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_export_local_token.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "skill_id": "26b7384d-8abb-5805-8f38-744418799412",
+      "name": "syn-a-fd5560b826",
+      "filename": "syn-a-fd5560b826/SKILL.md",
+      "content": "---\ndescription: Synthetic skill a for a corpus case.\nname: syn-a-fd5560b826\nversion: 1.0.0\n---\n\n# Synthetic a\n\nStep one.\n"
+    }
+  },
+  "mask": []
+}

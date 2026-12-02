@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
   ],
   "ledger_key": "HTTP GET /api/config/template",
   "request": {
@@ -24,7 +24,7 @@
     },
     "body": {
       "revision": 1,
-      "content": "bin_freshness:\n  enabled: false\ncode_index:\n  enabled: false\ngobby-tasks:\n  expansion:\n    enabled: false\n  validation:\n    enabled: false\nmemory:\n  dream:\n    enabled: false\nprovider_capabilities:\n  refresh_enabled: false\nsession_lifecycle:\n  expire_check_interval_minutes: 1440\nterminal_host:\n  health_interval_seconds: 86400.0\n  socket_dir: @pattern@\ntest_mode: true\n"
+      "content": "bin_freshness:\n  enabled: false\ncode_index:\n  enabled: false\ndatabases:\n  qdrant:\n    url: @default_vectors_url@\ngobby-tasks:\n  expansion:\n    enabled: false\n  validation:\n    enabled: false\nmemory:\n  dream:\n    enabled: false\nprovider_capabilities:\n  refresh_enabled: false\nsession_lifecycle:\n  expire_check_interval_minutes: 1440\nterminal_host:\n  health_interval_seconds: 86400.0\n  socket_dir: @pattern@\ntest_mode: true\n"
     }
   },
   "db_delta": [],

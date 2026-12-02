@@ -1,0 +1,104 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_update_skill_local_refresh",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:update_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "update_skill",
+    "arguments": {
+      "name": "syn-a-29396c4e02"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "file": {
+        "path": "skills/syn-a-29396c4e02/SKILL.md",
+        "text": "---\nname: syn-a-29396c4e02\ndescription: Synthetic local skill.\n---\n\n# Local\n\nOne.\n",
+        "mtime": "2026-01-01T00:00:00+00:00"
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/skills/import",
+        "credential": "operator",
+        "body": {
+          "source": "./skills/syn-a-29396c4e02",
+          "project_id": "9883bc26-fc93-50a8-a848-21cb2b985ac4"
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "updated": false,
+      "skipped": false,
+      "skip_reason": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_resolve_missing_conflict",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_resolve",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_resolve",
+    "arguments": {
+      "conflict_id": ""
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "conflict_id is required"
+  },
+  "mask": []
+}

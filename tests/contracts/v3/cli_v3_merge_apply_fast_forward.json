@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_apply_fast_forward",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby merge apply",
+  "invocation": {
+    "argv": [
+      "merge",
+      "apply"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "synthetic_merge"
+    },
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_merge_worktree.sql"
+    },
+    {
+      "sql": "cli_v3_merge_pending.sql"
+    },
+    {
+      "sql": "cli_v3_merge_apply_checkout.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Applied merge: @uuid:1@\n  0 file(s) merged\n  commit: @sha:1@\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "source_branch"
+      ],
+      "columns": [
+        "source_branch",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "source_branch": "synthetic-merge"
+            },
+            "column": "status",
+            "before": "pending",
+            "after": "resolved"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

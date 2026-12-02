@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_update_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/pipelines/definitions/{definition_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/pipelines/definitions/2e58dfce-0eef-55c8-b365-8061e69e697a",
+    "query": {},
+    "headers": {},
+    "body": {
+      "description": "Synthetic."
+    }
+  },
+  "mask": []
+}

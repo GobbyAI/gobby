@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_create_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP POST /api/agents/definitions",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/definitions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-tpl-ag-created",
+      "description": "Synthetic.",
+      "prompts": {
+        "agent": "Synthetic agent prompt."
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "definition": {
+        "id": "@uuid:1@",
+        "project_id": null,
+        "name": "synthetic-tpl-ag-created",
+        "description": "Synthetic.",
+        "enabled": true,
+        "enabled_pinned": false,
+        "definition_json": "{\"name\": \"synthetic-tpl-ag-created\", \"model\": null, \"enabled\": true, \"network\": \"none\", \"prompts\": {\"agent\": \"Synthetic agent prompt.\", \"persona\": null}, \"reviews\": [], \"sources\": null, \"timeout\": 0.0, \"version\": null, \"api_base\": null, \"provider\": \"inherit\", \"surfaces\": [\"spawn\"], \"api_token\": null, \"fallbacks\": [], \"workflows\": {\"rules\": [], \"pipeline\": null, \"variables\": {}, \"skill_format\": null, \"rule_selectors\": {\"exclude\": [], \"include\": [\"tag:default\"]}, \"skill_selectors\": null, \"variable_selectors\": null}, \"base_branch\": \"inherit\", \"description\": \"Synthetic.\", \"capabilities\": [], \"blocked_tools\": [], \"checkout_mode\": \"inherit\", \"execution_mode\": \"one_shot\", \"fallback_agent\": null, \"task_categories\": [], \"task_land_scope\": {\"categories\": null, \"task_types\": null, \"assigned_only\": false, \"own_claim_only\": false}, \"idle_ttl_seconds\": null, \"reasoning_effort\": null, \"spawnable_agents\": [], \"task_claim_scope\": {\"categories\": null, \"task_types\": null, \"assigned_only\": false, \"own_claim_only\": false}, \"task_close_scope\": {\"categories\": null, \"task_types\": null, \"assigned_only\": false, \"own_claim_only\": false}, \"blocked_mcp_tools\": [], \"operator_messaging\": false, \"reasoning_required\": null, \"supplemental_review\": false, \"communications_admin\": false, \"persistent_workspace\": false, \"send_message_targets\": [\"parent\"], \"spawner_capabilities\": [], \"resumable_team_agents\": [], \"implementation_domains\": [], \"task_attestation_kinds\": {}, \"task_attestation_scope\": {\"categories\": null, \"task_types\": null, \"assigned_only\": false, \"own_claim_only\": false}, \"task_attestation_writes\": [], \"prewarm_pre_commit_store\": true, \"respect_task_protections\": false, \"monitor_report_recipients\": [], \"read_all_agent_workspaces\": false, \"message_sender_capabilities\": [], \"direct_integration_commit_paths\": []}",
+        "source": "installed",
+        "tags": null,
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "deleted_at": null,
+        "step_workflow_id": null
+      }
+    }
+  },
+  "normalizers": {
+    "/response/body/definition/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/definition/created_at",
+    "/response/body/definition/updated_at"
+  ]
+}

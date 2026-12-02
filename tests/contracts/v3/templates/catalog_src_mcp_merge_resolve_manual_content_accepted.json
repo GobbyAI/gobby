@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_resolve_manual_content_accepted",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_resolve",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_resolve",
+    "arguments": {
+      "conflict_id": "d1000224-4000-4f00-8a01-000000000003",
+      "resolved_content": "Synthetic combined content.\n"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_resolve_manual_content_accepted.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "merge_conflicts",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "resolution_id",
+        "file_path",
+        "status",
+        "ours_content",
+        "theirs_content",
+        "resolved_content"
+      ],
+      "where": {
+        "resolution_id": "d1000224-4000-4f00-8a01-000000000002"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/conflict/created_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    },
+    "/response/result/conflict/updated_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    }
+  },
+  "mask": []
+}

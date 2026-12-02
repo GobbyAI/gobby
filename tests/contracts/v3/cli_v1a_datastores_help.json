@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_datastores_help",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby datastores",
+  "invocation": {
+    "argv": [
+      "datastores",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby datastores [OPTIONS] COMMAND [ARGS]...\n\n  Manage hub-side shared datastores.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  expose           Expose managed datastores on a local Tailscale IPv4...\n  rotate-password  Rotate a managed datastore password; never restarts or...\n",
+    "stderr": ""
+  },
+  "mask": []
+}

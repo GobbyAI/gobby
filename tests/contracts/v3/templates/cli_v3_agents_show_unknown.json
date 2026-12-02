@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_show_unknown",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby agents show",
+  "invocation": {
+    "argv": [
+      "agents",
+      "show",
+      "synthetic-unknown",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

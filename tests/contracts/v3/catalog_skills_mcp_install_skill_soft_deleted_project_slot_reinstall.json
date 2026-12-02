@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_soft_deleted_project_slot_reinstall",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "consumer_replay",
+  "tags": [
+    "head:408e2b10df936a36dab12bd6ef7c551703bf55b8"
+  ],
+  "ledger_key": "MCP gobby-skills:install_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "install_skill",
+    "arguments": {
+      "source": "@checkout@/skills/synthetic-reinstall-guide",
+      "project_scoped": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_install_skill_soft_deleted_project_slot_reinstall.sql"
+    },
+    {
+      "file": {
+        "path": "skills/synthetic-reinstall-guide/SKILL.md",
+        "text": "---\nname: synthetic-reinstall-guide\ndescription: Synthetic installed guide.\n---\n\nSynthetic live guide.\n",
+        "mtime": "2026-01-01T00:00:00+00:00"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "installed": true,
+      "skill_id": "3780979f-a1cd-5757-814f-400b94017df0",
+      "skill_name": "synthetic-reinstall-guide",
+      "source_type": "local"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "source_type",
+        "project_id",
+        "source",
+        "enabled"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "3780979f-a1cd-5757-814f-400b94017df0",
+            "name": "synthetic-reinstall-guide",
+            "description": "Synthetic installed guide.",
+            "content": "Synthetic live guide.",
+            "source_type": "local",
+            "project_id": "876c7a2a-8c3f-58dc-b8a6-fde87da1e035",
+            "source": "project",
+            "enabled": true
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

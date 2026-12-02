@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_search_preflight",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/skills/hubs/search",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/skills/hubs/search",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "dc47d553-95bc-5dbc-b472-a66247d01416",
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "GET"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

@@ -66,7 +66,7 @@ def test_parse_sticker_variants(
 
     assert len(messages) == 1
     message = messages[0]
-    assert message.content == ""
+    assert message.content == "Telegram sticker 🦡"
     assert message.content_type == "attachment"
     assert message.metadata_json["telegram_sticker"] == {
         "format": format_name,
@@ -95,6 +95,14 @@ def test_parse_sticker_variants(
         )
     assert message.metadata_json["telegram_attachments"] == expected_attachments
     assert message.metadata_json["voice_note"] is False
+
+
+def test_parse_sticker_without_emoji_reads_as_a_plain_sticker() -> None:
+    messages = TelegramAdapter().parse_webhook(
+        _payload({"file_id": "plain-id", "file_unique_id": "plain-unique"}), {}
+    )
+
+    assert [(m.content_type, m.content) for m in messages] == [("attachment", "Telegram sticker")]
 
 
 def test_parse_sticker_rejects_conflicting_format_flags_safely() -> None:

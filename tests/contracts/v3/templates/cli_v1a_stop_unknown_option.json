@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_stop_unknown_option",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby stop",
+  "invocation": {
+    "argv": [
+      "stop",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

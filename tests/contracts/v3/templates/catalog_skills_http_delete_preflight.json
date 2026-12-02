@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_delete_preflight",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/skills/{skill_id}",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/skills/1b1a4218-6dcf-588e-995c-45213a50aa3f",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "5a2530e1-4f3c-52d9-bb2d-d442dec8e94a",
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "DELETE"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_delete_preflight.sql"
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

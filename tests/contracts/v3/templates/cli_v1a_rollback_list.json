@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_list",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rollback list",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "list",
+      "--json"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

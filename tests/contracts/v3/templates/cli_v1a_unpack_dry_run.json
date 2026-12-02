@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_unpack_dry_run",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby unpack",
+  "invocation": {
+    "argv": [
+      "unpack",
+      "@root:cwd@/gobby-pack-fixture.tar.gz",
+      "--dry-run"
+    ],
+    "stdin": null,
+    "cwd": "archive",
+    "archive": "with_manifest"
+  },
+  "mask": []
+}

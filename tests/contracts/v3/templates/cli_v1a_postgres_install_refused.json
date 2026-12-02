@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_install_refused",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "known_bad_candidate:cli-install-writes-compose-file-before-docker-is-refused"
+  ],
+  "ledger_key": "CLI gobby postgres install",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "install"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

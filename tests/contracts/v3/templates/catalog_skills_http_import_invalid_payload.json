@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_import_invalid_payload",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/skills/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/import",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "9c508fd4-fd40-53fb-a2be-954d5d4203e4"
+    },
+    "body": {
+      "project_id": null
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

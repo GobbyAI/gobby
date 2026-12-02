@@ -1,0 +1,137 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_vllm_detect_and_start",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_single",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/start",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/start",
+    "query": {},
+    "headers": {},
+    "body": {
+      "catalog_key": "qwen3-0.6b-q8"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "run_id": "1024-@pattern@",
+      "status": "started",
+      "message": "Embedding switch started"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key"
+      ],
+      "where": {
+        "key": "ai.embeddings.switch_run"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "key": "ai.embeddings.switch_run"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "switch"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "switch",
+          "method": "GET",
+          "path": "/api/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "switch",
+          "method": "GET",
+          "path": "/api/tags",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "switch",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "switch",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": "application/json",
+          "body": null
+        },
+        {
+          "fake": "switch",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "dim pre-flight"
+            ],
+            "model": "synthetic-switch-model",
+            "encoding_format": "base64"
+          }
+        },
+        {
+          "fake": "switch",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "x"
+            ],
+            "model": "synthetic-switch-model",
+            "encoding_format": "base64"
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/run_id": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}$",
+      "sample": "00000000"
+    }
+  },
+  "mask": []
+}

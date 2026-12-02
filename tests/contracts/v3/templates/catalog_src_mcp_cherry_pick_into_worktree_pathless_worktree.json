@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_cherry_pick_into_worktree_pathless_worktree",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:cherry_pick_into_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "cherry_pick_into_worktree",
+    "arguments": {
+      "worktree_id": "d1000262-4000-4f00-8a01-000000000001",
+      "commits": [
+        "2424c9cc291207cd2b896d08a21ec91f1ecb0559"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_cherry_pick_into_worktree_pathless_worktree.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_variables_get",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby variables get",
+  "invocation": {
+    "argv": [
+      "variables",
+      "get",
+      "cli_v5a_flag",
+      "--session",
+      "c5a00000-0000-4000-8000-000000000002"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "cli_v5a_flag = True\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_toggle_missing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP POST /api/cron/jobs/{job_id}/toggle",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs/e8cc4a36-4df0-5f83-86c1-f41967321ea6/toggle",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Cron job not found: e8cc4a36-4df0-5f83-86c1-f41967321ea6"
+    }
+  },
+  "mask": []
+}

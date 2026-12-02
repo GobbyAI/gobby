@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_attach_bad_filename",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
+  ],
+  "ledger_key": "CLI gobby comms attach",
+  "invocation": {
+    "argv": [
+      "comms",
+      "attach",
+      "cli-v5b-slack",
+      "cli-v5b-log.md"
+    ],
+    "stdin": "cli-v5b attachment line\n"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Error: Failed to send cli-v5b-log.md: {\"detail\":\"filename must be a bare .txt or .log name\"}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

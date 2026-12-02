@@ -14,7 +14,12 @@ from httpx import ASGITransport, AsyncClient
 from gobby.config.persistence import DEFAULT_EMBEDDING_DIM
 from gobby.mcp_proxy.client_manager import server_registry as server_registry_mod
 from gobby.mcp_proxy.manager import MCPClientManager
-from gobby.mcp_proxy.models import ConnectionState, MCPConnectionHealth, MCPServerConfig
+from gobby.mcp_proxy.models import (
+    ConnectionState,
+    HealthState,
+    MCPConnectionHealth,
+    MCPServerConfig,
+)
 from gobby.mcp_proxy.schema_hash import SchemaHashManager, compute_schema_hash
 from gobby.mcp_proxy.semantic_search import SemanticToolSearch
 from gobby.mcp_proxy.services.server_mgmt import ServerManagementService
@@ -240,6 +245,7 @@ class TestMCPRegistryRoutes:
         manager.health[config.id] = MCPConnectionHealth(
             name=config.name,
             state=ConnectionState.CONNECTED,
+            health=HealthState.HEALTHY,
             consecutive_failures=2,
         )
         mock_server.mcp_manager = manager
@@ -253,6 +259,30 @@ class TestMCPRegistryRoutes:
             "state": "connected",
             "health": "healthy",
             "failures": 2,
+        }
+
+    def test_status_reports_unknown_health_for_a_server_nothing_has_observed(
+        self, client: TestClient, mock_server: MagicMock
+    ) -> None:
+        config = MCPServerConfig(
+            name="never-connected",
+            project_id="test-project",
+            transport="http",
+            url="http://localhost:8001",
+        )
+        manager = MCPClientManager(server_configs=[config])
+        manager.health[config.id] = MCPConnectionHealth(
+            name=config.name, state=ConnectionState.PENDING
+        )
+        mock_server.mcp_manager = manager
+
+        response = client.get("/api/mcp/status")
+
+        assert response.status_code == 200
+        assert response.json()["server_health"]["never-connected"] == {
+            "state": "pending",
+            "health": "unknown",
+            "failures": 0,
         }
 
     def test_status_external_no_health(self, client: TestClient, mock_server: MagicMock) -> None:

@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_with_warning",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:validate_plan",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "validate_plan",
+    "arguments": {
+      "plan_file": ".gobby/plans/task-1-synthetic.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_with_warning.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "valid": false,
+      "errors": [
+        "No code index is available for project b3229a53-8f50-55be-ab4c-ecb844795c08"
+      ],
+      "warnings": [],
+      "semantic_lint": {
+        "valid": true,
+        "issues": []
+      },
+      "symbol_validation": {
+        "status": "failed",
+        "checked_targets": [],
+        "checked_symbols": [],
+        "issues": [
+          {
+            "code": "symbol_index_unavailable",
+            "message": "No code index is available for project b3229a53-8f50-55be-ab4c-ecb844795c08",
+            "blocking": true
+          }
+        ]
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": []
+}

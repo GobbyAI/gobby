@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_hub_backup_refused",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby hub-backup",
+  "invocation": {
+    "argv": [
+      "hub-backup",
+      "--output",
+      "@root:home@/backups/hub",
+      "--json"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

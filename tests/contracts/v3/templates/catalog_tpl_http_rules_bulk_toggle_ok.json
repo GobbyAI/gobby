@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_rules_bulk_toggle_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP PUT /api/rules/bulk-toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/rules/bulk-toggle",
+    "query": {},
+    "headers": {},
+    "body": {
+      "source": "installed",
+      "enabled": false
+    }
+  },
+  "mask": []
+}

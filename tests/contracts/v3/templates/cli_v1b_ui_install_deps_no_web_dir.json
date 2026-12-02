@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_install_deps_no_web_dir",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui install-deps",
+  "invocation": {
+    "argv": [
+      "ui",
+      "install-deps"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_reset.sql"
+    }
+  ],
+  "mask": []
+}

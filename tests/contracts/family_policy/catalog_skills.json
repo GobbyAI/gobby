@@ -1,0 +1,198 @@
+{
+  "family": "catalog_skills",
+  "cannot_record": [
+    {
+      "item": "skills github explicit daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_explicit",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github implicit daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_implicit",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github full url daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_full_url",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github branch daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_branch",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github subpath daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_subpath",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github local precedence daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_local_precedence",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github binary companions daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_binary_companions",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github clone failure daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_clone_failure",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip extraction directory daemon observation",
+      "reason": "The daemon extracts each archive under a fresh directory in the host TMPDIR, which the recorder shares with every other process and captures on no channel, so a daemon leg cannot show that a refused archive leaves no extraction residue or that no member was written outside it. The daemon legs record the install answer, skills and skill_files rows and skill events; the twin redirects the temporary directory and records both.",
+      "evidence_twin": "catalog_skills_inproc_zip_failure_cleanup",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub collection search daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_collection_search_case",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub collection install daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_collection_install",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub topic search daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_topic_search",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub topic install daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_topic_install",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub plugins search daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_plugins_search",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub plugins install daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_plugins_install",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub market search daemon leg",
+      "reason": "The marketplace search needs an injected HTTP transport and synthetic key. Its install also clones GitHub, which needs the file-only Git environment. The twin supplies both locally.",
+      "evidence_twin": "catalog_skills_inproc_hub_market_search",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub market install daemon leg",
+      "reason": "The marketplace search needs an injected HTTP transport and synthetic key. Its install also clones GitHub, which needs the file-only Git environment. The twin supplies both locally.",
+      "evidence_twin": "catalog_skills_inproc_hub_market_install",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub market unreachable daemon leg",
+      "reason": "The marketplace search needs an injected HTTP transport and synthetic key. Its install also clones GitHub, which needs the file-only Git environment. The twin supplies both locally.",
+      "evidence_twin": "catalog_skills_inproc_hub_market_unreachable",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub stub install ok daemon leg",
+      "reason": "Recorder PATH stubs script stdout, stderr and status only. The in-process install records files and cleanup under the same temporary install path on both result branches.",
+      "evidence_twin": "catalog_skills_inproc_hub_stub_install_ok",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub stub install error daemon leg",
+      "reason": "Recorder PATH stubs script stdout, stderr and status only. The in-process install records files and cleanup under the same temporary install path on both result branches.",
+      "evidence_twin": "catalog_skills_inproc_hub_stub_install_error",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills scanner missing daemon leg",
+      "reason": "The recorder daemon has no scanner fault-injection seam. The twin scripts the failed scanner collaborator through the scan route.",
+      "evidence_twin": "catalog_skills_inproc_scanner_missing",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills scanner error daemon leg",
+      "reason": "The recorder daemon has no scanner fault-injection seam. The twin scripts the failed scanner collaborator through the scan route.",
+      "evidence_twin": "catalog_skills_inproc_scanner_error",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills retention purge daemon leg",
+      "reason": "The maintenance loop has no ledger route and requires a fixed clock, injected sleep and startup delay. The twin records the surviving skills and files.",
+      "evidence_twin": "catalog_skills_inproc_retention_purge",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills http file read traversal wire leg",
+      "reason": "The recorder's canonical_path refuses a path with a dot segment, and httpx collapses dot segments before send, so the traversing request cannot reach the daemon. The twin sends it to the file read handler in process.",
+      "evidence_twin": "catalog_skills_inproc_http_file_read_traversal",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills http file write traversal wire leg",
+      "reason": "The recorder's canonical_path refuses a path with a dot segment, and httpx collapses dot segments before send, so the traversing request cannot reach the daemon. The twin sends it to the file write handler in process.",
+      "evidence_twin": "catalog_skills_inproc_http_file_write_traversal",
+      "owner": "Rust skills chunk"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "skills": [
+      {"method": "GET", "route": "/api/skills"},
+      {"method": "POST", "route": "/api/skills"},
+      {"method": "GET", "route": "/api/skills/search"},
+      {"method": "GET", "route": "/api/skills/stats"},
+      {"method": "POST", "route": "/api/skills/restore-defaults"},
+      {"method": "POST", "route": "/api/skills/import"},
+      {"method": "POST", "route": "/api/skills/scan"},
+      {"method": "GET", "route": "/api/skills/hubs"},
+      {"method": "GET", "route": "/api/skills/hubs/search"},
+      {"method": "POST", "route": "/api/skills/hubs/install"},
+      {"method": "GET", "route": "/api/skills/{skill_id}"},
+      {"method": "PUT", "route": "/api/skills/{skill_id}"},
+      {"method": "DELETE", "route": "/api/skills/{skill_id}"},
+      {"method": "POST", "route": "/api/skills/{skill_id}/move-to-project"},
+      {"method": "POST", "route": "/api/skills/{skill_id}/move-to-installed"},
+      {"method": "POST", "route": "/api/skills/{skill_id}/restore"},
+      {"method": "GET", "route": "/api/skills/{skill_id}/export"},
+      {"method": "GET", "route": "/api/skills/{skill_id}/files"},
+      {"method": "GET", "route": "/api/skills/{skill_id}/files/{file_path:path}"},
+      {"method": "PUT", "route": "/api/skills/{skill_id}/files/{file_path:path}"}
+    ]
+  },
+  "tools": {
+    "gobby-skills": [
+      {"server": "gobby-skills", "tool": "get_skill"},
+      {"server": "gobby-skills", "tool": "get_skill_file"},
+      {"server": "gobby-skills", "tool": "get_skill_files"},
+      {"server": "gobby-skills", "tool": "install_skill"},
+      {"server": "gobby-skills", "tool": "list_hubs"},
+      {"server": "gobby-skills", "tool": "list_skills"},
+      {"server": "gobby-skills", "tool": "materialize_skill_scripts"},
+      {"server": "gobby-skills", "tool": "move_skill_to_installed"},
+      {"server": "gobby-skills", "tool": "move_skill_to_project"},
+      {"server": "gobby-skills", "tool": "remove_skill"},
+      {"server": "gobby-skills", "tool": "restore_skill"},
+      {"server": "gobby-skills", "tool": "search_hub"},
+      {"server": "gobby-skills", "tool": "search_skills"},
+      {"server": "gobby-skills", "tool": "update_skill"}
+    ]
+  }
+}

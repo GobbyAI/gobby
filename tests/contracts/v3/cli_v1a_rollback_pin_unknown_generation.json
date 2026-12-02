@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_pin_unknown_generation",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby rollback pin",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "pin",
+      "1",
+      "--until",
+      "2099-01-01T00:00:00+00:00"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: no generation matches '1'\n"
+  },
+  "mask": []
+}

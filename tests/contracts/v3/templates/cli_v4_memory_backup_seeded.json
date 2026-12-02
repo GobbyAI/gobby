@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_backup_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory backup",
+  "invocation": {
+    "argv": [
+      "memory",
+      "backup",
+      "--output",
+      "@root:cwd@/synthetic-memories.jsonl"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": "synthetic-memories.jsonl"
+      }
+    }
+  ],
+  "mask": []
+}

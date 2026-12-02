@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_show_unknown",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby pipelines show",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "show",
+      "cli-v5a-absent-pipeline"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "GET",
+        "path": "/api/pipelines/definitions",
+        "credential": "operator"
+      }
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Pipeline 'cli-v5a-absent-pipeline' not found.\n"
+  },
+  "mask": []
+}

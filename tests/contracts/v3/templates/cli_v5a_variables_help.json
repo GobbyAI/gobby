@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_variables_help",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby variables",
+  "invocation": {
+    "argv": [
+      "variables",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "mask": []
+}

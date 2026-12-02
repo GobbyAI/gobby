@@ -33,23 +33,6 @@ impl TranscriptionResult {
     }
 }
 
-/// Vision extraction output with OCR kept separately for retrieval indexing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VisionResult {
-    pub description: String,
-    pub ocr_text: Option<String>,
-    pub model: Option<String>,
-    #[serde(default)]
-    pub metadata: BTreeMap<String, String>,
-}
-
-impl VisionResult {
-    pub fn from_wire_json(value: serde_json::Value) -> Result<Self, AiError> {
-        serde_json::from_value::<Self>(value)
-            .map_err(|error| AiError::parse_failure(error.to_string()))
-    }
-}
-
 /// Text-generation output shared across AI transports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextResult {

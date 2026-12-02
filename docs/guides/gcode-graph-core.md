@@ -123,7 +123,29 @@ match memory graph labels or memory-owned `RELATES_TO_CODE` bridge queries.
 for missing explicit files and for whole-project orphan paths alike. Content
 versions, their facts, and their code graph and Qdrant projections stay for
 other machines that reference them and for `gcode prune` content GC, which
-deletes a version's projections before its hub rows.
+deletes a version's projections before its hub rows. An overlay (worktree)
+namespace is the exception for the code graph: while it still holds the lock,
+the index pass that deletes an overlay selector, or replaces it with a
+tombstone, deletes the path's graph versions that no selector on any machine
+and no pin references, and resets their `graph_synced`. That holds for a
+`gcode index` run and for a read's freshness refresh alike; a retire failure
+degrades the index run or the read. A graph sync of an
+edited overlay file does the same for the version the edit replaced, and so
+does a sync handed an overlay path that lost its selector. Pins work the same
+way: `gcode pin` retires the copies of the versions its new pins no longer
+name, under each path's lock (a busy path keeps its copy and a retire failure
+is logged, so neither fails the pin), the pinned graph sync of a path retires
+the copies its current pin replaced, and the vector step that retires the pin
+of a source missing from the checkout deletes that pin's copy.
+
+`gcode repair` backstops what those events miss. For a registry project it
+retires, under the exclusive project lock and with no snapshot suspension, up
+to 500 graph versions per run (DEFINES or IMPORTS) that no selector on any
+machine and no pin references, and reports the rest as deferred in
+`graph_reconcile.backstop`. A live overlay retires nothing here. When the
+session's binding claims the repaired overlay, repair also marks its projected
+pins whose copy the graph lacks as not projected; under any other grant that
+step is skipped.
 
 `gcode graph cleanup-orphans` is the graph-only reconciliation command. It
 compares project-scoped `CodeFile.path` and `CodeSymbol.file_path` values
