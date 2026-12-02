@@ -108,24 +108,35 @@ const GRANT_CLAIMANTS: &[&dyn RouteFamily<FrontDoorState>] = &[];
 enum Group {
     Challenge,
     HandshakeManaged,
+    Renewal,
+    Maintenance,
     Config,
     GrantRoutes,
     Nonce,
 }
 
-/// Where a case sits: in one group, deferred to a named commit, or excluded for a named reason.
+/// Every group, in the order the case map pins them.
+const GROUPS: [Group; 7] = [
+    Group::Challenge,
+    Group::HandshakeManaged,
+    Group::Renewal,
+    Group::Maintenance,
+    Group::Config,
+    Group::GrantRoutes,
+    Group::Nonce,
+];
+
+/// Where a case sits: in one group, or excluded for a named reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     In(Group),
-    Deferred(&'static str),
     Excluded(&'static str),
 }
 
-/// The renewal cases, whose group test lands with the commit that records the renewal refusals.
-const DEFERRED_TO_COMMIT_2: [&str; 2] = [
-    "a1_runtime_handshake_renewal_ok",
-    "a1_runtime_handshake_renewal_expiry_notice",
-];
+/// The expired-seat renewal cases (`agent_run_expired` handshakes) and the maintenance-principal
+/// handshake, which sit in their own groups.
+const RENEWAL_PREFIX: &str = "a1_runtime_handshake_renewal_";
+const MAINTENANCE_PREFIX: &str = "a1_runtime_handshake_maintenance_";
 
 /// The A1 and callers HTTP cases this harness owns, in manifest order.
 fn owned_cases() -> Vec<Case> {
@@ -174,12 +185,11 @@ fn placement(case: &Case) -> Placement {
             "sent to the Python listener directly, never through the front door",
         );
     }
-    if DEFERRED_TO_COMMIT_2.contains(&case.name.as_str()) {
-        return Placement::Deferred("deferred to commit 2");
-    }
     let (method, path) = method_and_path(case);
     let group = match path.as_str() {
         "/api/runtime/handshake/challenge" => Group::Challenge,
+        HANDSHAKE_PATH if case.name.starts_with(RENEWAL_PREFIX) => Group::Renewal,
+        HANDSHAKE_PATH if case.name.starts_with(MAINTENANCE_PREFIX) => Group::Maintenance,
         HANDSHAKE_PATH => Group::HandshakeManaged,
         "/api/runtime/config" => Group::Config,
         SIGNED_NONCE_PATH | PROTECTED_RUNS_PATH => Group::Nonce,
@@ -420,9 +430,15 @@ impl Recipe<'_> {
                         .unwrap_or(&principal.session_id),
                 ),
             ),
+            // `issue_maintenance_api_token`: the execution is both owner and session.
+            "maintenance" => (None, principal.execution_id.as_deref()),
             _ => (None, None),
         };
-        let project = if kind == "tool_chat" {
+        let session = match kind {
+            "maintenance" => execution.unwrap_or_default(),
+            _ => principal.session_id.as_str(),
+        };
+        let project = if matches!(kind, "tool_chat" | "maintenance") {
             self.seeded.project_id.as_str()
         } else {
             principal.project_id.as_str()
@@ -430,7 +446,7 @@ impl Recipe<'_> {
         mint_agent_token(
             &SIGNING_KEY,
             &AgentTokenClaims {
-                session_id: &principal.session_id,
+                session_id: session,
                 project_id: project,
                 machine_id: MACHINE,
                 iat: now,
@@ -540,6 +556,18 @@ impl Recipe<'_> {
                     header(SESSION_HEADER, &principal.session_id),
                     header(CALLER_PROJECT_HEADER, &principal.project_id),
                 ]
+            }
+            // `recorder_v3_credentials._maintenance_token`: the bearer alone.
+            ("maintenance", label) => {
+                let principal = self.principal(label)?;
+                if principal.kind != "maintenance" {
+                    return Err(format!("principal {label:?} is not a maintenance seat"));
+                }
+                vec![bearer(&self.token(
+                    principal,
+                    "maintenance",
+                    TOOL_TTL_SECONDS,
+                ))]
             }
             _ => return Err(format!("no native recipe for credential {credential}")),
         };
@@ -1102,13 +1130,13 @@ fn run_pool(url: &str) -> Arc<Pool> {
     )
 }
 
-/// Seeds the run and replays `cases`; the roles the run created are read back either way.
-async fn replay_run(
-    cases: &[Case],
+/// Seeds the run and runs `body` in it; the roles the run created are read back either way.
+async fn in_run<T>(
     url: &str,
     home: &Path,
     extra: &[&'static dyn RouteFamily<FrontDoorState>],
-) -> (Result<Vec<(String, Outcome)>, String>, Vec<String>) {
+    body: impl AsyncFnOnce(&RunContext<'_>) -> Result<T, String>,
+) -> (Result<T, String>, Vec<String>) {
     let (db, connection) = match tokio_postgres::connect(url, NoTls).await {
         Ok(pair) => pair,
         Err(error) => {
@@ -1136,11 +1164,7 @@ async fn replay_run(
             operator: &operator,
             break_glass: &break_glass,
         };
-        let mut outcomes = Vec::new();
-        for case in cases {
-            outcomes.push((case.name.clone(), replay_case(case, &run).await));
-        }
-        Ok(outcomes)
+        body(&run).await
     }
     .await;
     let roles = seed::role_names(&db).await.unwrap_or_default();
@@ -1155,6 +1179,28 @@ fn replay_group(
     group: Group,
     extra: &[&'static dyn RouteFamily<FrontDoorState>],
 ) -> Vec<(String, Outcome)> {
+    let cases = group_cases(group);
+    let outcomes = in_fresh_run(extra, async |run| {
+        let mut outcomes = Vec::new();
+        for case in &cases {
+            outcomes.push((case.name.clone(), replay_case(case, run).await));
+        }
+        Ok(outcomes)
+    });
+    assert_eq!(
+        outcomes.len(),
+        cases.len(),
+        "{group:?}: every case is replayed"
+    );
+    outcomes
+}
+
+/// Runs `body` in a fresh migrated run database and tears it down, with the roles it created,
+/// before anything is asserted.
+fn in_fresh_run<T>(
+    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    body: impl AsyncFnOnce(&RunContext<'_>) -> Result<T, String>,
+) -> T {
     let hub = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => panic!("DATABASE_URL must name the isolated test hub"),
@@ -1165,13 +1211,12 @@ fn replay_group(
     let run = migrated_database(&guard).expect("start a migrated run database");
     let home = tempfile::tempdir().expect("a Gobby home");
     write_capability_signing_key(home.path(), &SIGNING_KEY).expect("the signing key");
-    let cases = group_cases(group);
     let url = run.url().to_owned();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("a tokio runtime");
-    let (outcomes, roles) = runtime.block_on(replay_run(&cases, &url, home.path(), extra));
+    let (outcomes, roles) = runtime.block_on(in_run(&url, home.path(), extra, body));
     drop(runtime);
     run.teardown().expect("tear down the run database");
     let mut admin = connect_readwrite_without_grant(&hub).expect("connect the test hub");
@@ -1183,13 +1228,7 @@ fn replay_group(
             ))
             .expect("drop a seeded role");
     }
-    let outcomes = outcomes.expect("seed the run");
-    assert_eq!(
-        outcomes.len(),
-        cases.len(),
-        "{group:?}: every case is replayed"
-    );
-    outcomes
+    outcomes.expect("seed the run")
 }
 
 /// Prints every outcome, then asserts in order: no harness gap and no parity difference (either
@@ -1233,24 +1272,17 @@ fn case_map_places_every_case_once() {
         );
         let key = match placement(case) {
             Placement::In(group) => format!("{group:?}"),
-            Placement::Deferred(reason) => format!("deferred: {reason}"),
             Placement::Excluded(reason) => format!("excluded: {reason}"),
         };
         *counts.entry(key).or_default() += 1;
     }
-    let groups: usize = [
-        Group::Challenge,
-        Group::HandshakeManaged,
-        Group::Config,
-        Group::GrantRoutes,
-        Group::Nonce,
-    ]
-    .into_iter()
-    .map(|group| group_cases(group).len())
-    .sum();
+    let groups: usize = GROUPS
+        .into_iter()
+        .map(|group| group_cases(group).len())
+        .sum();
     let placed_elsewhere = counts
         .iter()
-        .filter(|(key, _)| key.starts_with("deferred") || key.starts_with("excluded"))
+        .filter(|(key, _)| key.starts_with("excluded"))
         .map(|(_, count)| count)
         .sum::<usize>();
     assert_eq!(
@@ -1263,8 +1295,9 @@ fn case_map_places_every_case_once() {
         ("Config", 13),
         ("GrantRoutes", 70),
         ("HandshakeManaged", 10),
-        ("Nonce", 7),
-        ("deferred: deferred to commit 2", 2),
+        ("Maintenance", 1),
+        ("Nonce", 10),
+        ("Renewal", 6),
         (
             "excluded: sent to the Python listener directly, never through the front door",
             6,
@@ -1299,6 +1332,119 @@ fn native_leg_handshake_managed() {
         &outcomes,
         "managed handshakes and their refusals are still proxied",
     );
+}
+
+/// The expired-seat renewal handshakes: the live seat's renewal, the failed renewal that writes
+/// the parent's capability_expired notice, and the refusals of an ended run and of another
+/// session, project or run. They answer natively once the renewal class lands (plan commits
+/// 14-15).
+#[test]
+fn native_leg_renewal() {
+    let outcomes = replay_group(Group::Renewal, &[]);
+    assert_native(
+        Group::Renewal,
+        &outcomes,
+        "expired-seat renewal is still proxied",
+    );
+}
+
+/// The maintenance principal's handshake as the recorder sends it: the bearer alone. Python
+/// refuses it at admission with 401 identity_mismatch, because the handshake row binds identity
+/// and the bearer carries no project or session header. That refusal comes before any issuance,
+/// so O59 does not change it and native admission must answer it the same way. This leg is not
+/// where O59's renewal is asserted: [`maintenance_renewal_follows_o59`] asserts the success.
+#[test]
+fn native_leg_maintenance() {
+    let outcomes = replay_group(Group::Maintenance, &[]);
+    assert_native(
+        Group::Maintenance,
+        &outcomes,
+        "the maintenance handshake is still proxied",
+    );
+}
+
+/// O59 (R15, R27, R38.7): a maintenance child's handshake with its identity headers renews its
+/// own live execution natively. Python answers 403 credential_issuance_failed here, a known-bad
+/// answer that is not a parity target (docs/port/record.md:5507), so this is asserted on its
+/// own and never as a Match against a recording: 200, and the execution's newest live binding is
+/// the next generation, still a maintenance binding of the same project.
+#[test]
+fn maintenance_renewal_follows_o59() {
+    let (status, before, after) = in_fresh_run(&[], async |run| {
+        let name = "a1_native_replay_maintenance_o59";
+        let steps = [
+            json!({"project": {}}),
+            json!({"principal": {"kind": "maintenance", "label": "mnt"}}),
+        ];
+        let seeded = seed::seed_case(run.db, run.home, run.run_url, name, &steps).await?;
+        let principal = &seeded.principals["mnt"];
+        let execution = principal
+            .execution_id
+            .clone()
+            .ok_or("the maintenance principal has an execution")?;
+        let recipe = Recipe {
+            door: run.door,
+            db: run.db,
+            home: run.home,
+            operator: run.operator,
+            break_glass: run.break_glass,
+            seeded: &seeded,
+        };
+        let headers = vec![
+            bearer(&recipe.token(principal, "maintenance", TOOL_TTL_SECONDS)),
+            header(CALLER_PROJECT_HEADER, &seeded.project_id),
+            header(SESSION_HEADER, &execution),
+            header(MANAGED_EXECUTION_HEADER, &execution),
+        ];
+        let before = maintenance_bindings(run.db, &execution).await?;
+        let spec = json!({
+            "method": "POST",
+            "path": HANDSHAKE_PATH,
+            "headers": {},
+            "body": {"machine_id": MACHINE, "project_id": seeded.project_id},
+        });
+        let answer = exchange(run.door, &spec, &headers).await;
+        let after = maintenance_bindings(run.db, &execution).await?;
+        Ok((answer.status, before, after))
+    });
+    assert_eq!(
+        status, 200,
+        "the native handshake renews a live maintenance execution (O59)"
+    );
+    let [(generation, kind, project)] = before.as_slice() else {
+        panic!("the seed leaves one live binding: {before:?}");
+    };
+    // The predecessor may still be draining; the successor is the newest live binding.
+    let Some((renewed, renewed_kind, renewed_project)) = after.last() else {
+        panic!("a live binding after the renewal: {after:?}");
+    };
+    assert_eq!(*renewed, generation + 1, "the binding rotates once");
+    assert_eq!(
+        (renewed_kind, renewed_project),
+        (kind, project),
+        "no widening"
+    );
+}
+
+/// The execution's unrevoked, unexpired bindings: generation, owner kind and project.
+async fn maintenance_bindings(
+    db: &Client,
+    execution: &str,
+) -> Result<Vec<(i32, String, String)>, String> {
+    let rows = db
+        .query(
+            "SELECT credential_generation, owner_kind::text, project_id::text \
+             FROM gobby_agent_auth.principal_bindings \
+             WHERE managed_execution_id = $1::text::uuid AND revoked_at IS NULL \
+             AND expires_at > now() ORDER BY credential_generation",
+            &[&execution],
+        )
+        .await
+        .map_err(|error| format!("read the maintenance bindings: {error}"))?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
 }
 
 /// `GET /api/runtime/config` with every grant form and every caller class.

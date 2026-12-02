@@ -277,8 +277,8 @@ pub(super) async fn seed_case(
 }
 
 /// One `principal` step (`recorder_v3_seeds._seed_principal`): the session and its variables,
-/// the agent run started with its reverse link, a tool execution issued with its bootstrap file,
-/// and the run or session status the step names.
+/// the agent run started with its reverse link, a tool or maintenance execution issued with its
+/// bootstrap file, and the run or session status the step names.
 async fn seed_principal(
     db: &Client,
     home: &Path,
@@ -289,7 +289,10 @@ async fn seed_principal(
 ) -> Result<Principal, String> {
     let kind = body["kind"].as_str().unwrap_or_default().to_owned();
     let label = body["label"].as_str().unwrap_or_default();
-    if !matches!(kind.as_str(), "session" | "agent_run" | "tool") {
+    if !matches!(
+        kind.as_str(),
+        "session" | "agent_run" | "tool" | "maintenance"
+    ) {
         return Err(format!("{name}: the {kind} principal has no native seed"));
     }
     if body.get("fixed_session").is_some() || body.get("project").is_some() {
@@ -346,9 +349,16 @@ async fn seed_principal(
         run_id = Some(id);
     }
     let mut execution_id = None;
-    if kind == "tool" {
+    let issuer = match kind.as_str() {
+        "tool" => Some(Issuer::ToolChat {
+            session_id: &session_id,
+        }),
+        "maintenance" => Some(Issuer::Maintenance { project_id }),
+        _ => None,
+    };
+    if let Some(issuer) = issuer {
         let execution = agent_run_id(name, &format!("{label}/execution"))?;
-        issue_tool_execution(db, home, run_url, &execution, &session_id).await?;
+        issue_execution(db, home, run_url, &execution, issuer).await?;
         execution_id = Some(execution);
     }
     match (body["status"].as_str(), &run_id) {
@@ -380,14 +390,23 @@ async fn seed_principal(
     })
 }
 
-/// A tool-chat execution of the session (`ManagedCredentialManager.issue` with `tool_chat`): the
-/// daemon heartbeat, the principal issued with a fresh password, and its bootstrap file.
-async fn issue_tool_execution(
+/// Whose execution a managed principal is.
+#[derive(Clone, Copy)]
+enum Issuer<'a> {
+    /// The tool-chat principal of a session (`ManagedCredentialManager.issue` with `tool_chat`).
+    ToolChat { session_id: &'a str },
+    /// The project's maintenance principal (`ManagedCredentialManager.issue_maintenance`).
+    Maintenance { project_id: &'a str },
+}
+
+/// A managed execution: the daemon heartbeat, the principal issued with a fresh password, and its
+/// bootstrap file.
+async fn issue_execution(
     db: &Client,
     home: &Path,
     run_url: &str,
     execution: &str,
-    session_id: &str,
+    issuer: Issuer<'_>,
 ) -> Result<(), String> {
     db.execute(
         "SELECT gobby_agent_auth.heartbeat_daemon($1::text::uuid, $2::text::interval)",
@@ -399,15 +418,21 @@ async fn issue_tool_execution(
         OffsetDateTime::now_utc() + time::Duration::seconds(EXECUTION_LIFETIME_SECONDS);
     let expires_text = python_isoformat(expires_at)?;
     let password = token_urlsafe();
+    let (function, owner) = match issuer {
+        Issuer::ToolChat { session_id } => ("issue_tool_principal", session_id),
+        Issuer::Maintenance { project_id } => ("issue_maintenance_principal", project_id),
+    };
     let row = db
         .query_one(
-            "SELECT role_name::text, credential_generation FROM \
-             gobby_agent_auth.issue_tool_principal($1::text::uuid, $2::text::uuid, \
-             $3::text::uuid, $4::text::timestamptz, $5, NULL)",
-            &[&execution, &session_id, &MACHINE, &expires_text, &password],
+            &format!(
+                "SELECT role_name::text, credential_generation FROM \
+                 gobby_agent_auth.{function}($1::text::uuid, $2::text::uuid, \
+                 $3::text::uuid, $4::text::timestamptz, $5, NULL)"
+            ),
+            &[&execution, &owner, &MACHINE, &expires_text, &password],
         )
         .await
-        .map_err(sql_error("issue the tool principal"))?;
+        .map_err(sql_error("issue the managed principal"))?;
     let role_name: String = row.get(0);
     let generation: i32 = row.get(1);
     let payload = json!({

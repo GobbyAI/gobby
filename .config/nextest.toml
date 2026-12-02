@@ -101,8 +101,9 @@ filter = 'package(gobby-runtime) & binary(suite) & (test(/^config::/) | test(/^g
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
-# The A1 native replay legs seed runs whose handshakes and tool seats create hub roles.
-filter = 'package(gobby-daemon) & binary(suite) & test(/^a1_native_replay::native_leg_/)'
+# The A1 native replay legs and the O59 renewal seed runs whose handshakes and tool and
+# maintenance seats create hub roles.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^a1_native_replay::(native_leg_|maintenance_renewal_follows_o59)/)'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
