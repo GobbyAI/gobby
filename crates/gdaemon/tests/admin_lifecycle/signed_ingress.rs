@@ -286,3 +286,34 @@ async fn signed_restart_with_a_browser_testing_cookie_never_reaches_the_signed_v
         ingress.assert_untouched();
     }
 }
+
+/// The MAC covers the sorted query pairs while the handler reads a scalar flag's last
+/// occurrence, so a repeated flag the restart handler reads is refused before any action.
+#[tokio::test]
+async fn signed_restart_refuses_a_repeated_restart_flag_before_any_action() {
+    let protected = Script {
+        protected: Ok(vec![
+            json!({"job_name": "run in progress", "elapsed_seconds": 1.0}),
+        ]),
+        ..Script::default()
+    };
+    let mut ingress = Ingress::new(protected, Resolver::Fixture);
+    for query in [
+        "force=false&force=true",
+        "%66orce=false&force=true",
+        "force=true&force=true",
+        "force=true&terminals=false&terminals=true",
+        "terminals=0&force=1&terminals=1",
+    ] {
+        let request = signed(request(&format!("{RESTART_PATH}?{query}")))
+            .body(Body::empty())
+            .unwrap();
+        ingress.assert_signed_rejected(request).await;
+    }
+    let single = signed(request(&format!(
+        "{RESTART_PATH}?force=true&terminals=true&opaque=1&opaque=2"
+    )))
+    .body(Body::empty())
+    .unwrap();
+    ingress.assert_signed_restart(single).await;
+}

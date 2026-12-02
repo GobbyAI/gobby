@@ -36,6 +36,10 @@ impl Drop for RestartTicket {
     }
 }
 
+/// The scalar query flags the restart handler reads. Signed admission refuses a repeat of
+/// any of them, since the MAC covers every pair while the handler reads the last one.
+pub(super) const RESTART_FLAGS: [&str; 2] = ["force", "terminals"];
+
 pub(super) async fn restart(
     state: &FrontDoorState,
     ports: &AdminLifecyclePorts,
@@ -43,7 +47,7 @@ pub(super) async fn restart(
     caller: &Caller,
 ) -> Result<Value, Response<Body>> {
     let entered = Instant::now();
-    let [force, terminals] = query_flags(parts, ["force", "terminals"])
+    let [force, terminals] = query_flags(parts, RESTART_FLAGS)
         .map_err(|detail| bodies::response(StatusCode::UNPROCESSABLE_ENTITY, detail))?;
     let Some(ticket) = ports.restart_gate.try_take() else {
         return Ok(json!({

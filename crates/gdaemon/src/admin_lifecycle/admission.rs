@@ -10,6 +10,7 @@ use gobby_core::session_credential::SESSION_SELECTOR_HEADERS;
 use serde_json::json;
 
 use super::bodies::{LOGIN_GUIDANCE, MANAGED_ACTIVATION_REFUSED, refusal, response, unavailable};
+use super::handlers::RESTART_FLAGS;
 use super::ports::{AdminLifecyclePorts, ManagedRequest, ManagedVerdict, SignedHeaders};
 use super::{LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use crate::front_door::FrontDoorState;
@@ -207,9 +208,15 @@ async fn admit_managed(
     caller: Caller,
 ) -> Result<Caller, Response<Body>> {
     let (signed, body) = if has_signed_restart_headers(parts) {
+        // The MAC binds the sorted query pairs, not the last occurrence the handler reads, so
+        // a repeated restart flag is refused before the proof is checked or its nonce spent.
+        // Python's signer never repeats one.
         let Some(signed) = signed_headers(&parts.headers) else {
             return Err(signed_rejected());
         };
+        if repeats_any(parts, &RESTART_FLAGS) {
+            return Err(signed_rejected());
+        }
         let body = to_bytes(body, MAX_MANAGED_BODY)
             .await
             .map_err(|_| signed_rejected())?;
@@ -247,6 +254,20 @@ pub(crate) fn query_arg<'a>(parts: &'a Parts, name: &str) -> Option<Cow<'a, str>
     form_urlencoded::parse(parts.uri.query()?.as_bytes())
         .filter_map(|(key, value)| (key == name).then_some(value))
         .last()
+}
+
+/// Whether the query names any of `names` more than once, keys decoded as [`query_arg`]
+/// reads them.
+fn repeats_any(parts: &Parts, names: &[&str]) -> bool {
+    let Some(query) = parts.uri.query() else {
+        return false;
+    };
+    names.iter().any(|name| {
+        form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| key == name)
+            .nth(1)
+            .is_some()
+    })
 }
 
 pub(crate) fn bool_value(value: &str) -> Option<bool> {
