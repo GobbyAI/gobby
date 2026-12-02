@@ -1,6 +1,7 @@
 mod support;
 
 use axum::http::StatusCode;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_test_support::falkor_store::isolated_falkor;
 use serde_json::json;
 
@@ -149,5 +150,30 @@ fn path_replays_the_recorded_direction() {
         runtime.block_on(answer(&mut router, &reversed)),
         (StatusCode::OK, expected_reversed),
         "{reversed}"
+    );
+
+    let from_id = expected["from"]["id"].as_str().expect("recorded source ID");
+    let to_id = expected["to"]["id"].as_str().expect("recorded target ID");
+    let by_id = format!("{PATH}?project_id={project}&symbol_a={from_id}&symbol_b={to_id}");
+    assert_eq!(
+        runtime.block_on(answer(&mut router, &by_id)),
+        (status, expected)
+    );
+
+    connect_readwrite_without_grant(fixture.database_url())
+        .expect("isolated run database")
+        .batch_execute("DROP EXTENSION pg_search CASCADE")
+        .expect("remove pg_search from the isolated run database");
+    assert_eq!(
+        runtime.block_on(answer(&mut router, &uri)),
+        (
+            StatusCode::OK,
+            json!({
+                "project_id": project, "found": false,
+                "from": {"display_name": "main"}, "to": {"display_name": "normalize"},
+                "max_depth": 6, "hops": null, "path": [],
+            }),
+        ),
+        "the CLI cannot resolve either indexed endpoint without a usable index schema"
     );
 }

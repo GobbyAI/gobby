@@ -116,7 +116,8 @@ impl Fixture {
     }
 
     pub fn projected_checkout(&self, falkor: &IsolatedFalkor) -> String {
-        let mut client = connect_readwrite_without_grant(self.run.url()).expect("fixture database");
+        let mut client =
+            connect_readwrite_without_grant(self.database_url()).expect("fixture database");
         let checkout = self.home.path().join("checkout");
         let project: String = client.query_one(
             "INSERT INTO code_indexed_projects (id) VALUES (gen_random_uuid()) RETURNING id::text",
@@ -202,6 +203,10 @@ impl Fixture {
              WHERE deployment_token = $1",
             &[&gobby_core::grant::deployment_token(self.home.path()), &service.to_string()],
         ).expect("publish isolated Falkor config");
+    }
+
+    pub fn database_url(&self) -> &str {
+        self.run.url()
     }
 
     fn context(&self, home: &Path) -> FamilyContext {

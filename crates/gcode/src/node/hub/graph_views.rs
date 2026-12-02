@@ -5,6 +5,7 @@ use gobby_core::config::FalkorConfig;
 use crate::commands::graph::read_symbol_path;
 use crate::commands::scope::{ScopedPathInput, resolve_path_input};
 use crate::config::{Context, FALKORDB_GRAPH_NAME};
+use crate::db;
 use crate::graph::code_graph::{
     GraphBlastRadiusTarget, blast_radius_graph, file_graph, project_overview_graph,
     symbol_neighbors,
@@ -77,10 +78,19 @@ pub fn path(
     max_depth: usize,
 ) -> Result<GraphPathResponse, RouteError> {
     let ctx = graph_context(hub, scope, falkor)?;
-    let mut conn = gobby_core::postgres::connect_readonly(&ctx.database_url)
-        .map_err(|error| route_error("database_unavailable", error))?;
+    // The CLI leaves endpoints unresolved if the code index cannot be opened.
+    let mut conn = match db::connect_readonly(&ctx.database_url) {
+        Ok(conn) => Some(conn),
+        Err(_) => {
+            log::debug!("Code index unavailable for graph path resolution");
+            None
+        }
+    };
     read_symbol_path(&ctx, symbol_a, symbol_b, max_depth, |input| {
-        resolve_graph_path_endpoint(&mut conn, &ctx, input)
+        match conn.as_mut() {
+            Some(conn) => resolve_graph_path_endpoint(conn, &ctx, input),
+            None => Ok(None),
+        }
     })
     .map_err(|error| route_error("read_failed", error))
 }

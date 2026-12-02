@@ -105,6 +105,15 @@ pub fn resolve_graph_symbol_by_id(
     project_id: &str,
 ) -> anyhow::Result<Option<ResolvedGraphSymbol>> {
     let machine_id = visibility::local_machine_uuid_or_invisible();
+    resolve_graph_symbol_id_for_machine(conn, symbol_id, project_id, machine_id)
+}
+
+fn resolve_graph_symbol_id_for_machine(
+    conn: &mut Client,
+    symbol_id: &str,
+    project_id: &str,
+    machine_id: Option<Uuid>,
+) -> anyhow::Result<Option<ResolvedGraphSymbol>> {
     let matches = exact_symbol_matches_result(conn, project_id, machine_id, "id", symbol_id, 1)?;
     Ok(matches.first().map(resolved_symbol))
 }
@@ -201,16 +210,12 @@ pub(crate) fn resolve_graph_path_endpoint(
 ) -> anyhow::Result<Option<ResolvedGraphSymbol>> {
     let machine_id = visibility::machine_uuid_or_invisible(&ctx.machine_id);
     if let Ok(id) = Uuid::parse_str(input) {
-        return Ok(exact_symbol_matches_result(
+        return resolve_graph_symbol_id_for_machine(
             conn,
+            &id.to_string(),
             &ctx.project_id,
             machine_id,
-            "id",
-            &id.to_string(),
-            1,
-        )?
-        .first()
-        .map(resolved_symbol));
+        );
     }
     if let Some((resolved, _)) = decisive_resolution(exact_graph_symbol_candidates(
         conn,
@@ -231,22 +236,7 @@ pub(crate) fn resolve_graph_path_endpoint(
     )?) {
         return Ok(resolved);
     }
-    let fts = search_symbols_fts_visible(conn, input, ctx, None, None, &[], FUZZY_NAME_MATCH_LIMIT);
-    let candidates = match fts {
-        Ok(candidates) => candidates,
-        Err(error) => {
-            // A hub without optional BM25 can still resolve IDs and names.
-            let installed: bool = conn
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')",
-                    &[],
-                )?
-                .try_get(0)?;
-            if installed {
-                return Err(error);
-            }
-            return Ok(None);
-        }
-    };
+    let candidates =
+        search_symbols_fts_visible(conn, input, ctx, None, None, &[], FUZZY_NAME_MATCH_LIMIT)?;
     Ok(resolve_from_candidates(candidates).0)
 }
