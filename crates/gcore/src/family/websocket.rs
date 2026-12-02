@@ -25,8 +25,9 @@ impl WsConnectionId {
 
 /// An admitted connection shared by all callbacks and its owning families.
 ///
-/// Families store connection metadata by ID and read another family's metadata through its
-/// public API. Session cleanup that reads another owner's metadata runs before the owner removes it.
+/// Families store connection metadata in their own maps keyed by this ID. A family reads another
+/// family's metadata through that owner's public API. Register dependent Session cleanup before
+/// the hook that removes the metadata it needs.
 pub struct WsConnection {
     /// Stable across all callbacks for the connection.
     pub id: WsConnectionId,
@@ -78,7 +79,7 @@ pub trait WsSender: Send + Sync + 'static {
     /// or cleared queue completes the receipt with refusal.
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>>;
 
-    /// Enqueues close and returns a receipt for the socket's close write.
+    /// Requests close during this call and returns a receipt for the socket's close write.
     ///
     /// This also covers the close written during retirement if the queue was full.
     /// A close on a retired registration is refused.
@@ -111,7 +112,7 @@ pub enum WsDisconnectPhase {
 /// The daemon decides the reason from its shutdown state, independent of who closed the socket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WsDisconnectReason {
-    /// The socket disconnected after daemon shutdown began.
+    /// The socket disconnected after daemon shutdown began, including when the peer closed first.
     DaemonShutdown,
     /// The socket disconnected during normal operation.
     SocketClose,
@@ -119,8 +120,9 @@ pub enum WsDisconnectReason {
 
 /// Callbacks for a native family's connected clients.
 ///
-/// The daemon deactivates family services before closing sockets with 1001 and running
-/// shutdown disconnect hooks. Family-wide deactivation and per-connection cleanup must compose.
+/// Daemon shutdown marks shutdown active and deactivates family services before requesting
+/// 1001 closes and running shutdown disconnect hooks. Family-wide deactivation and
+/// per-connection cleanup must compose.
 pub trait WsLifecyclePort: Send + Sync {
     /// Runs after the welcome frame reaches the socket.
     fn connected<'a>(

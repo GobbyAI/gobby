@@ -11,8 +11,8 @@ use gobby_core::admission::Caller;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FramePublisher;
 use gobby_core::family::websocket::{
-    WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsConversationIds, WsFamilyPorts, WsFrame,
-    WsHandlerError, WsLifecyclePort, WsSchedule, WsSendRefused, WsSender,
+    WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsConversationIds, WsDisconnectPhase,
+    WsFamilyPorts, WsFrame, WsHandlerError, WsLifecyclePort, WsSchedule, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::FrontDoorState;
@@ -32,18 +32,37 @@ use tokio_tungstenite::tungstenite::Message;
 const MESSAGE_TYPE: &str = "synthetic_family_message";
 const EVENT: &str = "terminal_output";
 
-struct Family(&'static str);
+struct Family(&'static str, RouteBackend);
 
-static FIRST: Family = Family("first_fixture");
-static SECOND: Family = Family("second_fixture");
+static FIRST: Family = Family("first_fixture", RouteBackend::Proxy);
+static SECOND: Family = Family("second_fixture", RouteBackend::Native);
+static RESERVED: Family = Family("reserved_fixture", RouteBackend::Native);
 
 #[derive(Default)]
 struct Port {
     retained: Mutex<Option<Arc<dyn WsSender>>>,
+    reserved: bool,
+    name: &'static str,
 }
 
 impl WsClaimPort for Port {
     fn claims(&self) -> &'static [WsClaim] {
+        if self.reserved {
+            return &[
+                WsClaim {
+                    message_type: "subscribe",
+                    schedule: |_| WsSchedule::OnLoop,
+                },
+                WsClaim {
+                    message_type: "unsubscribe",
+                    schedule: |_| WsSchedule::OnLoop,
+                },
+                WsClaim {
+                    message_type: "ping",
+                    schedule: |_| WsSchedule::OnLoop,
+                },
+            ];
+        }
         &[WsClaim {
             message_type: MESSAGE_TYPE,
             schedule: |_| WsSchedule::OnLoop,
@@ -64,7 +83,20 @@ impl WsClaimPort for Port {
     }
 }
 
-impl WsLifecyclePort for Port {}
+impl WsLifecyclePort for Port {
+    fn connected<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        Box::pin(async move {
+            connection
+                .sender
+                .send(WsFrame::Text(self.name.to_owned()))
+                .await
+                .map_err(|_| WsHandlerError)
+        })
+    }
+}
 
 impl WsConversationIds for Port {
     fn conversation_ids(&self) -> Vec<String> {
@@ -85,8 +117,16 @@ impl RouteFamily<FrontDoorState> for Family {
         Router::new()
     }
 
+    fn default_backend(&self) -> RouteBackend {
+        self.1
+    }
+
     fn websocket(&self, _state: &FrontDoorState) -> WsFamilyPorts {
-        let port = Arc::new(Port::default());
+        let port = Arc::new(Port {
+            reserved: self.0 == RESERVED.0,
+            name: self.0,
+            ..Port::default()
+        });
         WsFamilyPorts {
             claims: Some(port.clone()),
             lifecycle: Some(port.clone()),
@@ -125,6 +165,15 @@ async fn native_registry_uses_only_effective_native_backend() {
     );
     assert_eq!(registry.lifecycle().len(), 1);
     assert_eq!(registry.conversation_ids(), ["conversation-fixture"]);
+
+    let routes = BTreeMap::from([(SECOND.0.to_owned(), RouteBackend::Proxy)]);
+    let table = RouteTable::new(&[&SECOND], &routes, &state);
+    assert!(matches!(
+        table.websocket().lookup(MESSAGE_TYPE),
+        ClaimMatch::Unclaimed
+    ));
+    assert!(table.websocket().lifecycle().is_empty());
+    assert!(table.websocket().conversation_ids().is_empty());
 }
 
 #[tokio::test]
@@ -139,6 +188,19 @@ async fn registry_refuses_conflicting_claims() {
         table.websocket().lookup(MESSAGE_TYPE),
         ClaimMatch::Conflict
     ));
+    assert!(table.websocket().conversation_ids().is_empty());
+}
+
+#[tokio::test]
+async fn registry_refuses_claims_for_reserved_message_types() {
+    let state = route_state();
+    let table = RouteTable::new(&[&RESERVED], &BTreeMap::new(), &state);
+    for message_type in ["subscribe", "unsubscribe", "ping"] {
+        assert!(
+            matches!(table.websocket().lookup(message_type), ClaimMatch::Conflict),
+            "a family cannot register reserved message type {message_type}"
+        );
+    }
 }
 
 fn connected(
@@ -154,6 +216,34 @@ fn connected(
         .register(id, EntryMode::Browser, false, socket, || {})
         .expect("register fixture connection");
     (registration, rx)
+}
+
+#[tokio::test]
+async fn registry_preserves_registration_order_within_session_phase() {
+    let state = route_state();
+    let routes = BTreeMap::from([(FIRST.0.to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(&[&SECOND, &FIRST], &routes, &state);
+    let broker = BroadcastBroker::default();
+    let id = ConnectionId::new(9);
+    let (registration, mut frames) = connected(&broker, id);
+    let connection = WsConnection {
+        id: WsConnectionId::new(id.get()),
+        caller: Caller::ApiKey {
+            user_id: "user".into(),
+            machine_id: "machine".into(),
+            key_id: "key".into(),
+        },
+        sender: broker.sender(&registration),
+    };
+    let lifecycle = table.websocket().lifecycle();
+    assert_eq!(lifecycle.len(), 2);
+    for (port, family) in lifecycle.iter().zip([&SECOND, &FIRST]) {
+        assert_eq!(port.disconnect_phase(), WsDisconnectPhase::Session);
+        port.connected(&connection)
+            .await
+            .expect("connected hook marker");
+        assert_eq!(frames.recv().await, Some(Message::text(family.0)));
+    }
 }
 
 #[tokio::test]

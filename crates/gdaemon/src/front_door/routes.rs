@@ -31,6 +31,8 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower_service::Service;
 
+use crate::websocket::registry::WsRegistry;
+
 use super::FrontDoorState;
 use super::browser_testing::{self, Step};
 use super::compare::{Outcome, Record};
@@ -121,12 +123,13 @@ fn specificity(path: PathMatch) -> u8 {
 /// The routing table for one listener.
 pub struct RouteTable {
     entries: Vec<Entry>,
+    websocket: WsRegistry,
 }
 
 impl RouteTable {
     /// WebSocket ports for the selected family entries.
-    pub fn websocket(&self) -> &crate::websocket::registry::WsRegistry {
-        &crate::websocket::registry::WsRegistry
+    pub fn websocket(&self) -> &WsRegistry {
+        &self.websocket
     }
 
     pub fn new(
@@ -145,9 +148,14 @@ impl RouteTable {
         let native_surfaces = surfaces()
             .into_iter()
             .map(|family| Entry::new(family, RouteBackend::Native, state));
-        Self {
-            entries: selected.chain(native_surfaces).collect(),
-        }
+        let entries: Vec<_> = selected.chain(native_surfaces).collect();
+        let websocket = WsRegistry::new(
+            entries
+                .iter()
+                .filter(|entry| entry.backend == RouteBackend::Native)
+                .map(|entry| (entry.family.name(), entry.family.websocket(state))),
+        );
+        Self { entries, websocket }
     }
 
     /// Serve one non-upgrade request.
