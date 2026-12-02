@@ -1721,7 +1721,8 @@
       "ledger_selectors": [
         "^HTTP \\S+ /api/cron/",
         "^HTTP GET /api/admin/cron/",
-        "^MCP gobby-cron:"
+        "^MCP gobby-cron:",
+        "^Cron display per-word override$"
       ],
       "engines": [
         "scheduler (CronScheduler)"

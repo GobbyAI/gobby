@@ -1,7 +1,7 @@
 //! Contracts for `gport ledger`, run black-box through the built binary.
 //!
 //! Golden `tests/fixtures/ledger/owners.tsv` was generated once from the worktree root with the
-//! command below. Its 1104 lines, one per frozen row, show that every row had exactly one owner
+//! command below. Its 1106 lines, one per frozen row, show that every row had exactly one owner
 //! under scripts/port/check_coverage.py's rule:
 //!
 //! python3 -I -c 'import json,re; m=json.load(open("docs/port/map-v2.json",encoding="utf-8")); sel=[(c["id"],re.compile(s)) for c in m["chunks"] for s in (c.get("ledger_selectors") or [])]; keys=[l[3:l.find("` |")] for l in open("docs/port/ledger.md",encoding="utf-8").read().splitlines() if l.startswith("| `") and "` |" in l]; [print(k+"\t"+o[0]) for k in sorted(keys) for o in [sorted({i for i,p in sel if p.search(k)})] if len(o)==1]' > crates/gport/tests/fixtures/ledger/owners.tsv
@@ -27,7 +27,7 @@ use crate::support::{Run, gport, repo_root};
 const CONTRACT_LEDGER: &str = "docs/contracts/parity-ledger.md";
 const SHARDS: &str = "docs/contracts/parity-ledger-status.d";
 const WAIVERS: &str = "docs/contracts/parity-waivers.json";
-const REAL_SUMMARY: &str = "rows=1104 owned_once=1104 orphans=0 double_owned=0 bad_selectors=0";
+const REAL_SUMMARY: &str = "rows=1106 owned_once=1106 orphans=0 double_owned=0 bad_selectors=0";
 const NO_SELECTORS: &[&str] = &[];
 const NINE_ROWS: [&str; 9] = [
     "MCP x:r1", "MCP x:r2", "MCP x:r3", "MCP x:r4", "MCP x:r5", "MCP x:r6", "MCP x:r7", "MCP x:r8",
@@ -276,7 +276,7 @@ fn run_writes_the_contract_ledger_and_prints_the_real_summary() {
     );
 }
 
-/// `--owners` on the real inputs prints `<row key>\t<chunk id>` for each of the 1104 rows, sorted
+/// `--owners` on the real inputs prints `<row key>\t<chunk id>` for each of the 1106 rows, sorted
 /// by key, and nothing else. The golden holds the Python ownership.
 #[test]
 fn owners_match_the_python_ownership_golden() {
