@@ -10,6 +10,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
 use super::authority::{AuthorizedScope, EffectAuthority};
+use super::completion::CompletionInput;
 
 /// The caller context seeded before the policy pass: the resolved caller
 /// session and that session's project, the authority the call carries, and the
@@ -134,6 +135,16 @@ pub trait PostDispatch: Send + Sync {
         call: &'a CanonicalCall,
         result: &'a Value,
     ) -> BoxFut<'a, ()>;
+
+    /// The result a dispatched call answers with once the hook has run. By default `after`
+    /// observes the result and it answers unchanged; a hook that completes calls answers
+    /// what completion made of it.
+    fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
+        Box::pin(async move {
+            self.after(input.context, input.fin, &input.result).await;
+            input.result
+        })
+    }
 }
 
 /// The post-dispatch hook that does nothing, the one every native dispatch runs while no
