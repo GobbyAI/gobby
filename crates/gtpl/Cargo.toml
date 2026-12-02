@@ -1,0 +1,19 @@
+[package]
+name = "gobby-templates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Bundled content and definition registries for the Gobby daemon"
+
+[dependencies]
+gobby-core = { path = "../gcore", default-features = false, features = ["route-family"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

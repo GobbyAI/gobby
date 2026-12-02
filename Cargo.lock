@@ -2687,6 +2687,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-templates"
+version = "0.5.0"
+dependencies = [
+ "gobby-core",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "gobby-terminal"
 version = "0.1.41"
 dependencies = [
