@@ -6,13 +6,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::fixture_database::migrated_database;
 use axum::http::{HeaderMap, Method};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, HubAgentAuthority};
 use gobby_daemon::front_door::admission::session_ref;
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 
 use super::{
@@ -59,12 +59,8 @@ fn run_database() -> Option<(RunDatabase, postgres::Client)> {
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
+    let run = migrated_database(&guard).expect("start a migrated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    SchemaRunner::new(&mut client, "public")
-        .expect("a schema runner")
-        .apply()
-        .expect("apply the schema");
     client
         .batch_execute(&format!(
             "INSERT INTO users (id, email, name, password_hash) \
