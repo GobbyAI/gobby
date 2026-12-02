@@ -355,6 +355,19 @@ def _check_envelope_key(envelope_key: Path) -> None:
         raise CliSandboxError(f"the envelope key {resolved} is not a file")
 
 
+def _check_run_dirs(root: Path, *directories: Path) -> None:
+    """Refuse a sandbox home or cwd that is a link or leads out of the run ``root``, so nothing
+    the sandbox writes or removes under it lands outside the root.
+    """
+    for path in directories:
+        if path.is_symlink():
+            raise CliSandboxError(
+                f"the CLI sandbox's {path.name} is a link that may leave the run root"
+            )
+        if path.exists() and not path.resolve().is_relative_to(root):
+            raise CliSandboxError(f"the CLI sandbox's {path.name} leaves the run root {root}")
+
+
 def _check_bin_layout(root: Path, home: Path) -> None:
     """Refuse a home whose managed bin directories, ``bin`` (where the CLI's install check looks)
     or ``.gobby/bin`` (where its native binary resolver looks), or ``.gobby`` itself, is a link or
@@ -454,7 +467,8 @@ def open_cli_sandbox(
     the run's own derived harness database, a root at or under the account's real home, and a
     bootstrap that does not name each key ``SEALED_BOOTSTRAP_FILE`` pins with its value, the
     file the Rust replay's sealed bootstrap is held to too, an envelope key that is a link, lies
-    under the real home or is no file, and a home whose ``bin``, ``.gobby`` or ``.gobby/bin`` is
+    under the real home or is no file, a home or cwd that is a link or leads out of the run root,
+    and a home whose ``bin``, ``.gobby`` or ``.gobby/bin`` is
     a link or leads out of the run root. The checks run before anything is
     written. Reopening a family's root rewrites its bootstrap.yaml
     for the daemon and database it is bound to now, its machine_id file with
@@ -494,6 +508,7 @@ def open_cli_sandbox(
     )
     if envelope_key is not None:
         _check_envelope_key(envelope_key)
+    _check_run_dirs(resolved, home, cwd)
     _check_bin_layout(resolved, home)
     for directory in (files_home, cwd):
         directory.mkdir(parents=True, exist_ok=True)
@@ -521,7 +536,8 @@ def uninstall_case_home(sandbox: CliSandbox, invocation: Mapping[str, Any]) -> N
 
     Only ``bootstrap.yaml`` and ``bin/gdaemon`` of ``sandbox.home`` are ever removed. The key's
     one admitted value is ``true``; any other value is refused, as is a removal through a link
-    (``bin``, ``bootstrap.yaml`` or ``bin/gdaemon`` planted as one), before anything is removed.
+    (the home itself, ``bin``, ``bootstrap.yaml`` or ``bin/gdaemon`` planted as one), before
+    anything is removed.
     Reopening the family's home (``open_cli_sandbox``) writes both files back.
     """
     if UNINSTALLED_HOME_KEY not in invocation:
@@ -529,6 +545,7 @@ def uninstall_case_home(sandbox: CliSandbox, invocation: Mapping[str, Any]) -> N
     if invocation[UNINSTALLED_HOME_KEY] is not True:
         raise CliSandboxError(f"{UNINSTALLED_HOME_KEY} must be true; it names no path")
     home = sandbox.home
+    _check_run_dirs(sandbox.root, home)
     for relative in (INSTALL_BIN_DIR, *UNINSTALLED_HOME_FILES):
         if (home / relative).is_symlink():
             raise CliSandboxError(

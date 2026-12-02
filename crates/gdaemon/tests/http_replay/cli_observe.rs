@@ -61,6 +61,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gobby_test_support::hub_guard::{
+    HARNESS_DATABASE_PREFIX, check_derived_url_with_env, run_database_pid,
+};
 use serde_json::{Value, json};
 
 #[path = "cli_observe/archive.rs"]
@@ -105,6 +108,10 @@ use super::{
 
 /// The operator daemon's default port, which no replay may name.
 const DEFAULT_DAEMON_PORT: u16 = 60_887;
+
+/// The hosts a replay's daemon URL may name: loopback only. A bracketed IPv6 host is not a plain
+/// name, so `::1` never reaches this check.
+const LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
 
 /// The run database a replay target names: none.
 pub(super) const NO_RUN_DATABASE: &str = "";
@@ -170,6 +177,11 @@ fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
             "the CLI daemon URL {url:?} has a host that is not a plain name or address"
         )));
     }
+    if !LOOPBACK_HOSTS.contains(&host) {
+        return Err(shape(format!(
+            "the CLI daemon URL {url:?} is not on a loopback host"
+        )));
+    }
     let port: u16 = port
         .parse()
         .map_err(|_| shape(format!("the CLI daemon URL {url:?} has no numeric port")))?;
@@ -179,6 +191,22 @@ fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
         )));
     }
     Ok((host, port))
+}
+
+/// Admit only a per-run harness database on the isolated test hub, as Python's
+/// `_check_run_database` does, before the sealed bootstrap names it or a snapshot dials it. The
+/// guard reads an empty env, because the CLI child's env is built from nothing. A refusal never
+/// shows the URL, which holds the hub credentials.
+fn check_run_database(database_url: &str) -> Result<(), String> {
+    let config: postgres::Config = database_url
+        .parse()
+        .map_err(|_| "is not a postgres URL".to_owned())?;
+    let dbname = config.get_dbname().unwrap_or_default();
+    if run_database_pid(dbname, HARNESS_DATABASE_PREFIX).is_none() {
+        return Err(format!("{dbname:?} is not a per-run harness database"));
+    }
+    check_derived_url_with_env(database_url, dbname, None, &|_| None)
+        .map_err(|error| format!("is not on the isolated test hub: {error}"))
 }
 
 /// The CLI entry point, resolved once before the run: a missing file is a typed error that names
@@ -326,6 +354,8 @@ fn sealed(
             case.name
         ))
     })?;
+    check_run_database(database_url)
+        .map_err(|detail| shape(format!("{}: the run database {detail}", case.name)))?;
     // The bootstrap holds the run database URL with its credentials, so it is owner-only.
     write_private(
         &home.join("bootstrap.yaml"),
