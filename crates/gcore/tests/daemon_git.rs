@@ -243,7 +243,9 @@ async fn git_argv_cwd_and_env_match_python() {
     );
     assert_eq!(value(&env, "KEEP"), Some("k"));
     assert_eq!(value(&env, GIT_OPTIONAL_LOCKS_ENV), Some("0"));
-    let env = spawn_environment(&os(&[("KEEP", "k")]), None);
+    // An empty PATH never resolves (`shutil.which` returns None for PATH=''). An absent
+    // PATH searches CS_PATH instead, so it is not this case.
+    let env = spawn_environment(&os(&[("PATH", ""), ("KEEP", "k")]), None);
     assert_eq!(value(&env, "PATH"), Some(fallback));
     let bin = fx.bin.to_str().unwrap();
     let env = spawn_environment(&os(&[("PATH", bin), (GIT_OPTIONAL_LOCKS_ENV, "1")]), None);
@@ -398,7 +400,8 @@ async fn git_stream_and_stderr_limits_match_python() {
         .await;
     assert_eq!(outcome, Err("stop"));
     assert_eq!(calls, 1);
-    assert_eq!(fx.spawn_count(), 4);
+    // Two `run` calls and three `stream_bytes` calls each spawn once.
+    assert_eq!(fx.spawn_count(), 5);
 }
 
 #[tokio::test]
