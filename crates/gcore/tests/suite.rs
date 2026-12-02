@@ -29,6 +29,10 @@ mod json_dumps;
 #[path = "mcp_contract.rs"]
 mod mcp_contract;
 
+#[cfg(feature = "postgres-pool")]
+#[path = "project_fence.rs"]
+mod project_fence;
+
 #[cfg(unix)]
 #[path = "project_metadata.rs"]
 mod project_metadata;
