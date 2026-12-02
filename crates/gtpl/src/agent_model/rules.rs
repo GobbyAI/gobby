@@ -252,7 +252,7 @@ pub(super) fn model_check(check: ModelCheck, model: &Map<String, Value>) -> Resu
 ///
 /// D18 known-bad rows (coordinator ruling, Dec 2): the pattern compiles with fancy-regex
 /// 0.11, so its error text follows the prefix in place of `re.error`'s, and Python-only
-/// syntax such as conditional groups is refused.
+/// syntax such as the `\Z` anchor is refused.
 fn protocol(model: &Map<String, Value>) -> Result<(), String> {
     let text = |key: &str| model.get(key).and_then(Value::as_str);
     let truthy = |key: &str| text(key).is_some_and(|value| !value.is_empty());

@@ -2695,6 +2695,7 @@ dependencies = [
  "gobby-core",
  "serde_json",
  "tempfile",
+ "unicode-properties",
  "yaml_serde",
 ]
 

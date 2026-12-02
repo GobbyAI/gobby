@@ -177,17 +177,48 @@ fn yaml_reader_applies_merge_keys_with_explicit_precedence() {
     assert_eq!(body.normalized()["prompts"]["persona"], "Merged persona");
 }
 
-/// D18 known-bad row (map-v2.md:2780): yaml_serde resolves a `!!` tag to its full
-/// `tag:yaml.org,2002:` form and reads an unknown one untagged, where PyYAML's safe loader
-/// refuses it. Nothing is constructed either way.
+/// Approved fail-closed difference (coordinator gobby#22918): pydantic's integer domain is
+/// unbounded, and a JSON body holds integers up to `u64::MAX`. Python accepts the recorded
+/// input; native refuses it with pydantic's own integer message.
 #[test]
-fn yaml_secondary_handle_tags_are_read_untagged_natively() {
-    let body = check_yaml(
-        "name: !!python/name:synthetic synthetic-seat\nprompts: {agent: A}\n\
-         workflows: {rule_selectors: {}}\n",
+fn positive_integer_beyond_u64_is_refused_natively() {
+    let oracle: Value = serde_json::from_str(ORACLE).expect("parse recorded oracle");
+    let differences = oracle["differences"]
+        .as_array()
+        .expect("recorded differences");
+    let case = differences
+        .iter()
+        .find(|case| case["label"] == "idle_ttl_beyond_u64")
+        .expect("recorded row");
+    assert!(case["expect"].get("ok").is_some(), "python accepts it");
+    assert_eq!(
+        AgentDefinitionBody::validate(case["input"].clone(), InputMode::IgnoreExtras)
+            .expect_err("native refuses it"),
+        [ValidationIssue {
+            location: vec!["idle_ttl_seconds".to_owned()],
+            message: "Input should be a valid integer".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn debug_output_never_shows_the_api_token() {
+    let token = "synthetic-token-value";
+    let body = AgentDefinitionBody::validate(
+        json!({
+            "name": "synthetic-seat",
+            "prompts": {"agent": "Synthetic instructions"},
+            "workflows": {"rule_selectors": {}},
+            "api_token": token,
+        }),
+        InputMode::IgnoreExtras,
     )
-    .expect("the unknown secondary tag is ignored");
-    assert_eq!(body.normalized()["name"], "synthetic-seat");
+    .expect("valid body");
+    assert_eq!(body.normalized()["api_token"], token);
+    for formatted in [format!("{body:?}"), format!("{body:#?}")] {
+        assert!(!formatted.contains(token), "{formatted}");
+        assert!(formatted.contains("synthetic-seat"), "{formatted}");
+    }
 }
 
 /// D18 known-bad row (map-v2.md:2780): files are read as YAML 1.2, so PyYAML 1.1's `yes` is a

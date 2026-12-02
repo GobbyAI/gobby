@@ -13,6 +13,7 @@ gobby-core = { path = "../gcore", default-features = false, features = ["route-f
 fancy-regex = "0.11"
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.4" }
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 
 [dev-dependencies]
 gobby-assets = { path = "../gassets" }

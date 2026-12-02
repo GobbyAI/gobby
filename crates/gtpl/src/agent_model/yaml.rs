@@ -2,11 +2,11 @@
 //!
 //! Duplicate keys refuse the file. A merge key (`<<`) applies PyYAML's precedence: explicit
 //! keys win, then earlier merge sources, and merged keys come first in the result.
-//! Tags, non-string keys and non-finite floats refuse the file, since a stored body is JSON.
+//! Local `!` tags refuse the file. Non-string or null keys and non-finite floats refuse it too,
+//! since a stored body is JSON; Python accepts some of them (approved fail-closed D18 rows).
 //!
 //! D18 known-bad row (map-v2.md:2780): files are read as YAML 1.2, where PyYAML reads 1.1, so
-//! `yes`/`no`/`on`/`off`, sexagesimal and dated scalars stay strings natively. yaml_serde also
-//! reads a value under an unknown `!!` tag untagged, where PyYAML's safe loader refuses it.
+//! `yes`/`no`/`on`/`off`, sexagesimal and dated scalars stay strings natively.
 
 use serde_json::{Map, Number, Value};
 use serde_yaml::Value as Yaml;

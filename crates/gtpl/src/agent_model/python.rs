@@ -1,6 +1,7 @@
 //! Python and pydantic scalar semantics the agent body model depends on.
 
 use serde_json::{Number, Value};
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 const NOT_BOOL: &str = "Input should be a valid boolean";
 const UNREADABLE_BOOL: &str = "Input should be a valid boolean, unable to interpret input";
@@ -52,31 +53,16 @@ pub(super) fn repr(text: &str) -> String {
     out
 }
 
-/// Python `str.isprintable` for the characters agent definitions can carry: controls,
-/// separators other than the ASCII space, and format characters are escaped.
+/// Python `str.isprintable`: the space, or a character outside the Other (Cc, Cf, Cs, Co,
+/// Cn) and Separator (Zs, Zl, Zp) general categories, read from the `unicode-properties`
+/// tables. A code point those tables assign and the running Python's older tables do not
+/// prints raw here and escaped by Python.
 fn printable(c: char) -> bool {
-    if c == ' ' {
-        return true;
-    }
-    if c.is_control() || c.is_whitespace() {
-        return false;
-    }
-    !matches!(
-        u32::from(c),
-        0xad | 0x600..=0x605
-            | 0x61c
-            | 0x6dd
-            | 0x70f
-            | 0x180e
-            | 0x200b..=0x200f
-            | 0x202a..=0x202e
-            | 0x2060..=0x2064
-            | 0x2066..=0x206f
-            | 0xd800..=0xdfff
-            | 0xe000..=0xf8ff
-            | 0xfeff
-            | 0xfff9..=0xfffb
-    )
+    c == ' '
+        || !matches!(
+            c.general_category_group(),
+            GeneralCategoryGroup::Other | GeneralCategoryGroup::Separator
+        )
 }
 
 /// Python `repr(list[str])`.

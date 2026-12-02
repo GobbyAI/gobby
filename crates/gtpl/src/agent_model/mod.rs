@@ -11,7 +11,7 @@ mod schema;
 mod yaml;
 
 use std::path::Path;
-use std::{fs, io};
+use std::{fmt, fs, io};
 
 use gobby_core::capabilities::holds_capability;
 use serde_json::Value;
@@ -31,10 +31,19 @@ pub struct ValidationIssue {
     pub message: String,
 }
 
-#[derive(Debug)]
 pub struct AgentDefinitionBody {
     normalized: Value,
     capabilities: Vec<String>,
+}
+
+/// Names the definition only: the body can hold a plaintext `api_token`.
+impl fmt::Debug for AgentDefinitionBody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentDefinitionBody")
+            .field("name", &self.normalized["name"])
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentDefinitionBody {
