@@ -46,6 +46,9 @@ mod cli_contract;
 #[path = "compare.rs"]
 mod compare;
 
+#[path = "cron_runtime.rs"]
+mod cron_runtime;
+
 #[path = "decoded_path.rs"]
 mod decoded_path;
 

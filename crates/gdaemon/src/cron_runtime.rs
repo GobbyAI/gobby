@@ -1,0 +1,79 @@
+use std::future::Future;
+
+use chrono::{DateTime, Utc};
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::domain_error::DomainError;
+use gobby_cron::admission::ManualAdmission;
+use gobby_cron::scheduler::{ClaimedRun, RecoveryReport, RunOutcome, Scheduler, SchedulerConfig};
+use tokio_postgres::Client;
+use uuid::Uuid;
+
+use crate::lifecycle::worker_handshake::RunnerMode;
+use crate::periodic::{AdmissionDeps, GroupSpec, steps};
+
+pub struct CronRuntime {
+    scheduler: Scheduler,
+}
+
+impl CronRuntime {
+    pub fn prepare(
+        _runner: RunnerMode,
+        _deps: AdmissionDeps,
+        _lease_active: bool,
+        _backend: RouteBackend,
+        machine_id: Uuid,
+        owner_id: Uuid,
+    ) -> Option<Self> {
+        Some(Self {
+            scheduler: Scheduler::new(machine_id, owner_id),
+        })
+    }
+
+    pub fn groups(_native: Option<&Self>) -> Vec<GroupSpec> {
+        steps::groups()
+    }
+
+    pub async fn recover(
+        &mut self,
+        db: &mut Client,
+        now: DateTime<Utc>,
+    ) -> Result<RecoveryReport, DomainError> {
+        self.scheduler.reconcile(db, now).await
+    }
+
+    pub async fn tick(
+        &mut self,
+        db: &mut Client,
+        config: &SchedulerConfig,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ClaimedRun>, DomainError> {
+        self.scheduler.tick(db, config, now).await
+    }
+
+    pub async fn manual(
+        &mut self,
+        db: &mut Client,
+        project_id: Uuid,
+        job_id: Uuid,
+        config: &SchedulerConfig,
+        now: DateTime<Utc>,
+    ) -> Result<ManualAdmission, DomainError> {
+        self.scheduler
+            .manual(db, project_id, job_id, config, now)
+            .await
+    }
+
+    pub async fn finish<E>(
+        &mut self,
+        db: &mut Client,
+        run_id: Uuid,
+        outcome: RunOutcome,
+        now: DateTime<Utc>,
+        _emit: impl FnOnce(Uuid) -> E,
+    ) -> Result<bool, DomainError>
+    where
+        E: Future<Output = ()>,
+    {
+        self.scheduler.finish(db, run_id, outcome, now).await
+    }
+}
