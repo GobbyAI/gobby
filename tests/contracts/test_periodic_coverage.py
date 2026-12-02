@@ -15,9 +15,15 @@ PERIODIC = Path(__file__).parent / "periodic"
 
 def test_worker_steps_match_the_loop_list() -> None:
     inventory = json.loads((PERIODIC / "loop_list.json").read_text())
+    # The flag's type is compared too: a listed 1 equals True in Python but is not a flag.
     expected = {
         row["group"]: tuple(
-            (step["step"], step["skip_rest_on_error"], step["error_scope"])
+            (
+                step["step"],
+                type(step["skip_rest_on_error"]),
+                step["skip_rest_on_error"],
+                step["error_scope"],
+            )
             for segment in row["segments"]
             for step in segment["steps"]
         )
@@ -37,7 +43,8 @@ def test_worker_steps_match_the_loop_list() -> None:
     assert len(groups) == len(expected)
     assert {
         group.name: tuple(
-            (step.name, step.skip_rest_on_error, step.error_scope) for step in group.steps
+            (step.name, type(step.skip_rest_on_error), step.skip_rest_on_error, step.error_scope)
+            for step in group.steps
         )
         for group in groups
     } == expected

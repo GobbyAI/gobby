@@ -105,7 +105,9 @@ async def test_rotation_failure_ends_only_the_reconcile_callback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The legacy loop catches a reconciliation failure inside its own callback: the rest of
-    # that callback (the reclassify and the teardown) is skipped, and the monitor pass runs.
+    # that callback is skipped, and the monitor pass runs. This test starts segments 0 and 2
+    # directly, so it shows the worker skipping teardown; the native reclassify between them
+    # still runs in Rust mode (a recorded difference).
     owner, calls = monitor
     monkeypatch.setattr(
         runner_lifecycle_reconcile,
