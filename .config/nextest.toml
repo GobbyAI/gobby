@@ -186,3 +186,7 @@ filter = '''package(gobby-daemon) & binary(suite) & (
     test(=http_replay::mcp_session_tests::run_differential_admits_the_http_and_stdio_mcp_transports)
 )'''
 setup = 'gdaemon-test-gmcp'
+
+[[profile.default.scripts]]
+filter = 'package(gobby-client) & binary(suite) & test(/^mcp_server::/)'
+setup = 'gdaemon-test-gmcp'
