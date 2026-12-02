@@ -95,10 +95,12 @@ async def test_two_iterations_preserve_order_and_cadence(
 
 
 @pytest.mark.asyncio
-async def test_rotation_failure_skips_the_remaining_segments(
+async def test_rotation_failure_still_runs_the_monitor_pass(
     monitor: tuple[SimpleNamespace, list[str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The legacy loop catches a reconciliation failure inside its own callback, so the
+    # monitor pass after it still runs that iteration.
     owner, calls = monitor
     monkeypatch.setattr(
         runner_lifecycle_reconcile,
@@ -109,8 +111,31 @@ async def test_rotation_failure_skips_the_remaining_segments(
     try:
         reply = await _segment(runner, 1, 0)
         assert reply["error"] == "rotation failed"
-        assert reply["skip_rest"] is True
-        assert calls == []
+        assert reply["skip_rest"] is False
+        assert (await _segment(runner, 1, 2))["ok"] is True
+        assert calls == ["teardown", "resume", *CALLS]
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_python_mode_reclassify_failure_still_runs_the_monitor_pass(
+    monitor: tuple[SimpleNamespace, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, calls = monitor
+    monkeypatch.setattr(
+        runner_lifecycle_reconcile,
+        "_reclassify_reconciliation_pending_runs",
+        AsyncMock(side_effect=RuntimeError("reclassify failed")),
+    )
+    runner = AttemptRunner(7, agents.groups(owner))
+    runner.schedule(())
+    try:
+        reply = await _segment(runner, 1, 0)
+        assert reply["error"] == "reclassify failed"
+        assert reply["skip_rest"] is False
+        assert calls == ["rotate", "teardown", "resume", *CALLS]
     finally:
         await runner.close()
 

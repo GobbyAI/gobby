@@ -4,20 +4,38 @@ import json
 from pathlib import Path
 from unittest.mock import Mock
 
+from gobby.providers.capabilities.refresh import CapabilityRefreshCoordinator
 from gobby.scheduler.scheduler import CronScheduler
-from gobby.worker.periodic.automation import SystemAutomationLoop
-from gobby.worker.periodic.families import CapabilityRefreshCoordinator
+from gobby.system_automation import SystemAutomationLoop
 from gobby.worker.periodic.steps import build_groups
 from tests.contracts import test_periodic_families as family_cases
 
 PERIODIC = Path(__file__).parent / "periodic"
 
 
+def _ends_iteration(steps: list[dict[str, object]]) -> tuple[tuple[object, bool], ...]:
+    """Each step with whether its failure ends the iteration.
+
+    A listed skip ends only the later steps of the step's own error scope, so it ends the
+    iteration only when every later step shares that scope.
+    """
+    return tuple(
+        (
+            step["step"],
+            bool(step.get("skip_rest_on_error"))
+            and all(
+                later.get("error_scope") == step.get("error_scope") for later in steps[i + 1 :]
+            ),
+        )
+        for i, step in enumerate(steps)
+    )
+
+
 def test_worker_steps_match_the_loop_list() -> None:
     inventory = json.loads((PERIODIC / "loop_list.json").read_text())
     expected = {
-        row["group"]: tuple(
-            step["step"] for segment in row["segments"] for step in segment["steps"]
+        row["group"]: _ends_iteration(
+            [step for segment in row["segments"] for step in segment["steps"]]
         )
         for row in inventory["groups"]
         if any(segment["kind"] == "python" for segment in row["segments"])
@@ -33,7 +51,10 @@ def test_worker_steps_match_the_loop_list() -> None:
     active.code_index.community_label.enabled = False
     groups = build_groups(owner)
     assert len(groups) == len(expected)
-    assert {group.name: tuple(step.name for step in group.steps) for group in groups} == expected
+    assert {
+        group.name: tuple((step.name, step.skip_rest_on_error) for step in group.steps)
+        for group in groups
+    } == expected
 
 
 def test_every_operation_group_has_corpus_cases() -> None:
@@ -43,7 +64,7 @@ def test_every_operation_group_has_corpus_cases() -> None:
         for row in inventory["groups"]
         if any(step["kind"] == "op" for segment in row["segments"] for step in segment["steps"])
     }
-    covered = set()
+    covered: set[str] = set()
     for path in (PERIODIC / "cases").glob("*.json"):
         corpus = json.loads(path.read_text())
         covered.update(name for name, cases in corpus.get("groups", {}).items() if cases)

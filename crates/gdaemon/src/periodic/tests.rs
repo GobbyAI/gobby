@@ -871,6 +871,68 @@ async fn native_failure_skips_the_rest_of_the_iteration() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn agent_monitor_reclassify_failure_still_runs_the_monitor_pass() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    // The legacy loop catches a reconciliation failure inside its own callback, so the monitor
+    // pass after it still runs that iteration.
+    const RECLASSIFY: &str = "reconciliation-pending-reclassify";
+    let probe = ProbeNative {
+        ok: false,
+        ..ProbeNative::new(RECLASSIFY, SECOND)
+    };
+    let mut monitor = steps::groups()
+        .into_iter()
+        .find(|spec| spec.group == "agent-monitor")
+        .expect("the table has the agent-monitor group");
+    monitor.slots.clear();
+    monitor.cadence.first_run = Duration::ZERO;
+    let registry = Arc::new(Registry::new(vec![monitor]));
+    let _ = registry.bind_native(RECLASSIFY, Arc::new(probe.clone()));
+    let worker = FakeWorker::scheduling(&[(
+        "agent-monitor",
+        0,
+        &[
+            "python",
+            "native:reconciliation-pending-reclassify",
+            "python",
+        ],
+    )]);
+    worker.script(
+        "agent-monitor",
+        0,
+        SegScript {
+            next_delay: 30 * SECOND,
+            ..SegScript::default()
+        },
+    );
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(20 * SECOND).await;
+
+    assert_eq!(probe.run_count(), 1, "the reclassify segment ran");
+    let segments: Vec<Option<u32>> = worker
+        .starts("agent-monitor")
+        .iter()
+        .map(|frame| frame.segment)
+        .collect();
+    assert_eq!(
+        segments,
+        [Some(0), Some(2)],
+        "the monitor pass starts after the failed reclassify"
+    );
+    let result = last_result(&registry, "agent-monitor");
+    assert_eq!(
+        result.map(|result| (result.ok, result.skipped_rest, result.error)),
+        Some((
+            false,
+            false,
+            Some("reconciliation-pending-reclassify failed".to_owned())
+        )),
+        "the iteration reports the failure without skipping the rest"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn iteration_timeout_spans_a_native_segment_and_skips_the_rest() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let probe = ProbeNative::new("slow-step", 60 * SECOND);

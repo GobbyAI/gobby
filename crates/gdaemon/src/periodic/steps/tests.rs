@@ -35,6 +35,19 @@ type Shape = (
     Vec<(Option<(String, bool)>, Vec<String>)>,
 );
 
+/// Whether a failure of `step` ends the iteration. A listed skip ends only the later steps of
+/// the step's own error scope, so it ends the iteration only when every later step shares it.
+fn ends_iteration(steps: &[&Value], step: &Value) -> bool {
+    let at = steps
+        .iter()
+        .position(|listed| *listed == step)
+        .expect("the step is in its group");
+    step["skip_rest_on_error"].as_bool().unwrap_or(false)
+        && steps[at + 1..]
+            .iter()
+            .all(|later| later["error_scope"] == step["error_scope"])
+}
+
 fn listed(group: &Value) -> Shape {
     let cadence = &group["cadence"];
     let first_run = match cadence["first_run"].as_str() {
@@ -43,6 +56,12 @@ fn listed(group: &Value) -> Shape {
         _ => 0,
     };
     let gates = &group["gates"];
+    let all_steps: Vec<&Value> = group["segments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|segment| segment["steps"].as_array().into_iter().flatten())
+        .collect();
     let segments = group["segments"]
         .as_array()
         .into_iter()
@@ -57,7 +76,7 @@ fn listed(group: &Value) -> Shape {
                 let step = &steps[0];
                 let native = (
                     step["step"].as_str().unwrap_or_default().to_owned(),
-                    step["skip_rest_on_error"].as_bool().unwrap_or(false),
+                    ends_iteration(&all_steps, step),
                 );
                 (Some(native), Vec::new())
             } else {
