@@ -29,6 +29,7 @@ mod drain;
 mod launch;
 mod process;
 mod restart;
+mod srt;
 #[cfg(all(test, unix))]
 mod teardown_tests;
 mod terminal_host;
@@ -378,6 +379,7 @@ impl FullDaemonBuilder<'_> {
         write_home(&home, ports, &database_url)?;
         let gterm = ensure_gterm(gdaemon, repo_root)?;
         install_gterm(&gterm, &home)?;
+        srt::stage_srt(gdaemon, repo_root, &python, &home)?;
         if guard.mode == GuardMode::TestHub {
             schema_apply(gdaemon, &project, &database_url)?;
         }
