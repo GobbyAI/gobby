@@ -716,3 +716,21 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
     ~11:50 CT, over Telegram): "24763 fix it in the rust port". #24763 "Restore
     operator-launched panes and CLI sessions after a reboot" gets no Python work. Both halves,
     the tab and CLI relaunch and the claim hold, belong to the Rust port.
+43. One month for the entire port, with families built in parallel (Josh, 2026-12-02
+    about 2:28 to 2:32 AM Central, over Telegram to the port coordinator, gobby#22918).
+    Josh's words, verbatim and in order:
+    - "Your timeline on the Claude design is ridiculous. I'll give it to a different agent if you keep saying February or March. You have a month."
+    - "We're going to build the families in parallel."
+    - "No, the entire port"
+    - "one month"
+
+    Coordinator's reading:
+    - Ship the entire port through POST-CLEAN by 2027-01-02.
+    - Prepare every chunk now. A chunk may be claimed and built when every CODE
+      dependency whose symbols or wire it compiles or tests against has landed on
+      `0.9.0` or is in flight on the branch it stacks on.
+    - The coordinator reads Josh's words as lifting ruling 37's condition for
+      preparation and build only; open with Josh. The condition was "after
+      CP-TEMPLATE-CUT". An ORDER dependency gates the cut that activates the chunk.
+      Josh retains ownership of activation order, reviews and cutovers. Existing
+      review and cutover prerequisites and any explicit landing conditions still apply.
