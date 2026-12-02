@@ -4,52 +4,186 @@ use std::future::Future;
 use std::sync::Arc;
 
 use gobby_core::admission::Caller;
-use gobby_core::family::websocket::{WsConnection, WsConnectionId, WsFrame, WsLifecyclePort};
+use gobby_core::family::websocket::{
+    WsConnection, WsConnectionId, WsDisconnectReason, WsFrame, WsLifecyclePort,
+};
 use gobby_core::route_family::BoxFut;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::broker::{BroadcastBroker, Registration};
-use super::scheduler::Scheduler;
+use super::scheduler::{DurableWork, Scheduler};
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Phase {
+    #[default]
+    Running,
+    Deactivating,
+    Closing,
+    Finished,
+}
+
+#[derive(Clone, Copy, Default)]
+struct State {
+    phase: Phase,
+    connections: usize,
+}
 
 #[derive(Default)]
-pub(super) struct ConnectionRuntime;
+pub(super) struct ConnectionRuntime {
+    state: watch::Sender<State>,
+    durable: Arc<DurableWork>,
+}
 
 impl ConnectionRuntime {
+    fn enroll(&self) -> bool {
+        self.state.send_if_modified(|state| {
+            if state.phase != Phase::Running {
+                return false;
+            }
+            state.connections += 1;
+            true
+        })
+    }
+
     pub(super) fn scheduler(&self) -> Scheduler {
-        Scheduler
+        Scheduler::new(self.durable.clone())
     }
 
     pub(super) async fn shutdown(&self, deactivate: impl Future<Output = ()>) {
+        let mut state = self.state.subscribe();
+        let started = self.state.send_if_modified(|state| {
+            if state.phase != Phase::Running {
+                return false;
+            }
+            state.phase = Phase::Deactivating;
+            true
+        });
+        if !started {
+            let _ = state.wait_for(|state| state.phase == Phase::Finished).await;
+            return;
+        }
         deactivate.await;
+        self.state.send_modify(|state| state.phase = Phase::Closing);
+        let _ = state.wait_for(|state| state.connections == 0).await;
+        self.durable.drain().await;
+        self.state
+            .send_modify(|state| state.phase = Phase::Finished);
     }
 }
 
-pub(super) struct Connection(Arc<WsConnection>);
+pub(super) struct Connection {
+    runtime: Arc<ConnectionRuntime>,
+    broker: BroadcastBroker,
+    registration: Registration,
+    context: Arc<WsConnection>,
+    lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
+}
 
 impl Connection {
     pub(super) fn new(
-        _runtime: Arc<ConnectionRuntime>,
+        runtime: Arc<ConnectionRuntime>,
         broker: BroadcastBroker,
         registration: Registration,
         caller: Caller,
-        _lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
+        lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
     ) -> Option<Self> {
-        Some(Self(Arc::new(WsConnection {
+        if !runtime.enroll() {
+            broker.disconnect(&registration);
+            return None;
+        }
+        let context = Arc::new(WsConnection {
             id: WsConnectionId::new(registration.id().get()),
             caller,
             sender: broker.sender(&registration),
-        })))
+        });
+        Some(Self {
+            runtime,
+            broker,
+            registration,
+            context,
+            lifecycle,
+        })
     }
 
     pub(super) fn context(&self) -> &Arc<WsConnection> {
-        &self.0
+        &self.context
     }
 
     pub(super) async fn run(
-        self,
-        _welcome: WsFrame,
-        _writer_done: oneshot::Receiver<()>,
-        _drive: impl for<'a> FnOnce(&'a mut Scheduler) -> BoxFut<'a, ()>,
+        mut self,
+        welcome: WsFrame,
+        writer_done: oneshot::Receiver<()>,
+        drive: impl for<'a> FnOnce(&'a mut Scheduler) -> BoxFut<'a, ()>,
     ) {
+        let mut state = self.runtime.state.subscribe();
+        let mut scheduler = self.runtime.scheduler();
+        let shutdown_close = tokio::select! {
+            biased;
+            _ = state.wait_for(|state| matches!(state.phase, Phase::Closing | Phase::Finished)) => true,
+            _ = writer_done => false,
+            _ = async {
+                if self.context.sender.send(welcome).await.is_ok() {
+                    self.connected().await;
+                    drive(&mut scheduler).await;
+                }
+            } => false,
+        };
+        if shutdown_close {
+            let close = self
+                .context
+                .sender
+                .close(1001, "Server shutting down".into());
+            scheduler.cancel().await;
+            let _ = close.await;
+        } else {
+            self.broker.disconnect(&self.registration);
+            scheduler.cancel().await;
+        }
+        // A peer can retire during deactivation, before it is safe to run hooks.
+        let shutdown = state
+            .wait_for(|state| state.phase != Phase::Deactivating)
+            .await
+            .is_ok_and(|state| state.phase != Phase::Running);
+        let reason = if shutdown {
+            WsDisconnectReason::DaemonShutdown
+        } else {
+            WsDisconnectReason::SocketClose
+        };
+        self.disconnected(reason).await;
+    }
+
+    async fn connected(&self) {
+        for hook in &self.lifecycle {
+            if let Err(error) = hook.connected(&self.context).await {
+                tracing::warn!(
+                    ?error,
+                    connection = self.context.id.get(),
+                    "WebSocket connect hook failed"
+                );
+            }
+        }
+    }
+
+    async fn disconnected(&mut self, reason: WsDisconnectReason) {
+        self.lifecycle.sort_by_key(|hook| hook.disconnect_phase());
+        for hook in &self.lifecycle {
+            if let Err(error) = hook.disconnected(&self.context, reason).await {
+                tracing::warn!(
+                    ?error,
+                    connection = self.context.id.get(),
+                    ?reason,
+                    "WebSocket disconnect hook failed"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.broker.disconnect(&self.registration);
+        self.runtime
+            .state
+            .send_modify(|state| state.connections -= 1);
     }
 }

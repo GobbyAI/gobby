@@ -20,7 +20,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{advance, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-use super::broker::{Batch, BroadcastBroker, ConnectionId};
+use super::broker::{BroadcastBroker, ConnectionId};
 use super::connection::{Connection, ConnectionRuntime};
 use super::scheduler::{DURABLE_STOP_TIMEOUT, Scheduler};
 use super::subscriptions::EntryMode;
