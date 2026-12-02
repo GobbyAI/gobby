@@ -1,0 +1,119 @@
+//! A pool's write-fence binding: what its guarded transactions run under.
+//!
+//! A pool is dormant until it is armed, and a dormant pool's transactions send no extra
+//! statement. An armed pool's transactions run the write fence's prelude with the bound epoch.
+//! A pool is armed before its first transaction ([`Pool::with_fence`]) and is never disarmed:
+//! [`Pool::revoke_fence`] leaves it refusing every guarded transaction without sending one.
+//!
+//! A pool that outlives one lease lifetime (the serve pool) is rebound at each lifetime's
+//! admission. Work admitted under an earlier binding keeps it: a request captures its pool's
+//! binding once at admission ([`Pool::capture_fence`]) and runs inside
+//! [`FenceCapture::scope`], so a transaction it opens after a rebind is still bound to the
+//! epoch it was admitted under, and refuses.
+
+use std::future::Future;
+use std::sync::{Arc, PoisonError, RwLock};
+
+use super::Pool;
+use crate::write_fence::WriteFence;
+
+/// What one transaction is bound to.
+#[derive(Clone, Debug, Default)]
+pub(super) enum Binding {
+    /// Never armed: no prelude, no extra statement.
+    #[default]
+    Dormant,
+    /// The prelude runs with this fence.
+    Armed(Arc<WriteFence>),
+    /// Armed once and revoked: every guarded transaction refuses before its checkout.
+    Revoked,
+}
+
+/// The binding one pool hands to its next transactions.
+#[derive(Debug, Default)]
+pub(super) struct FenceSlot {
+    binding: RwLock<Binding>,
+}
+
+impl FenceSlot {
+    fn current(&self) -> Binding {
+        self.binding
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, binding: Binding) {
+        *self.binding.write().unwrap_or_else(PoisonError::into_inner) = binding;
+    }
+}
+
+tokio::task_local! {
+    static CAPTURED: FenceCapture;
+}
+
+/// One pool's binding as a request saw it at admission.
+#[derive(Clone, Debug)]
+pub struct FenceCapture {
+    slot: Arc<FenceSlot>,
+    binding: Binding,
+}
+
+impl FenceCapture {
+    /// Runs `work` with this capture in force: the captured pool's transactions inside it use
+    /// the captured binding, not the pool's current one.
+    pub async fn scope<F: Future>(self, work: F) -> F::Output {
+        CAPTURED.scope(self, work).await
+    }
+
+    /// The capture in force on this task, for work it hands to a spawned task.
+    pub fn current() -> Option<Self> {
+        CAPTURED.try_with(Clone::clone).ok()
+    }
+}
+
+impl Pool {
+    /// Arms a pool before its first use with the lease lifetime's fence. It is never dormant
+    /// again.
+    #[must_use]
+    pub fn with_fence(self, fence: WriteFence) -> Self {
+        self.fence.set(Binding::Armed(Arc::new(fence)));
+        self
+    }
+
+    /// Binds the pool's later transactions to a new lease lifetime's fence. Work already
+    /// admitted keeps the binding it captured.
+    pub fn rebind_fence(&self, fence: WriteFence) {
+        self.fence.set(Binding::Armed(Arc::new(fence)));
+    }
+
+    /// Refuses every later guarded transaction before its checkout until the next
+    /// [`Self::rebind_fence`]. A pool revoked once is never dormant again.
+    pub fn revoke_fence(&self) {
+        self.fence.set(Binding::Revoked);
+    }
+
+    /// This pool's current binding, for one request to keep through its handling.
+    pub fn capture_fence(&self) -> FenceCapture {
+        FenceCapture {
+            slot: Arc::clone(&self.fence),
+            binding: self.fence.current(),
+        }
+    }
+
+    /// The binding a transaction opened now runs under: the request's capture of this pool if
+    /// one is in force, else the pool's current binding.
+    pub(super) fn binding(&self) -> Binding {
+        CAPTURED
+            .try_with(|capture| {
+                Arc::ptr_eq(&capture.slot, &self.fence).then(|| capture.binding.clone())
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.fence.current())
+    }
+}
+
+#[cfg(test)]
+#[path = "fence_tests.rs"]
+mod tests;

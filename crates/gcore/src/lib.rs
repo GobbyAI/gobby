@@ -49,6 +49,7 @@ pub mod tailscale;
 pub mod telemetry;
 pub mod token_budget;
 pub mod tool_outcomes;
+pub mod write_fence;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
 pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {

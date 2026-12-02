@@ -17,6 +17,7 @@ use tokio_postgres::types::ToSql;
 
 use super::row::RowError;
 use super::{Pool, PoolError};
+use crate::write_fence::StaleAuthority;
 
 /// A synchronous after-commit callback. One that needs database work signals
 /// an async task (a channel send or `Notify`) instead of blocking a worker.
@@ -48,6 +49,10 @@ pub enum TransactionError {
     EmptyLockTarget,
     #[error(transparent)]
     Row(#[from] RowError),
+    /// The write fence refused: the lease authority this transaction was bound to is no longer
+    /// the hub's. Never a pool outage; retrying under the same authority cannot succeed.
+    #[error(transparent)]
+    Stale(#[from] StaleAuthority),
 }
 
 /// One open transaction, lent to the `Pool::transaction` closure.
