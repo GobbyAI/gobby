@@ -1848,12 +1848,14 @@ fn gated_lease() -> (Registry, [crate::periodic::natives::NativeEntry; 2]) {
             step: NATIVE_STEP,
             group: NATIVE_GROUP,
             family: Some(GATED_FAMILY.0),
+            hub_only: false,
             construct: probe_native,
         },
         crate::periodic::natives::NativeEntry {
             step: UNGATED_STEP,
             group: "probe-ungated",
             family: None,
+            hub_only: false,
             construct: probe_native,
         },
     ];
@@ -1867,11 +1869,28 @@ fn a_family_gated_native_binds_when_its_family_runs_native() {
         family: &GATED_FAMILY,
         backend: gobby_core::bootstrap::RouteBackend::Native,
     }]);
-    super::bind_natives(&registry, &entries, "postgresql://unused", &families);
+    super::bind_natives(&registry, &entries, "postgresql://unused", &families, true);
     assert_eq!(
         registry.bound_natives(),
         [NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]
     );
+}
+
+#[test]
+fn a_hub_only_native_binds_on_a_hub_and_stays_with_the_worker_on_a_node() {
+    for (hub, bound) in [
+        (true, vec![NATIVE_STEP.to_owned(), UNGATED_STEP.to_owned()]),
+        (false, vec![UNGATED_STEP.to_owned()]),
+    ] {
+        let (registry, mut entries) = gated_lease();
+        entries[0].hub_only = true;
+        let families = super::native_families(&[gobby_core::family::lifecycle::ActivationEntry {
+            family: &GATED_FAMILY,
+            backend: gobby_core::bootstrap::RouteBackend::Native,
+        }]);
+        super::bind_natives(&registry, &entries, "postgresql://unused", &families, hub);
+        assert_eq!(registry.bound_natives(), bound, "hub {hub}");
+    }
 }
 
 #[test]
@@ -1885,7 +1904,7 @@ fn a_family_gated_native_stays_with_the_worker_under_proxy_and_compare() {
             family: &GATED_FAMILY,
             backend,
         }]);
-        super::bind_natives(&registry, &entries, "postgresql://unused", &families);
+        super::bind_natives(&registry, &entries, "postgresql://unused", &families, true);
         // Admission schedules only bound natives, so the worker keeps the gated step.
         assert_eq!(
             registry.bound_natives(),

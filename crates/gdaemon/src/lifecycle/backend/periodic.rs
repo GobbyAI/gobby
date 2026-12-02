@@ -110,26 +110,43 @@ fn daemon_lease(
         );
         return (registry, deps);
     };
-    bind_natives(&registry, NATIVE_STEPS, &database_url, native_families);
+    bind_natives(
+        &registry,
+        NATIVE_STEPS,
+        &database_url,
+        native_families,
+        deps.hub,
+    );
     (registry, deps)
 }
 
 /// Binds each entry's step over `database_url`. An entry gated on a family binds only when
 /// that family is in `native_families`, the families this process runs Native; under Proxy or
-/// Compare it stays unbound, so admission leaves its step in the Python segment.
+/// Compare it stays unbound, so admission leaves its step in the Python segment. A hub-only
+/// entry binds only when `hub` is set; on a node it stays with the worker the same way.
 fn bind_natives(
     registry: &Registry,
     entries: &[NativeEntry],
     database_url: &str,
     native_families: &BTreeSet<&'static str>,
+    hub: bool,
 ) {
-    let _ = native_families;
     for entry in entries {
-        if let Some(family) = entry.family {
-            // Its binding waits on that family's activity, which the supervisor does not see.
-            tracing::warn!(
+        if entry.hub_only && !hub {
+            tracing::info!(
                 target: "gobby.lifecycle",
-                "periodic native {} unbound: it is gated on family {family}",
+                "periodic native {} unbound: it is hub-only and this lease is a node",
+                entry.step
+            );
+            continue;
+        }
+        if let Some(family) = entry.family
+            && !native_families.contains(family)
+        {
+            tracing::info!(
+                target: "gobby.lifecycle",
+                "periodic native {} unbound: family {family} does not run Native, so the \
+                 worker keeps the step",
                 entry.step
             );
             continue;
