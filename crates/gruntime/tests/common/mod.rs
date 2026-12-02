@@ -256,6 +256,18 @@ impl TestDb {
         Ok(())
     }
 
+    /// How many principal bindings the issuer has written.
+    pub async fn binding_count(&self) -> Result<i64> {
+        let row = self
+            .admin
+            .query_one(
+                &format!("SELECT count(*) FROM \"{}\".principal_bindings", self.auth),
+                &[],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
     /// Removes the writer for fresh credential material, so issuance fails outside the
     /// overlay SQLSTATEs and the handshake reports credential issuance failure.
     pub async fn drop_credential_writer(&self) -> Result<()> {

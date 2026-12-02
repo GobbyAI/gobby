@@ -424,3 +424,37 @@ fn flip_last_byte(sealed: &str) -> Result<String> {
     *last ^= 1;
     Ok(STANDARD.encode(raw))
 }
+
+/// A hub URL the interactive DSN cannot render (a libpq key=value string the hub pool
+/// accepts) refuses the handshake before any principal is issued: no binding and no role
+/// is left behind for a grant that was never returned.
+#[tokio::test]
+async fn unrenderable_hub_url_refuses_before_issuing_a_principal() -> Result<()> {
+    database_case(async |db| {
+        let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let home = daemon_home(
+            machine,
+            "host=127.0.0.1 port=60892 dbname=gobby_test user=gobby_test",
+        )?;
+        let token = deployment_token(home.path());
+        db.seed_machine(machine).await?;
+        db.seed_project(project).await?;
+        db.seed_deployment(&token).await?;
+        db.publish(&token, &vector_case("loopback_direct")?["values"]).await?;
+        let family = family(&db.url, home.path())?;
+
+        let response = call(
+            &family,
+            handshake_request(&machine.to_string(), &body(machine, project, None)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            db.binding_count().await?,
+            0,
+            "a refused handshake issued a principal"
+        );
+        Ok(())
+    })
+    .await
+}
