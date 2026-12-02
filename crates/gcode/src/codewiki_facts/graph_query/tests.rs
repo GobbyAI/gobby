@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "tests/falkor_store.rs"]
+mod falkor_store;
+
 fn ready_plans(plans: QueryPlans) -> Vec<EdgeQueryPlan> {
     match plans {
         QueryPlans::Ready(plans) => plans,

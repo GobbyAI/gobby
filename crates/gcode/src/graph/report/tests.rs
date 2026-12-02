@@ -942,45 +942,41 @@ fn live_pairs(rows: &[gobby_core::falkor::Row], key: &str, value: &str) -> Vec<(
         .collect()
 }
 
+/// Drops the live test's uniquely named graph when the test ends, assertion failures included.
+struct LiveGraph(gobby_core::falkor::GraphClient);
+
+impl Drop for LiveGraph {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.delete_graph() {
+            eprintln!("could not delete the live hotspot test graph: {error:#}");
+        }
+    }
+}
+
 /// Engine-backed check of the hotspot, incoming-call and target queries against
-/// exact fixture rows. Runs only when `GCODE_HOTSPOT_TEST_FALKOR_URL` names a
-/// loopback FalkorDB such as `redis://127.0.0.1:63790`; unset, it returns early.
-/// The graph name is unique per run, so no production graph is touched.
+/// exact fixture rows. It reaches only the isolated store from
+/// `gobby_test_support::falkor_store::isolated_falkor` (which refuses the live
+/// store's address) and returns early when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+/// The graph name is unique per run and the graph is deleted afterwards.
 #[test]
 fn live_hotspot_queries_return_exact_fixture_rows() -> anyhow::Result<()> {
     use super::queries as builders;
     use crate::visibility::graph_versions::{AdmittedGraphVersions, with_admitted_versions};
 
-    let Some(raw_url) = std::env::var_os("GCODE_HOTSPOT_TEST_FALKOR_URL") else {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
         return Ok(());
     };
-    let url = reqwest::Url::parse(
-        raw_url
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("utf-8 url"))?,
-    )?;
-    anyhow::ensure!(
-        url.host_str() == Some("127.0.0.1"),
-        "live hotspot test requires a loopback FalkorDB"
-    );
-    anyhow::ensure!(
-        ![None, Some(6379), Some(6380), Some(6333), Some(16379)].contains(&url.port()),
-        "production FalkorDB ports refused"
-    );
-    anyhow::ensure!(
-        url.username().is_empty() && url.password().is_none(),
-        "live hotspot test takes no credentials"
-    );
     let config = gobby_core::config::FalkorConfig {
-        host: "127.0.0.1".to_string(),
-        port: url.port().ok_or_else(|| anyhow::anyhow!("test port"))?,
-        password: None,
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
     };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let graph_name = format!("gcode_hotspot_live_{nanos}");
-    let mut client = gobby_core::falkor::GraphClient::from_config(&config, &graph_name)?;
+    let graph_name = gobby_test_support::falkor_store::unique_graph_name("gcode_hotspot_live");
+    let mut graph = LiveGraph(gobby_core::falkor::GraphClient::from_config(
+        &config,
+        &graph_name,
+    )?);
+    let client = &mut graph.0;
 
     for node in LIVE_NODES {
         client.query(node, None)?;

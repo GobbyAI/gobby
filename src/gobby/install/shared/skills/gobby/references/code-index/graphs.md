@@ -46,6 +46,7 @@ inventory digest. It deletes nothing. Vector orphan deletion needs the reviewed
 apply procedure in `recovery.md`. Clear operations have no confirmation prompt:
 `graph clear` and `vector clear` remove project projections; only operator
 purge work uses `--project-id` without a checkout or vector `--drop-collection`.
+`graph projects` lists every project id that has a namespace in the code graph.
 
 Code graph labels and `code_symbols_{project_id}` vectors remain separate from
 memory stores. Memory owns `RELATES_TO_CODE` hints. Preserve the graph-core
@@ -62,6 +63,6 @@ Guides: [Graph operations](../../../../../../../../docs/guides/gcode-user-guide.
 [ownership contract](../../../../../../../../docs/guides/gcode-graph-core.md#ownership-boundaries),
 [HTTP routes](../../../../../../../../docs/guides/code-index.md#http-endpoints).
 
-_Version: 1.1.0_
+_Version: 1.1.1_
 
 _Last verified: 2026-11-05_

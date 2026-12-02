@@ -7,6 +7,7 @@ mod tests;
 mod write;
 
 pub use connection::require_graph_reads;
+pub(crate) use connection::with_required_core_graph;
 pub use lifecycle::{
     GraphLifecycleAction, GraphLifecycleOutput, GraphLifecycleRequest, GraphReadError,
     GraphReadRequest,
@@ -14,18 +15,24 @@ pub use lifecycle::{
 pub use payload::{GraphBlastRadiusTarget, GraphPayload};
 pub use read::{
     DEFAULT_SYMBOL_PATH_MAX_DEPTH, GraphFileHashRead, GraphFileHashes, MAX_SYMBOL_PATH_DEPTH,
-    blast_radius, blast_radius_graph, count_callees, count_callers, count_usages, file_graph,
-    find_callee_ids_batch, find_callees, find_caller_ids, find_caller_ids_batch, find_callers,
-    find_usage_ids, find_usages, get_imports, project_overview_graph, read_project_file_hashes,
-    resolve_external_call_target, shortest_symbol_path, symbol_neighbors,
+    ProjectGraphHashes, WrittenEdgeKinds, blast_radius, blast_radius_graph, count_callees,
+    count_callers, count_usages, file_graph, find_callee_ids_batch, find_callees, find_caller_ids,
+    find_caller_ids_batch, find_callers, find_usage_ids, find_usages, get_imports,
+    project_overview_graph, read_project_file_hashes, resolve_external_call_target,
+    shortest_symbol_path, symbol_neighbors,
 };
 #[cfg(test)]
 pub(crate) use read::{MAX_GRAPH_LIMIT, collect_paged_graph_results};
-pub(crate) use write::delete_content_version;
-pub use write::{
-    CodeGraph, GraphOrphanCleanup, cleanup_deleted_files, cleanup_orphans, clear_project,
-    sync_file_graph, sync_no_fact_file, with_code_graph,
+pub(crate) use write::{
+    BatchGate, BatchOutcome, LazySnapshotHold, NODE_LABELS, SnapshotHold, SnapshotHoldFailure,
+    cleanup_deleted_files, cleanup_orphans_gated, clear_project, delete_content_version,
 };
+pub use write::{
+    CodeGraph, GraphOrphanCleanup, cleanup_orphans, sync_file_graph, sync_no_fact_file,
+    with_code_graph,
+};
+#[cfg(test)]
+pub(crate) use write::{Unsuspended, hold_observer};
 
 pub(crate) use lifecycle::extract_summary_text;
 #[cfg(test)]
@@ -52,7 +59,7 @@ use read::{
 #[cfg(test)]
 use write::{
     PROJECT_INDEXED_PROPERTIES, cleanup_orphans_queries, clear_all_code_index_query,
-    clear_project_query, count_file_projection_nodes_query, delete_content_version_queries,
+    clear_project_queries, count_file_projection_nodes_query, delete_content_version_queries,
     delete_empty_file_node_query, delete_file_graph_queries, delete_file_node_query,
     delete_stale_file_graph_queries, import_graph_items, partition_call_graph_items,
     project_file_path_queries, project_scopes_query,

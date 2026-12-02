@@ -37,13 +37,7 @@ const ADD_DEFINITIONS_CYPHER: &str = "UNWIND $symbols AS symbol
              s.updated_at = timestamp(),
              s.sync_token = $sync_token
          MERGE (f)-[r:DEFINES {content_hash: $content_hash}]->(s)
-         SET r.provenance = $provenance,
-             r.confidence = $confidence,
-             r.source_system = $source_system,
-             r.source_file_path = $file_path,
-             r.source_line = symbol.line_start,
-             r.source_symbol_id = symbol.id,
-             r.sync_token = $sync_token";
+         SET r.sync_token = $sync_token";
 const ADD_SYMBOL_CALLS_CYPHER: &str = "UNWIND $symbol_calls AS call
          MERGE (caller:CodeSymbol {id: call.caller_id, project: $project})
          MERGE (callee:CodeSymbol {id: call.target_id, project: $project})
@@ -51,13 +45,7 @@ const ADD_SYMBOL_CALLS_CYPHER: &str = "UNWIND $symbol_calls AS call
          SET callee.version_file_path = coalesce(call.callee_file_path, callee.version_file_path),
              callee.version_content_hash = coalesce(call.callee_file_content_hash, callee.version_content_hash)
          MERGE (caller)-[r:CALLS {file: call.file_path, line: call.line, content_hash: $content_hash}]->(callee)
-         SET r.provenance = $provenance,
-             r.confidence = $confidence,
-             r.source_system = $source_system,
-             r.source_file_path = call.file_path,
-             r.source_line = call.line,
-             r.source_symbol_id = call.caller_id,
-             r.sync_token = $sync_token";
+         SET r.sync_token = $sync_token";
 const ADD_EXTERNAL_CALLS_CYPHER: &str = "UNWIND $external_calls AS call
          MERGE (caller:CodeSymbol {id: call.caller_id, project: $project})
          MERGE (callee:ExternalSymbol {id: call.target_id, project: $project})
@@ -67,13 +55,7 @@ const ADD_EXTERNAL_CALLS_CYPHER: &str = "UNWIND $external_calls AS call
              callee.updated_at = timestamp(),
              callee.sync_token = $sync_token
          MERGE (caller)-[r:CALLS {file: call.file_path, line: call.line, content_hash: $content_hash}]->(callee)
-         SET r.provenance = $provenance,
-             r.confidence = $confidence,
-             r.source_system = $source_system,
-             r.source_file_path = call.file_path,
-             r.source_line = call.line,
-             r.source_symbol_id = call.caller_id,
-             r.sync_token = $sync_token";
+         SET r.sync_token = $sync_token";
 const ADD_UNRESOLVED_CALLS_CYPHER: &str = "UNWIND $unresolved_calls AS call
          MERGE (caller:CodeSymbol {id: call.caller_id, project: $project})
          MERGE (callee:UnresolvedCallee {id: call.target_id, project: $project})
@@ -81,13 +63,7 @@ const ADD_UNRESOLVED_CALLS_CYPHER: &str = "UNWIND $unresolved_calls AS call
              callee.updated_at = timestamp(),
              callee.sync_token = $sync_token
          MERGE (caller)-[r:CALLS {file: call.file_path, line: call.line, content_hash: $content_hash}]->(callee)
-         SET r.provenance = $provenance,
-             r.confidence = $confidence,
-             r.source_system = $source_system,
-             r.source_file_path = call.file_path,
-             r.source_line = call.line,
-             r.source_symbol_id = call.caller_id,
-             r.sync_token = $sync_token";
+         SET r.sync_token = $sync_token";
 pub(super) const ADD_INHERITS_SYMBOL_SYMBOL_CYPHER: &str = "UNWIND $rows AS row
          MERGE (source:CodeSymbol {id: row.source_id, project: $project})
          ON CREATE SET source.name = row.source_name, source.updated_at = timestamp()
@@ -548,13 +524,16 @@ pub(super) const ADD_IMPLEMENTS_UNRESOLVED_UNRESOLVED_CYPHER: &str = "UNWIND $ro
              r.source_symbol_id = row.source_id,
              r.sync_token = $sync_token";
 
-pub(super) fn new_sync_token(file_path: &str) -> String {
+/// A token naming one sync of one file: decimal nanoseconds and the in-process counter. The
+/// per-file stale sweep compares it only among that file version's own relationships, so the
+/// token carries no file path or process id onto every edge.
+pub(super) fn new_sync_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     let suffix = SYNC_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{}:{}:{nanos}:{suffix}", std::process::id(), file_path)
+    format!("{nanos}:{suffix}")
 }
 
 #[derive(Debug, Clone)]
@@ -649,11 +628,21 @@ pub(in crate::graph::code_graph) fn partition_call_graph_items(
     groups
 }
 
+/// The version parameters every relationship write binds: CALLS and DEFINES store only these,
+/// and readers derive the rest of their link metadata.
+fn version_params(sync_token: &str, content_hash: &str) -> Vec<(&'static str, TypedValue)> {
+    vec![
+        ("content_hash", TypedValue::String(content_hash.to_string())),
+        sync_token_param(sync_token),
+    ]
+}
+
+/// `version_params` plus the extracted provenance that IMPORTS and heritage writes store.
 pub(super) fn metadata_params(
     sync_token: &str,
     content_hash: &str,
 ) -> Vec<(&'static str, TypedValue)> {
-    vec![
+    let mut params = vec![
         (
             "provenance",
             TypedValue::String(EXTRACTED_PROVENANCE.to_string()),
@@ -663,9 +652,9 @@ pub(super) fn metadata_params(
             "source_system",
             TypedValue::String(SOURCE_SYSTEM_GCODE.to_string()),
         ),
-        ("content_hash", TypedValue::String(content_hash.to_string())),
-        sync_token_param(sync_token),
-    ]
+    ];
+    params.extend(version_params(sync_token, content_hash));
+    params
 }
 
 pub(super) struct SyncFileMutation<'a> {
@@ -766,7 +755,7 @@ pub(super) fn add_definitions_query(
             ),
         ),
     ];
-    params.extend(metadata_params(sync_token, content_hash));
+    params.extend(version_params(sync_token, content_hash));
     typed_query(ADD_DEFINITIONS_CYPHER, params)
 }
 
@@ -852,7 +841,7 @@ pub(super) fn add_symbol_calls_query(
         ("project", TypedValue::String(project_id.to_string())),
         ("symbol_calls", call_rows(calls)?),
     ];
-    params.extend(metadata_params(sync_token, content_hash));
+    params.extend(version_params(sync_token, content_hash));
     typed_query(ADD_SYMBOL_CALLS_CYPHER, params)
 }
 
@@ -866,7 +855,7 @@ pub(super) fn add_external_calls_query(
         ("project", TypedValue::String(project_id.to_string())),
         ("external_calls", call_rows(calls)?),
     ];
-    params.extend(metadata_params(sync_token, content_hash));
+    params.extend(version_params(sync_token, content_hash));
     typed_query(ADD_EXTERNAL_CALLS_CYPHER, params)
 }
 
@@ -880,7 +869,7 @@ pub(super) fn add_unresolved_calls_query(
         ("project", TypedValue::String(project_id.to_string())),
         ("unresolved_calls", call_rows(calls)?),
     ];
-    params.extend(metadata_params(sync_token, content_hash));
+    params.extend(version_params(sync_token, content_hash));
     typed_query(ADD_UNRESOLVED_CALLS_CYPHER, params)
 }
 

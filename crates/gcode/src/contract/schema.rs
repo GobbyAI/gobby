@@ -351,6 +351,10 @@ pub(super) fn graph_cleanup_keys() -> Vec<&'static str> {
     ]
 }
 
+pub(super) fn graph_projects_keys() -> Vec<&'static str> {
+    vec!["project_ids"]
+}
+
 pub(super) fn graph_report_keys() -> Vec<&'static str> {
     vec![
         "project_id",

@@ -34,20 +34,35 @@ Identity is `(project, id)`.
 
 ## Relationships
 
+Each relationship lists the exact property set the writer stores on it. The
+`content_hash` is the content hash of the file version that wrote the
+relationship. The `sync_token` is a short string, decimal nanoseconds and an
+in-process counter joined by a colon, that names one sync of that file; the
+per-file stale sweep deletes the version's relationships
+whose token differs from the current sync's.
+
 `IMPORTS`
-: `CodeFile -> CodeModule`. The relationship stores source import text, source
-file path, optional line, provenance, source system, and sync token metadata.
+: `CodeFile -> CodeModule`. Stores
+`{content_hash, provenance, confidence, source_system, source_file_path, sync_token}`:
+the importing file version, the extracted provenance with its confidence and
+source system, the importing file path, and the sync token.
 
 `DEFINES`
-: `CodeFile -> CodeSymbol`. The relationship ties each indexed definition to its
-containing file and stores provenance, source system, source symbol id, and sync
-token metadata.
+: `CodeFile -> CodeSymbol`. Ties each indexed definition to its containing file.
+Stores `{content_hash, sync_token}` only. Readers derive the link metadata:
+provenance `EXTRACTED`, confidence 1.0 and source system `gcode`, the source
+file path from the file, and the source line and source symbol id from the
+symbol. A relationship that still stores those properties reads its stored
+values.
 
 `CALLS`
 : `CodeSymbol -> CodeSymbol`, `CodeSymbol -> ExternalSymbol`, or
-`CodeSymbol -> UnresolvedCallee`. The relationship stores the call file, line,
-callee name, source file path, source symbol id, provenance, source system, and
-sync token metadata.
+`CodeSymbol -> UnresolvedCallee`. Stores `{file, line, content_hash, sync_token}`
+only: the call's file and line, which key the relationship together with the
+content hash, and the sync token. Readers derive the link metadata: provenance
+`EXTRACTED`, confidence 1.0 and source system `gcode`, the source file path from
+`file`, the source line from `line`, and the source symbol id from the caller. A
+relationship that still stores those properties reads its stored values.
 
 `INHERITS`
 : `CodeSymbol -> CodeSymbol`, `CodeSymbol -> ExternalSymbol`, `CodeSymbol -> UnresolvedCallee`,
@@ -55,22 +70,28 @@ sync token metadata.
 `UnresolvedCallee -> CodeSymbol`, `UnresolvedCallee -> ExternalSymbol`, or
 `UnresolvedCallee -> UnresolvedCallee`. Explicit heritage from a derived type to
 its base. Either endpoint may be a code symbol, external symbol, or unresolved
-callee. The relationship stores the owner file, line, source file path, source
-symbol id, provenance, source system, content hash, and sync token.
+callee. Stores
+`{file, line, content_hash, provenance, confidence, source_system, source_file_path, source_line, source_symbol_id, sync_token}`:
+the owner file and line, which key the relationship together with the content
+hash, the extracted provenance with its confidence and source system, the source
+file path (which heritage deletes match on), the source line, the source symbol
+id, and the sync token.
 
 `EXTENDS`
 : `CodeSymbol -> CodeSymbol`, `CodeSymbol -> ExternalSymbol`, `CodeSymbol -> UnresolvedCallee`,
 `ExternalSymbol -> CodeSymbol`, `ExternalSymbol -> ExternalSymbol`, `ExternalSymbol -> UnresolvedCallee`,
 `UnresolvedCallee -> CodeSymbol`, `UnresolvedCallee -> ExternalSymbol`, or
-`UnresolvedCallee -> UnresolvedCallee`. Same endpoint set and provenance fields as
-INHERITS.
+`UnresolvedCallee -> UnresolvedCallee`. Same endpoint set and properties as
+INHERITS:
+`{file, line, content_hash, provenance, confidence, source_system, source_file_path, source_line, source_symbol_id, sync_token}`.
 
 `IMPLEMENTS`
 : `CodeSymbol -> CodeSymbol`, `CodeSymbol -> ExternalSymbol`, `CodeSymbol -> UnresolvedCallee`,
 `ExternalSymbol -> CodeSymbol`, `ExternalSymbol -> ExternalSymbol`, `ExternalSymbol -> UnresolvedCallee`,
 `UnresolvedCallee -> CodeSymbol`, `UnresolvedCallee -> ExternalSymbol`, or
-`UnresolvedCallee -> UnresolvedCallee`. Same endpoint set and provenance fields as
-INHERITS, including external-symbol sources implementing a project trait.
+`UnresolvedCallee -> UnresolvedCallee`. Same endpoint set and properties as
+INHERITS, including external-symbol sources implementing a project trait:
+`{file, line, content_hash, provenance, confidence, source_system, source_file_path, source_line, source_symbol_id, sync_token}`.
 
 ## Consumer Contract
 
