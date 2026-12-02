@@ -207,7 +207,7 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
 /// Serves a list route (R17): Python's own answer, fetched by relaying the request whole so
 /// Python reads its scope and session selectors as it always does, with the Native entries
 /// it concerns overlaid. Under enforcement, a server listed by its Native entries alone is
-/// recorded for the caller's session, as Python records a server it lists
+/// recorded for the caller's session, asked for only then, as Python records a server it lists
 /// (`execution.py:278-282`). Python's answer stands for:
 /// - a listing with no Native entry, or one asking for metrics;
 /// - a caller with no outbound form;
@@ -233,16 +233,10 @@ async fn list(
         return proxy::forward(state, Request::from_parts(parts, body)).await;
     }
     let per_server = path != TOOLS_PATH;
-    let session = if per_server && preflight::pass_runs(Served::RestCall, wrapper.is_some(), caller)
-    {
-        let empty = json!({});
-        match caller_context(state, ready.client, &parts, empty.clone(), &empty).await {
-            Ok(reply) => reply.session_id,
-            Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => return answer,
-        }
-    } else {
-        None
-    };
+    // Only a server listed by its Native entries alone needs the caller's session.
+    let enforced = (per_server
+        && preflight::pass_runs(Served::RestCall, wrapper.is_some(), caller))
+    .then(|| parts.clone());
     let response = proxy::forward(state, Request::from_parts(parts, body)).await;
     let (head, bytes, trailers, answer) = match read_answer(state, response).await {
         Ok(read) => read,
@@ -259,8 +253,16 @@ async fn list(
     let Some((listed, observed)) = overlaid else {
         return Response::from_parts(head, resend(bytes, trailers));
     };
-    if let (Some(server), Some(session), Some(leases)) = (observed, session, ready.tools.leases()) {
-        leases.observe_server(&session, server).await;
+    if let (Some(server), Some(parts)) = (observed, enforced) {
+        let empty = json!({});
+        let session = match caller_context(state, ready.client, &parts, empty.clone(), &empty).await
+        {
+            Ok(reply) => reply.session_id,
+            Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => return answer,
+        };
+        if let (Some(session), Some(leases)) = (session, ready.tools.leases()) {
+            leases.observe_server(&session, server).await;
+        }
     }
     rest_shapes::ok(&listed)
 }
