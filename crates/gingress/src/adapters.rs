@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeDelta, Weekday};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeDelta, Weekday};
 use serde_json::{Map, Value};
 
 use crate::envelope::{AdapterDelivery, nonempty_string, python_strip, truthy};
@@ -182,6 +182,11 @@ fn parse_enqueued_at(raw: &str) -> Option<DateTime<FixedOffset>> {
     let zone_start = time.find(['+', '-', 'Z']).unwrap_or(time.len());
     let (clock, zone) = time.split_at(zone_start);
     let [hour, minute, second, micros] = iso_clock(clock)?;
+    // fromisoformat reads 24:00 as midnight of the next day, inside the year range.
+    let (date, hour) = match (hour, minute, second, micros) {
+        (24, 0, 0, 0) => (date.succ_opt().filter(|next| next.year() <= 9999)?, 0),
+        _ => (date, hour),
+    };
     let local = date.and_hms_micro_opt(hour, minute, second, micros)?;
     if matches!(zone, "" | "Z") {
         return Some(local.and_utc().fixed_offset());
@@ -260,7 +265,11 @@ fn iso_date(value: &str) -> Option<(NaiveDate, &str)> {
 fn iso_clock(value: &str) -> Option<[u32; 4]> {
     let (clock, micros) = match value.split_once(['.', ',']) {
         Some((clock, fraction)) => {
-            if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            // A decimal mark is valid only after seconds (HHMMSS or HH:MM:SS).
+            if !matches!(clock.len(), 6 | 8)
+                || fraction.is_empty()
+                || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+            {
                 return None;
             }
             let width = fraction.len().min(6);
