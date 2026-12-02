@@ -132,6 +132,13 @@ pub(super) struct Public {
 }
 
 impl Public {
+    pub(super) fn reset(self) {
+        self.ws
+            .get_ref()
+            .set_zero_linger()
+            .expect("reset the public TCP socket on drop");
+    }
+
     async fn upgraded(stream: TcpStream, head: String, rest: Vec<u8>) -> Self {
         assert_eq!(status(&head), 101, "expected an upgrade: {head}");
         let ws = WebSocketStream::from_partially_read(stream, rest, Role::Client, None).await;
@@ -1923,7 +1930,7 @@ impl SeamBridge {
         &mut self,
         headers: &[(&str, &str)],
         confined: bool,
-        welcome: &str,
+        welcome: Option<&str>,
     ) -> (Public, Leg) {
         let request = upgrade_request(BROWSER, headers)
             .replace("host: gobby.test\r\n", "host: 127.0.0.1\r\n");
@@ -1937,7 +1944,9 @@ impl SeamBridge {
             .expect("handshake task");
         assert_eq!(status(&head), 101, "{head}");
         let public = Public::upgraded(stream, head, rest).await;
-        leg.send(Message::text(welcome)).await;
+        if let Some(welcome) = welcome {
+            leg.send(Message::text(welcome)).await;
+        }
         (public, leg)
     }
 }

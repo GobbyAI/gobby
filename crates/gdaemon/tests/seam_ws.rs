@@ -710,13 +710,23 @@ impl BridgeFixture {
         self.open(&[("authorization", &auth)], confined).await
     }
 
+    async fn keyed_before_welcome(&mut self) -> (Public, Leg) {
+        let auth = format!("Bearer {}", fixture_key());
+        self.bridge
+            .open(&[("authorization", &auth)], false, None)
+            .await
+    }
+
     async fn confined(&mut self) -> (Public, Leg) {
         let cookie = self.cookie.clone();
         self.open(&[("cookie", &cookie)], true).await
     }
 
     async fn open(&mut self, headers: &[(&str, &str)], confined: bool) -> (Public, Leg) {
-        let (mut public, leg) = self.bridge.open(headers, confined, BRIDGED_WELCOME).await;
+        let (mut public, leg) = self
+            .bridge
+            .open(headers, confined, Some(BRIDGED_WELCOME))
+            .await;
         assert_eq!(
             public.text("first application frame").await,
             BRIDGED_WELCOME
@@ -904,4 +914,45 @@ async fn bridged_registered_claim_fails_closed_without_typed_identity() {
         assert_untrusted_bridge_blocks_claim(&mut fixture.events, public, leg).await,
         confined_refusal_frame()
     );
+}
+
+#[tokio::test]
+async fn bridged_leg_close_before_welcome_disconnects_without_connecting() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    let early_close = Message::Close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "before welcome".into(),
+    }));
+    leg.send(early_close.clone()).await;
+    assert_eq!(public.next("close before welcome").await, early_close);
+    assert_eq!(
+        within("one pre-welcome disconnect", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_failed_public_welcome_write_closes_leg_and_disconnects() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (public, mut leg) = fixture.keyed_before_welcome().await;
+    public.reset();
+    leg.send(Message::text(BRIDGED_WELCOME)).await;
+    assert_eq!(
+        leg.next("failed welcome closes leg").await,
+        Message::Close(Some(CloseFrame {
+            code: CloseCode::Error,
+            reason: "".into()
+        }))
+    );
+    assert_eq!(
+        within("one failed-welcome disconnect", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
 }
