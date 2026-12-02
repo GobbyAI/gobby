@@ -1121,7 +1121,8 @@ ADMIN_LIFECYCLE_RECIPES = (
     "cookie_expired",
     "browser_cookie_live",
     "agent_bearer",
-    "signed_restart",     "signed_restart_bad_mac",
+    "signed_restart",
+    "signed_restart_bad_mac",
     "holder_bearer",
 )
 
