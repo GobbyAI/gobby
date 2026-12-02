@@ -38,6 +38,7 @@ from gobby.mcp_proxy.services.tool_execution import (
     ProxyOutcomeClass,
     _call_tool_impl,
     _CallToolOutcome,
+    _connect_failure_cause,
     _execute_tool_dispatch,
     _inject_required_project_id_argument,
     _inject_required_session_id_argument,
@@ -723,13 +724,20 @@ async def _call_prepared_impl(
         return _CallToolOutcome(
             result, ProxyOutcomeClass.INVALID_CALL, None, server_name, tool_name, arguments
         )
+    target = ticket.target
+    dispatch_id = target.config_id if isinstance(target, ExternalTarget) else None
+    connect_failure = None
     # Schema pre-validation with injection, as _call_tool_impl runs it (parity-tested).
     if service._validate_arguments:
         schema_result: dict[str, Any] | None = None
         try:
-            schema_result = await service.get_tool_schema(server_name, tool_name)
+            schema_result = await service.get_tool_schema(
+                server_name, tool_name, project_id=dispatch_project, server_id=dispatch_id
+            )
         except Exception as schema_error:
-            logger.debug("Could not fetch schema for pre-validation: %s", schema_error)
+            connect_failure = _connect_failure_cause(schema_error)
+            if connect_failure is None:
+                logger.debug("Could not fetch schema for pre-validation: %s", schema_error)
         if schema_result and schema_result.get("success"):
             input_schema = schema_result.get("tool", {}).get("inputSchema", {})
             if input_schema:
@@ -756,7 +764,6 @@ async def _call_prepared_impl(
     # Steps 7a and 7b, with no await between them: the checked target is the invoked one.
     if not _target_still_live(service, ticket):
         return _target_changed(server_name, tool_name, arguments, replaced=True)
-    target = ticket.target
     result = await _execute_tool_dispatch(
         service=service,
         server_name=server_name,
@@ -769,7 +776,8 @@ async def _call_prepared_impl(
         wrapper_originated=False,
         intent=None,
         offload=False,
-        dispatch_id=target.config_id if isinstance(target, ExternalTarget) else None,
+        dispatch_id=dispatch_id,
+        connect_failure=connect_failure,
         registry=target.registry if isinstance(target, InternalTarget) else None,
     )
     return _CallToolOutcome(
