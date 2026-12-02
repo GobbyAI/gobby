@@ -219,6 +219,32 @@ async fn signed_restart_with_a_machine_selector_reaches_the_signed_verifier() {
         .await;
 }
 
+/// A partial signed request with a key or break-glass session selector takes the signed
+/// path, never the selector's bound-credential refusal.
+#[tokio::test]
+async fn partial_signed_header_with_a_machine_selector_takes_the_signed_path() {
+    let mut ingress = Ingress::new(Script::default(), Resolver::Fixture);
+    let key_and_selector = || {
+        request(RESTART_PATH)
+            .header(AUTHORIZATION, format!("Bearer {}", key()))
+            .header("x-gobby-session-id", "fixture-session")
+    };
+    for request in partial(key_and_selector) {
+        ingress.assert_signed_rejected(request).await;
+    }
+
+    let mut ingress = Ingress::new(Script::default(), Resolver::Fixture);
+    let secret = read_break_glass(ingress.home.path());
+    let break_glass_and_selector = || {
+        request(RESTART_PATH)
+            .header(break_glass::HEADER, secret.as_str())
+            .header("x-gobby-session-id", "fixture-session")
+    };
+    for request in partial(break_glass_and_selector) {
+        ingress.assert_signed_rejected(request).await;
+    }
+}
+
 #[tokio::test]
 async fn signed_restart_with_mixed_credentials_reaches_the_signed_verifier() {
     let mixed: [fn() -> Builder; 4] = [
@@ -230,7 +256,8 @@ async fn signed_restart_with_mixed_credentials_reaches_the_signed_verifier() {
         },
         // An unknown API key.
         || signed(request(RESTART_PATH)).header(AUTHORIZATION, format!("Bearer {}", unknown_key())),
-        // An ordinary session cookie beside an API key.
+        // Control: an ordinary session cookie beside an API key. This case also passed
+        // before the signed-first ingress, so it pins the route rather than the fix.
         || {
             signed(request(RESTART_PATH))
                 .header(AUTHORIZATION, format!("Bearer {}", key()))
