@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde_json::json;
@@ -24,9 +24,10 @@ const NATIVE_SALT: &[u8; 16] = b"gobby-rs-salt-16";
 /// argon2 crate directly so the vectors do not depend on the code under test.
 fn argon2id(password: &[u8], salt: &[u8]) -> [u8; DIGEST_LEN] {
     let params = Params::new(65_536, 3, 4, Some(DIGEST_LEN)).expect("Python's parameters");
+    let mut memory = vec![Block::default(); params.block_count()];
     let mut out = [0u8; DIGEST_LEN];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password, salt, &mut out)
+        .hash_password_into_with_memory(password, salt, &mut out, &mut memory[..])
         .expect("argon2id over a canonical salt");
     out
 }
@@ -117,6 +118,56 @@ fn padded_and_unpadded() {
             verify_counting(PYTHON_PASSWORD, stored),
             (true, 1),
             "{label} components verify"
+        );
+    }
+}
+
+/// `_decode_argon2_component` (`src/gobby/identity.py:89-91`) pads to a multiple of four and
+/// then decodes strictly, so one `=` short of full padding still verifies, while a
+/// dangling character, a padding-only quad, padding that leads or splits the data, inner
+/// whitespace and a non-ASCII character are refused before Argon2id. Each expectation is
+/// what Python's `verify_password_hash` answered for the same string.
+#[test]
+fn partial_padding_and_strict_decode() {
+    let salt = "Z29iYnktcHktc2FsdC0xNg";
+    let digest = "TmyNJi5L+Dwrgm17YnAmQcCyNaSvnM4YRiwicE50Nqg";
+    let with = |salt: &str, digest: &str| format!("$argon2id$v=19$m=65536,t=3,p=4${salt}${digest}");
+    for (label, stored) in [
+        ("salt one `=` short", with(&format!("{salt}="), digest)),
+        ("digest with one `=`", with(salt, &format!("{digest}="))),
+    ] {
+        assert_eq!(
+            verify_counting(PYTHON_PASSWORD, &stored),
+            (true, 1),
+            "{label} verifies"
+        );
+    }
+    for (label, stored) in [
+        (
+            "one character past a quad",
+            with(&format!("{salt}AAA"), digest),
+        ),
+        (
+            "a padding-only quad",
+            with(&format!("{salt}======"), digest),
+        ),
+        ("three `=`", with(&format!("{salt}==="), digest)),
+        ("leading `=`", with(&format!("={salt}"), digest)),
+        (
+            "`=` inside the data",
+            with("Z29iYnktcHkt=c2FsdC0xNg", digest),
+        ),
+        ("an inner space", with("Z29iYnktcHkt c2FsdC0xNg", digest)),
+        ("an inner newline", with("Z29iYnktcHkt\nc2FsdC0xNg", digest)),
+        (
+            "a non-ASCII character",
+            with(&format!("{salt}\u{e9}"), digest),
+        ),
+    ] {
+        assert_eq!(
+            verify_counting(PYTHON_PASSWORD, &stored),
+            (false, 0),
+            "a salt with {label} is refused before Argon2id"
         );
     }
 }

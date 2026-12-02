@@ -253,7 +253,7 @@ impl Default for BrowserTestingRegistry {
 }
 
 /// Byte equality whose time depends only on the lengths, as `hmac.compare_digest`.
-pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
