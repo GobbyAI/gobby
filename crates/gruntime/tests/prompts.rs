@@ -1,9 +1,9 @@
 //! Native prompt routes: `GET /api/config/prompts`, and `GET`, `PUT` and `DELETE` on
 //! `/api/config/prompts/{*path}`. The answers are Python's
 //! (`src/gobby/servers/routes/configuration_prompts.py` over
-//! `src/gobby/storage/prompts.py`), except that a save takes the JSON contract of
-//! A1-SECRETS ruling S1: omitted fields inherit from the existing override, else the
-//! effective record, and frontmatter-led content is refused.
+//! `src/gobby/storage/prompts.py`), except that a save takes a JSON contract: omitted
+//! fields inherit from the existing override, else the effective record, and
+//! frontmatter-led content is refused.
 //!
 //! Every case builds its family from an empty working directory, so the daemon
 //! project resolves to none and an inserted override is `global`.
@@ -216,7 +216,7 @@ async fn list_orders_as_python() -> Result<()> {
             (StatusCode::OK, &json!(1000), &json!(1), &json!(5), &json!(4))
         );
 
-        // S22: the prompt rows serve API-key and unconfined browser callers only.
+        // The prompt rows serve API-key and unconfined browser callers only.
         let browser = Caller::Browser {
             user_id: "user-1".into(),
         };
@@ -477,7 +477,7 @@ async fn frontmatter_led_content_is_400() -> Result<()> {
         );
         assert_eq!(overrides(&client, "area/fm").await?, []);
 
-        // S1: detection is Python's raw `startswith("---")`, so a block behind leading
+        // Frontmatter detection is Python's raw `startswith("---")`, so a block behind leading
         // whitespace is body text, saved stripped.
         let indented = send(
             &family,
