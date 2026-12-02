@@ -506,8 +506,9 @@ impl RecoveryDriver {
         row: &dyn RecoveryRow,
     ) -> Result<(), WorkerStartError> {
         let slot = entry.slot;
-        let failed_steps: Vec<&'static str> =
-            order.failed.iter().map(|failed| failed.name()).collect();
+        let failed_steps =
+            self.monitor_readiness
+                .failed_steps(&order.failed, self.succeeded(), self.mode);
         let params = json!({ "failed_steps": failed_steps });
         match self
             .run_slot(entry, channel, session, order.input(), params)
@@ -517,7 +518,7 @@ impl RecoveryDriver {
                 let op = entry.python_op.unwrap_or(slot.name());
                 let marked =
                     decode_ready(&value).map_err(|violation| undecodable(op, violation))?;
-                if marked && order.failed.is_empty() {
+                if marked && failed_steps.is_empty() {
                     row.ready();
                     self.progress.succeed(order.n, slot);
                     self.complete_recovery(slot).await?;

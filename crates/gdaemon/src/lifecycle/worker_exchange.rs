@@ -20,12 +20,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
+use super::recovery::driver::RecoveryDriver;
 use super::worker_channel::WorkerLink;
 use super::worker_handshake::{
     COMMAND_REPLY_DEADLINE, ErrorBody, WorkerCallError, WorkerChannel, WorkerSession,
     perform_recovery_invoke,
 };
-use crate::periodic::{Delivered, PeriodicRequest, PortError, PortFuture, WorkerPort};
+use crate::periodic::{
+    Delivered, NativeFuture, NativeOutcome, PeriodicRequest, PortError, PortFuture, WorkerPort,
+    agent_monitor,
+};
 
 /// Unbegun requests the queue holds. The one in-flight request is not counted.
 pub const QUEUE_DEPTH: usize = 4;
@@ -291,6 +295,20 @@ impl<C: WorkerChannel + Send + 'static> WorkerPort for ExchangeClient<C> {
             }
         }
     }
+
+    fn reclassify_fenced_runs(&self, recovery: Arc<RecoveryDriver>) -> NativeFuture {
+        let client = self.clone();
+        Box::pin(async move {
+            let error = agent_monitor::reclassify(&client, recovery)
+                .await
+                .err()
+                .map(|error| format!("scoped reclassification failed: {:?}", port_error(error)));
+            NativeOutcome {
+                ok: error.is_none(),
+                error,
+            }
+        })
+    }
 }
 
 /// The op and params of a periodic frame, built when it is written. A start whose iteration
@@ -312,6 +330,7 @@ fn periodic_frame(
             attempt,
             segment,
             iteration_deadline,
+            skip_scopes,
         } => {
             let deadline_ms = match iteration_deadline {
                 None => Value::Null,
@@ -330,6 +349,7 @@ fn periodic_frame(
                     "attempt": attempt,
                     "segment": segment,
                     "deadline_ms": deadline_ms,
+                    "skip_scopes": skip_scopes,
                 }),
             ))
         }

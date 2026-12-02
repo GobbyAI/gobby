@@ -1,6 +1,6 @@
-//! gdaemon's own teardown after a committed stop: T1 to T3 each end at their allocation, counted
-//! from the phase's start, a signal stop's clock starts at the signal, and Python mode keeps its
-//! unbounded teardown. T4 is tested beside `ActiveServices`.
+//! gdaemon's own teardown after a committed stop: T2 and T3 each end at their allocation, a
+//! signal stop's clock starts at the signal, and Python mode keeps its unbounded teardown. T1's
+//! bound and its clock from the reap are tested in `cut`; T4 beside `ActiveServices`.
 
 use futures_util::future::BoxFuture;
 use tokio::time::timeout;
@@ -8,7 +8,6 @@ use tokio::time::timeout;
 use super::*;
 use crate::admin_lifecycle::ports::{HandoffGuard, HeldLease, PortUnavailable};
 use crate::lease::NamedLock;
-use crate::lifecycle::backend::LeaseScoped;
 use crate::lifecycle::shutdown_intent::ExitReadHold;
 use crate::startup::gate::tests::hub::hub_case;
 
@@ -16,39 +15,6 @@ use crate::startup::gate::tests::hub::hub_case;
 const TOLERANCE: Duration = Duration::from_millis(500);
 /// How long an unbounded phase runs on, past every allocation here.
 const SLOW: Duration = Duration::from_secs(4);
-
-/// Lease-scoped work whose end takes `takes`.
-#[derive(Default)]
-struct Scope {
-    takes: Duration,
-    entered: Option<Instant>,
-    finished: bool,
-}
-
-impl Scope {
-    fn taking(takes: Duration) -> Self {
-        Self {
-            takes,
-            ..Self::default()
-        }
-    }
-
-    fn entered(&self) -> Instant {
-        self.entered.expect("the scoped end ran")
-    }
-}
-
-impl LeaseScoped for Scope {
-    fn admit(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn end(&mut self, _exit: Option<SupervisorExit>) {
-        self.entered = Some(Instant::now());
-        tokio::time::sleep(self.takes).await;
-        self.finished = true;
-    }
-}
 
 /// One lifetime's exit, and when it returned.
 struct Ended {
@@ -67,17 +33,14 @@ impl Ended {
     }
 }
 
-/// Runs the lifetime with `scope` beside `observe`.
-async fn run_scoped<T>(
+/// Runs the lifetime beside `observe`.
+async fn run_timed<T>(
     supervisor: &mut BackendSupervisor,
     life: &Lifetime,
-    scope: &mut Scope,
     observe: impl Future<Output = T>,
 ) -> (Ended, T) {
     let lifetime = async {
-        let exit = supervisor
-            .run_ending(life.shutdown.subscribe(), scope)
-            .await;
+        let exit = supervisor.run(life.shutdown.subscribe()).await;
         life.exited.store(true, Ordering::SeqCst);
         Ended {
             exit,
@@ -100,28 +63,6 @@ async fn holding(status: &mut watch::Receiver<BackendStatus>) -> bool {
         .is_ok_and(|seen| seen.is_ok())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slow_t1_ends_at_a_quarter_second() {
-    let home = tempfile::tempdir().expect("a temporary home");
-    let mut supervisor = childless(home.path());
-    let control = supervisor.stop_control();
-    let mut status = supervisor.subscribe();
-    let life = Lifetime::new();
-    let mut scope = Scope::taking(SLOW);
-    let (ended, ()) = run_scoped(&mut supervisor, &life, &mut scope, async {
-        assert!(holding(&mut status).await, "the lifetime holds");
-        commit(&control, signal_request());
-    })
-    .await;
-    ended.assert_stopped();
-    let took = ended.at - scope.entered();
-    assert!(
-        took >= budget::T1_JOBS && took <= budget::T1_JOBS + TOLERANCE,
-        "T1 ended the slow scoped end at its allocation: took {took:?}"
-    );
-    assert!(!scope.finished, "the scoped end was left behind");
-}
-
 /// The release waits for a lease lock another caller holds, with a heartbeat queued on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t2_ends_at_one_second() -> anyhow::Result<()> {
@@ -136,19 +77,20 @@ async fn t2_ends_at_one_second() -> anyhow::Result<()> {
         let control = supervisor.stop_control();
         let mut status = supervisor.subscribe();
         let life = Lifetime::new();
-        let mut scope = Scope::default();
-        let (ended, ()) = run_scoped(&mut supervisor, &life, &mut scope, async {
+        let (ended, committed) = run_timed(&mut supervisor, &life, async {
             assert!(holding(&mut status).await, "the lifetime holds");
             let hold = lease.lock_as("an admin request").await;
             // test-quality: allow SLEEP_IN_TEST -- Let a heartbeat queue on the held lock.
             tokio::time::sleep(Duration::from_millis(300)).await;
+            let committed = Instant::now();
             commit(&control, signal_request());
             life.wait(SLOW, || false).await;
             drop(hold);
+            committed
         })
         .await;
         ended.assert_stopped();
-        let took = ended.at - scope.entered();
+        let took = ended.at - committed;
         assert!(
             took >= budget::T2_LEASE && took <= budget::T1_JOBS + budget::T2_LEASE + TOLERANCE,
             "T1 left the heartbeat and T2 the lock wait at their allocations: took {took:?}"
@@ -175,50 +117,24 @@ async fn t3_guard_release_ends_at_a_quarter_second() {
     let control = supervisor.stop_control();
     let mut status = supervisor.subscribe();
     let life = Lifetime::new();
-    let mut scope = Scope::default();
-    let (ended, ()) = run_scoped(&mut supervisor, &life, &mut scope, async {
+    let (ended, committed) = run_timed(&mut supervisor, &life, async {
         assert!(holding(&mut status).await, "the lifetime holds");
+        let committed = Instant::now();
         let reservation = control
-            .begin(Instant::now())
+            .begin(committed)
             .expect("the idle control reserves")
             .with_guard(HandoffGuard::new(Box::new(StuckGuard)));
         assert!(reservation.hand_off(signal_request()).is_ok());
+        committed
     })
     .await;
     ended.assert_stopped();
-    let took = ended.at - scope.entered();
+    let took = ended.at - committed;
     assert!(
         took >= budget::T3_GUARD && took <= budget::T3_GUARD + TOLERANCE,
         "T3 ended the stuck release at its allocation: took {took:?}"
     );
     assert_eq!(lines.warned("handoff guard lost before release").len(), 1);
-}
-
-/// The allocations run from the worker's reap, not from its 28 s deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn teardown_after_early_worker_exit_starts_at_exit() {
-    let lines = logs();
-    let home = tempfile::tempdir().expect("a temporary home");
-    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
-    let mut supervisor = stop_supervisor(home.path(), &script);
-    let control = supervisor.stop_control();
-    let ops = supervisor.worker_ops();
-    let life = Lifetime::new();
-    let mut scope = Scope::taking(SLOW);
-    let (ended, ()) = run_scoped(&mut supervisor, &life, &mut scope, async {
-        assert!(attached(&ops, home.path()).await, "generation 1 attached");
-        commit(&control, signal_request());
-    })
-    .await;
-    ended.assert_stopped();
-    let reaped = lines
-        .phase_at("stop phase worker_reaped")
-        .expect("the worker was reaped");
-    let took = ended.at.into_std().saturating_duration_since(reaped);
-    assert!(
-        took >= budget::T1_JOBS && took <= budget::T1_JOBS + TOLERANCE,
-        "the teardown ran its allocation from the reap: took {took:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -317,7 +233,7 @@ async fn pending_publication_stop_with_terminals_keeps_its_drain() {
     }
 }
 
-/// Python mode commits no stop, so its teardown waits out its scoped end and its lease lock.
+/// Python mode commits no stop, so its teardown waits out its lease lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn python_mode_teardown_unchanged() -> anyhow::Result<()> {
     hub_case(async |hub| {
@@ -336,8 +252,7 @@ async fn python_mode_teardown_unchanged() -> anyhow::Result<()> {
         .without_child();
         let mut status = supervisor.subscribe();
         let life = Lifetime::new();
-        let mut scope = Scope::taking(Duration::from_secs(1));
-        let (ended, released) = run_scoped(&mut supervisor, &life, &mut scope, async {
+        let (ended, released) = run_timed(&mut supervisor, &life, async {
             assert!(holding(&mut status).await, "the lifetime holds");
             let hold = lease.lock_as("an admin request").await;
             life.signal();
@@ -352,7 +267,6 @@ async fn python_mode_teardown_unchanged() -> anyhow::Result<()> {
         })
         .await;
         ended.assert_stopped();
-        assert!(scope.finished, "the scoped end ran to its own end");
         assert!(ended.at >= released, "the release waited for the lock");
         assert!(supervisor.teardown_end(budget::T4_SERVICES).is_none());
         anyhow::ensure!(

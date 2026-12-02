@@ -128,6 +128,7 @@ fn native_group() -> GroupSpec {
         segments: vec![SegmentSpec::Native {
             step: NATIVE_STEP.to_owned(),
             skip_rest_on_error: false,
+            error_scope: "pass".to_owned(),
         }],
         slots: Vec::new(),
         node_slots: None,
@@ -1034,8 +1035,8 @@ macro_rules! assert_withheld_exactly_its_groups {
         assert!(run.ready, "{failing:?}: spawn 1's order ran");
         assert_eq!(
             run.failed_steps,
-            Some(json!([failing.name()])),
-            "{failing:?}: the order failed exactly that slot"
+            Some(json!([failing.name(), "periodic_monitor_not_admittable"])),
+            "{failing:?}: readiness reports that slot and the missing monitor group"
         );
         assert_eq!(
             run.withheld_groups.len(),
@@ -1210,6 +1211,47 @@ async fn retire_arm_marks_recovery_pending_before_backoff_and_respawns() {
         "the replacement generation admitted every built op group: {:?}",
         started_groups(&home, 2)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retire_revokes_published_readiness_before_backoff() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path();
+    let mut groups = free_groups();
+    groups.push(
+        crate::periodic::steps::groups()
+            .into_iter()
+            .find(|group| group.slots.contains(&RecoverySlot::AgentLifecycleMonitor))
+            .expect("the registry declares a monitor group"),
+    );
+    let probe = LeaseProbe::new(groups);
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(home, &script, RunnerMode::Rust, &probe, Vec::new());
+    let (published, collector) = Published::collect(&supervisor);
+    let current = supervisor.exchange_watch();
+
+    supervise(&mut supervisor, async {
+        assert!(ready_ran(home, 1).await);
+        let ready = || current.borrow().is_some() && !recovery_pending();
+        assert!(
+            wait_until(ADMIT_WAIT, ready).await,
+            "the published row must be ready before generation 1 retires"
+        );
+        let client = current.borrow().clone().expect("generation 1 is attached");
+        assert_eq!(client.generation(), 1);
+        let request = client
+            .try_request(ambiguous_lend())
+            .expect("queue the lend");
+        assert_eq!(request.await.err(), Some(ExchangeError::Unknown));
+        assert!(ready_ran(home, 2).await, "Retire replaces generation 1");
+        let backoffs = published.backoffs_between_starts();
+        assert!(
+            !backoffs.is_empty() && backoffs.iter().all(|pending| *pending),
+            "backoff must be published with the row already pending: {backoffs:?}"
+        );
+    })
+    .await;
+    collector.abort();
 }
 
 /// What the supervisor showed a quiet window after a Retire naming a replaced generation.

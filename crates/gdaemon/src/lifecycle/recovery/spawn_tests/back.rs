@@ -82,7 +82,13 @@ async fn no_back_after_failed_recovery() {
         back_arrived(home, 2).await
     })
     .await;
-    assert_eq!(failed_steps(home, 1), Some(json!(["hook_inbox_drain"])));
+    assert_eq!(
+        failed_steps(home, 1),
+        Some(json!([
+            "hook_inbox_drain",
+            "periodic_monitor_not_admittable"
+        ]))
+    );
     assert!(backs(home, 1).is_empty(), "a failed order sent no BACK");
     assert!(
         clean_sent,
@@ -145,7 +151,10 @@ async fn back_withheld_for_a_generation_with_failed_steps_and_sent_after_a_clean
         ready(home, &ops, 1).await;
         assert_eq!(
             failed_steps(home, 1),
-            Some(json!(["agent_lifecycle_monitor"]))
+            Some(json!([
+                "agent_lifecycle_monitor",
+                "periodic_monitor_not_admittable"
+            ]))
         );
         assert!(
             !back_arrived(home, 1).await,

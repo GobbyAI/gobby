@@ -1,4 +1,4 @@
-//! Jobs and terminal authority exist only while the native runtime is active.
+//! Terminal authority and retention exist only while the native runtime is active.
 
 #[cfg(test)]
 #[path = "../tests/fixtures/host_process.rs"]
@@ -6,9 +6,6 @@ mod host_process_fixture;
 
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
-use crate::heartbeat::HeartbeatHost;
-use crate::lease::LeaseState;
-use crate::lifecycle::backend::{LeaseScoped, SupervisorExit};
 use crate::lifecycle::stop::budget::by_end;
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::HubDatabaseBootstrap;
@@ -26,16 +23,8 @@ pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
-    /// The lease's family jobs, staged at activation and scheduled from their admission
-    /// ([`LeaseScoped::admit`]) until stop.
-    jobs: HeartbeatHost,
-    /// The lease watch that fences the jobs once they are admitted; None without a lease.
-    job_fence: Option<watch::Receiver<LeaseState>>,
     /// The families this lease activated, deactivated at stop.
     activated: Vec<ActivationEntry<FrontDoorState>>,
-    /// How the jobs ended, once [`ActiveServices::end_jobs`] ended them before the lease
-    /// was released.
-    jobs_ended: Option<Result<()>>,
 }
 
 impl ActiveServices {
@@ -47,17 +36,13 @@ impl ActiveServices {
     }
 
     /// Starts the lease's services: the native pools at their share, the terminal host when
-    /// this daemon owns the terminals, retention, and then the families' activation. The
-    /// jobs that activation stages start only at their admission ([`LeaseScoped::admit`]),
-    /// fenced by `lease` when the daemon holds one. A fatal activation stops what already
-    /// started and fails the start.
+    /// this daemon owns the terminals, retention, and then the families' activation.
     pub(crate) async fn start(
         bootstrap: &HubDatabaseBootstrap,
         terminals: &RouteLatch,
         home: &Path,
         token: TokenSlot,
         families: &ProcessFamilies,
-        lease: Option<watch::Receiver<LeaseState>>,
     ) -> Result<Self> {
         let mode = terminals.select(crate::front_door::routes::terminal_route(
             &bootstrap.front_door.routes,
@@ -67,10 +52,7 @@ impl ActiveServices {
             retention_stop,
             retention: None,
             terminals: None,
-            jobs: HeartbeatHost::new(),
-            job_fence: lease,
             activated: Vec::new(),
-            jobs_ended: None,
         };
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
@@ -95,14 +77,7 @@ impl ActiveServices {
                 retention_shutdown,
             )));
         }
-        match activate_families(
-            &families.activation,
-            &families.ctx,
-            &mut services.jobs,
-            FAMILY_STOP_BUDGET,
-        )
-        .await
-        {
+        match activate_families(&families.activation, &families.ctx, FAMILY_STOP_BUDGET).await {
             Ok(report) => {
                 for failure in report.ordinary {
                     tracing::warn!(
@@ -127,33 +102,11 @@ impl ActiveServices {
         Ok(services)
     }
 
-    /// Ends the lease's family jobs before the supervisor releases the lease, so no job
-    /// overlaps a new owner. A lost lease cannot be held through a drain, so its jobs are
-    /// cancelled at once; every other end (`exit` is None for a supervisor error) drains
-    /// them.
-    pub(crate) async fn end_jobs(&mut self, exit: Option<SupervisorExit>) {
-        let ended = match exit {
-            Some(SupervisorExit::LeaseLost) => self.jobs.cancel().await,
-            _ => self.jobs.stop().await,
-        };
-        self.jobs_ended = Some(ended);
-    }
-
-    /// Stops the lease's services in order: the jobs (unless [`ActiveServices::end_jobs`]
-    /// already ended them), so none calls a deactivated family; the families, sharing one
-    /// stop deadline; the terminal host, drained or left running; then retention. A drain
-    /// fails on the first family that could not deactivate. `end`, a committed stop's T4, cuts
-    /// each step still running: a cut drain is an error, and any other cut step is logged and
-    /// aborted.
-    pub(crate) async fn stop(mut self, drain: bool, end: Option<Instant>) -> Result<()> {
-        let jobs = match self.jobs_ended.take() {
-            Some(ended) => ended,
-            None => by_end(end, self.jobs.stop()).await.unwrap_or_else(|| {
-                // Dropping the cut host aborts its jobs.
-                self.jobs = HeartbeatHost::new();
-                left("the lease's family jobs")
-            }),
-        };
+    /// Stops the lease's services in order: the families, sharing one stop deadline; the
+    /// terminal host, drained or left running; then retention. A drain fails on the first
+    /// family that could not deactivate. `end`, a committed stop's T4, cuts each step still
+    /// running: a cut drain is an error, and any other cut step is logged and aborted.
+    pub(crate) async fn stop(self, drain: bool, end: Option<Instant>) -> Result<()> {
         let mode = if drain {
             StopMode::Drain
         } else {
@@ -195,7 +148,6 @@ impl ActiveServices {
         };
         terminals?;
         retention?;
-        jobs.context("the lease's family jobs did not stop")?;
         if drain && let Some(failure) = failures.into_iter().next() {
             anyhow::bail!(
                 "family {} did not drain: {}",
@@ -211,19 +163,6 @@ impl ActiveServices {
 fn left(step: &str) -> Result<()> {
     tracing::warn!(target: "gobby.daemon", "{step} exceeded the teardown allocation");
     Ok(())
-}
-
-impl LeaseScoped for ActiveServices {
-    fn admit(&mut self) -> Result<()> {
-        match self.job_fence.take() {
-            Some(lease) => self.jobs.start_fenced(lease),
-            None => self.jobs.start(),
-        }
-    }
-
-    fn end(&mut self, exit: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
-        self.end_jobs(exit)
-    }
 }
 
 /// Starts the terminal host this daemon owns, on its write and authority pools. A host
@@ -357,10 +296,7 @@ mod tests {
             retention_stop: watch::channel(false).0,
             retention,
             terminals,
-            jobs: HeartbeatHost::new(),
-            job_fence: None,
             activated: Vec::new(),
-            jobs_ended: None,
         }
     }
 
@@ -429,25 +365,6 @@ mod tests {
         );
         assert_at_t4(took);
         host.kill().await?;
-
-        // A job inside its 5 s grace, which no T1 ended.
-        let (started, job_started) = tokio::sync::oneshot::channel();
-        let started = std::sync::Mutex::new(Some(started));
-        let mut held = services(None, None);
-        let interval = Duration::from_secs(1);
-        held.jobs.register("held", interval, move || {
-            if let Some(started) = started.lock().expect("the started slot").take() {
-                let _ = started.send(());
-            }
-            std::future::pending()
-        })?;
-        held.jobs.start()?;
-        tokio::time::timeout(Duration::from_secs(10), job_started).await??;
-        let (result, took) = stop_by_t4(held, false)
-            .await
-            .context("a held job kept T4 past its allocation")?;
-        result.context("a stop left its held job behind")?;
-        assert_at_t4(took);
         Ok(())
     }
 

@@ -1,12 +1,9 @@
-use std::future::Future;
-
 use futures_util::future::BoxFuture;
 
 use super::*;
 use crate::admin_lifecycle::SHUTDOWN_PATH;
 use crate::admin_lifecycle::ports::{HandoffGuard, HeldLease, PortUnavailable};
 use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
-use crate::lifecycle::backend::LeaseScoped;
 
 #[derive(Clone)]
 struct LeaseWitness {
@@ -59,22 +56,6 @@ impl HeldLease for ObservedGuard {
     }
 }
 
-struct Ending<F>(Option<F>);
-
-impl<F, Fut> LeaseScoped for Ending<F>
-where
-    F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = ()> + Send,
-{
-    fn admit(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    async fn end(&mut self, _exit: Option<SupervisorExit>) {
-        self.0.take().expect("one scoped teardown")().await;
-    }
-}
-
 async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
     let Some(run) = run_database().await? else {
         return Ok(());
@@ -115,13 +96,7 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
     supervisor.config.heartbeat_interval = Duration::from_secs(60);
     let status = supervisor.subscribe();
     let ops = supervisor.worker_ops();
-    let (scope_ready, scope_entered) = tokio::sync::oneshot::channel();
-    let (resume, resume_scope) = tokio::sync::oneshot::channel();
-    let mut scoped = Ending(Some(|| async {
-        let _ = scope_ready.send(());
-        let _ = resume_scope.await;
-    }));
-    let lifetime = supervisor.run_ending(life.shutdown.subscribe(), &mut scoped);
+    let lifetime = supervisor.run(life.shutdown.subscribe());
     let observer = async {
         let result = async {
             serving_generation(&life, home.path(), 1, &status, &admission, &ops, None)
@@ -133,11 +108,11 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
                 "native guard must admit plain shutdown, got {}",
                 reply.status()
             );
-            timeout(SPAWN_WAIT, scope_entered).await??;
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        // Held from inside T1, so the release attempt waits through T2 while the order is read.
+        // Held from the admitted stop on, before its teardown can reach the release, so the
+        // release attempt waits on it (through T2 when kept) while the order is read.
         let scope_at = Instant::now();
         let hold = match result {
             Ok(()) => Some(
@@ -151,18 +126,17 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
             result?;
             ensure!(
                 witness.held().await?,
-                "lease must still be held at scoped teardown"
+                "lease must still be held during the stop's teardown"
             );
             ensure!(
                 !staging_admitted(&probe).await?,
-                "guard must still fence staging at scoped teardown"
+                "guard must still fence staging during the stop's teardown"
             );
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        // Keep the mutex held through run_ending so its actual release attempt times out.
+        // Keep the mutex held through the lifetime so its actual release attempt times out.
         let hold = hold.filter(|_| fail_lease_release);
-        let _ = resume.send(());
         life.signal();
         (result, hold, scope_at)
     };

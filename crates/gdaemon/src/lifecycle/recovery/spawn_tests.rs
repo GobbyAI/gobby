@@ -38,12 +38,14 @@ use super::driver::RecoveryDriver;
 use super::tests::{Completions, capturing};
 use crate::front_door::FrontDoorState;
 use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
-use crate::lifecycle::backend::{
-    BackendConfig, BackendStatus, BackendSupervisor, LeaseScoped, SupervisorExit,
-};
+use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::lifecycle::worker_handshake::RunnerMode;
+use crate::periodic::{
+    AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+    Registry, SegmentSpec, steps,
+};
 use crate::startup::progress::shared;
 
 mod back;
@@ -885,7 +887,13 @@ async fn a_failed_drain_reaches_readiness_with_the_failure_and_replaces_the_work
         "spawn 1 skips the classification and withholds the wake and completion steps after \
          the failed drain, and still reaches readiness"
     );
-    assert_eq!(failed_steps(&home, 1), Some(json!(["hook_inbox_drain"])));
+    assert_eq!(
+        failed_steps(&home, 1),
+        Some(json!([
+            "hook_inbox_drain",
+            "periodic_monitor_not_admittable"
+        ]))
+    );
     let first = spawn_pid(&home, 1).expect("spawn 1 recorded its pid");
     let second = spawn_pid(&home, 2).expect("a replacement worker ran");
     assert_ne!(first, second, "the replacement is a new pid");
@@ -946,8 +954,11 @@ async fn an_incomplete_barrier_replaces_the_worker_and_the_replacement_reaches_r
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
     assert_eq!(
         failed_steps(&home, 1),
-        Some(json!(["hook_barrier_classification"])),
-        "spawn 1's readiness names the classification"
+        Some(json!([
+            "hook_barrier_classification",
+            "periodic_monitor_not_admittable"
+        ])),
+        "spawn 1's readiness names the classification and the monitor gate"
     );
     assert_eq!(
         in_backoff,
@@ -1070,22 +1081,27 @@ async fn a_dead_worker_reports_recovery_pending_during_its_backoff() {
     );
 }
 
-struct PausesAtEnd {
-    ending: Arc<Notify>,
+const PARKS_ON_STOP: &str = "parks-on-stop";
+
+/// A native step that, once its driver asks it to stop, says so and waits for `proceed`.
+#[derive(Clone)]
+struct ParksOnStop {
+    stopping: Arc<Notify>,
     proceed: Arc<Notify>,
 }
 
-impl LeaseScoped for PausesAtEnd {
-    fn admit(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    fn end(&mut self, _: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
-        let (ending, proceed) = (Arc::clone(&self.ending), Arc::clone(&self.proceed));
-        async move {
-            ending.notify_one();
+impl NativeStep for ParksOnStop {
+    fn run(&self, mut stop: NativeStop) -> NativeFuture {
+        let (stopping, proceed) = (Arc::clone(&self.stopping), Arc::clone(&self.proceed));
+        Box::pin(async move {
+            stop.stopped().await;
+            stopping.notify_one();
             proceed.notified().await;
-        }
+            NativeOutcome {
+                ok: true,
+                error: None,
+            }
+        })
     }
 }
 
@@ -1123,6 +1139,8 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
     let lease = Arc::new(NamedLock::new(lease));
 
     let home = tempfile::tempdir()?;
+    // The worker stays up: on a lost lease the supervisor itself revokes readiness, before the
+    // lease's periodic work ends.
     let config = fixture_config(home.path(), &json!({}));
     let claim =
         claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
@@ -1132,14 +1150,41 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
         Vec::new(),
         Vec::new(),
     );
-    let mut supervisor =
-        BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Rust)
-            .with_recovery(Arc::new(driver));
-    let (ending, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let mut scoped = PausesAtEnd {
-        ending: Arc::clone(&ending),
+    let (stopping, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let probe = ParksOnStop {
+        stopping: Arc::clone(&stopping),
         proceed: Arc::clone(&proceed),
     };
+    let mut supervisor =
+        BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Rust)
+            .with_recovery(Arc::new(driver))
+            .with_periodic(
+                move || {
+                    let mut groups = steps::groups();
+                    groups.push(GroupSpec {
+                        group: PARKS_ON_STOP.to_owned(),
+                        segments: vec![SegmentSpec::Native {
+                            step: PARKS_ON_STOP.to_owned(),
+                            skip_rest_on_error: false,
+                            error_scope: "pass".to_owned(),
+                        }],
+                        slots: Vec::new(),
+                        node_slots: None,
+                        hub_only: false,
+                        iteration_timeout: None,
+                        cadence: Cadence {
+                            first_run: Duration::ZERO,
+                            next: Duration::from_secs(60),
+                        },
+                    });
+                    let registry = Arc::new(Registry::new(groups));
+                    registry
+                        .bind_native(PARKS_ON_STOP, Arc::new(probe.clone()))
+                        .expect("the probe binds before the driver starts");
+                    registry
+                },
+                AdmissionDeps { hub: false },
+            );
     let (_stop, stop_rx) = watch::channel(false);
     let observe = async {
         ensure!(
@@ -1150,17 +1195,17 @@ async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
             "the worker's recovery order must mark the row ready"
         );
         loss.publish();
-        timeout(Duration::from_secs(30), ending.notified())
+        timeout(SPAWN_WAIT, stopping.notified())
             .await
-            .context("the lifetime never reached lease-scoped teardown")?;
+            .context("the lease's periodic work never began to end")?;
         assert!(
             recovery_pending(),
-            "the startup row still reports ready while lease-scoped teardown is held"
+            "the row must report pending while the lost lease's periodic work ends"
         );
         proceed.notify_one();
         Ok(())
     };
-    let (exit, ()) = tokio::try_join!(supervisor.run_ending(stop_rx, &mut scoped), observe)?;
+    let (exit, ()) = tokio::try_join!(supervisor.run(stop_rx), observe)?;
     assert_eq!(exit, SupervisorExit::LeaseLost);
     assert!(recovery_pending(), "the row stays pending after teardown");
     Ok(())
@@ -1831,7 +1876,10 @@ async fn an_incomplete_first_order_then_a_complete_one_sends_recovery_complete_o
     assert!(three, "three attempts completed");
     assert_eq!(
         failed_steps(&home, 1),
-        Some(json!(["hook_barrier_classification"])),
+        Some(json!([
+            "hook_barrier_classification",
+            "periodic_monitor_not_admittable"
+        ])),
         "spawn 1's barrier is incomplete"
     );
     let first = spawn_pid(&home, 1).expect("spawn 1 recorded its pid");

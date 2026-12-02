@@ -51,7 +51,7 @@ use monitor::{BetweenWorkers, Pulse};
 use std::io;
 
 pub use gobby_core::family::BackendStatus;
-pub use monitor::{HEARTBEAT_LOCK_LIMIT, LeaseScoped};
+pub use monitor::HEARTBEAT_LOCK_LIMIT;
 pub use stop::MarkerPublish;
 use stop::{RetireEnd, StopEnd};
 
@@ -248,6 +248,7 @@ impl BackendSupervisor {
 
     /// Installs the recovery driver. A Python-mode supervisor never reaches it.
     pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
+        driver.monitor_readiness.set_runner_mode(self.mode);
         self.recovery = Some(driver);
         self
     }
@@ -355,31 +356,20 @@ impl BackendSupervisor {
 
     /// Run one ownership lifetime. Refused instances never acquire or spawn again.
     /// Dropping/cancelling this future kills its child and closes the liveness writer.
-    pub async fn run(&mut self, shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
-        self.run_ending(shutdown, &mut ()).await
-    }
-
-    /// [`BackendSupervisor::run`], admitting `scoped` at the lifetime's start and ending it on
-    /// the lifetime's exit (None for an error) while the lease is still held, so lease-scoped
-    /// work ends before release.
     ///
     /// With a startup gate and a held lease, the gate runs after the entry heartbeat, on the
-    /// lease's own session, then a second heartbeat runs before `scoped` is admitted. A lease
-    /// lost in either is standby; a gate failure admits nothing and is the lifetime's error;
-    /// a stop during the gate is a stop.
-    pub async fn run_ending(
-        &mut self,
-        mut shutdown: watch::Receiver<bool>,
-        scoped: &mut impl LeaseScoped,
-    ) -> Result<SupervisorExit> {
+    /// lease's own session, then a second heartbeat runs before the lease's work starts. A
+    /// lease lost in either is standby; a gate failure starts nothing and is the lifetime's
+    /// error; a stop during the gate is a stop.
+    pub async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
         if matches!(*self.state.borrow(), BackendStatus::Refused { .. }) {
             return Ok(SupervisorExit::Refused);
         }
         if self.pid_claim.is_none() {
             return Ok(SupervisorExit::Stopped);
         }
-        // A lifetime the gate ended before anything was admitted: its exit, which skips the
-        // supervision and the lease-scoped end and goes straight to the release below.
+        // A lifetime the gate ended before any lease work started: its exit, which skips the
+        // supervision and the lease work's end and goes straight to the release below.
         let mut gated: Option<Result<SupervisorExit>> = None;
         let mut gate_stop = None;
         if let Some(lease) = &self.lease {
@@ -440,13 +430,11 @@ impl BackendSupervisor {
                 }
             }
             if gated.is_none() {
-                scoped.admit()?;
                 self.start_lease_work()?;
             }
             drop(guard);
             self.loss = Some(loss);
         } else {
-            scoped.admit()?;
             self.start_lease_work()?;
         }
         let result = if let Some(result) = gated {
@@ -465,14 +453,14 @@ impl BackendSupervisor {
             // A committed stop that did not respawn cuts the periodic work under its budget,
             // before any teardown is awaited.
             self.cut_on_exit(exit);
-            // Clear the worker's readiness before awaiting lease-scoped teardown.
+            // Clear the worker's readiness before draining the lease's periodic and exchange work.
             if let Some(driver) = self.recovery_driver() {
                 driver.note_child_exited(&**shared());
             }
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
-            // The drivers drain and join before the scoped end.
             pulse.through(exit, self.end_lease_work(exit)).await;
-            self.end_scoped(&mut pulse, scoped, exit).await;
+            // No heartbeat is left in flight past this point, on any exit.
+            self.settle_pulse(&mut pulse).await;
             result
         };
         if let Some(driver) = self.recovery_driver() {
@@ -867,7 +855,7 @@ impl BackendSupervisor {
         // The generation stays Open through the worker's grace, so the Stop hooks it sends then
         // are forwarded; Python closes its own admission inside that grace. Admission closes at
         // the worker's observed exit inside the grace, otherwise once it is reaped. A drain that
-        // fails returns to run_ending, whose note_child_exited closes it.
+        // fails returns to run, whose note_child_exited closes it.
         // The worker gets no frame once its stop begins; its link stays open through the grace.
         self.stop_generation_frames();
         let pid = backend.child.id();

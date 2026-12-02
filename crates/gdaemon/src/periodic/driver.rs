@@ -18,10 +18,13 @@ use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::front_door::worker_admission::AdmissionHandle;
+use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::periodic::AdmissionDeps;
 use crate::periodic::admission::{Admission, AdmittedGroup, PlanSegment, admit_generation};
 use crate::periodic::native_tasks::NativeTasks;
-use crate::periodic::registry::{GroupSpec, LastResult, NativeStop, Registry, SegmentSpec};
+use crate::periodic::registry::{
+    GroupSpec, LastResult, NativeFuture, NativeOutcome, NativeStop, Registry, SegmentSpec,
+};
 
 /// The first busy retry and the first poll wait after a start.
 const BACKOFF_FIRST: Duration = Duration::from_millis(100);
@@ -47,12 +50,14 @@ pub enum PeriodicRequest {
         bound_natives: Vec<String>,
     },
     /// `periodic.start`. The exchange computes `deadline_ms` from `iteration_deadline` when it
-    /// writes the frame, and sends no frame when that budget is not positive.
+    /// writes the frame, and sends no frame when that budget is not positive. `skip_scopes`
+    /// names the error scopes a failed native segment of this attempt ended.
     Start {
         group: String,
         attempt: String,
         segment: u32,
         iteration_deadline: Option<Instant>,
+        skip_scopes: Vec<String>,
     },
     /// `periodic.poll`.
     Poll {
@@ -94,6 +99,16 @@ pub type PortFuture = Pin<Box<dyn Future<Output = Result<Delivered, PortError>> 
 /// The driver's view of one generation's worker exchange.
 pub trait WorkerPort: Send + Sync {
     fn request(&self, request: PeriodicRequest) -> PortFuture;
+
+    /// Lend this generation's exchange to the scoped recovery sequence.
+    fn reclassify_fenced_runs(&self, _recovery: Arc<RecoveryDriver>) -> NativeFuture {
+        Box::pin(async {
+            NativeOutcome {
+                ok: false,
+                error: Some("worker port does not support scoped reclassification".to_owned()),
+            }
+        })
+    }
 }
 
 /// One generation handed to the driver at the supervisor's `Ready` arm.
@@ -311,11 +326,13 @@ impl Lease {
                 if let SegmentSpec::Native {
                     step,
                     skip_rest_on_error,
+                    error_scope,
                 } = segment
                 {
                     plan.push(PlanSegment::Native {
                         step: step.clone(),
                         skip_rest_on_error: *skip_rest_on_error,
+                        error_scope: error_scope.clone(),
                     });
                 }
             }
@@ -759,24 +776,38 @@ impl GroupTask {
         };
         let mut finish = Instant::now();
         let mut next_delay = None;
+        // The error scopes a failed native segment ended. A native segment of one is skipped;
+        // a Python segment is told them, and the worker skips their steps.
+        let mut skip_scopes: Vec<String> = Vec::new();
         for (position, segment) in plan.iter().enumerate() {
             let index = u32::try_from(position).unwrap_or(u32::MAX);
             let end = match (segment, attempt) {
                 (PlanSegment::Python, Some(attempt)) => {
-                    self.python_segment(attempt, index, deadline).await?
+                    self.python_segment(attempt, index, deadline, &skip_scopes)
+                        .await?
                 }
                 (PlanSegment::Python, None) => {
                     SegmentEnd::failed("no worker for a Python segment".to_owned(), true)
+                }
+                (PlanSegment::Native { error_scope, .. }, _)
+                    if skip_scopes.contains(error_scope) =>
+                {
+                    continue;
                 }
                 (
                     PlanSegment::Native {
                         step,
                         skip_rest_on_error,
+                        error_scope,
                     },
-                    _,
+                    attempt,
                 ) => {
-                    self.native_segment(step, *skip_rest_on_error, deadline)
-                        .await?
+                    let worker = attempt.map(|attempt| attempt.worker.port.as_ref());
+                    let end = self.native_segment(step, deadline, worker).await?;
+                    if !end.ok && !end.timed_out && *skip_rest_on_error {
+                        skip_scopes.push(error_scope.clone());
+                    }
+                    end
                 }
             };
             finish = end.end;
@@ -807,6 +838,7 @@ impl GroupTask {
         attempt: &Attempt<'_>,
         segment: u32,
         deadline: Option<Instant>,
+        skip_scopes: &[String],
     ) -> Result<SegmentEnd, Halt> {
         let mut backoff = Backoff::new();
         let delivered = loop {
@@ -815,6 +847,7 @@ impl GroupTask {
                 attempt: attempt.id.clone(),
                 segment,
                 iteration_deadline: deadline,
+                skip_scopes: skip_scopes.to_vec(),
             };
             match self.exchange(attempt.worker, request).await {
                 None => return Err(Halt::Exit),
@@ -896,16 +929,18 @@ impl GroupTask {
         Ok(finished.end(anchor))
     }
 
+    /// Runs one native segment. Its failure ends only the later steps of its error scope, which
+    /// the iteration skips, so the end never skips the rest unless it timed out.
     async fn native_segment(
         &mut self,
         step: &str,
-        skip_rest_on_error: bool,
         deadline: Option<Instant>,
+        worker: Option<&dyn WorkerPort>,
     ) -> Result<SegmentEnd, Halt> {
         let Some(native) = self.registry.native(step) else {
             return Ok(SegmentEnd::failed(
                 format!("native step {step} is not bound"),
-                skip_rest_on_error,
+                false,
             ));
         };
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
@@ -916,7 +951,11 @@ impl GroupTask {
         if self.stopped() {
             return Err(Halt::Exit);
         }
-        let mut run = native.run(NativeStop(self.native_stop.clone()));
+        let stop = NativeStop(self.native_stop.clone());
+        let mut run = match worker {
+            Some(worker) => native.run_for_worker(stop, worker),
+            None => native.run(stop),
+        };
         let expiry = async move {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,
@@ -940,7 +979,7 @@ impl GroupTask {
             return Err(Halt::Exit);
         };
         Ok(SegmentEnd {
-            skip_rest: !outcome.ok && skip_rest_on_error,
+            skip_rest: false,
             ok: outcome.ok,
             error: outcome.error,
             timed_out: false,

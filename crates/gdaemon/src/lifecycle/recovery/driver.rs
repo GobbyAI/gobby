@@ -57,6 +57,7 @@ pub struct RecoveryDriver {
     lifetimes_released: AtomicU64,
     /// The runs a slot's step held instead of settling, by slot, with the spawn that held them.
     held: Mutex<(u64, BTreeMap<RecoverySlot, Vec<String>>)>,
+    pub(crate) monitor_readiness: crate::periodic::readiness::MonitorReadiness,
 }
 
 /// One spawn's number, kind and restart horizon, captured before the spawn.
@@ -146,6 +147,7 @@ impl RecoveryDriver {
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetimes_released: AtomicU64::new(0),
             held: Mutex::new((0, BTreeMap::new())),
+            monitor_readiness: Default::default(),
         }
     }
 

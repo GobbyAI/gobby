@@ -22,7 +22,9 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use crate::periodic::driver::NATIVE_STOP_BOUND;
 use crate::periodic::natives::NATIVE_STEPS;
-use crate::periodic::{self, AdmissionDeps, Attachment, DriverHandle, Registry, steps};
+use crate::periodic::{
+    self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor, steps,
+};
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
@@ -184,6 +186,10 @@ impl BackendSupervisor {
             LeaseSource::Daemon => daemon_lease(&self.config.home),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
+        if let Some(recovery) = &self.recovery {
+            agent_monitor::bind(&registry, recovery)?;
+            recovery.monitor_readiness.set_registry(&registry);
+        }
         let started = periodic::start(self.mode, registry, deps);
         // A driver a previous lifetime did not end stops as its command channel closes.
         drop(std::mem::replace(
@@ -300,7 +306,7 @@ impl BackendSupervisor {
     /// The lifetime's exit while a committed stop's generation is unfinished (a Restart that
     /// ended the lifetime, a stop phase's error, an exit before the stop was received): cuts
     /// the periodic work under that stop's budget, read from `exit_intent`, before any
-    /// lease-scoped teardown is awaited. A restart's `finish_generation` clears it, and a lost
+    /// lease work's end is awaited. A restart's `finish_generation` clears it, and a lost
     /// lease aborts the work in `end_lease_work` instead.
     pub(super) fn cut_on_exit(&self, exit: Option<SupervisorExit>) {
         let committed = *self.stop.exit_intent().borrow();

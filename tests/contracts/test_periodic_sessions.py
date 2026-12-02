@@ -201,6 +201,9 @@ class GraphMemoryManager:
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
         return self._storage.get_pending_graph_memories(limit=limit)
 
+    def is_graph_pending(self, memory_id: str) -> bool:
+        return self._storage.is_graph_pending(memory_id)
+
     def mark_graph_processed(self, memory_id: str) -> None:
         self._storage.mark_graph_processed(memory_id)
 

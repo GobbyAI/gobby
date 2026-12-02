@@ -1998,7 +1998,7 @@ mod gate {
     /// A backend command that exits at once; the cases that admit stop before any spawn.
     const EXIT_AT_ONCE: &str = r#"["/bin/sh","-c","exit 0"]"#;
 
-    /// The ordered record of a case's gate and lease-scoped work.
+    /// The ordered record of a case's gate and lease work.
     #[derive(Clone, Default)]
     struct Log(Arc<StdMutex<Vec<String>>>);
 
@@ -2022,26 +2022,22 @@ mod gate {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    /// Lease-scoped work that records its admission and its end, and that stops the lifetime
-    /// once admitted when `stop` is set.
-    struct Recording {
-        log: Log,
+    /// `supervisor` with a lease registry builder that records `admit` each time a Rust-mode
+    /// lifetime starts its lease work, and that stops the lifetime then when `stop` is set.
+    fn recording(
+        supervisor: BackendSupervisor,
+        log: &Log,
         stop: Option<watch::Sender<bool>>,
-    }
-
-    impl LeaseScoped for Recording {
-        fn admit(&mut self) -> Result<()> {
-            self.log.push("admit");
-            if let Some(stop) = &self.stop {
+    ) -> BackendSupervisor {
+        let log = log.clone();
+        let build = move || {
+            log.push("admit");
+            if let Some(stop) = &stop {
                 stop.send_replace(true);
             }
-            Ok(())
-        }
-
-        fn end(&mut self, _: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
-            self.log.push("end");
-            std::future::ready(())
-        }
+            Arc::new(crate::periodic::Registry::new(Vec::new()))
+        };
+        supervisor.with_periodic(build, crate::periodic::AdmissionDeps { hub: true })
     }
 
     /// What a scripted gate does on the held lease.
@@ -2190,15 +2186,14 @@ mod gate {
         Ok((Arc::new(NamedLock::new(lease)), name))
     }
 
-    /// Runs `supervisor`'s lifetime over `scoped` beside `during`, which may flip `stop`.
+    /// Runs `supervisor`'s lifetime beside `during`, which may flip `stop`.
     async fn run_beside(
         supervisor: &mut BackendSupervisor,
         stop: watch::Receiver<bool>,
-        scoped: &mut Recording,
         during: impl Future<Output = ()>,
     ) -> Result<SupervisorExit> {
         let (exit, ()) = tokio::join!(
-            timeout(Duration::from_secs(60), supervisor.run_ending(stop, scoped)),
+            timeout(Duration::from_secs(60), supervisor.run(stop)),
             during
         );
         exit.context("the lifetime ended within 60 s")?
@@ -2216,20 +2211,17 @@ mod gate {
         let home = tempfile::tempdir()?;
         let log = Log::default();
         let gate = ScriptedGate::new(&log, Script::Pass);
-        let mut supervisor = supervisor_over(home.path(), None, RunnerMode::Rust, EXIT_AT_ONCE)
+        let supervisor = supervisor_over(home.path(), None, RunnerMode::Rust, EXIT_AT_ONCE)
             .without_child()
             .with_gate(gate.clone());
         let (stop, stopped) = watch::channel(false);
-        let mut scoped = Recording {
-            log: log.clone(),
-            stop: Some(stop),
-        };
+        let mut supervisor = recording(supervisor, &log, Some(stop));
 
-        let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+        let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
         assert_eq!(describe(&exit), "Stopped", "the no-lease lifetime runs");
         assert_eq!(gate.runs(), 0, "a node owns no hub, so no gate runs");
-        assert_eq!(log.entries(), entries(&["admit", "end"]));
+        assert_eq!(log.entries(), entries(&["admit"]));
         Ok(())
     }
 
@@ -2253,7 +2245,7 @@ mod gate {
         )?;
         let log = Log::default();
         let gate = ScriptedGate::new(&log, Script::Pass);
-        let mut supervisor = supervisor_over(
+        let supervisor = supervisor_over(
             home.path(),
             Some(Arc::new(NamedLock::new(lease))),
             RunnerMode::Rust,
@@ -2261,12 +2253,9 @@ mod gate {
         )
         .with_gate(gate.clone());
         let (stop, stopped) = watch::channel(false);
-        let mut scoped = Recording {
-            log: log.clone(),
-            stop: Some(stop),
-        };
+        let mut supervisor = recording(supervisor, &log, Some(stop));
 
-        let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+        let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
         assert_eq!(describe(&exit), "Standby", "an unheld lease goes Standby");
         assert_eq!(gate.runs(), 0, "a Standby start never fences");
@@ -2287,7 +2276,7 @@ mod gate {
                     lease_name,
                 },
             );
-            let mut supervisor = supervisor_over(
+            let supervisor = supervisor_over(
                 hub.home.path(),
                 Some(lease),
                 RunnerMode::Python,
@@ -2295,17 +2284,23 @@ mod gate {
             )
             .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: Some(stop),
-            };
+            // Python mode starts no lease work, so the lifetime stops once its gate has run.
+            let mut supervisor = recording(supervisor, &log, None);
+            let gated = log.clone();
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+            let exit = run_beside(&mut supervisor, stopped, async move {
+                let until = Instant::now() + Duration::from_secs(10);
+                while gated.entries().is_empty() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                stop.send_replace(true);
+            })
+            .await;
 
             assert_eq!(
                 log.entries(),
-                entries(&["gate after SELECT 1", "admit", "end"]),
-                "the gate follows the entry heartbeat and precedes the admission"
+                entries(&["gate after SELECT 1"]),
+                "the gate follows the entry heartbeat, and Python mode admits no lease work"
             );
             assert_eq!(describe(&exit), "Stopped");
             Ok(())
@@ -2326,21 +2321,18 @@ mod gate {
                     lease_name,
                 },
             );
-            let mut supervisor =
+            let supervisor =
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: Some(stop),
-            };
+            let mut supervisor = recording(supervisor, &log, Some(stop));
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
             assert_eq!(
                 log.entries(),
-                entries(&["gate after SELECT 1", "admit", "end"]),
+                entries(&["gate after SELECT 1", "admit"]),
                 "the no-worker lifetime fences at the worker form's point"
             );
             assert_eq!(describe(&exit), "Stopped");
@@ -2355,17 +2347,14 @@ mod gate {
             let (lease, _) = held_lease(hub).await?;
             let log = Log::default();
             let gate = ScriptedGate::new(&log, Script::LoseLease);
-            let mut supervisor =
+            let supervisor =
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: Some(stop),
-            };
+            let mut supervisor = recording(supervisor, &log, Some(stop));
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
             assert_eq!(
                 describe(&exit),
@@ -2391,17 +2380,14 @@ mod gate {
                 &log,
                 Script::Fail(GateError::LeaseLost("fixture lease loss".to_owned())),
             );
-            let mut supervisor =
+            let supervisor =
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: Some(stop),
-            };
+            let mut supervisor = recording(supervisor, &log, Some(stop));
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
             assert_eq!(
                 describe(&exit),
@@ -2427,17 +2413,14 @@ mod gate {
             ])?;
             let log = Log::default();
             let gate = ScriptedGate::new(&log, Script::ObserveWorker(marker.clone()));
-            let mut supervisor =
+            let supervisor =
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Python, &command)
                     .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: None,
-            };
+            let mut supervisor = recording(supervisor, &log, None);
             let started = marker.clone();
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async move {
+            let exit = run_beside(&mut supervisor, stopped, async move {
                 let until = Instant::now() + Duration::from_secs(10);
                 while !started.exists() && Instant::now() < until {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2488,16 +2471,13 @@ mod gate {
             let entered = Arc::new(Notify::new());
             let log = Log::default();
             let gate = ScriptedGate::new(&log, Script::Hold(Arc::clone(&entered)));
-            let mut supervisor =
+            let supervisor =
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
             let control = supervisor.stop_control();
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: None,
-            };
+            let mut supervisor = recording(supervisor, &log, None);
 
             let observe = async {
                 assert!(
@@ -2513,10 +2493,7 @@ mod gate {
                 }
             };
             let (exit, ()) = tokio::join!(
-                timeout(
-                    Duration::from_secs(5),
-                    supervisor.run_ending(stopped, &mut scoped)
-                ),
+                timeout(Duration::from_secs(5), supervisor.run(stopped)),
                 observe
             );
             assert!(exit.is_ok(), "a stop must cancel the blocked startup gate");
@@ -2540,7 +2517,7 @@ mod gate {
             let log = Log::default();
             let reason = "Predecessor fence deadline expired (fixture)";
             let gate = ScriptedGate::new(&log, Script::Fail(GateError::Failed(reason.to_owned())));
-            let mut supervisor = supervisor_over(
+            let supervisor = supervisor_over(
                 hub.home.path(),
                 Some(Arc::clone(&lease)),
                 RunnerMode::Rust,
@@ -2549,12 +2526,9 @@ mod gate {
             .without_child()
             .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: Some(stop),
-            };
+            let mut supervisor = recording(supervisor, &log, Some(stop));
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
             assert_eq!(
                 describe(&exit),
@@ -2603,7 +2577,7 @@ mod gate {
                     answered: Arc::default(),
                 },
             );
-            let mut supervisor = supervisor_over(
+            let supervisor = supervisor_over(
                 hub.home.path(),
                 Some(Arc::new(NamedLock::new(ours))),
                 RunnerMode::Rust,
@@ -2611,12 +2585,9 @@ mod gate {
             )
             .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: Some(stop),
-            };
+            let mut supervisor = recording(supervisor, &log, Some(stop));
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
             assert_eq!(describe(&exit), "Standby", "a denied lease goes Standby");
             assert_eq!(gate.runs(), 0, "a Standby start never fences");
@@ -2644,21 +2615,18 @@ mod gate {
                     answered: Arc::clone(&answered),
                 },
             );
-            let mut supervisor =
+            let supervisor =
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: Some(stop),
-            };
+            let mut supervisor = recording(supervisor, &log, Some(stop));
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {}).await;
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
 
             assert_eq!(
                 log.entries(),
-                entries(&["gate", "admit", "end"]),
+                entries(&["gate", "admit"]),
                 "the takeover fences before it admits"
             );
             assert_eq!(
@@ -2695,19 +2663,16 @@ mod gate {
                     answered: Arc::clone(&answered),
                 },
             );
-            let mut supervisor =
+            let supervisor =
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: Some(stop),
-            };
+            let mut supervisor = recording(supervisor, &log, Some(stop));
             let contender = StdMutex::new(None::<ActiveDaemonLease>);
             let took = AtomicUsize::new(0);
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {
+            let exit = run_beside(&mut supervisor, stopped, async {
                 if timeout(Duration::from_secs(10), pause.reached())
                     .await
                     .is_err()
@@ -2794,16 +2759,13 @@ mod gate {
                     answered: Arc::default(),
                 },
             );
-            let mut supervisor =
+            let supervisor =
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
             let control = supervisor.stop_control();
             let (stop, stopped) = watch::channel(false);
-            let mut scoped = Recording {
-                log: log.clone(),
-                stop: None,
-            };
+            let mut supervisor = recording(supervisor, &log, None);
             let reached = AtomicUsize::new(0);
 
             let observe = async {
@@ -2821,10 +2783,7 @@ mod gate {
                 }
             };
             let (exit, ()) = tokio::join!(
-                timeout(
-                    Duration::from_secs(12),
-                    supervisor.run_ending(stopped, &mut scoped)
-                ),
+                timeout(Duration::from_secs(12), supervisor.run(stopped)),
                 observe
             );
             assert!(exit.is_ok(), "the stop cancelled the held gate transaction");

@@ -590,8 +590,13 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or(Value::Null);
+        // A raising slot that withholds a slot the periodic monitor's admission needs also
+        // reports the monitor as not admittable; such a case lists both in `failed_steps`.
         let failed = if rust_only(case) {
-            json!([step])
+            case["expect"]
+                .get("failed_steps")
+                .cloned()
+                .unwrap_or_else(|| json!([step]))
         } else {
             json!([])
         };

@@ -3,8 +3,8 @@
 use anyhow::Result;
 use tokio::time::{Duration, Instant};
 
+use super::BackendSupervisor;
 use super::monitor::Pulse;
-use super::{BackendSupervisor, LeaseScoped, SupervisorExit};
 use crate::lifecycle::stop::budget::{T1_JOBS, T2_LEASE, by_end};
 
 impl BackendSupervisor {
@@ -20,26 +20,8 @@ impl BackendSupervisor {
         self.stop.teardown_phase(name);
     }
 
-    /// T1: ends `scoped` beside the heartbeat, then settles the heartbeat in flight. Cut at its
-    /// end, it leaves the heartbeat to the pulse's drop and the leased jobs to the loss that is
-    /// published before the release.
-    pub(super) async fn end_scoped(
-        &self,
-        pulse: &mut Pulse<'_>,
-        scoped: &mut impl LeaseScoped,
-        exit: Option<SupervisorExit>,
-    ) {
-        let end = self.teardown_end(T1_JOBS);
-        let work = async {
-            pulse.through(exit, scoped.end(exit)).await;
-            // No heartbeat is left in flight past this point, on any exit.
-            pulse.settle().await
-        };
-        report_settle(by_end(end, work).await);
-        self.teardown_phase("jobs_ended");
-    }
-
-    /// T1 of a lifetime that admitted nothing: settles the heartbeat in flight.
+    /// T1: settles the heartbeat in flight. Cut at its end, it leaves the heartbeat to the
+    /// pulse's drop and to the loss that is published before the release.
     pub(super) async fn settle_pulse(&self, pulse: &mut Pulse<'_>) {
         let end = self.teardown_end(T1_JOBS);
         report_settle(by_end(end, pulse.settle()).await);
@@ -93,7 +75,7 @@ fn report_settle(settled: Option<Result<()>>) {
         None => {
             tracing::warn!(
                 target: "gobby.lifecycle",
-                "lease-scoped end exceeded its teardown allocation"
+                "the heartbeat settle exceeded its teardown allocation"
             );
         }
     }

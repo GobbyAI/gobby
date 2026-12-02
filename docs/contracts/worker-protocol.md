@@ -1037,7 +1037,7 @@ A stop that exits is followed by gdaemon's teardown, after the worker is gone:
 
 | Phase | Line | Bound | Where |
 |---|---|---|---|
-| T1 | `jobs_ended` | 0.25 s (`T1_JOBS`) | `end_scoped` or `settle_pulse`, `crates/gdaemon/src/lifecycle/backend/teardown.rs` |
+| T1 | `jobs_ended` | 0.25 s (`T1_JOBS`) | `settle_pulse`, `crates/gdaemon/src/lifecycle/backend/teardown.rs` |
 | T2 | `lease_released` | 1 s (`T2_LEASE`) | `release_lease`, `crates/gdaemon/src/lifecycle/backend/teardown.rs` |
 | T3 | `handoff_released` | 0.25 s (`T3_GUARD`) | `release_parked_handoff_guard`, `crates/gdaemon/src/lifecycle/backend/stop.rs` |
 | T4 | `services_stopped` | 1 s (`T4_SERVICES`) | `crates/gdaemon/src/state.rs` |

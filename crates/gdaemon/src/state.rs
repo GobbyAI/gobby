@@ -264,25 +264,19 @@ impl RuntimeState {
                     }
                 }
             };
-            let mut services = crate::state_services::ActiveServices::start(
+            let services = crate::state_services::ActiveServices::start(
                 &bootstrap,
                 &terminals,
                 &home,
                 self.write_token.clone(),
                 &families,
-                self.lease_state.clone(),
             )
             .await?;
             *self
                 .terminal_route
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = services.route();
-            // The supervised lifetime admits the family jobs after its entry heartbeat and ends
-            // them while the lease is still held. The four early returns of `run_ending` (a
-            // sticky refusal at entry, no PID claim, standby, an error from `lock_lease` at
-            // entry) admit none. A lifetime that is over leaves the watch not Active before its
-            // services stop.
-            let outcome = supervisor.run_ending(shutdown.clone(), &mut services).await;
+            let outcome = supervisor.run(shutdown.clone()).await;
             if !matches!(outcome, Ok(SupervisorExit::RestartTerminals))
                 && let Some(lifetime) = &lifetime
             {

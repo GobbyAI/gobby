@@ -170,6 +170,12 @@ async fn releasing_a_reservation_after_recovery_ready_marks_the_row_pending() ->
         BIND_MS,
     ));
     let supervisor = stop_supervisor(home.path(), &json!({})).with_recovery(driver.clone());
+    // The lease work that would record its registry never starts here, so the readiness slot
+    // reads the built step registry this test keeps alive.
+    let registry = Arc::new(crate::periodic::Registry::new(
+        crate::periodic::steps::groups(),
+    ));
+    driver.monitor_readiness.set_registry(&registry);
     let stop = supervisor.stop_control();
     let lines = logs();
     let (_signal, mut shutdown) = watch::channel(false);

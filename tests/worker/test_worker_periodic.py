@@ -88,6 +88,7 @@ def step(
     *,
     fail: str | None = None,
     skip_rest_on_error: bool = False,
+    scope: str = "pass",
     hold: asyncio.Event | None = None,
     clock: FakeClock | None = None,
     takes: float = 0.0,
@@ -109,7 +110,7 @@ def step(
         if fail is not None:
             raise RuntimeError(fail)
 
-    return StepDef(name=name, body=body, skip_rest_on_error=skip_rest_on_error)
+    return StepDef(name=name, body=body, skip_rest_on_error=skip_rest_on_error, error_scope=scope)
 
 
 def group(
@@ -639,6 +640,56 @@ async def test_a_failing_skip_rest_step_ends_the_iteration(runners: list[Attempt
     assert effects.calls == ["a1"]
 
 
+async def test_a_failing_skip_rest_step_ends_only_its_error_scope(
+    runners: list[AttemptRunner],
+) -> None:
+    effects, clock = Effects(), FakeClock()
+    groups = [
+        group(
+            effects,
+            ALPHA,
+            [
+                step(effects, "a1", fail="boom", skip_rest_on_error=True, scope="one"),
+                step(effects, "a2", scope="one"),
+                step(effects, "b1", scope="two"),
+            ],
+        )
+    ]
+    runner = build(runners, groups, clock)
+    runner.schedule([])
+    first = attempt(ALPHA, 1)
+
+    await runner.start(ALPHA, first, 0, None)
+    reply = await settle(runner, ALPHA, first, 0)
+
+    assert {key: reply.get(key) for key in ("ok", "skip_rest")} == {"ok": False, "skip_rest": False}
+    assert effects.calls == ["a1", "b1"]
+
+
+async def test_a_start_skips_the_steps_of_scopes_already_failed(
+    runners: list[AttemptRunner],
+) -> None:
+    effects, clock = Effects(), FakeClock()
+    groups = [
+        group(effects, ALPHA, [step(effects, "a1", scope="one"), step(effects, "b1", scope="two")])
+    ]
+    runner = build(runners, groups, clock)
+    runner.schedule([])
+    first = attempt(ALPHA, 1)
+
+    await runner.start(ALPHA, first, 0, None, ("one",))
+    reply = await settle(runner, ALPHA, first, 0)
+
+    assert {key: reply.get(key) for key in ("ok", "skip_rest")} == {"ok": True, "skip_rest": False}
+    assert effects.calls == ["b1"]
+
+    # The next attempt starts with no failed scope.
+    second = attempt(ALPHA, 2)
+    await runner.start(ALPHA, second, 0, None)
+    await settle(runner, ALPHA, second, 0)
+    assert effects.calls == ["b1", "a1", "b1"]
+
+
 # Through the facade
 
 
@@ -695,7 +746,13 @@ def test_the_three_periodic_ops_are_allow_listed() -> None:
     }
     assert declared == {
         "periodic.schedule": {"generation": Int, "bound_natives": StrArray},
-        "periodic.start": {"group": Str, "attempt": Str, "segment": Int, "deadline_ms": Optional},
+        "periodic.start": {
+            "group": Str,
+            "attempt": Str,
+            "segment": Int,
+            "deadline_ms": Optional,
+            "skip_scopes": StrArray,
+        },
         "periodic.poll": {"group": Str, "attempt": Str, "segment": Int},
     }
 
@@ -712,12 +769,14 @@ async def test_refusals_and_body_failures_come_back_as_results_through_the_facad
     schedule = await wire.invoke(
         "periodic.schedule", {"generation": GENERATION, "bound_natives": []}
     )
-    out_of_order = await wire.invoke(
-        "periodic.start", {"group": ALPHA, "attempt": first, "segment": 3, "deadline_ms": None}
-    )
-    started = await wire.invoke(
-        "periodic.start", {"group": ALPHA, "attempt": first, "segment": 0, "deadline_ms": None}
-    )
+    start: dict[str, object] = {
+        "group": ALPHA,
+        "attempt": first,
+        "deadline_ms": None,
+        "skip_scopes": [],
+    }
+    out_of_order = await wire.invoke("periodic.start", {**start, "segment": 3})
+    started = await wire.invoke("periodic.start", {**start, "segment": 0})
     poll = {"group": ALPHA, "attempt": first, "segment": 0}
     reply = await wire.invoke("periodic.poll", poll)
     for _ in range(SETTLE_TURNS):

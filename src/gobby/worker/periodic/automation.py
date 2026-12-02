@@ -155,11 +155,13 @@ def groups(owner: object) -> tuple[GroupDef, ...]:
                     name="stale-claim-sweep",
                     body=automation.stale_claim_sweep,
                     skip_rest_on_error=True,
+                    error_scope="tick",
                 ),
                 StepDef(
                     name="pipeline-maintenance",
                     body=automation.pipeline_maintenance,
                     skip_rest_on_error=True,
+                    error_scope="tick",
                 ),
             ),
             first_run=Immediate(),

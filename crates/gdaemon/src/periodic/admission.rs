@@ -20,6 +20,7 @@ pub(crate) enum PlanSegment {
     Native {
         step: String,
         skip_rest_on_error: bool,
+        error_scope: String,
     },
 }
 
@@ -109,10 +110,15 @@ pub(crate) async fn admit_generation(
                     .iter()
                     .map(|kind| match kind {
                         None => PlanSegment::Python,
-                        Some(step) => PlanSegment::Native {
-                            step: step.clone(),
-                            skip_rest_on_error: spec.native_skips_rest(step),
-                        },
+                        Some(step) => {
+                            let (skip_rest_on_error, error_scope) =
+                                spec.native_error_rule(step).unwrap_or((false, "pass"));
+                            PlanSegment::Native {
+                                step: step.clone(),
+                                skip_rest_on_error,
+                                error_scope: error_scope.to_owned(),
+                            }
+                        }
                     })
                     .collect(),
             }),

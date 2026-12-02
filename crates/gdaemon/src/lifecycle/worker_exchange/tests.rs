@@ -353,11 +353,24 @@ fn invoke_until(op: &str, not_after: Instant) -> Request<FakeWorker> {
 }
 
 fn start(attempt: &str, iteration_deadline: Option<Instant>) -> Request<FakeWorker> {
+    start_skipping(attempt, iteration_deadline, &[])
+}
+
+/// A start that tells the worker to skip the steps of `skip_scopes`.
+fn start_skipping(
+    attempt: &str,
+    iteration_deadline: Option<Instant>,
+    skip_scopes: &[&str],
+) -> Request<FakeWorker> {
     Request::Periodic(PeriodicRequest::Start {
         group: GROUP.to_owned(),
         attempt: attempt.to_owned(),
         segment: 0,
         iteration_deadline,
+        skip_scopes: skip_scopes
+            .iter()
+            .map(|scope| (*scope).to_owned())
+            .collect(),
     })
 }
 
@@ -961,7 +974,7 @@ async fn periodic_frames_carry_the_fixed_params_and_the_budget_at_dispatch() {
         )),
         spawn_reply(accept(
             &rig.client,
-            start("7:alpha:2", Some(origin + 10 * SECOND)),
+            start_skipping("7:alpha:2", Some(origin + 10 * SECOND), &["scope-a"]),
             "a budgeted start",
         )),
         spawn_reply(accept(&rig.client, poll("7:alpha:2"), "the poll")),
@@ -981,13 +994,26 @@ async fn periodic_frames_carry_the_fixed_params_and_the_budget_at_dispatch() {
     );
     assert_eq!(
         params[2],
-        &json!({"group": GROUP, "attempt": "7:alpha:1", "segment": 0, "deadline_ms": null}),
-        "a start with no iteration timeout carries deadline_ms null"
+        &json!({
+            "group": GROUP,
+            "attempt": "7:alpha:1",
+            "segment": 0,
+            "deadline_ms": null,
+            "skip_scopes": [],
+        }),
+        "a start with no iteration timeout carries deadline_ms null and no skipped scope"
     );
     assert_eq!(
         params[3],
-        &json!({"group": GROUP, "attempt": "7:alpha:2", "segment": 0, "deadline_ms": 5_000}),
-        "the budget is computed when the frame is written at 5 s, not when it was queued"
+        &json!({
+            "group": GROUP,
+            "attempt": "7:alpha:2",
+            "segment": 0,
+            "deadline_ms": 5_000,
+            "skip_scopes": ["scope-a"],
+        }),
+        "the budget is computed when the frame is written at 5 s, not when it was queued, \
+         and the skipped scopes are carried"
     );
     assert_eq!(
         params[4],

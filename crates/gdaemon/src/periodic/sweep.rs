@@ -107,6 +107,7 @@ pub fn sweep_group() -> GroupSpec {
         segments: vec![SegmentSpec::Native {
             step: SWEEP_STEP.to_owned(),
             skip_rest_on_error: false,
+            error_scope: "sweep".to_owned(),
         }],
         slots: Vec::new(),
         node_slots: None,

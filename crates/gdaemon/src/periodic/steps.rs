@@ -11,10 +11,11 @@ use gobby_core::recovery_step::RecoverySlot as S;
 use crate::periodic::registry::{Cadence, GroupSpec, SegmentSpec};
 use crate::periodic::sweep::sweep_group;
 
-/// One segment of a row: a run of Python steps, or one native step with its skip rule.
+/// One segment of a row: a run of Python steps, or one native step with its skip rule and
+/// error scope.
 enum Seg {
     Python(&'static [&'static str]),
-    Native(&'static str, bool),
+    Native(&'static str, bool, &'static str),
 }
 
 /// One row of the table: group, first run ms, next ms, iteration timeout ms, slots, node
@@ -74,7 +75,7 @@ static ROWS: &[Row] = &[
     Row("session-kg", 0, 30 * MINUTE, None, &[S::CoreServices], None, true, &[Seg::Python(&["graph-queue"])]),
     Row("agent-monitor", 5_000, 30_000, None, &[S::AgentLifecycleMonitor], None, false, &[
         Seg::Python(&["credential-rotation"]),
-        Seg::Native("reconciliation-pending-reclassify", true),
+        Seg::Native("reconciliation-pending-reclassify", true, "reconcile-callback"),
         Seg::Python(&[
             "closed-team-teardown", "parked-non-task-resume", "reconcile-pending-terminations",
             "reap-stale-pending", "trust-prompts", "loop-prompts", "approval-prompts",
@@ -105,9 +106,10 @@ impl Row {
                     Seg::Python(steps) => SegmentSpec::Python {
                         steps: steps.iter().map(|step| (*step).to_owned()).collect(),
                     },
-                    Seg::Native(step, skip_rest_on_error) => SegmentSpec::Native {
+                    Seg::Native(step, skip_rest_on_error, error_scope) => SegmentSpec::Native {
                         step: (*step).to_owned(),
                         skip_rest_on_error: *skip_rest_on_error,
+                        error_scope: (*error_scope).to_owned(),
                     },
                 })
                 .collect(),

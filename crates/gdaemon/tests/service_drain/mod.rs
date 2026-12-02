@@ -582,12 +582,14 @@ impl Drain {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut samples = Vec::new();
         loop {
+            // Liveness is read before the state, so a dead sample's state was read after the reap.
+            let worker_alive = pid_alive(worker);
             if let Some(health) = self.health() {
                 samples.push(Sample {
                     state: health["gdaemon"]["admission"]["state"]
                         .as_str()
                         .map(str::to_owned),
-                    worker_alive: pid_alive(worker),
+                    worker_alive,
                 });
             }
             match self.daemon.wait_exit(POLL) {
