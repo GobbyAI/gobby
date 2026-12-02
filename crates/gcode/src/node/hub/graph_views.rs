@@ -2,6 +2,7 @@
 
 use gobby_core::config::FalkorConfig;
 
+use crate::commands::graph::read_symbol_path;
 use crate::commands::scope::{ScopedPathInput, resolve_path_input};
 use crate::config::{Context, FALKORDB_GRAPH_NAME};
 use crate::graph::code_graph::{
@@ -9,9 +10,11 @@ use crate::graph::code_graph::{
     symbol_neighbors,
 };
 use crate::node::{NodeScope, RouteError};
+use crate::search::fts::resolve_graph_path_endpoint;
 
 use super::{HubScope, route_error};
 
+pub use crate::commands::graph::GraphPathResponse;
 pub use crate::graph::code_graph::GraphPayload;
 
 pub enum GraphView<'a> {
@@ -42,13 +45,7 @@ pub fn read(
     falkor: Option<FalkorConfig>,
     view: GraphView<'_>,
 ) -> Result<GraphPayload, RouteError> {
-    let mut ctx = hub.context(scope)?;
-    ctx.falkordb = falkor.map(|config| crate::config::FalkorConfig {
-        host: config.host,
-        port: config.port,
-        password: config.password,
-        graph_name: FALKORDB_GRAPH_NAME.to_owned(),
-    });
+    let ctx = graph_context(hub, scope, falkor)?;
     let payload = match view {
         GraphView::Overview { limit } => project_overview_graph(&ctx, limit),
         GraphView::File(path) => file_graph(&ctx, &resolve_file(&ctx, path)?),
@@ -68,6 +65,39 @@ pub fn read(
         }
     };
     payload.map_err(|error| route_error("read_failed", error))
+}
+
+/// Reads the directional CLI path response within the hub-selected project.
+pub fn path(
+    hub: &HubScope,
+    scope: &NodeScope,
+    falkor: Option<FalkorConfig>,
+    symbol_a: &str,
+    symbol_b: &str,
+    max_depth: usize,
+) -> Result<GraphPathResponse, RouteError> {
+    let ctx = graph_context(hub, scope, falkor)?;
+    let mut conn = gobby_core::postgres::connect_readonly(&ctx.database_url)
+        .map_err(|error| route_error("database_unavailable", error))?;
+    read_symbol_path(&ctx, symbol_a, symbol_b, max_depth, |input| {
+        resolve_graph_path_endpoint(&mut conn, &ctx, input)
+    })
+    .map_err(|error| route_error("read_failed", error))
+}
+
+fn graph_context(
+    hub: &HubScope,
+    scope: &NodeScope,
+    falkor: Option<FalkorConfig>,
+) -> Result<Context, RouteError> {
+    let mut ctx = hub.context(scope)?;
+    ctx.falkordb = falkor.map(|config| crate::config::FalkorConfig {
+        host: config.host,
+        port: config.port,
+        password: config.password,
+        graph_name: FALKORDB_GRAPH_NAME.to_owned(),
+    });
+    Ok(ctx)
 }
 
 fn resolve_file(ctx: &Context, path: &str) -> Result<String, RouteError> {

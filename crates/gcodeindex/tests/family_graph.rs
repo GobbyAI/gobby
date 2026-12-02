@@ -47,7 +47,7 @@ fn graph_reads_keep_empty_cli_payloads_when_falkor_is_unreachable() {
     .expect("Falkor guard accepts the ephemeral port")
     .expect("Falkor config");
     let fixture = Fixture::new();
-    fixture.publish_falkor(&falkor);
+    let projected = fixture.projected_checkout(&falkor);
     let mut router = fixture.router(true);
     let runtime = runtime();
     drop(listener);
@@ -64,6 +64,23 @@ fn graph_reads_keep_empty_cli_payloads_when_falkor_is_unreachable() {
             "{uri} with an unreachable Falkor service must match degraded CLI output"
         );
     }
+
+    let uri = format!("{GRAPH}/path?project_id={projected}&symbol_a=main&symbol_b=normalize");
+    let (_, _, recorded) = recorded_case(include_str!(
+        "../../../tests/contracts/v3/code_index_graph_path_ok.json"
+    ));
+    assert_eq!(
+        runtime.block_on(answer(&mut router, &uri)),
+        (
+            StatusCode::OK,
+            json!({
+                "project_id": projected, "found": false,
+                "from": recorded["from"], "to": recorded["to"],
+                "max_depth": 6, "hops": null, "path": [],
+            }),
+        ),
+        "path keeps resolved endpoints when the configured Falkor service is unreachable"
+    );
 }
 
 #[test]

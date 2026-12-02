@@ -40,29 +40,53 @@ async fn read(
         return Err(detail(StatusCode::NOT_FOUND, "Not Found"));
     }
     let args = GraphArgs::parse(query, &input)?;
-    let unavailable = || detail(StatusCode::SERVICE_UNAVAILABLE, "Code graph not available");
-    let pool = context.serve_pool().ok_or_else(unavailable)?;
-    let active = config::active_state(&pool, &deployment_token(context.home()))
-        .await
-        .map_err(|_| graph_failure("read published configuration"))?
-        .ok_or_else(unavailable)?;
-    let values = &active.document.active_values;
-    if !active_flag(values, "code_index.enabled")? {
-        return Err(unavailable());
-    }
+    let (pool, active) = graph_state(context).await?;
     if matches!(input, Input::BlastRadius) && args.symbol_id.is_some() == args.file_path.is_some() {
         return Err(detail(
             StatusCode::BAD_REQUEST,
             "Provide exactly one of symbol_id or file_path",
         ));
     }
-    let project_id = args
-        .project_id
-        .as_deref()
+    let (hub, scope) = graph_project(context, &pool, &active, args.project_id.as_deref()).await?;
+    args.validate(&input)?;
+    let falkor = falkor_config(context, pool, &active).await?;
+    tokio::task::spawn_blocking(move || {
+        graph_views::read(&hub, &scope, falkor, args.view(&input)?)
+            .map_err(|_| graph_failure("read graph view"))
+    })
+    .await
+    .map_err(|_| graph_failure("join graph worker"))?
+}
+
+pub(super) async fn graph_state(
+    context: &FamilyContext,
+) -> Result<(Arc<Pool>, ActiveState), Response> {
+    let unavailable = || detail(StatusCode::SERVICE_UNAVAILABLE, "Code graph not available");
+    let pool = context.serve_pool().ok_or_else(unavailable)?;
+    let active = config::active_state(&pool, &deployment_token(context.home()))
+        .await
+        .map_err(|_| graph_failure("read published configuration"))?
+        .ok_or_else(unavailable)?;
+    if !active_flag(&active.document.active_values, "code_index.enabled")? {
+        return Err(unavailable());
+    }
+    Ok((pool, active))
+}
+
+pub(super) async fn graph_project(
+    context: &FamilyContext,
+    pool: &Pool,
+    active: &ActiveState,
+    project_id: Option<&str>,
+) -> Result<(HubScope, NodeScope), Response> {
+    let project_id = project_id
         .filter(|id| !id.is_empty())
         .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "project_id is required"))?;
-    if !active_flag(values, "code_index.graph_enabled")? {
-        return Err(unavailable());
+    if !active_flag(&active.document.active_values, "code_index.graph_enabled")? {
+        return Err(detail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Code graph not available",
+        ));
     }
 
     let home = context.home().to_path_buf();
@@ -107,17 +131,10 @@ async fn read(
         parent_root: None,
     };
 
-    args.validate(&input)?;
-    let falkor = falkor_config(context, pool, &active).await?;
-    tokio::task::spawn_blocking(move || {
-        graph_views::read(&hub, &scope, falkor, args.view(&input)?)
-            .map_err(|_| graph_failure("read graph view"))
-    })
-    .await
-    .map_err(|_| graph_failure("join graph worker"))?
+    Ok((hub, scope))
 }
 
-async fn falkor_config(
+pub(super) async fn falkor_config(
     context: &FamilyContext,
     pool: Arc<Pool>,
     active: &ActiveState,
@@ -274,7 +291,7 @@ fn integer(
     }
 }
 
-fn validate_value(name: &str, value: &str) -> Result<(), Response> {
+pub(super) fn validate_value(name: &str, value: &str) -> Result<(), Response> {
     let drive_root = matches!(value.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
     let unc_share = value.strip_prefix("\\\\").is_some_and(|rest| {
         let mut parts = rest.split(['/', '\\']);

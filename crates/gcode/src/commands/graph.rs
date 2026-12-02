@@ -9,6 +9,8 @@ pub(crate) use lifecycle::{
 };
 pub(crate) use payload::{file, graph_blast_radius, neighbors, overview, report};
 pub(crate) use projects::run as projects;
+pub use reads::GraphPathResponse;
+pub(crate) use reads::read_symbol_path;
 pub(crate) use reads::{blast_radius, callees, callers, imports, path, usages};
 pub(crate) use view::run as view;
 

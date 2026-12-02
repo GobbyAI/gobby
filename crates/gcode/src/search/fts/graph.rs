@@ -1,13 +1,18 @@
 use std::collections::HashSet;
 
 use postgres::{Client, Row};
+use uuid::Uuid;
 
+use crate::config::Context;
 use crate::db;
 use crate::models::Symbol;
 use crate::visibility;
 
 use super::common::ResolvedGraphSymbol;
-use super::symbols::{search_symbols_by_name, search_symbols_fts};
+use super::symbols::{
+    search_symbols_by_name, search_symbols_by_name_visible, search_symbols_fts,
+    search_symbols_fts_visible,
+};
 
 const EXACT_ID_MATCH_LIMIT: usize = 2;
 const EXACT_QUALIFIED_NAME_MATCH_LIMIT: usize = 6;
@@ -17,6 +22,7 @@ const FUZZY_NAME_MATCH_LIMIT: usize = 6;
 fn exact_symbol_matches_result(
     conn: &mut Client,
     project_id: &str,
+    machine_id: Option<Uuid>,
     column: &str,
     input: &str,
     limit: usize,
@@ -32,7 +38,7 @@ fn exact_symbol_matches_result(
         return Ok(Vec::new());
     };
     // Without a resolvable machine identity no content version is visible.
-    let Some(machine_id) = visibility::local_machine_uuid_or_invisible() else {
+    let Some(machine_id) = machine_id else {
         return Ok(Vec::new());
     };
     let input_uuid = if column == "id" {
@@ -98,7 +104,8 @@ pub fn resolve_graph_symbol_by_id(
     symbol_id: &str,
     project_id: &str,
 ) -> anyhow::Result<Option<ResolvedGraphSymbol>> {
-    let matches = exact_symbol_matches_result(conn, project_id, "id", symbol_id, 1)?;
+    let machine_id = visibility::local_machine_uuid_or_invisible();
+    let matches = exact_symbol_matches_result(conn, project_id, machine_id, "id", symbol_id, 1)?;
     Ok(matches.first().map(resolved_symbol))
 }
 
@@ -135,16 +142,11 @@ pub fn resolve_graph_symbol(
     input: &str,
     project_id: &str,
 ) -> anyhow::Result<(Option<ResolvedGraphSymbol>, Vec<String>)> {
-    for (column, limit) in [
-        ("id", EXACT_ID_MATCH_LIMIT),
-        ("qualified_name", EXACT_QUALIFIED_NAME_MATCH_LIMIT),
-        ("name", EXACT_NAME_MATCH_LIMIT),
-    ] {
-        if let Some(result) = decisive_resolution(exact_symbol_matches_result(
-            conn, project_id, column, input, limit,
-        )?) {
-            return Ok(result);
-        }
+    let machine_id = visibility::local_machine_uuid_or_invisible();
+    if let Some(exact) = decisive_resolution(exact_graph_symbol_candidates(
+        conn, project_id, machine_id, input,
+    )?) {
+        return Ok(exact);
     }
 
     if let Some(result) = decisive_resolution(search_symbols_by_name(
@@ -169,4 +171,82 @@ pub fn resolve_graph_symbol(
         FUZZY_NAME_MATCH_LIMIT,
     )?;
     Ok(resolve_from_candidates(fts_results))
+}
+
+fn exact_graph_symbol_candidates(
+    conn: &mut Client,
+    project_id: &str,
+    machine_id: Option<Uuid>,
+    input: &str,
+) -> anyhow::Result<Vec<Symbol>> {
+    for (column, limit) in [
+        ("id", EXACT_ID_MATCH_LIMIT),
+        ("qualified_name", EXACT_QUALIFIED_NAME_MATCH_LIMIT),
+        ("name", EXACT_NAME_MATCH_LIMIT),
+    ] {
+        let candidates =
+            exact_symbol_matches_result(conn, project_id, machine_id, column, input, limit)?;
+        if !candidates.is_empty() {
+            return Ok(candidates);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Resolve an endpoint in the hub's selected project and machine.
+pub(crate) fn resolve_graph_path_endpoint(
+    conn: &mut Client,
+    ctx: &Context,
+    input: &str,
+) -> anyhow::Result<Option<ResolvedGraphSymbol>> {
+    let machine_id = visibility::machine_uuid_or_invisible(&ctx.machine_id);
+    if let Ok(id) = Uuid::parse_str(input) {
+        return Ok(exact_symbol_matches_result(
+            conn,
+            &ctx.project_id,
+            machine_id,
+            "id",
+            &id.to_string(),
+            1,
+        )?
+        .first()
+        .map(resolved_symbol));
+    }
+    if let Some((resolved, _)) = decisive_resolution(exact_graph_symbol_candidates(
+        conn,
+        &ctx.project_id,
+        machine_id,
+        input,
+    )?) {
+        return Ok(resolved);
+    }
+    if let Some((resolved, _)) = decisive_resolution(search_symbols_by_name_visible(
+        conn,
+        input,
+        ctx,
+        None,
+        None,
+        &[],
+        FUZZY_NAME_MATCH_LIMIT,
+    )?) {
+        return Ok(resolved);
+    }
+    let fts = search_symbols_fts_visible(conn, input, ctx, None, None, &[], FUZZY_NAME_MATCH_LIMIT);
+    let candidates = match fts {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            // A hub without optional BM25 can still resolve IDs and names.
+            let installed: bool = conn
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search')",
+                    &[],
+                )?
+                .try_get(0)?;
+            if installed {
+                return Err(error);
+            }
+            return Ok(None);
+        }
+    };
+    Ok(resolve_from_candidates(candidates).0)
 }

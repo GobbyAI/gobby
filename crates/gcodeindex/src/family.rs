@@ -12,6 +12,7 @@ use gobby_core::route_family::{
 use serde_json::json;
 
 mod graph;
+mod path;
 mod search;
 
 const SEARCH_PATH: &str = "/api/code-index/graph/search";
@@ -19,6 +20,7 @@ const GRAPH_PATH: &str = "/api/code-index/graph";
 const FILE_PATH: &str = "/api/code-index/graph/file";
 const SYMBOL_PATH: &str = "/api/code-index/graph/symbol";
 const BLAST_PATH: &str = "/api/code-index/graph/blast-radius";
+const SYMBOL_PAIR_PATH: &str = "/api/code-index/graph/path";
 
 const FILE_CLAIM: RouteClaim = graph_claim(PathMatch::Segment(FILE_PATH));
 const SYMBOL_CLAIM: RouteClaim = graph_claim(PathMatch::Segment(SYMBOL_PATH));
@@ -110,17 +112,27 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
                     },
                 ),
             )
+            .route(
+                SYMBOL_PAIR_PATH,
+                get(
+                    move |State(state): State<S>, RawQuery(query): RawQuery| async move {
+                        path::serve(context(&state), query.as_deref()).await
+                    },
+                ),
+            )
     }
 
     fn claims(&self, parts: &Parts) -> bool {
         let path = parts.uri.path();
         parts.method == Method::GET
             && admission::of(parts).class() == Some(CallerClass::ApiKey)
-            && (matches!(path, SEARCH_PATH | GRAPH_PATH | BLAST_PATH)
-                || (FILE_CLAIM.matches(&parts.method, path, false)
-                    && path
-                        .strip_prefix("/api/code-index/graph/file/")
-                        .is_some_and(|rest| !rest.is_empty()))
+            && (matches!(
+                path,
+                SEARCH_PATH | GRAPH_PATH | BLAST_PATH | SYMBOL_PAIR_PATH
+            ) || (FILE_CLAIM.matches(&parts.method, path, false)
+                && path
+                    .strip_prefix("/api/code-index/graph/file/")
+                    .is_some_and(|rest| !rest.is_empty()))
                 || (SYMBOL_CLAIM.matches(&parts.method, path, false)
                     && path
                         .strip_prefix("/api/code-index/graph/symbol/")
