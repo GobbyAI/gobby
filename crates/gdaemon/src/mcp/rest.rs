@@ -43,7 +43,8 @@ use super::rest_shapes::{self, Counter};
 use super::routing::Backend;
 use super::runtime::NativeRuntime;
 use super::surface::{Read, read_capped_to, resend};
-use crate::front_door::{FrontDoorState, proxy, request_path};
+use crate::front_door::request_path::{self, DecodedPath};
+use crate::front_door::{FrontDoorState, proxy};
 
 /// `GET /api/mcp/tools`.
 pub const TOOLS_PATH: &str = "/api/mcp/tools";
@@ -202,23 +203,27 @@ fn wrapper_version(parts: &Parts) -> Result<Option<&str>, ()> {
     }
 }
 
-/// The per-tool route's `intent` query parameter as Starlette reads it: the last value,
-/// absent when empty. `None` for a query with escapes, which only Python decodes.
-fn query_intent(parts: &Parts) -> Option<Option<String>> {
-    let Some(query) = parts.uri.query() else {
-        return Some(None);
+/// The per-tool route's `intent` query parameter as Starlette reads it, through
+/// `parse_qsl(keep_blank_values=True)`: pairs split on `&`, `+` read as a space and percent
+/// escapes decoded as `unquote` decodes them, in names and values alike, and the last value
+/// standing. Absent when empty.
+fn query_intent(parts: &Parts) -> Option<String> {
+    let unquote = |text: &str| {
+        DecodedPath::decode(&text.replace('+', " "))
+            .as_str()
+            .to_owned()
     };
-    if query.contains(['%', '+']) {
-        return None;
-    }
-    let intent = query
+    parts
+        .uri
+        .query()?
         .split('&')
+        .filter(|pair| !pair.is_empty())
         .filter_map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (key == "intent").then_some(value)
+            (unquote(key) == "intent").then(|| unquote(value))
         })
-        .next_back();
-    Some(intent.filter(|value| !value.is_empty()).map(str::to_owned))
+        .next_back()
+        .filter(|value| !value.is_empty())
 }
 
 /// One call a REST route serves.
@@ -348,12 +353,12 @@ async fn call(
         let ["", "api", "mcp", server, "tools", tool] = segments[..] else {
             return Outcome::Relay;
         };
-        query_intent(parts).map(|intent| RestCall {
+        Some(RestCall {
             server: server.to_owned(),
             tool: tool.to_owned(),
             arguments: body.clone(),
             offload: !cli_internal,
-            intent,
+            intent: query_intent(parts),
         })
     } else {
         match read_call(&body) {
