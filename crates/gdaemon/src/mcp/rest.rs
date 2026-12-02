@@ -427,6 +427,7 @@ async fn call(
         CallContext::new(String::new(), None).with_authority(authority)
     };
     rest_shapes::count(&state.context, Counter::Total);
+    let server = rest.server.clone();
     let entry = CallEntry::new(
         Arc::clone(ready.tools),
         Arc::clone(ready.cancel),
@@ -458,8 +459,19 @@ async fn call(
         .await;
     let shaped = match answer.form {
         RestForm::RequestTooLarge => return Outcome::Answer(too_large(state, &answer.result)),
+        RestForm::InternalError => {
+            rest_shapes::count(&state.context, Counter::Failed);
+            return Outcome::Answer(rest_shapes::internal_error());
+        }
+        RestForm::Answered if rest_shapes::names_no_server(&answer.result) => {
+            let unknown =
+                json!({"success": false, "error": format!("Unknown MCP server: '{server}'")});
+            return Outcome::Answer(rest_shapes::ok(&unknown));
+        }
         RestForm::ToolResult => rest_shapes::shaped(&state.context, answer.result, true),
-        RestForm::Plain => rest_shapes::shaped(&state.context, answer.result, false),
+        RestForm::Plain | RestForm::Answered => {
+            rest_shapes::shaped(&state.context, answer.result, false)
+        }
     };
     Outcome::Answer(rest_shapes::ok(&shaped))
 }

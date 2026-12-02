@@ -88,6 +88,23 @@ pub(super) fn refused(status: StatusCode, error: &str) -> Response<Body> {
     )
 }
 
+/// FastAPI's rendering of the route's unexpected error (`execution.py:695`, `:705`).
+pub(super) fn internal_error() -> Response<Body> {
+    answer(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &json!({"detail": "Internal server error"}),
+    )
+}
+
+/// Whether the endpoint's answer to a call it did not dispatch is Python's
+/// `SERVER_NOT_FOUND`: a server it does not resolve, or its own namespace naming a tool no
+/// server has. Python's call route answers either as an unknown server before any pass
+/// (`execution.py:630-645`).
+pub(super) fn names_no_server(answer: &Value) -> bool {
+    answer.get("success") == Some(&Value::Bool(false))
+        && answer.get("error_code").and_then(Value::as_str) == Some("SERVER_NOT_FOUND")
+}
+
 /// The 413 a body over the inbound bound gets.
 pub(super) fn body_too_large() -> Response<Body> {
     answer(

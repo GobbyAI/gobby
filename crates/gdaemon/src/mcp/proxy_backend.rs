@@ -403,7 +403,7 @@ pub(super) async fn dispatch_rest(
     );
     let request = match request(&leg.proxy) {
         Ok(request) => request,
-        Err(answer) => return RestAnswer::plain(answer),
+        Err(answer) => return RestAnswer::answered(answer),
     };
     // The decided request is checked against the outbound bound itself, so a decision that
     // grew it past the bound sends nothing and runs no after phase.
@@ -420,8 +420,15 @@ pub(super) async fn dispatch_rest(
     }
     drop(encoded);
     let dispatched = match backend.send(leg.proxy, request).await {
-        Ok(Proxied::Answered(answer)) => return RestAnswer::plain(answer),
+        Ok(Proxied::Answered(answer)) => return RestAnswer::answered(answer),
         Ok(Proxied::Dispatched(dispatched)) => *dispatched,
+        // An endpoint that failed unexpectedly is the route's own unexpected error.
+        Err(CompatError::Status(status, _)) if status >= 500 => {
+            return RestAnswer {
+                result: Value::Null,
+                form: RestForm::InternalError,
+            };
+        }
         Err(error) => return RestAnswer::plain(error_answer(call, &error)),
     };
     let Dispatched {
@@ -495,6 +502,10 @@ pub enum RestForm {
     ToolResult,
     /// The too-large answer to a request over the outbound bound, answered as it stands.
     RequestTooLarge,
+    /// What the endpoint or the op answered for a call that was not dispatched.
+    Answered,
+    /// An unexpected endpoint failure.
+    InternalError,
 }
 
 impl RestAnswer {
@@ -503,6 +514,14 @@ impl RestAnswer {
         Self {
             result,
             form: RestForm::Plain,
+        }
+    }
+
+    /// The answer to a Proxy call the endpoint or the op answered without a dispatch.
+    fn answered(result: Value) -> Self {
+        Self {
+            result,
+            form: RestForm::Answered,
         }
     }
 }
