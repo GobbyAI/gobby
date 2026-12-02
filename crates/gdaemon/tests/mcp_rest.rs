@@ -248,6 +248,8 @@ enum Ep {
     Tool(Value),
     /// `status` and `body` as they stand.
     Raw(u16, Value),
+    /// A dispatched dict result in this dispatch project, answered after the delay.
+    Late(Duration, Value),
 }
 
 #[derive(Default)]
@@ -336,6 +338,11 @@ fn reply(
                 now,
             ),
             Some(Ep::Raw(status, body)) => (status, body, now),
+            Some(Ep::Late(delay, result)) => (
+                200,
+                dispatched(&request, DISPATCH_PROJECT, "dict", result),
+                delay,
+            ),
             None => (500, json!({"error": "unscripted"}), now),
         };
     }
@@ -545,6 +552,19 @@ impl Hub {
             .iter()
             .map(|row| (0..row.len()).map(|index| row.get(index)).collect())
             .collect()
+    }
+
+    /// Stores `value`, JSON-encoded, under config key `key`.
+    fn configure(&self, key: &str, value: &Value) {
+        let mut client =
+            connect_readwrite_without_grant(self.run.url()).expect("connect the run database");
+        client
+            .execute(
+                "INSERT INTO config_store (key, value) VALUES ($1, $2) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&key, &value.to_string()],
+            )
+            .expect("store the config value");
     }
 
     /// Every stored result: its project, server and tool.
@@ -1459,6 +1479,41 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
                 json!({"a": 1})
             )]
         );
+    });
+}
+
+/// A Proxy REST call is given the configured tool timeout, as Python's route gives it
+/// (`_mcp_call_timeout`), and the endpoint client waits that long plus its slack, not the
+/// route deadline. Scaled down: a 2 s tool timeout over a 1 s route deadline, with a tool
+/// that answers at 1.5 s.
+#[test]
+fn a_proxy_rest_call_waits_the_configured_tool_timeout_plus_slack() {
+    let hub = Hub::start();
+    hub.configure("mcp_client_proxy.tool_timeout", &json!(2));
+    hub.runtime.block_on(async {
+        let fixture =
+            Fixture::scaled(&hub, Duration::from_millis(100), Duration::from_secs(1)).await;
+        for _ in 0..2 {
+            fixture.endpoint(Ep::Late(
+                Duration::from_millis(1500),
+                json!({"success": true, "late": true}),
+            ));
+        }
+        let per_tool = fixture
+            .send(&Req::per_tool(REMOTE, "remote_tool", json!({})))
+            .await;
+        let call = fixture
+            .send(&Req::call(REMOTE, "remote_tool", json!({})))
+            .await;
+        let late = ok(json!({"success": true, "late": true}));
+        assert_eq!((per_tool, call), (late.clone(), late));
+        let timeouts: Vec<Value> = fixture
+            .log
+            .sends()
+            .iter()
+            .map(|sent| sent["timeout"].clone())
+            .collect();
+        assert_eq!(timeouts, [json!(2.0), json!(2.0)]);
     });
 }
 
