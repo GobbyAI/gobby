@@ -30,6 +30,7 @@ def _runner() -> SimpleNamespace:
         ),
         degraded_services=set(),
         code_index_bm25_verification=None,
+        database=None,
     )
 
 

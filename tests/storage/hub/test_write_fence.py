@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -515,7 +516,7 @@ async def test_a_memory_row_slice_is_hub_named_and_fenced(
         return str(row[0])
 
     async with memory_row_session(
-        owner.conninfo, "fence-memory", timeout_seconds=RAW_DEADLINE_SECONDS, route=route
+        owner.conninfo, str(uuid.uuid4()), timeout_seconds=RAW_DEADLINE_SECONDS, route=route
     ) as connection:
         named = await _run_sql_slice(connection, RAW_DEADLINE_SECONDS, name, route.fence)
         assert named == route.application_name
@@ -554,7 +555,7 @@ def _bm25_repair(
 
     monkeypatch.setattr(bm25_health, "verify_bm25_indexes", verify)
     monkeypatch.setattr(bm25_health, "_acquire_repair_lock", lambda *_a, **_kw: True)
-    monkeypatch.setattr(bm25_health.psycopg, "connect", recording)
+    monkeypatch.setattr("gobby.code_index.bm25_health.psycopg.connect", recording)
     status = bm25_health.repair_bm25_indexes(owner.conninfo, timeout_seconds=5, route=route)
     return status, connects
 

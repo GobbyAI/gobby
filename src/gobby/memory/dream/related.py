@@ -614,6 +614,7 @@ async def _keyword_hits_bulk(
             execute,
             conninfo=db.conninfo,
             deadline_seconds=deadline_seconds,
+            read_only=True,
         )
     except Exception as exc:
         if not is_pg_search_parse_error(exc):
@@ -701,6 +702,7 @@ async def _hydrate_hits(
         execute,
         conninfo=db.conninfo,
         deadline_seconds=deadline_seconds,
+        read_only=True,
     )
     return map_get_memories_rows(rows, memory_ids)
 

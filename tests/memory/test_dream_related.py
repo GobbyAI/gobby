@@ -1139,6 +1139,7 @@ async def test_statement_timeout_server_hygiene() -> None:
     assert bounded.await_args.kwargs == {
         "conninfo": "postgresql://evidence",
         "deadline_seconds": related_module.RELATED_EVIDENCE_CHANNEL_TIMEOUT_SECONDS,
+        "read_only": True,
     }
 
 
