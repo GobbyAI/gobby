@@ -231,6 +231,15 @@ impl AuthState {
         }
         true
     }
+
+    /// Writes the per-boot secret into `headers` as the internal-call proof, which only
+    /// gdaemon's own outbound client presents to the backend.
+    pub(crate) fn stamp_internal_call(&self, headers: &mut HeaderMap) {
+        // `new` refuses a secret that is not a valid header value, so this always writes.
+        if let Ok(value) = HeaderValue::from_str(&self.secret) {
+            headers.insert(INTERNAL_CALL_HEADER, value);
+        }
+    }
 }
 
 /// The path prefixes the backend serves without authentication. A prefix matches the
@@ -270,7 +279,13 @@ pub const FRONT_DOOR_PROOF_HEADER: &str = "x-gobby-front-door";
 
 /// The internal-call headers only gdaemon's own outbound client presents to the backend.
 /// Authentication removes them from every inbound request and never writes them.
-pub const INBOUND_STRIPPED_ONLY: [&str; 2] = ["x-gobby-internal-call", "x-gobby-caller-class"];
+pub const INBOUND_STRIPPED_ONLY: [&str; 2] = [INTERNAL_CALL_HEADER, CALLER_CLASS_HEADER];
+
+/// The internal-call proof header: the per-boot secret, on compatibility requests only.
+pub const INTERNAL_CALL_HEADER: &str = "x-gobby-internal-call";
+
+/// The caller-class header the daemon-owned forward alone writes.
+pub const CALLER_CLASS_HEADER: &str = "x-gobby-caller-class";
 
 /// Removes every header authentication writes, so only authentication can supply them,
 /// and the internal-call headers, which no inbound request may carry.
