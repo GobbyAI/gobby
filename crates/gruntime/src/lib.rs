@@ -3,9 +3,14 @@
 
 pub mod capabilities;
 pub mod config;
+pub mod config_write;
 mod grant;
 mod handshake;
+pub mod json;
+pub mod pystr;
+pub mod secret_write;
 pub mod secrets;
+pub mod validation;
 mod verify;
 
 use std::future::Future;
