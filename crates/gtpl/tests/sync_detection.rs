@@ -69,6 +69,10 @@ impl Fixture {
     }
 
     fn sync(&self, tree: &Tree) -> Value {
+        self.try_sync(tree).unwrap()
+    }
+
+    fn try_sync(&self, tree: &Tree) -> Result<Value, String> {
         let files: Vec<_> = tree
             .iter()
             .map(|(path, contents)| DetectionFile {
@@ -76,14 +80,17 @@ impl Fixture {
                 contents: Ok(contents),
             })
             .collect();
+        self.sync_files(&files)
+    }
+
+    fn sync_files(&self, files: &[DetectionFile<'_>]) -> Result<Value, String> {
         let report = self
             .runtime
-            .block_on(sync_bundled_detection_manifests(&self.pool, &files))
-            .unwrap();
-        json!({
+            .block_on(sync_bundled_detection_manifests(&self.pool, files))?;
+        Ok(json!({
             "synced": report.synced, "updated": report.updated, "skipped": report.skipped,
             "errors": report.errors,
-        })
+        }))
     }
 
     fn save_user(&self, contents: &str) -> Result<String, String> {
@@ -102,6 +109,173 @@ impl Fixture {
             .into_iter()
             .map(|row| serde_json::from_str(row.get(0)).unwrap())
             .collect()
+    }
+}
+
+#[test]
+fn detection_publisher_retains_rows_on_read_errors_and_normalizes_bundled_newlines() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let path = "shared/detection/synthetic.toml";
+    let content = manifest("synthetic", "1");
+    let crlf = content.replace('\n', "\r\n");
+    assert_eq!(
+        fixture.sync(&Tree::from([(path.to_owned(), crlf.clone())]))["synced"],
+        1
+    );
+    let rows = fixture.rows();
+    assert_eq!(rows[0]["content"], content);
+    assert_eq!(
+        fixture.sync(&Tree::from([(path.to_owned(), content)]))["skipped"],
+        1
+    );
+    for error in [
+        "invalid UTF-8 sequence of 1 bytes from index 0",
+        "Permission denied",
+    ] {
+        let report = fixture
+            .sync_files(&[DetectionFile {
+                relative_path: Path::new("detection/synthetic.toml"),
+                contents: Err(error),
+            }])
+            .unwrap();
+        assert_eq!(
+            report,
+            json!({"synced": 0, "updated": 0, "skipped": 0,
+            "errors": [format!("synthetic.toml: {error}")]})
+        );
+        assert_eq!(fixture.rows(), rows);
+    }
+    assert_eq!(fixture.save_user(&crlf).unwrap(), "synthetic");
+    assert_eq!(fixture.rows()[0]["content"], crlf);
+    assert_eq!(fixture.rows()[0]["source"], "user");
+}
+
+#[test]
+fn detection_scan_rolls_back_all_rows_when_database_rejects_a_version() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let existing = Tree::from([(
+        "shared/detection/previous.toml".to_owned(),
+        manifest("previous", "1"),
+    )]);
+    assert_eq!(fixture.sync(&existing)["synced"], 1);
+    let before = fixture.rows();
+    let result = fixture.try_sync(&Tree::from([
+        (
+            "shared/detection/first.toml".to_owned(),
+            manifest("first", "1"),
+        ),
+        (
+            "shared/detection/last.toml".to_owned(),
+            manifest("last", "١"),
+        ),
+    ]));
+    assert!(
+        result
+            .unwrap_err()
+            .contains("detection_manifests_version_check")
+    );
+    assert_eq!(fixture.rows(), before);
+}
+
+#[test]
+fn detection_publisher_accepts_python_integer_coercions_without_compiling_patterns() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let mut tree = Tree::new();
+    for (provider, engine, priority) in [
+        ("synthfloat", "1.0", "5.0"),
+        ("synthbool", "true", "true"),
+        ("synthstring", "'1'", "'5'"),
+        ("synthintegertext", "' 1.00 '", "'1_0'"),
+    ] {
+        let content = manifest(provider, "1")
+            .replace("engine = 1", &format!("engine = {engine}"))
+            .replace("priority = 5", &format!("priority = {priority}"))
+            .replace("contains = ['ready']", "line_regex = ['(']");
+        tree.insert(format!("shared/detection/{provider}.toml"), content);
+    }
+    assert_eq!(
+        fixture.sync(&tree),
+        json!({"synced": 4, "updated": 0, "skipped": 0, "errors": []})
+    );
+    for row in fixture.rows() {
+        let provider = row["provider_id"].as_str().unwrap();
+        assert_eq!(row["engine"], 1);
+        assert_eq!(
+            row["content"],
+            tree[&format!("shared/detection/{provider}.toml")]
+        );
+    }
+}
+
+#[test]
+fn detection_publication_matches_python_schema_and_dialect_refusals() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let base = manifest("synthetic", "1");
+    let (_, first_rule) = base.split_once("[[rules]]").unwrap();
+    for (source, cause) in [
+        (
+            base.replace("engine = 1", "engine = 0"),
+            "greater than or equal to 1",
+        ),
+        (
+            base.replace("engine = 1", "engine = 07:32"),
+            "expected integer",
+        ),
+        (
+            base.replace("priority = 5", "priority = 10001"),
+            "less than or equal to 10000",
+        ),
+        (
+            base.replace("engine = 1", "engine = 1\nextra = true"),
+            "extra",
+        ),
+        (
+            base.replace("state = 'idle'", "state = 'blocked'"),
+            "blocked rules require a reason",
+        ),
+        (
+            format!("{base}[[rules]]{first_rule}"),
+            "manifest rule ids must be unique",
+        ),
+        (
+            base.replace("whole_recent", "bottom_non_empty_lines(201)"),
+            "unsupported detection region",
+        ),
+        (
+            base.replace("'ready'", "' '"),
+            "match values must be non-empty strings",
+        ),
+        (
+            base.replace("['ready']", r#"["r\x65ady"]"#),
+            "TOML 1.1 string escape",
+        ),
+        (format!("\u{feff}{base}"), "TOML UTF-8 byte order mark"),
+    ] {
+        let error = fixture.save_user(&source).unwrap_err();
+        assert!(error.contains(cause), "{source}\n{error}");
+        let candidate = Tree::from([("shared/detection/synthetic.toml".to_owned(), source)]);
+        let report = fixture.sync(&candidate);
+        assert_eq!(report["synced"], 0);
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        let diagnostic = errors[0].as_str().unwrap();
+        assert!(
+            diagnostic.starts_with("synthetic.toml: ") && diagnostic.contains(cause),
+            "{diagnostic}"
+        );
+        assert!(fixture.rows().is_empty());
     }
 }
 
@@ -176,6 +350,17 @@ fn user_detection_replays_python_ownership_catalog() {
     assert_eq!(fixture.sync(&tree), expected["steps"][1]["result"]);
     let rows = fixture.rows();
     assert_eq!(json!(&rows), expected["rows"]["detection_manifests"]);
+    let shadowed = Tree::from([(
+        "shared/detection/synthone.toml".to_owned(),
+        manifest("synthone", "١"),
+    )]);
+    assert_eq!(
+        fixture.sync(&shadowed),
+        json!({
+            "synced": 0, "updated": 0, "skipped": 1, "errors": [],
+        })
+    );
+    assert_eq!(fixture.rows(), rows);
     assert_eq!(fixture.sync(&Tree::new())["errors"], json!([]));
     assert_eq!(fixture.rows(), rows);
 }
