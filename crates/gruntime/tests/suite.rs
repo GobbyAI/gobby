@@ -24,8 +24,16 @@ mod grant;
 #[path = "handshake.rs"]
 mod handshake;
 
+#[path = "managed_credential.rs"]
+#[cfg(unix)]
+mod managed_credential;
+
 #[path = "secrets.rs"]
 mod secrets;
+
+#[path = "vectors_a1.rs"]
+#[cfg(unix)]
+mod vectors_a1;
 
 #[path = "verify.rs"]
 mod verify;

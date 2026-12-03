@@ -97,7 +97,7 @@ test-group = 'falkor-store'
 [[profile.default.overrides]]
 # These fixtures create hub roles under one advisory lock; run in parallel they
 # deadlock against each other's role writes.
-filter = 'package(gobby-runtime) & binary(suite) & (test(/^config::/) | test(/^grant::/) | test(/^handshake::/) | test(/^secrets::/) | test(/^verify::/))'
+filter = 'package(gobby-runtime) & binary(suite) & (test(/^config::/) | test(/^grant::/) | test(/^handshake::/) | test(/^managed_credential::/) | test(/^secrets::/) | test(/^verify::/))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
