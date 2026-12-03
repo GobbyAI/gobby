@@ -90,6 +90,9 @@ class HookEventType(str, Enum):
     ELICITATION_RESULT = "elicitation_result"
 
 
+TOOL_DECISION_EVENTS = frozenset({HookEventType.BEFORE_TOOL, HookEventType.PERMISSION_REQUEST})
+
+
 class SessionSource(str, Enum):
     """Identifies which CLI originated the session."""
 
