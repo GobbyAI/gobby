@@ -1,3 +1,5 @@
+mod binding;
+
 use std::future::Future;
 
 use chrono::{DateTime, Utc};
@@ -11,6 +13,9 @@ use uuid::Uuid;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::{AdmissionDeps, GroupSpec, SegmentSpec, steps};
 
+pub(crate) use binding::CronLease;
+pub use binding::{CronBinding, CronSettings};
+
 const TICK_GROUP: &str = "cron-tick";
 const CLEANUP_GROUP: &str = "cron-cleanup";
 
@@ -20,21 +25,26 @@ pub struct CronRuntime {
 
 impl CronRuntime {
     pub fn prepare(
-        _runner: RunnerMode,
-        _deps: AdmissionDeps,
-        _lease_active: bool,
-        _backend: RouteBackend,
+        runner: RunnerMode,
+        deps: AdmissionDeps,
+        lease_active: bool,
+        backend: RouteBackend,
         machine_id: Uuid,
         owner_id: Uuid,
     ) -> Option<Self> {
-        Some(Self {
-            scheduler: Scheduler::new(machine_id, owner_id),
-        })
+        (runner == RunnerMode::Rust && deps.hub && lease_active && backend == RouteBackend::Native)
+            .then(|| Self {
+                scheduler: Scheduler::new(machine_id, owner_id),
+            })
     }
 
     pub fn groups(native: Option<&Self>) -> Vec<GroupSpec> {
+        Self::group_specs(native.is_some())
+    }
+
+    pub(crate) fn group_specs(native: bool) -> Vec<GroupSpec> {
         let mut groups = steps::groups();
-        if native.is_some() {
+        if native {
             for group in &mut groups {
                 if matches!(group.group.as_str(), TICK_GROUP | CLEANUP_GROUP) {
                     group.segments = vec![SegmentSpec::Native {
@@ -84,11 +94,15 @@ impl CronRuntime {
         run_id: Uuid,
         outcome: RunOutcome,
         now: DateTime<Utc>,
-        _emit: impl FnOnce(Uuid) -> E,
+        emit: impl FnOnce(Uuid) -> E,
     ) -> Result<bool, DomainError>
     where
         E: Future<Output = ()>,
     {
-        self.scheduler.finish(db, run_id, outcome, now).await
+        let committed = self.scheduler.finish(db, run_id, outcome, now).await?;
+        if committed {
+            emit(run_id).await;
+        }
+        Ok(committed)
     }
 }

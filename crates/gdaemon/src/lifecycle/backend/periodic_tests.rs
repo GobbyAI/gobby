@@ -1719,7 +1719,7 @@ struct DaemonLease {
 /// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
 /// and returns what it admitted once some op group started.
 async fn daemon_lease_under(home: &Path) -> DaemonLease {
-    let (registry, deps) = super::daemon_lease(home);
+    let (registry, deps) = super::daemon_lease(home, false);
     let bound_natives = registry.bound_natives().len();
     let op_specs: Vec<GroupSpec> = registry
         .groups()

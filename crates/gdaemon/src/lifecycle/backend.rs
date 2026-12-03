@@ -294,7 +294,7 @@ impl BackendSupervisor {
                 return standby;
             }
             let loss = guard.loss();
-            self.start_lease_work()?;
+            self.start_active_lease_work()?;
             drop(guard);
             self.loss = Some(loss);
         } else {

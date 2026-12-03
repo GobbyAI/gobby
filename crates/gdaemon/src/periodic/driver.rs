@@ -35,9 +35,9 @@ const EXCHANGE_DRAIN_BOUND: Duration = Duration::from_secs(30);
 /// A running native step gets this long to stop once it is asked to.
 const NATIVE_STOP_BOUND: Duration = Duration::from_secs(5);
 /// The whole drain.
-const DRAIN_BOUND: Duration = Duration::from_secs(35);
+pub(crate) const DRAIN_BOUND: Duration = Duration::from_secs(35);
 /// The whole lease-loss teardown.
-const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
+pub(crate) const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
 
 /// One `periodic.*` request. The exchange that carries it writes the frame.
 #[derive(Debug, Clone, PartialEq, Eq)]

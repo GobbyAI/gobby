@@ -198,7 +198,17 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
     let foreign_job = job(&fixture, "foreign-owner").await?;
     let other_job = job(&fixture, "other-local-owner").await?;
     let finished_job = job(&fixture, "finished-parent").await?;
-    let removed = job(&fixture, "gobby:codewiki-nightly:removed").await?;
+    let retired_prefix = job(&fixture, "gobby:codewiki-nightly:removed").await?;
+    let removed = Uuid::new_v4();
+    seed_job(
+        &fixture.client,
+        removed,
+        fixture.project,
+        "gobby:dispatcher",
+        true,
+        now,
+    )
+    .await?;
     let orphan = active(&db, orphan_job, local, owner).await?;
     let stale = active(&db, stale_job, local, other_owner).await?;
     let far = active(&db, foreign_job, foreign, owner).await?;
@@ -228,6 +238,11 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
         Jobs::get(&db, fixture.project, &removed.to_string())
             .await?
             .is_none()
+    );
+    assert!(
+        Jobs::get(&db, fixture.project, &retired_prefix.to_string())
+            .await?
+            .is_some()
     );
     let survived = stored_run(&fixture, orphan).await?;
     assert_eq!(survived.status, RunStatus::Failed);

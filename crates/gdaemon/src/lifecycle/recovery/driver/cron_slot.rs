@@ -2,10 +2,13 @@
 //! reconciliation succeeded, then the cron startup reconcile, whose held runs the driver keeps
 //! for the periodic groups' statuses.
 
+use std::sync::{Arc, PoisonError};
+
 use gobby_core::recovery_step::{RecoverySlot, StepOutput};
 use serde_json::json;
 
 use super::{OrderState, Ran, RecoveryDriver, WRONG_OUTPUT, undecodable};
+use crate::cron_runtime::CronLease;
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::cron::{
     CRON_RECONCILE_MALFORMED, CRON_RECONCILE_OP, HeldRun, decode_cron_output,
@@ -14,6 +17,40 @@ use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
 use crate::lifecycle::worker_phases::WorkerStartError;
 
 impl RecoveryDriver {
+    pub(crate) fn set_cron_lease(&self, lease: Option<Arc<CronLease>>) {
+        *self
+            .cron_lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = lease;
+    }
+
+    fn cron_lease(&self) -> Option<Arc<CronLease>> {
+        self.cron_lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_cron_held(
+        &self,
+        order: &OrderState,
+        slot: RecoverySlot,
+        holds: impl IntoIterator<Item = HeldRun>,
+    ) {
+        let lines = holds
+            .into_iter()
+            .map(|held| {
+                tracing::warn!(
+                    target: "gobby.lifecycle",
+                    "cron run {} held: {} (candidates {:?})",
+                    held.cron_run_id, held.reason, held.candidates
+                );
+                held.status_line()
+            })
+            .collect();
+        self.record_held(order.n, slot, lines);
+    }
+
     /// Why the cron slot is withheld in this order: an incomplete barrier, or an agent run
     /// reconciliation that did not succeed in this spawn. `None` when the op may run.
     fn cron_withheld(&self, order: &OrderState) -> Option<&'static str> {
@@ -49,6 +86,28 @@ impl RecoveryDriver {
             self.progress.publish(order.n, slot);
             return Ok(());
         }
+        if let Some(lease) = self.cron_lease() {
+            match lease.recover().await {
+                Ok(report) => {
+                    self.record_cron_held(
+                        order,
+                        slot,
+                        report.held.into_iter().map(|held| HeldRun {
+                            cron_run_id: held.run_id.to_string(),
+                            reason: held.reason,
+                            candidates: held
+                                .candidates
+                                .into_iter()
+                                .map(|id| id.to_string())
+                                .collect(),
+                        }),
+                    );
+                    self.progress.succeed(order.n, slot);
+                }
+                Err(error) => self.fail(order, slot, &error.to_string()),
+            }
+            return Ok(());
+        }
         let entry = SlotSpec {
             python_op: Some(CRON_RECONCILE_OP),
             ..*entry
@@ -60,17 +119,7 @@ impl RecoveryDriver {
             Ran::Native(StepOutput::Done) => self.progress.succeed(order.n, slot),
             Ran::Python(value) => match decode_cron_output(&value) {
                 Ok(output) => {
-                    for held in &output.held {
-                        tracing::warn!(
-                            target: "gobby.lifecycle",
-                            "cron run {} held: {} (candidates {:?})",
-                            held.cron_run_id,
-                            held.reason,
-                            held.candidates
-                        );
-                    }
-                    let lines = output.held.iter().map(HeldRun::status_line).collect();
-                    self.record_held(order.n, slot, lines);
+                    self.record_cron_held(order, slot, output.held);
                     self.progress.succeed(order.n, slot);
                 }
                 Err(violation) => {

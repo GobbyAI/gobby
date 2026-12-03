@@ -4,7 +4,7 @@ use tokio_postgres::{Client, Transaction};
 use uuid::Uuid;
 
 use crate::jobs::{lock_job, retired, storage_error};
-use crate::model::CronRun;
+use crate::model::{CronJob, CronRun};
 use crate::runs::Runs;
 use crate::schedule::{ScheduleType, compute_next_run};
 
@@ -33,6 +33,22 @@ pub async fn admit_scheduled(
     owner: AdmissionOwner,
     now: DateTime<Utc>,
 ) -> Result<Option<CronRun>, DomainError> {
+    Ok(
+        claim_scheduled(db, project_id, job_id, expected_due, owner, now, |_| true)
+            .await?
+            .map(|(_, run)| run),
+    )
+}
+
+pub(crate) async fn claim_scheduled(
+    db: &mut Client,
+    project_id: Uuid,
+    job_id: Uuid,
+    expected_due: DateTime<Utc>,
+    owner: AdmissionOwner,
+    now: DateTime<Utc>,
+    eligible: impl FnOnce(&CronJob) -> bool,
+) -> Result<Option<(CronJob, CronRun)>, DomainError> {
     let tx = admission_transaction(db, owner).await?;
     if Runs::count_running(&tx, owner.machine_id).await? >= i64::from(owner.max_concurrent_jobs) {
         return Ok(None);
@@ -40,7 +56,7 @@ pub async fn admit_scheduled(
     let Some(job) = lock_job(&tx, Some(project_id), job_id).await? else {
         return Ok(None);
     };
-    if retired(&job.name) {
+    if retired(&job.name) || !eligible(&job) {
         return Ok(None);
     }
 
@@ -62,7 +78,7 @@ pub async fn admit_scheduled(
         return Ok(None);
     };
     tx.commit().await.map_err(storage_error)?;
-    Ok(Some(run))
+    Ok(Some((job, run)))
 }
 
 /// Reserve a manual run for the caller's project without moving the schedule.
@@ -114,6 +130,10 @@ async fn admission_transaction(
             "max_concurrent_jobs must be positive",
         ));
     }
+    locked_transaction(db).await
+}
+
+pub(crate) async fn locked_transaction(db: &mut Client) -> Result<Transaction<'_>, DomainError> {
     let tx = db.transaction().await.map_err(storage_error)?;
     // Python uses this key and PostgreSQL's hashtext before taking any job-row lock.
     tx.query_one(

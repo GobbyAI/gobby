@@ -135,13 +135,20 @@ async fn recovery_precedes_both_admission_paths() -> Result<()> {
         RECONCILIATION_PENDING
     );
     runtime.recover(&mut db, now).await?;
-    assert!(matches!(
-        runtime
-            .manual(&mut db, fixture.project, id, &config, now)
-            .await?,
-        ManualAdmission::Admitted(_)
-    ));
-    assert!(runtime.tick(&mut db, &config, now).await?.is_empty());
+    let ManualAdmission::Admitted(manual) = runtime
+        .manual(&mut db, fixture.project, id, &config, now)
+        .await?
+    else {
+        panic!("reconciled runtime must admit the manual run");
+    };
+    let scheduled = runtime.tick(&mut db, &config, now).await?;
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].run.cron_job_id, id.to_string());
+    assert_ne!(scheduled[0].run.id, manual.id);
+    let swept = Runs::get(&db, fixture.project, Uuid::parse_str(&manual.id)?)
+        .await?
+        .context("manual run must survive the orphan sweep")?;
+    assert_eq!(swept.status, RunStatus::Failed);
     Ok(())
 }
 
