@@ -720,7 +720,10 @@ fn git_refuses_outside_machine_and_project_before_spawn() -> Result<()> {
             (Some(leak(&outside)), outside_message.to_owned()),
             (Some(leak(&foreign_overlay)), outside_message.to_owned()),
             // `..` leaves the root although the spelling starts inside it.
-            (Some(leak(&repo.join("../outside"))), outside_message.to_owned()),
+            (
+                Some(leak(&repo.join("../outside"))),
+                outside_message.to_owned(),
+            ),
             (
                 Some(leak(&repo.join("escape"))),
                 format!(

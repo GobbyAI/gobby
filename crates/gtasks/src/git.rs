@@ -405,11 +405,16 @@ fn is_under_any_root(candidate: &Path, roots: &[String]) -> bool {
 }
 
 /// `_is_same_or_descendant`: compare each ancestor's identity with the root's.
+///
+/// The walk climbs `candidate` with its `..` folded. Every component was checked to be a
+/// real directory and never a symlink, so the folded path names the same directory and
+/// its parents are the real ancestors; a lexical parent of `root/../outside` is `root`.
 fn is_same_or_descendant(candidate: &Path, candidate_identity: &Identity, root: &Identity) -> bool {
     if candidate_identity == root {
         return true;
     }
-    let mut current = candidate;
+    let folded = lexical_normal(candidate);
+    let mut current = folded.as_path();
     while let Some(parent) = current.parent() {
         current = parent;
         match stat_existing_dir(current, "project_path parent") {
