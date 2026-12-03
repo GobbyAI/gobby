@@ -63,14 +63,14 @@ async fn explicit_worker_bindings_keep_one_schedule_owner() -> Result<()> {
             fixed_now(),
         )
         .await?;
-        assert_eq!(
-            SystemJobAction::for_job(&job),
-            endpoint,
-            "worker action for {handler}"
-        );
+        let system_endpoint = SystemJobAction::for_job(&job);
         let mut user_job = job;
         user_job.is_system = false;
-        assert_eq!(SystemJobAction::for_job(&user_job), None);
+        assert_eq!(
+            (system_endpoint, SystemJobAction::for_job(&user_job)),
+            (endpoint, endpoint),
+            "worker action for system and user jobs with handler {handler}"
+        );
     }
     Ok(())
 }
@@ -123,37 +123,52 @@ async fn feedback_reply_loss_reconciles_without_repeat() -> Result<()> {
     let Some(fixture) = TestDb::open().await? else {
         return Ok(());
     };
-    let run = Uuid::new_v4();
-    let unrelated = Uuid::new_v4();
+    let interrupted = Uuid::new_v4();
+    let completed = Uuid::new_v4();
+    let failed = Uuid::new_v4();
+    let running = Uuid::new_v4();
     fixture
         .client
         .execute(
             "INSERT INTO feedback_review_runs (id, status, error, created_at)
-         VALUES ($1, 'interrupted', 'original review interrupted', $3),
-                ($2, 'completed', NULL, $3 + INTERVAL '1 second')",
-            &[&run, &unrelated, &fixed_now()],
+         VALUES ($1, 'interrupted', NULL, $5),
+                ($2, 'completed', NULL, $5 + INTERVAL '1 second'),
+                ($3, 'failed', 'original review failure', $5),
+                ($4, 'running', NULL, $5)",
+            &[&interrupted, &completed, &failed, &running, &fixed_now()],
         )
         .await?;
-    for _ in 0..2 {
-        let result = recover_feedback_outcome(&fixture.client, run).await?;
+    for (id, status) in [
+        (interrupted, RunStatus::Failed),
+        (interrupted, RunStatus::Failed),
+        (completed, RunStatus::Completed),
+        (failed, RunStatus::Failed),
+    ] {
+        let result = recover_feedback_outcome(&fixture.client, id).await?;
         assert_eq!(
-            result.as_ref().map(|value| value.status),
-            Some(RunStatus::Failed)
-        );
-        assert_eq!(
-            result.and_then(|value| value.error).as_deref(),
-            Some("original review interrupted")
+            result.map(|value| value.status),
+            Some(status),
+            "feedback outcome for {id}"
         );
     }
-    assert!(
-        recover_feedback_outcome(&fixture.client, Uuid::new_v4())
+    assert_eq!(
+        recover_feedback_outcome(&fixture.client, failed)
             .await?
-            .is_none()
+            .and_then(|value| value.error)
+            .as_deref(),
+        Some("original review failure")
     );
+    for id in [running, Uuid::new_v4()] {
+        assert!(
+            recover_feedback_outcome(&fixture.client, id)
+                .await?
+                .is_none()
+        );
+    }
     let row = fixture
         .client
         .query_one("SELECT count(*) FROM feedback_review_runs", &[])
         .await?;
-    assert_eq!(row.get::<_, i64>(0), 2);
+    assert_eq!(row.get::<_, i64>(0), 4);
     Ok(())
 }
