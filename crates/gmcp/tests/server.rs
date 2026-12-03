@@ -1028,6 +1028,101 @@ fn arguments_are_converted_like_python_before_they_are_sent() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn underscored_number_text_is_read_like_python() -> Result<()> {
+    let daemon = start_daemon(
+        (0..32)
+            .map(|_| Response::json(200, json!({"success": true})))
+            .collect(),
+    )?;
+    let home = tempfile::tempdir()?;
+    let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
+    daemon.wait_for_requests(1);
+    gmcp.initialize()?;
+    for (key, text, sent) in [
+        ("top_k", "1_0", json!(10)),
+        ("top_k", " -1_0_0 ", json!(-100)),
+        ("top_k", "1_0.0", json!(10)),
+        ("min_similarity", "1_0", json!(10.0)),
+        ("min_similarity", "1_0.5", json!(10.5)),
+    ] {
+        let result = gmcp.call_tool("search_tools", json!({"query": "q", key: text}))?;
+        assert_eq!(result["isError"], false, "{key} {text:?}: {result}");
+        let requests = daemon.requests();
+        let request = requests.last().context("a sent request")?;
+        assert_eq!(request.body[key], sent, "{key} {text:?}");
+    }
+    let sent = request_targets(&daemon).len();
+    for (key, text) in [
+        ("top_k", "_1"),
+        ("top_k", "1_"),
+        ("top_k", "1__0"),
+        ("top_k", "+_1"),
+        ("top_k", "1.0_0"),
+        ("min_similarity", "_1"),
+        ("min_similarity", "1_"),
+        ("min_similarity", "1__0"),
+        // Python trims an underscored integer and refuses an underscored fraction with padding.
+        ("min_similarity", " 1_0 "),
+    ] {
+        let result = gmcp.call_tool("search_tools", json!({"query": "q", key: text}))?;
+        assert_eq!(result["isError"], true, "{key} {text:?}: {result}");
+    }
+    assert_eq!(request_targets(&daemon).len(), sent);
+    Ok(())
+}
+
+#[test]
+fn padded_session_ids_are_refused_and_send_nothing() -> Result<()> {
+    let daemon = start_daemon(
+        (0..64)
+            .map(|_| Response::json(200, json!({"success": true})))
+            .collect(),
+    )?;
+    let home = tempfile::tempdir()?;
+    let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
+    daemon.wait_for_requests(1);
+    gmcp.initialize()?;
+    for (tool, arguments) in [
+        ("list_mcp_servers", json!({})),
+        ("list_tools", json!({"server_name": "a"})),
+        ("list_tools", json!({"server_name": ""})),
+        (
+            "get_tool_schema",
+            json!({"server_name": "a", "tool_name": "b"}),
+        ),
+        ("call_tool", json!({"server_name": "a", "tool_name": "b"})),
+    ] {
+        for (session, shown) in [
+            (" 5 ", " 5 "),
+            (" 5", " 5"),
+            ("5 ", "5 "),
+            (" ", " "),
+            ("\t5", "\\t5"),
+            ("5\n", "5\\n"),
+        ] {
+            let mut arguments = arguments.clone();
+            arguments["session_id"] = json!(session);
+            assert_eq!(
+                canonical(gmcp.call_tool(tool, arguments.clone())?),
+                local_refusal(&format!("Illegal header value b'{shown}'")),
+                "{tool} {arguments}"
+            );
+        }
+    }
+    // The dot segment is refused first.
+    let arguments = json!({"server_name": "..", "session_id": " 5 "});
+    assert_eq!(
+        canonical(gmcp.call_tool("list_tools", arguments)?),
+        local_refusal("server_name must name one server")
+    );
+    // `call_tool` looks up the tool budgets before it builds the call, as Python does.
+    let mut sent = request_targets(&daemon);
+    sent.retain(|target| target != "GET /api/mcp/bridge/tool-timeouts");
+    assert!(sent.is_empty(), "{sent:?}");
+    Ok(())
+}
+
 /// The method and raw request-target of each daemon request, without its query string.
 fn request_targets(daemon: &StubDaemon) -> Vec<String> {
     daemon
