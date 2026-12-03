@@ -92,6 +92,19 @@ pub struct ContextReply {
     pub project_id: Option<String>,
     /// The project a dispatch would run in.
     pub dispatch_project_id: Option<String>,
+    /// A REST call body's server checks, as Python's call route makes them.
+    #[serde(default)]
+    pub server_resolution: Option<ServerResolution>,
+}
+
+/// The call route's checks of a REST call's server. Staging: these retire when MCP server
+/// resolution is native.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ServerResolution {
+    /// The name the route dispatches, or `None` when it answers its unknown-server body.
+    pub route: Option<String>,
+    /// The service's undispatched result when the dispatch project resolves no config.
+    pub unresolved: Option<Json>,
 }
 
 /// A `tools/list` request.
@@ -412,7 +425,8 @@ fn within_request_bound(bytes: usize) -> Result<(), CompatError> {
 }
 
 /// The outbound `POST` of `req` to `path`, carrying the inbound caller's forwardable
-/// markers. The internal caller adds the verified credential and the proof.
+/// markers and its query, which Python's REST scope reads. The internal caller adds the
+/// verified credential and the proof.
 fn outbound<T: Serialize>(
     inbound: &Parts,
     path: &str,
@@ -430,7 +444,7 @@ fn outbound<T: Serialize>(
     Ok(OutboundRequest {
         method: Method::POST,
         path: path.to_owned(),
-        query: None,
+        query: inbound.uri.query().map(str::to_owned),
         headers,
         body: Body::from(body),
     })

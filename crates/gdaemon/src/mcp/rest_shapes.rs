@@ -15,6 +15,7 @@ use gobby_core::tool_error_text::{extract_error_snippet, render_bounded_identity
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use serde::Deserialize;
 
+use super::compat_client::ServerResolution;
 use super::discovery::brief;
 use super::intercept::NativeTools;
 use super::routing::Backend;
@@ -102,16 +103,29 @@ pub(super) fn internal_error() -> Response<Body> {
     )
 }
 
-/// Whether the answer to a call that was not dispatched is Python's `SERVER_NOT_FOUND` for
-/// `server`, the caller's own. Python's call route answers a caller's server that it neither
-/// resolves nor holds as internal as an unknown server before any pass
-/// (`execution.py:630-645`). An internal server is always dispatchable
-/// (`tool_execution.py:117-121`), so it never answers this. A decision rewritten to another
-/// server names that server instead.
-pub(super) fn names_no_server(answer: &Value, server: &str) -> bool {
-    answer.get("success") == Some(&Value::Bool(false))
-        && answer.get("error_code").and_then(Value::as_str) == Some("SERVER_NOT_FOUND")
-        && answer.get("server_name").and_then(Value::as_str) == Some(server)
+/// The call route's answer from Python's checks of the caller's `server`, made before any
+/// pass, or `None` when the call proceeds, renamed to the name the route resolved:
+/// - a server the caller's scope does not resolve answers the route's 200 unknown-server
+///   body, counted in the total only (`execution.py`, `call_mcp_tool`);
+/// - a server the dispatch project does not resolve answers the service's undispatched
+///   result as the route shapes a failure (`tool_execution.py`, `_call_tool_impl`).
+pub(super) fn server_checks(
+    context: &FamilyContext,
+    checks: Option<&ServerResolution>,
+    server: &mut String,
+) -> Option<Response<Body>> {
+    let checks = checks?;
+    let Some(route) = &checks.route else {
+        count(context, Counter::Total);
+        let unknown = format!("Unknown MCP server: '{server}'");
+        return Some(ok(&json!({"success": false, "error": unknown})));
+    };
+    if let Some(unresolved) = &checks.unresolved {
+        count(context, Counter::Total);
+        return Some(ok(&shaped(context, unresolved.clone(), false)));
+    }
+    server.clone_from(route);
+    None
 }
 
 /// The 413 a body over the inbound bound gets.

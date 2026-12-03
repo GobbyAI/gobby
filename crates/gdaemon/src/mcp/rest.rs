@@ -528,7 +528,7 @@ async fn call(
             }
         }
     };
-    let Some(rest) = read else {
+    let Some(mut rest) = read else {
         return Outcome::Relay;
     };
     if wrapper.is_some()
@@ -564,16 +564,33 @@ async fn call(
         return Outcome::Answer(too_large(state, &answer));
     }
     drop(encoded);
-    let context = if native || pass_runs {
+    // A Native registry server is the gateway's own, which Python's checks never cover. For
+    // any other, the call route asks even for an unmarked Proxy call, for Python's server
+    // checks alone: a staging cost until MCP server resolution is native.
+    let checked = !per_tool && ready.tools.registry().tools(&rest.server).next().is_none();
+    let reply = if native || pass_runs || checked {
         let arguments = Value::Object(rest.arguments.clone());
-        let reply = match caller_context(state, ready.client, parts, arguments, &body).await {
-            Ok(reply) => reply,
+        match caller_context(state, ready.client, parts, arguments, &body).await {
+            Ok(reply) => Some(reply),
             Err(NoContext::Refused(refusal)) => {
                 rest_shapes::count(&state.context, Counter::Total);
                 return Outcome::Answer(refusal);
             }
             Err(NoContext::Unavailable(unavailable)) => return Outcome::Answer(unavailable),
-        };
+        }
+    } else {
+        None
+    };
+    if let Some(reply) = reply.as_ref().filter(|_| checked)
+        && let Some(answer) = rest_shapes::server_checks(
+            &state.context,
+            reply.server_resolution.as_ref(),
+            &mut rest.server,
+        )
+    {
+        return Outcome::Answer(answer);
+    }
+    let context = if let Some(reply) = reply.filter(|_| native || pass_runs) {
         // An unbound pass-running call is never dispatched natively: Python answers it. A
         // Proxy call goes to the endpoint, behind which Python dispatches it anyway.
         if pass_runs && reply.session_id.is_none() && backend != Backend::Proxy {
@@ -602,7 +619,6 @@ async fn call(
             .with_cli_internal(cli_internal)
     };
     rest_shapes::count(&state.context, Counter::Total);
-    let server = rest.server.clone();
     let entry = CallEntry::new(
         Arc::clone(ready.tools),
         Arc::clone(ready.cancel),
@@ -638,15 +654,6 @@ async fn call(
         RestForm::InternalError => {
             rest_shapes::count(&state.context, Counter::Failed);
             return Outcome::Answer(rest_shapes::internal_error());
-        }
-        // Only the call route checks the caller's server first (`execution.py:630-645`); the
-        // per-tool route answers the failure as it stands.
-        RestForm::Answered
-            if !per_tool && rest_shapes::names_no_server(&answer.result, &server) =>
-        {
-            let unknown =
-                json!({"success": false, "error": format!("Unknown MCP server: '{server}'")});
-            return Outcome::Answer(rest_shapes::ok(&unknown));
         }
         RestForm::ToolResult => rest_shapes::shaped(&state.context, answer.result, true),
         RestForm::Plain | RestForm::Answered => {

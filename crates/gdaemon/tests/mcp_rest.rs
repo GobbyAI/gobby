@@ -2034,11 +2034,11 @@ fn a_percent_encoded_intent_is_decoded_and_reaches_the_handler_and_both_completi
         assert_eq!(
             fixture.log.events(),
             [
-                "context",
+                "context?intent=read%20only",
                 "native large_tool",
-                "context",
+                "context?in%74ent=first&intent=read+only",
                 "native native_tool",
-                "endpoint"
+                "endpoint?intent=read%20only"
             ]
         );
     });
@@ -2757,9 +2757,17 @@ fn the_outbound_bound_admits_exactly_16_mib() {
                 ok(json!({"success": true})),
             )
         );
+        // The unmarked call asks for the context for Python's server checks alone.
         assert_eq!(
             fixture.log.events(),
-            ["endpoint", "context", "op before", "endpoint", "op after"]
+            [
+                "context",
+                "endpoint",
+                "context",
+                "op before",
+                "endpoint",
+                "op after"
+            ]
         );
     });
 }
