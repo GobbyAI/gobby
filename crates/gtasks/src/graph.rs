@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Error};
 
 #[derive(Clone, Copy)]
@@ -16,31 +17,36 @@ pub async fn dependency_tree(
     direction: DependencyDirection,
     depth: usize,
 ) -> Result<Value, Error> {
-    tree(client, task_id, direction, depth, false).await
+    tree(client, task_id, direction, depth, false, None).await
 }
 
+/// The tree with each node's ref, title and type. With a project, an edge to a task of
+/// another project is left out before the walk, so nothing behind it is reached either.
 pub async fn enriched_dependency_tree(
     client: &Client,
     task_id: &str,
     direction: DependencyDirection,
     depth: usize,
+    project: Option<&str>,
 ) -> Result<Value, Error> {
-    tree(client, task_id, direction, depth, true).await
+    tree(client, task_id, direction, depth, true, project).await
 }
 
-async fn tree(
-    client: &Client,
-    task_id: &str,
-    direction: DependencyDirection,
-    depth: usize,
-    enrich: bool,
-) -> Result<Value, Error> {
-    let upstream = !matches!(direction, DependencyDirection::Blocking);
-    let downstream = !matches!(direction, DependencyDirection::Blockers);
-    let max_depth = i64::try_from(depth).unwrap_or(i64::MAX);
-    let rows = client
-        .query(
-            "WITH RECURSIVE walk(id, upstream, path, depth) AS (
+/// The walk's SQL. `scoped` holds each edge's far end to the project `$6`.
+fn tree_sql(scoped: bool) -> String {
+    let far_end = |column: &str| {
+        if !scoped {
+            return String::new();
+        }
+        format!(
+            "
+                  AND EXISTS (SELECT 1 FROM tasks far WHERE far.id = d.{column}
+                    AND far.project_id = $6::text::uuid)"
+        )
+    };
+    let (blockers, blocking) = (far_end("depends_on"), far_end("task_id"));
+    format!(
+        "WITH RECURSIVE walk(id, upstream, path, depth) AS (
             SELECT $1::text::uuid, NULL::bool, ARRAY[]::integer[], 0::bigint
             UNION ALL
             SELECT edge.target, edge.upstream, w.path || edge.id, w.depth + 1
@@ -49,21 +55,39 @@ async fn tree(
                 SELECT d.depends_on AS target, true AS upstream, d.id
                 FROM task_dependencies d
                 WHERE d.task_id = w.id AND $2::bool AND w.upstream IS DISTINCT FROM false
-                  AND d.dep_type = 'blocks'
+                  AND d.dep_type = 'blocks'{blockers}
                 UNION ALL
                 SELECT d.task_id AS target, false AS upstream, d.id
                 FROM task_dependencies d
                 WHERE d.depends_on = w.id AND $3::bool AND w.upstream IS DISTINCT FROM true
-                  AND d.dep_type = 'blocks'
+                  AND d.dep_type = 'blocks'{blocking}
             ) edge
             WHERE w.depth < $4
         )
         SELECT w.id::text, w.upstream, w.path, w.depth, t.seq_num, t.title, t.task_type
         FROM walk w LEFT JOIN tasks t ON $5::bool AND t.id = w.id
-        ORDER BY w.depth DESC, w.path, w.upstream",
-            &[&task_id, &upstream, &downstream, &max_depth, &enrich],
-        )
-        .await?;
+        ORDER BY w.depth DESC, w.path, w.upstream"
+    )
+}
+
+async fn tree(
+    client: &Client,
+    task_id: &str,
+    direction: DependencyDirection,
+    depth: usize,
+    enrich: bool,
+    project: Option<&str>,
+) -> Result<Value, Error> {
+    let upstream = !matches!(direction, DependencyDirection::Blocking);
+    let downstream = !matches!(direction, DependencyDirection::Blockers);
+    let max_depth = i64::try_from(depth).unwrap_or(i64::MAX);
+    let sql = tree_sql(project.is_some());
+    let mut params: Vec<&(dyn ToSql + Sync)> =
+        vec![&task_id, &upstream, &downstream, &max_depth, &enrich];
+    if let Some(project) = &project {
+        params.push(project);
+    }
+    let rows = client.query(&sql, &params).await?;
     type Branches = (Vec<Value>, Vec<Value>);
     let mut pending: HashMap<(Option<bool>, Vec<i32>), Branches> = HashMap::new();
     let mut root = Value::Null;
@@ -171,4 +195,38 @@ fn find_cycles(graph: &HashMap<String, Vec<String>>, targets: &[String]) -> Vec<
         }
     }
     cycles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The query as it was before it took a project.
+    const UNSCOPED: &str = "WITH RECURSIVE walk(id, upstream, path, depth) AS (
+            SELECT $1::text::uuid, NULL::bool, ARRAY[]::integer[], 0::bigint
+            UNION ALL
+            SELECT edge.target, edge.upstream, w.path || edge.id, w.depth + 1
+            FROM walk w
+            CROSS JOIN LATERAL (
+                SELECT d.depends_on AS target, true AS upstream, d.id
+                FROM task_dependencies d
+                WHERE d.task_id = w.id AND $2::bool AND w.upstream IS DISTINCT FROM false
+                  AND d.dep_type = 'blocks'
+                UNION ALL
+                SELECT d.task_id AS target, false AS upstream, d.id
+                FROM task_dependencies d
+                WHERE d.depends_on = w.id AND $3::bool AND w.upstream IS DISTINCT FROM true
+                  AND d.dep_type = 'blocks'
+            ) edge
+            WHERE w.depth < $4
+        )
+        SELECT w.id::text, w.upstream, w.path, w.depth, t.seq_num, t.title, t.task_type
+        FROM walk w LEFT JOIN tasks t ON $5::bool AND t.id = w.id
+        ORDER BY w.depth DESC, w.path, w.upstream";
+
+    #[test]
+    fn the_tree_query_without_a_project_is_unchanged() {
+        assert_eq!(tree_sql(false), UNSCOPED);
+        assert_eq!(tree_sql(true).matches("far.project_id = $6").count(), 2);
+    }
 }

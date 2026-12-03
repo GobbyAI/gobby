@@ -34,6 +34,7 @@ deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 postgres = "0.19"
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
+gobby-tasks = { path = "../gtasks" }
 gobby-terminals = { path = "../gterminals" }
 http-body-util = "0.1"
 hmac = "0.12"

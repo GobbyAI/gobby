@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use tokio_postgres::{Client, Error, GenericClient, IsolationLevel, Row};
 use uuid::Uuid;
 
@@ -67,9 +69,10 @@ fn conditions() -> String {
         ))")
 }
 
-const BLOCKER: &str = "EXISTS (
-    SELECT 1 FROM task_dependencies d JOIN tasks blocker ON d.depends_on = blocker.id
-    WHERE d.task_id = t.id AND d.dep_type = 'blocks' AND blocker.closed_at IS NULL
+/// An edge `d` from task `t` to an open `blocker` that is not inside `t`'s own subtree.
+macro_rules! active_edge {
+    () => {
+        "d.dep_type = 'blocks' AND blocker.closed_at IS NULL
       AND NOT EXISTS (
         WITH RECURSIVE ancestors(ancestor_id, path, depth) AS (
           SELECT blocker.parent_task_id, ARRAY[blocker.id, blocker.parent_task_id], 1
@@ -81,8 +84,18 @@ const BLOCKER: &str = "EXISTS (
             AND NOT p.parent_task_id = ANY(a.path)
         )
         SELECT 1 FROM ancestors WHERE ancestor_id = t.id
-      )
-)";
+      )"
+    };
+}
+
+const BLOCKER: &str = concat!(
+    "EXISTS (
+    SELECT 1 FROM task_dependencies d JOIN tasks blocker ON d.depends_on = blocker.id
+    WHERE d.task_id = t.id AND ",
+    active_edge!(),
+    "
+)"
+);
 
 pub(crate) fn projected_state() -> String {
     format!(
@@ -193,7 +206,10 @@ fn db_page_size(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-async fn hydrate(client: &impl GenericClient, ids: &[Uuid]) -> Result<Vec<(Value, Value)>, Error> {
+pub(crate) async fn hydrate(
+    client: &impl GenericClient,
+    ids: &[Uuid],
+) -> Result<Vec<(Value, Value)>, Error> {
     let sql = format!(
         "SELECT t.*, ({}) AS projected_state
         FROM unnest($1::uuid[]) WITH ORDINALITY AS page(id, ordinal)
@@ -206,6 +222,49 @@ async fn hydrate(client: &impl GenericClient, ids: &[Uuid]) -> Result<Vec<(Value
         .iter()
         .map(task_projections)
         .collect()
+}
+
+/// Each task's open blockers as `[ref, title]` pairs in blocker id order
+/// (`storage/tasks/_blocking.py:29-67`). A blocker without a number is named by its full id.
+pub(crate) async fn active_blockers(
+    client: &Client,
+    ids: &[String],
+) -> Result<HashMap<String, Vec<Value>>, Error> {
+    const SQL: &str = concat!(
+        "SELECT DISTINCT t.id::text, blocker.id, blocker.seq_num, blocker.title
+        FROM tasks t JOIN task_dependencies d ON d.task_id = t.id
+        JOIN tasks blocker ON d.depends_on = blocker.id
+        WHERE t.id = ANY($1::text[]::uuid[]) AND ",
+        active_edge!(),
+        " ORDER BY blocker.id"
+    );
+    let mut blockers: HashMap<String, Vec<Value>> = HashMap::new();
+    for row in client.query(SQL, &[&ids]).await? {
+        let id: Uuid = row.try_get(1)?;
+        let reference = match row.try_get::<_, Option<i32>>(2)? {
+            Some(number) if number != 0 => format!("#{number}"),
+            _ => id.to_string(),
+        };
+        let blocker = json!([reference, row.try_get::<_, String>(3)?]);
+        blockers.entry(row.try_get(0)?).or_default().push(blocker);
+    }
+    Ok(blockers)
+}
+
+/// The count of a project's tasks in each state (`storage/tasks/_aggregates.py:108-134`).
+pub(crate) async fn count_by_state(client: &Client, project: &str) -> Result<Value, Error> {
+    let sql = format!(
+        "SELECT ({}) AS projected_state, count(*) FROM tasks t
+        WHERE t.project_id = $1::text::uuid GROUP BY projected_state",
+        projected_state()
+    );
+    let counts = client
+        .query(&sql, &[&project])
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, json!(row.try_get::<_, i64>(1)?))))
+        .collect::<Result<Map<String, Value>, Error>>()?;
+    Ok(Value::Object(counts))
 }
 
 pub async fn list_task_ids(

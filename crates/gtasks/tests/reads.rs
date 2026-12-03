@@ -1,10 +1,11 @@
 use anyhow::Result;
+use gobby_tasks::graph::enriched_dependency_tree;
 use gobby_tasks::query::{ListFilters, QueueFilters, TaskPage, list_tasks_snapshot, queue_page};
 use gobby_tasks::{
     DependencyDirection, TaskQueue, dependency_cycles, dependency_tree, list_cross_project_tasks,
     list_task_ids, queue_task_ids, search_tasks,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_postgres::Client;
 
 mod support;
@@ -198,6 +199,37 @@ fn dependency_graph_matches_python() -> Result<()> {
                 && cycle.iter().any(|id| id == BLOCKER)
                 && cycle.iter().any(|id| id == BLOCKED)
         }));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_project_tree_stops_at_another_projects_task() -> Result<()> {
+    with_database(async |client| {
+        add_edge(&client, BLOCKED, FOREIGN).await?;
+        // A task of the project that only the foreign one leads to.
+        add_edge(&client, FOREIGN, CHILD).await?;
+        let blockers = async |project| {
+            let direction = DependencyDirection::Blockers;
+            let tree = enriched_dependency_tree(&client, BLOCKED, direction, 10, project).await?;
+            let ids = |node: &Value| -> Vec<String> {
+                let nodes = node["blockers"].as_array().into_iter().flatten();
+                nodes
+                    .map(|node| node["id"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            };
+            anyhow::Ok((ids(&tree), ids(&tree["blockers"][1])))
+        };
+        let [near, far, child] = [BLOCKER, FOREIGN, CHILD].map(str::to_owned);
+        assert_eq!(
+            blockers(None).await?,
+            (vec![near.clone(), far], vec![child])
+        );
+        assert_eq!(blockers(Some(PROJECT)).await?, (vec![near], vec![]));
+
+        let direction = DependencyDirection::Blocking;
+        let tree = enriched_dependency_tree(&client, CHILD, direction, 10, Some(PROJECT)).await?;
+        assert_eq!(tree.get("blocking"), None);
         Ok(())
     })
 }

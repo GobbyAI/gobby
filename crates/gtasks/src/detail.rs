@@ -132,7 +132,7 @@ pub async fn resolve_mcp_task_reference(
 }
 
 /// `resolve_task_reference` for `#N` and path forms (`storage/tasks/_id.py:36-90`).
-async fn scoped_reference(
+pub(crate) async fn scoped_reference(
     client: &Client,
     reference: &str,
     project: &str,
@@ -274,7 +274,7 @@ async fn dependency_rows(client: &Client, task_id: &str) -> Result<(Vec<Row>, Ve
 }
 
 /// `task_state_payload` (`_formatters.py:75-85`).
-fn state_payload(task: &Map<String, Value>) -> Value {
+pub(crate) fn state_payload(task: &Map<String, Value>) -> Value {
     let state = &task["state"];
     let flag = |key: &str| state.get(key).cloned().unwrap_or(json!(false));
     json!({
@@ -382,7 +382,7 @@ async fn brief_card(client: &Client, task: Map<String, Value>) -> Result<Value, 
 }
 
 /// `candidate_sent_times` for one task (`storage/tasks/_queries.py:208-241`).
-async fn candidate_sent_at(client: &Client, task_id: &str) -> Result<Value, Error> {
+pub(crate) async fn candidate_sent_at(client: &Client, task_id: &str) -> Result<Value, Error> {
     let row = client
         .query_opt(
             "SELECT events.sent_at AS candidate_sent_at
@@ -412,7 +412,7 @@ async fn candidate_sent_at(client: &Client, task_id: &str) -> Result<Value, Erro
 
 /// `list_close_receipts` as `[kind, commit_sha, recorded_at, facts]` rows
 /// (`tasks/close_receipts.py:124-133,189-212`). Unreadable bodies are skipped, as in Python.
-async fn close_receipts(client: &Client, task_id: &str) -> Result<Value, Error> {
+pub(crate) async fn close_receipts(client: &Client, task_id: &str) -> Result<Value, Error> {
     let rows = client
         .query(
             "SELECT body, created_at FROM task_comments

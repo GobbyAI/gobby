@@ -448,6 +448,27 @@ fn tasks_mcp_read_descriptors_and_projection_match() -> Result<()> {
     })
 }
 
+/// The gateway relays a suggestion that arrives with a `session_id`, but a policy rewrite can
+/// add one after that check. The handler refuses it before it reads anything: this pool
+/// reaches no server.
+#[test]
+fn a_session_suggestion_is_refused_before_any_read() -> Result<()> {
+    let registry = registry(read_fragments(pool("postgresql://test@127.0.0.1:1/test")?))?;
+    let arguments = serde_json::json!({"session_id": "#7"});
+    let refused = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(registry.call(
+            TASKS,
+            "suggest_next_task",
+            ToolContext::default(),
+            arguments,
+        ));
+    let error = refused.expect_err("a session suggestion").to_string();
+    assert!(error.contains("is not served natively"), "{error}");
+    Ok(())
+}
+
 /// A synthetic contribution at one slot.
 struct Synthetic {
     server: &'static str,

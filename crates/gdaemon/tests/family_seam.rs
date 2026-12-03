@@ -671,7 +671,13 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .collect();
     assert_eq!(
         selected,
-        ["health", "projects", "startup_progress", "terminal_ws"]
+        [
+            "health",
+            "projects",
+            "startup_progress",
+            "tasks",
+            "terminal_ws"
+        ]
     );
 
     let mut ranked: Vec<(u8, usize, &str)> = FAMILIES
@@ -721,15 +727,15 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 4, "one family per line in FAMILIES");
+    assert_eq!(entries.len(), 5, "one family per line in FAMILIES");
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
-/// No registered family declares preflight ownership, so every route-table family's
-/// preflights still reach Python. A family that answers its own preflights overrides
-/// `preflight_owned` and changes this list in the same commit.
+/// Only the Tasks reads declare preflight ownership, so every other route-table family's
+/// preflights, and those of the task writes, still reach Python. A family that answers its
+/// own preflights overrides `preflight_owned` and changes this list in the same commit.
 #[test]
 fn no_registered_family_owns_its_route_table_preflights() {
     let methods: Vec<Method> = [
@@ -752,7 +758,9 @@ fn no_registered_family_owns_its_route_table_preflights() {
             }
         }
     }
-    assert_eq!(owning, Vec::<(&str, String, &str)>::new());
+    let expected =
+        ["GET", "HEAD", "OPTIONS"].map(|method| ("tasks", method.to_owned(), "/api/tasks"));
+    assert_eq!(owning, expected);
 }
 
 /// Only the families answering a route Python serves to a caller a class B cookie
@@ -768,7 +776,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["health", "projects", "ws_native"]);
+    assert_eq!(scoped, ["health", "projects", "tasks", "ws_native"]);
 }
 
 #[test]
@@ -776,7 +784,13 @@ fn families_list_holds_no_surface() {
     let names: Vec<&str> = FAMILIES.iter().map(|family| family.name()).collect();
     assert_eq!(
         names,
-        ["health", "projects", "startup_progress", "terminal_ws"]
+        [
+            "health",
+            "projects",
+            "startup_progress",
+            "tasks",
+            "terminal_ws"
+        ]
     );
 }
 
@@ -1262,7 +1276,13 @@ fn activation_plan_excludes_surfaces() {
     let names: Vec<&str> = resolved.iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names,
-        ["health", "projects", "startup_progress", "terminal_ws"],
+        [
+            "health",
+            "projects",
+            "startup_progress",
+            "tasks",
+            "terminal_ws"
+        ],
         "no surface is activated"
     );
 
@@ -1296,7 +1316,13 @@ async fn composition_preserves_startup() {
     let families = selectable(None, home);
     assert_eq!(
         family_names(&families),
-        ["health", "projects", "startup_progress", "terminal_ws"],
+        [
+            "health",
+            "projects",
+            "startup_progress",
+            "tasks",
+            "terminal_ws"
+        ],
         "projects sits at its sorted place without a pool"
     );
     #[cfg(unix)]
@@ -1319,6 +1345,7 @@ async fn composition_preserves_startup() {
                 "health",
                 "projects",
                 "startup_progress",
+                "tasks",
                 "terminal_ws",
                 "runtime"
             ],
