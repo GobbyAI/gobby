@@ -331,7 +331,7 @@ fn checkout_outcomes_preserve_each_surface() -> Result<()> {
             remote.detail(),
             Some(&json!({
                 "error": "MachineOwnershipMismatchError",
-                "message": format!("Project_checkout {AWAY_PROJECT} belongs to machine {AWAY_MACHINE}, not current machine {MACHINE}"),
+                "message": format!("Project_checkout {PROJECT} belongs to machine {AWAY_MACHINE}, not current machine {MACHINE}"),
             }))
         );
         let unknown = resolve_changes_workspace(None, MACHINE, scope, &owner)
