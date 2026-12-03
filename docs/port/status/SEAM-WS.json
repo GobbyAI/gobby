@@ -1,0 +1,30 @@
+{
+  "chunk": "SEAM-WS",
+  "rows": [
+    {
+      "row": "WS transport /ws",
+      "status": "partial",
+      "evidence": "Shipped default bridges. The constructor-only browser matrix and frame replay pass after red 9e4b49143979aacaf39daf9de5184307ac5c6cb1 and green c2189a52c37acfe196d8c3ef8a8568190b176d39, with follow-up bbee9007101782d645c83ca25593b024e8a51880. CP-WAVE5-CUT activates worker-independent entry. Proof: seam_ws::public_entry and native_ws_transport."
+    },
+    {
+      "row": "WS transport /ws/{path:path}",
+      "status": "partial",
+      "evidence": "Shipped default bridges application paths and keeps the HMR splice. Constructor-only matrix covers the browser suffix and testing-cookie exact-path check: red 9e4b49143979aacaf39daf9de5184307ac5c6cb1, green c2189a52c37acfe196d8c3ef8a8568190b176d39. CP-WAVE5-CUT activates worker-independent entry. Proof: native_ws_transport::application_paths_are_native_and_hmr_is_proxy and seam_ws::public_entry."
+    },
+    {
+      "row": "WS message subscribe",
+      "status": "partial",
+      "evidence": "The shipped broker continues to handle subscribe and supports in-process server-side subscription. Bridged confinement red fe4df8d4f45e9447e17f25d300bbafb71bf42060 and green cb3347a3776df3df9d219681f73d9982b37207b8. Malformed control red 213c980e0b0e725df656e385650747d3b70a0570 and green bbee9007101782d645c83ca25593b024e8a51880. Constructor proof: websocket::connection_tests::leg_free_welcome_precedes_hooks_and_python_publish_is_filtered. CP-WAVE5-CUT activates the worker-independent transport."
+    },
+    {
+      "row": "WS message unsubscribe",
+      "status": "partial",
+      "evidence": "The shipped broker continues to handle unsubscribe. Native confinement uses the exact Python refusal from red fe4df8d4f45e9447e17f25d300bbafb71bf42060 and green cb3347a3776df3df9d219681f73d9982b37207b8. Both forms use the shared broker including red 213c980e0b0e725df656e385650747d3b70a0570 and green bbee9007101782d645c83ca25593b024e8a51880. Proof: ws_broker, ws_envelope_golden and native_ws_transport. The leg-free form remains dormant."
+    },
+    {
+      "row": "WS message ping",
+      "status": "partial",
+      "evidence": "The shipped default still relays application ping to Python. Constructor-only ping survives worker retirement (red 0dfa5f64fcc85f6c0db6b5630f7014990826465f, green 84cfeba8e0fb53ed1b370197b9c3cd107922ee9f). Public wire replay (red 9e4b49143979aacaf39daf9de5184307ac5c6cb1, green c2189a52c37acfe196d8c3ef8a8568190b176d39) matches the recorded pong. CP-WAVE5-CUT activates native ping."
+    }
+  ]
+}

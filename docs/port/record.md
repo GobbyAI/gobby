@@ -2682,6 +2682,30 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 - `WS transport /ws`
 - `WS transport /ws/{path:path}`
 
+#### Implementation and replay
+
+| Checkpoint | Branch evidence |
+| --- | --- |
+| Python entry matrix and five frame recordings | `ac3160e22f6c306515cab357485b601c6ef3507f`, review correction `bad61ed7e0455665c1ca7fe74d225a53bafea8df` |
+| Family ports, registry and broker sender | `754d0e93e82a264994f12da2e3e791256f5a27d9` |
+| Connection lifecycle and scheduling | Red `b3767f844858cf62656d7cfe72dbf542c9b1b6fd`, green `a262244c484763f11cd1682c5b9962bff389b9d4` |
+| Bridged dispatch and confinement | Red `fe4df8d4f45e9447e17f25d300bbafb71bf42060`, test correction `9d7e831d41e1bb2528a8b14e22a0d821025ee57c`, implementation `fe6380801263d1cbf517e3c3f9f0696f433e7f04`, format correction `73a8e3d97943508a5f01ba7c7b79ea4969b60aa8`, green `cb3347a3776df3df9d219681f73d9982b37207b8`, follow-up tests `30a4fc02546eaf8ccaedef09c10156f351519051` |
+| Worker-independent lifetime | Red `0dfa5f64fcc85f6c0db6b5630f7014990826465f`, green `84cfeba8e0fb53ed1b370197b9c3cd107922ee9f` |
+| Public admission and full frame replay | Red `9e4b49143979aacaf39daf9de5184307ac5c6cb1`, test corrections `ff2f6cc9a69516d3175c497b27d4e8db743bc81c`, `d35750521be7646cd27fe96918cd59e72983086e`, and `d6d8ea29ccf52b69d174a4b71c7c3968dcd49b07`, green C10 `c2189a52c37acfe196d8c3ef8a8568190b176d39` |
+| C10 malformed frames and confinement | Red `94b20236d8586a25d95758ad59adde193a1bb839` and `213c980e0b0e725df656e385650747d3b70a0570`, green `bbee9007101782d645c83ca25593b024e8a51880`, escaped-key regression correction `c1c5669a443d123ff95f66d42deb16e90f7de1e6` |
+
+The shipped default keeps the private leg and the existing terminal and envelope corpora. The constructor-only run proves all 24 admission outcomes, including the direct testing-cookie difference below, all five companion frame recordings, and no worker dial. The independent C10 integration run covered 94 cases, the WebSocket unit run passed 16, and the isolated Python oracle passed both tests. The malformed-frame follow-up passed 96 integration cases, and the escaped-key rerun passed its focused broker test.
+
+CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independent form. TERM-1 uses the retained sender and the attachment disconnect phase. TERM-2 uses server-side subscription and the workspace ordering key. CHAT-2 uses conversation IDs and scoped reconnect frames. VOICE uses the session disconnect phase and text metadata followed by binary PCM. S3-FREEZE verifies the active leg-free path and native ping, and S3-DELETE removes the private leg.
+
+#### Recorded differences
+
+- C6 lifecycle (WS-6). When Python terminal cleanup raises, client removal and TTS cleanup are skipped (`src/gobby/servers/websocket/server.py:436-444`). Rust continues through every disconnect hook. If a peer retires during family deactivation, Rust waits for deactivation before running that peer's disconnect hooks. Python can run the two concurrently. Rust retires the peer first and reserves finalization to one owner.
+- C10 direct resolver failure (WS-6). Python's direct WebSocket verifier exception answers HTTP 500 with `Internal server error\n`. Rust's front door verifies first and answers 503 with `key_resolver_unavailable`. The WebSocket owner receives an already verified decision and makes no second verifier call.
+- C10 direct testing cookie (WS-4b). The Python recording retains the empty HTTP 403 from the HTTP fallback behind the splice. The worker-independent direct listener answers HTTP 401 with `Unauthorized: Missing Authorization header\n`, which is the direct Python WebSocket owner's missing-bearer response. Both paths refuse the socket.
+- C10 unconfined malformed types (ruling `edac421d`). The broker retains `Message type must be a string`. Python gives `Unknown message type: None` for missing or null, uses the value for other hashable types, and answers `Internal server error` if dispatch lookup raises on an unhashable type. A confined object with a missing, non-string or disallowed type receives `Browser message refused` on both transports.
+- C10 malformed encodings and numbers (ruling `48ef863c-9392-47cb-9e00-bd3606024b21`). A binary decode exception reaches Python's generic `Internal server error` response. Python's `surrogatepass` can also decode lone UTF-16/32 surrogates and then lets JSON parsing decide. Rust replies `Invalid JSON format` for undecodable binary, including a lone surrogate, and the socket can still answer ping. Python's `json.loads` accepts `NaN` and `Infinity`, including in otherwise valid ping objects, which can receive pong. Rust's broker replies `Invalid JSON format` for those non-JSON numbers.
+
 #### Debt not to port
 
 <!-- gport:kept debt:SEAM-WS -->
@@ -6496,6 +6520,9 @@ The exception covers the deletions and the rewrites they required, with no other
 ### SEAM-WS
 
 <!-- gport:kept found:SEAM-WS -->
+- The frozen ports in `crates/gcore/src/family/mod.rs`, `crates/gcore/src/family/publisher.rs`, `crates/gcore/src/family/websocket.rs`, and `crates/gcore/src/route_family.rs` carry the family publisher, WebSocket claims and lifecycle ports (`754d0e93e82a264994f12da2e3e791256f5a27d9`). `crates/gdaemon/src/front_door/claims.rs` and `crates/gdaemon/src/front_door/routes.rs` pass the selected registry to the upgrade, as recorded above.
+- M2 uses a shared exact confinement refusal in `crates/gdaemon/src/websocket/broker.rs` and `crates/gdaemon/src/websocket/dispatch.rs` (C6, `cb3347a3776df3df9d219681f73d9982b37207b8`). C10 permitted use of the shared confinement check from the leg-free path. The follow-up exposed only the `INVALID_JSON` constant in `crates/gdaemon/src/websocket/subscriptions.rs` under ruling `a303f0ef-8daf-4f0e-a05f-3e6b7a251c00`.
+- Found Work #26142 removed an unnecessary `Some` and `?` in the `crates/gdaemon/tests/startup_identity.rs` fixture helper (`96741e541812373dbbc3c3efe1936e9b11b5d20d`). The change clears scoped Clippy and preserves the helper's optional result.
 <!-- gport:end found:SEAM-WS -->
 
 ### GW-1
