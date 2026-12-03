@@ -120,6 +120,11 @@ impl SecretStore {
             .map_err(|_| SecretError::Undecryptable)
     }
 
+    /// The `encrypted_value` that [`Self::secret`] decrypts to `plaintext`.
+    pub(crate) async fn encrypt(&self, plaintext: &str) -> Result<String, SecretError> {
+        Ok(self.envelope().await?.cipher.encrypt(plaintext.as_bytes()))
+    }
+
     pub async fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<String, SecretError> {
         let key = self.envelope().await?.seal_key;
         let plaintext = plaintext.to_vec();

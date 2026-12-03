@@ -1,0 +1,126 @@
+//! Global secret writes inside a caller's transaction: `SecretStore.set`, `.delete` and
+//! `.find_persisted_secret_references`.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use gobby_core::postgres_pool::{Transaction, TransactionError};
+use regex::Regex;
+
+use crate::pystr::{lower, strip};
+use crate::secrets::{SecretError, SecretStore};
+
+/// Sorted, as the refusal lists them.
+const CATEGORIES: [&str; 5] = ["general", "integration", "llm", "mcp_server", "memory"];
+
+#[derive(Debug, thiserror::Error)]
+pub enum SecretWriteError {
+    /// Python's `ValueError`, with its text.
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Store(#[from] SecretError),
+    #[error(transparent)]
+    Database(#[from] TransactionError),
+}
+
+/// `normalize_secret_name`.
+pub fn normalize_secret_name(name: &str) -> String {
+    lower(strip(name))
+}
+
+/// `normalize_and_validate_secret_name`: a name a `$secret:NAME` reference can hold.
+pub fn normalize_and_validate_secret_name(name: &str) -> Result<String, SecretWriteError> {
+    let name = normalize_secret_name(name);
+    let valid = name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_');
+    if !valid {
+        return Err(SecretWriteError::Invalid(
+            "Invalid secret name: must start with a letter or underscore and contain only \
+             letters, digits, and underscores"
+                .to_string(),
+        ));
+    }
+    Ok(name)
+}
+
+/// Encrypts and upserts the global secret `name`.
+///
+/// Call [`SecretStore::ensure_ready`] before opening `tx`: loading the key material
+/// takes a second connection from the pool.
+pub async fn set(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+    plaintext: &str,
+    category: &str,
+    description: Option<&str>,
+) -> Result<(), SecretWriteError> {
+    if !CATEGORIES.contains(&category) {
+        return Err(SecretWriteError::Invalid(format!(
+            "Invalid category '{category}'. Must be one of: ['{}']",
+            CATEGORIES.join("', '")
+        )));
+    }
+    let name = normalize_and_validate_secret_name(name)?;
+    let encrypted = store.encrypt(plaintext).await?;
+    tx.execute(
+        "INSERT INTO secrets (id, name, encrypted_value, category, description, project_id) \
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, \
+                 '00000000-0000-0000-0000-000000000002'::uuid) \
+         ON CONFLICT (name, project_id) DO UPDATE SET \
+             encrypted_value = EXCLUDED.encrypted_value, \
+             category = EXCLUDED.category, \
+             description = EXCLUDED.description, \
+             updated_at = EXCLUDED.updated_at",
+        &[&name, &encrypted, &category, &description],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Deletes the global secret `name`, and says whether there was one.
+pub async fn delete_global(tx: &Transaction<'_>, name: &str) -> Result<bool, SecretWriteError> {
+    let deleted = tx
+        .execute(
+            "DELETE FROM secrets \
+             WHERE name = $1 AND project_id = '00000000-0000-0000-0000-000000000002'::uuid",
+            &[&normalize_secret_name(name)],
+        )
+        .await?;
+    Ok(deleted > 0)
+}
+
+/// The normalized names every config row and every project's MCP servers reference.
+/// Config values are scanned as stored text, server documents in each string value.
+pub async fn find_persisted_secret_references(
+    tx: &Transaction<'_>,
+) -> Result<BTreeSet<String>, SecretWriteError> {
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\$secret:([A-Za-z_][A-Za-z0-9_]*)").expect("a literal pattern")
+    });
+    let rows = tx
+        .query(
+            r#"SELECT value FROM config_store
+               UNION ALL
+               SELECT held.value #>> '{}'
+               FROM mcp_servers
+               CROSS JOIN LATERAL (VALUES (env), (headers)) AS document(body)
+               CROSS JOIN LATERAL
+                   jsonb_path_query(body, 'strict $.** ? (@.type() == "string")') AS held(value)"#,
+            &[],
+        )
+        .await?;
+    let mut names = BTreeSet::new();
+    for row in rows {
+        let text: String = row.try_get(0).map_err(TransactionError::from)?;
+        names.extend(
+            REFERENCE
+                .captures_iter(&text)
+                .map(|found| normalize_secret_name(&found[1])),
+        );
+    }
+    Ok(names)
+}
