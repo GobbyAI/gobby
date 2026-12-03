@@ -259,6 +259,47 @@ impl<R: Read> ClassificationReader<R> {
         Ok(b'n')
     }
 
+    fn digits(&mut self) -> io::Result<bool> {
+        let mut consumed = false;
+        while matches!(self.peek_byte()?, Some(b'0'..=b'9')) {
+            self.source.consume(1);
+            consumed = true;
+        }
+        Ok(consumed)
+    }
+
+    fn project_number(&mut self, first: u8) -> io::Result<u8> {
+        let integer = if first == b'-' {
+            self.raw_byte()?
+        } else {
+            Some(first)
+        };
+        match integer {
+            Some(b'0') => {}
+            Some(b'1'..=b'9') => {
+                self.digits()?;
+            }
+            _ => return Ok(b'!'),
+        }
+        if self.peek_byte()? == Some(b'.') {
+            self.source.consume(1);
+            if !self.digits()? {
+                return Ok(b'!');
+            }
+        }
+        if matches!(self.peek_byte()?, Some(b'e' | b'E')) {
+            self.source.consume(1);
+            if matches!(self.peek_byte()?, Some(b'+' | b'-')) {
+                self.source.consume(1);
+            }
+            if !self.digits()? {
+                return Ok(b'!');
+            }
+        }
+        // No number matches an outcome signal. Validate its syntax without converting it.
+        Ok(b'0')
+    }
+
     fn match_token(&mut self, byte: u8, depth: usize) -> StringPurpose {
         if depth != 1 || matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
             return StringPurpose::Ignore;
@@ -334,6 +375,7 @@ impl<R: Read> ClassificationReader<R> {
             b'N' => self.nonfinite(b"aN")?,
             b'I' => self.nonfinite(b"nfinity")?,
             b'-' if self.peek_byte()? == Some(b'I') => self.nonfinite(b"Infinity")?,
+            b'-' | b'0'..=b'9' => self.project_number(byte)?,
             _ => byte,
         };
         Ok(Some(projected))
@@ -506,6 +548,37 @@ mod tests {
                     assert_eq!(indicates_failure(output.as_bytes())?, nesting == 126);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn float_overflow_does_not_hide_an_unrelated_failure_signal() -> io::Result<()> {
+        for padding in ["", &"x".repeat(INLINE_BUDGET)] {
+            for number in ["1e400", "-1e400"] {
+                let output = format!(r#"{{"metric":{number},"ok":false,"pad":"{padding}"}}"#);
+                assert!(indicates_failure(output.as_bytes())?, "{number}");
+                let output = format!(r#"{{"ok":{number},"success":{number},"pad":"{padding}"}}"#);
+                assert!(!indicates_failure(output.as_bytes())?, "{number}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_json_number_syntax_keeps_the_output_text() -> io::Result<()> {
+        for number in [
+            "01",
+            "-01",
+            "1.",
+            "-.1",
+            "1e",
+            "1e+",
+            "1e--1",
+            "1e400garbage",
+        ] {
+            let output = format!(r#"{{"metric":{number},"ok":false}}"#);
+            assert!(!indicates_failure(output.as_bytes())?, "{number}");
         }
         Ok(())
     }
