@@ -61,11 +61,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// One seeded deployment: the machine, project and managed owner, the daemon home and the
 /// family over a pool wide enough for concurrent handshakes.
 pub(super) struct Seat {
-    machine: Uuid,
-    project: Uuid,
+    pub(super) machine: Uuid,
+    pub(super) project: Uuid,
     pub(super) session: Uuid,
     pub(super) run: Uuid,
-    home: tempfile::TempDir,
+    pub(super) home: tempfile::TempDir,
     token: String,
     pub(super) family: RuntimeFamily,
 }
@@ -129,14 +129,14 @@ fn runtime_root(home: &Path) -> PathBuf {
     home.join("runtime").join("managed-executions")
 }
 
-fn bootstrap_path(home: &Path, execution: Uuid) -> PathBuf {
+pub(super) fn bootstrap_path(home: &Path, execution: Uuid) -> PathBuf {
     runtime_root(home)
         .join(execution.to_string())
         .join("bootstrap.json")
 }
 
 /// The test's own manager over the seat's hub and runtime root, for fixtures only.
-fn manager(db: &TestDb, seat: &Seat) -> Result<ManagedCredentials> {
+pub(super) fn manager(db: &TestDb, seat: &Seat) -> Result<ManagedCredentials> {
     Ok(ManagedCredentials::new(
         wide_pool(&db.url)?,
         db.url.clone(),
@@ -145,7 +145,7 @@ fn manager(db: &TestDb, seat: &Seat) -> Result<ManagedCredentials> {
     ))
 }
 
-fn expiry(minutes: u64) -> SystemTime {
+pub(super) fn expiry(minutes: u64) -> SystemTime {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -200,7 +200,7 @@ fn tool_claims(seat: &Seat, execution: Uuid, lifetime: i64) -> AgentClaims {
 }
 
 /// The body a seat sends: its own machine and project, and a session the handshake ignores.
-fn claimed_body(claims: &AgentClaims) -> Value {
+pub(super) fn claimed_body(claims: &AgentClaims) -> Value {
     json!({
         "machine_id": claims.machine_id,
         "project_id": claims.project_id,
@@ -208,7 +208,7 @@ fn claimed_body(claims: &AgentClaims) -> Value {
     })
 }
 
-fn agent_request(claims: &AgentClaims, body: &Value) -> Request<Body> {
+pub(super) fn agent_request(claims: &AgentClaims, body: &Value) -> Request<Body> {
     caller_request(Caller::Agent(claims.clone()), body)
 }
 
@@ -243,7 +243,7 @@ pub(super) async fn renewal_handshake(
     .await
 }
 
-async fn answered(
+pub(super) async fn answered(
     family: &RuntimeFamily,
     request: Request<Body>,
 ) -> (StatusCode, Option<String>, Value) {
@@ -268,14 +268,14 @@ pub(super) fn redacted(body: &Value) -> Value {
 }
 
 /// The managed Postgres capability a grant carries.
-struct Direct {
-    dsn: String,
-    role: String,
-    generation: i64,
-    valid_until: i64,
+pub(super) struct Direct {
+    pub(super) dsn: String,
+    pub(super) role: String,
+    pub(super) generation: i64,
+    pub(super) valid_until: i64,
 }
 
-fn direct(grant: &GrantBundle) -> Result<Direct> {
+pub(super) fn direct(grant: &GrantBundle) -> Result<Direct> {
     let PostgresCapability::Direct {
         dsn,
         role_name,
@@ -342,9 +342,9 @@ fn bootstrap(home: &Path, execution: Uuid) -> Result<(String, String, i64)> {
 }
 
 /// One binding row: generation, revoked, revocation requested, drain deadline set.
-type Row = (i32, bool, bool, bool);
+pub(super) type Row = (i32, bool, bool, bool);
 
-async fn bindings(db: &TestDb, execution: Uuid) -> Result<Vec<Row>> {
+pub(super) async fn bindings(db: &TestDb, execution: Uuid) -> Result<Vec<Row>> {
     let rows = db
         .admin()
         .query(
@@ -372,7 +372,7 @@ async fn bindings(db: &TestDb, execution: Uuid) -> Result<Vec<Row>> {
 
 /// Python's grant TTL (handshake.py:222-229): an hour, bounded by the token's expiry unless
 /// renewing, and by the credential's `valid_until`.
-fn expected_expiry(issued_at: i64, token_exp: i64, valid_until: i64) -> i64 {
+pub(super) fn expected_expiry(issued_at: i64, token_exp: i64, valid_until: i64) -> i64 {
     let ttl = 3600_i64
         .min((token_exp - issued_at).max(1))
         .min((valid_until - issued_at).max(1));
@@ -382,7 +382,7 @@ fn expected_expiry(issued_at: i64, token_exp: i64, valid_until: i64) -> i64 {
 // ---------------------------------------------------------------------------------------------
 // The advisory-lock interleaving
 
-async fn hold_execution_lock(db: &TestDb, execution: Uuid) -> Result<()> {
+pub(super) async fn hold_execution_lock(db: &TestDb, execution: Uuid) -> Result<()> {
     db.admin()
         .execute(
             "SELECT pg_advisory_lock(hashtextextended($1::text, 0))",
@@ -392,7 +392,7 @@ async fn hold_execution_lock(db: &TestDb, execution: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn release_execution_lock(db: &TestDb, execution: Uuid) -> Result<()> {
+pub(super) async fn release_execution_lock(db: &TestDb, execution: Uuid) -> Result<()> {
     db.admin()
         .execute(
             "SELECT pg_advisory_unlock(hashtextextended($1::text, 0))",
@@ -404,7 +404,7 @@ async fn release_execution_lock(db: &TestDb, execution: Uuid) -> Result<()> {
 
 /// The most backends seen waiting on the execution's advisory lock until `wanted` wait or
 /// [`PARK_WAIT`] runs out.
-async fn parked_waiters(db: &TestDb, execution: Uuid, wanted: i64) -> Result<i64> {
+pub(super) async fn parked_waiters(db: &TestDb, execution: Uuid, wanted: i64) -> Result<i64> {
     let deadline = Instant::now() + PARK_WAIT;
     let mut most = 0;
     loop {

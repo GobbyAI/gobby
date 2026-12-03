@@ -27,6 +27,10 @@ mod grant;
 #[path = "handshake.rs"]
 mod handshake;
 
+#[path = "handshake_maintenance.rs"]
+#[cfg(unix)]
+mod handshake_maintenance;
+
 #[path = "handshake_managed.rs"]
 #[cfg(unix)]
 mod handshake_managed;
