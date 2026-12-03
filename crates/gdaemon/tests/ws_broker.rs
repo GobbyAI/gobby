@@ -221,7 +221,7 @@ async fn confined_broker_refuses_frames_without_a_string_type() {
         r#"{"type":1}"#,
         r#"{"type":null}"#,
         r#"{"events":["*"]}"#,
-        r#"{"type":1}"#,
+        "{\"\\u0074ype\":1}",
     ] {
         assert_eq!(
             broker.receive(&browser.registration, frame),
