@@ -30,7 +30,7 @@ use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use sha2::{Digest, Sha256};
 
-const USER: &str = "41000000-0000-4000-8000-000000000001";
+pub(super) const USER: &str = "41000000-0000-4000-8000-000000000001";
 const LIVE_TOKEN: &str = "5f1c2a7e9b3d4c6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f";
 const EXPIRED_TOKEN: &str = "0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d";
 const AGENT_BEARER: &str = "Bearer gobby-agent-v1.eyJraW5kIjoic2Vzc2lvbiJ9.c2ln";
@@ -255,7 +255,7 @@ pub(super) fn run_database() -> Option<(RunDatabase, postgres::Client)> {
 }
 
 /// Insert a session row for `token` that expires `offset` from now, as Python stores it.
-fn insert_session(client: &mut postgres::Client, token: &str, offset: &str) {
+pub(super) fn insert_session(client: &mut postgres::Client, token: &str, offset: &str) {
     client
         .execute(
             "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) \

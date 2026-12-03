@@ -139,7 +139,7 @@ impl Public {
             .expect("reset the public TCP socket on drop");
     }
 
-    async fn upgraded(stream: TcpStream, head: String, rest: Vec<u8>) -> Self {
+    pub(super) async fn upgraded(stream: TcpStream, head: String, rest: Vec<u8>) -> Self {
         assert_eq!(status(&head), 101, "expected an upgrade: {head}");
         let ws = WebSocketStream::from_partially_read(stream, rest, Role::Client, None).await;
         Self { ws, head }
@@ -311,7 +311,7 @@ async fn serve_public(native: NativeWs) -> SocketAddr {
     addr
 }
 
-fn upgrade_request(path: &str, extra: &[(&str, &str)]) -> String {
+pub(super) fn upgrade_request(path: &str, extra: &[(&str, &str)]) -> String {
     let mut request = format!(
         "GET {path} HTTP/1.1\r\nhost: gobby.test\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\
          sec-websocket-key: {KEY}\r\nsec-websocket-version: 13\r\n"
@@ -323,7 +323,7 @@ fn upgrade_request(path: &str, extra: &[(&str, &str)]) -> String {
     request
 }
 
-async fn handshake(addr: SocketAddr, request: String) -> (TcpStream, String, Vec<u8>) {
+pub(super) async fn handshake(addr: SocketAddr, request: String) -> (TcpStream, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.expect("connect public");
     stream
         .write_all(request.as_bytes())
@@ -333,7 +333,7 @@ async fn handshake(addr: SocketAddr, request: String) -> (TcpStream, String, Vec
     (stream, head, rest)
 }
 
-fn status(head: &str) -> u16 {
+pub(super) fn status(head: &str) -> u16 {
     head.split_whitespace()
         .nth(1)
         .and_then(|code| code.parse().ok())
@@ -349,7 +349,7 @@ fn header_value(head: &str, name: &str) -> Option<String> {
     })
 }
 
-async fn body_after(stream: &mut TcpStream, head: &str, mut rest: Vec<u8>) -> Vec<u8> {
+pub(super) async fn body_after(stream: &mut TcpStream, head: &str, mut rest: Vec<u8>) -> Vec<u8> {
     let length: usize = header_value(head, "content-length")
         .expect("refusal carries a content-length")
         .parse()
@@ -1087,11 +1087,16 @@ async fn bind_and_publish_admit_only_the_current_pair() {
 
 #[tokio::test]
 async fn terminal_and_envelope_corpora_replay_native() {
+    let (terminal_frames, envelope_cases) = replay_default_bridge_corpora().await;
+    assert!(terminal_frames > 0, "terminal manifest lists no fixtures");
+    assert!(envelope_cases > 0, "envelope corpus lists no cases");
+}
+
+pub(super) async fn replay_default_bridge_corpora() -> (usize, usize) {
     let mut h = Harness::start().await;
     h.bind().await;
 
     let corpus = terminal_corpus();
-    assert!(!corpus.is_empty(), "terminal manifest lists no fixtures");
     let (mut public, mut leg) = h.admit(DIRECT, &[]).await;
     wait_connections(&h.broker, 1).await;
     for (name, text) in &corpus {
@@ -1112,7 +1117,6 @@ async fn terminal_and_envelope_corpora_replay_native() {
     wait_connections(&h.broker, 0).await;
 
     let cases = envelope_cases();
-    assert!(!cases.is_empty(), "envelope corpus lists no cases");
     for case in &cases {
         let name = case["name"].as_str().expect("case name");
         let mut clients: BTreeMap<String, (Public, Leg)> = BTreeMap::new();
@@ -1227,6 +1231,7 @@ async fn terminal_and_envelope_corpora_replay_native() {
         drop(clients);
         wait_connections(&h.broker, 0).await;
     }
+    (corpus.len(), cases.len())
 }
 
 #[tokio::test]
@@ -1636,10 +1641,12 @@ async fn serve_front_doors(native: NativeWs, backend: SocketAddr) -> [SocketAddr
 }
 
 async fn serve_front_door(door: FrontDoor) -> SocketAddr {
+    serve_front_door_on(door, ([127, 0, 0, 1], 0).into()).await
+}
+
+pub(super) async fn serve_front_door_on(door: FrontDoor, bind: SocketAddr) -> SocketAddr {
     let door = Arc::new(door);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("front door listener");
+    let listener = TcpListener::bind(bind).await.expect("front door listener");
     let address = listener.local_addr().expect("front door address");
     tokio::spawn(async move {
         while let Ok((stream, peer)) = listener.accept().await {

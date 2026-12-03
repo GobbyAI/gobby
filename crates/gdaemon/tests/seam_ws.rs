@@ -998,3 +998,6 @@ async fn bridged_shutdown_closes_both_sides_before_and_after_welcome() {
     }
     assert!(fixture.events.try_recv().is_err());
 }
+
+#[path = "seam_ws/public_entry.rs"]
+mod public_entry;
