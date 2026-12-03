@@ -85,6 +85,25 @@ impl RuntimeFamily {
             state: Arc::new(RuntimeState { pool, home }),
         }
     }
+
+    /// The family with no hub pool, Python's handshake without a service
+    /// (runtime_handshake.py:188-190, R31): the handshake answers 503
+    /// `{"detail":"handshake service unavailable"}`.
+    ///
+    /// Stub (plan commit 12): until commit 13 makes the state's pool optional, the pool names
+    /// an address nothing listens on.
+    pub fn without_service(home: PathBuf) -> Self {
+        let pool = Pool::build(
+            "postgresql://unavailable@127.0.0.1:1/unavailable",
+            gobby_core::postgres_pool::PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-runtime-without-service".into(),
+                acquire_timeout: std::time::Duration::from_secs(1),
+            },
+        )
+        .expect("a static conninfo builds a lazy pool");
+        Self::new(Arc::new(pool), home)
+    }
 }
 
 fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {

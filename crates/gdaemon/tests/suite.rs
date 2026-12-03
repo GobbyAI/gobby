@@ -44,6 +44,10 @@ mod admission_isolation;
 #[cfg(unix)]
 mod admission_local;
 
+#[path = "admission_renewal.rs"]
+#[cfg(unix)]
+mod admission_renewal;
+
 #[path = "admission_runtime_public.rs"]
 #[cfg(unix)]
 mod admission_runtime_public;
