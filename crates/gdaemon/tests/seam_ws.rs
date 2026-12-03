@@ -1000,6 +1000,81 @@ async fn bridged_registered_claim_fails_closed_without_typed_identity() {
 }
 
 #[tokio::test]
+async fn bridged_public_close_after_early_frame_closes_silent_leg() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    public
+        .send(Message::text(r#"{"type":"fixture_early"}"#))
+        .await;
+    public.send(Message::Close(None)).await;
+    assert!(
+        leg.next("private leg closes before welcome")
+            .await
+            .is_close()
+    );
+    assert_eq!(
+        within("one public-close callback", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_public_eof_after_early_frame_closes_silent_leg() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    public.send(Message::binary(b"fixture".as_slice())).await;
+    drop(public);
+    assert!(leg.next("private leg closes on EOF").await.is_close());
+    assert_eq!(
+        within("one public-EOF callback", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridged_early_frames_relay_in_order_after_welcome() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    let early = [
+        Message::text(r#"{ "type": "fixture_early" }"#),
+        Message::binary(b"fixture".as_slice()),
+    ];
+    for frame in &early {
+        public.send(frame.clone()).await;
+    }
+    leg.send(Message::text(BRIDGED_WELCOME)).await;
+    assert_eq!(public.text("welcome before connect").await, BRIDGED_WELCOME);
+    assert_eq!(public.text("connect reply").await, CONNECTED_REPLY);
+    for frame in early {
+        assert_eq!(leg.next("ordered early frame").await, frame);
+    }
+}
+
+#[tokio::test]
+async fn bridged_greeting_backlog_uses_existing_queue_limit() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    for _ in 0..=MAX_QUEUED_BATCHES {
+        public.send(Message::binary(b"fixture".as_slice())).await;
+    }
+    let overflow = Message::Close(Some(CloseFrame {
+        code: CloseCode::Error,
+        reason: "Broadcast queue overflow".into(),
+    }));
+    assert_eq!(public.next("public queue overflow").await, overflow);
+    assert_eq!(leg.next("private queue overflow").await, overflow);
+    assert_eq!(
+        within("one overflow callback", fixture.events.recv()).await,
+        Some(BridgeEvent::Disconnected(WsDisconnectReason::SocketClose))
+    );
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn bridged_leg_close_before_welcome_disconnects_without_connecting() {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
