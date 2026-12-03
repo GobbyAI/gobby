@@ -139,9 +139,6 @@ async fn check_handshake(
     let Ok(body) = serde_json::from_slice::<HandshakeRequest>(request) else {
         return refused(status, response, StatusCode::UNPROCESSABLE_ENTITY, None);
     };
-    let Some(pool) = &state.pool else {
-        return Ok(ProxiedCheck::Skipped);
-    };
     let forbidden = StatusCode::FORBIDDEN;
     let Ok(identity) = managed_identity(claims, &body) else {
         return refused(status, response, forbidden, Some("claims_mismatch"));
@@ -154,6 +151,10 @@ async fn check_handshake(
             Some("credential_issuance_failed"),
         );
     }
+    // The checks above read no database. Those of a grant do.
+    let Some(pool) = &state.pool else {
+        return Ok(ProxiedCheck::Skipped);
+    };
     let subject = Subject::Managed {
         claims,
         identity,
@@ -189,14 +190,16 @@ async fn verify(
 ) -> Result<ProxiedCheck, &'static str> {
     let token = deployment_token(&state.home);
     // Read one published snapshot before checking the grant. A revision move means
-    // its original capabilities can no longer be recomputed from the active row.
+    // its original capabilities can no longer be recomputed from the active row. An
+    // interactive check then skips at once, and a managed one after its other checks (R29).
     let active = active_state(pool, &token)
         .await
         .map_err(|_| "/grant/config_revision")?
         .ok_or("/grant/config_revision")?;
     let reply: HandshakeResponse = serde_json::from_slice(response).map_err(|_| "/response")?;
     let grant = &reply.grant;
-    if active.revision != grant.config_revision {
+    let moved = active.revision != grant.config_revision;
+    if moved && matches!(subject, Subject::Interactive) {
         return Ok(ProxiedCheck::Skipped);
     }
     let request: HandshakeRequest = serde_json::from_slice(request).map_err(|_| "/request")?;
@@ -274,6 +277,9 @@ async fn verify(
     }
     if generation.is_some() && grant.credential_generation() != generation {
         return Err(GENERATION);
+    }
+    if moved {
+        return Ok(ProxiedCheck::Skipped);
     }
     let store = SecretStore::new(pool.clone(), state.home.clone());
     let secrets = active_secrets(&store, &token, &active)
