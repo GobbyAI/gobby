@@ -13,3 +13,9 @@ pub use effects::{
 #[cfg(test)]
 #[path = "definitions/tests.rs"]
 mod tests;
+
+mod cache;
+mod repo;
+
+pub use cache::{LoadedRule, RuleDefinitionsCache, RuleSnapshot};
+pub use repo::{DefinitionsUnavailable, RuleDefinitionSource, RuleRepository, StoredRule};

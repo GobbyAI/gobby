@@ -2788,8 +2788,14 @@ name = "gobby-workflows"
 version = "0.5.0"
 dependencies = [
  "fancy-regex",
+ "gobby-core",
+ "gobby-test-support",
  "regex",
  "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
