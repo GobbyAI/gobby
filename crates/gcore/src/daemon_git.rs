@@ -8,6 +8,8 @@
 mod control;
 mod spawn;
 mod stream;
+#[cfg(all(test, unix))]
+mod tests;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -255,7 +257,14 @@ impl DaemonGit {
         let cwd = spawn::absolute(cwd)
             .map_err(|error| GitOutcome::SpawnFailed(SpawnFailure::Os(error.to_string())))?;
         let env = spawn_environment(&self.base_env, explicit);
-        Ok((SpawnPlan { cwd, args, env }, Control::new(timeout)))
+        let plan = SpawnPlan {
+            cwd,
+            args,
+            env,
+            #[cfg(test)]
+            spawn_delay: Duration::ZERO,
+        };
+        Ok((plan, Control::new(timeout)))
     }
 }
 

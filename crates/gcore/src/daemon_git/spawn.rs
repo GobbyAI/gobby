@@ -157,6 +157,10 @@ pub(super) struct SpawnPlan {
     pub cwd: PathBuf,
     pub args: Vec<OsString>,
     pub env: EnvVars,
+    /// Holds the launch, as the slow-spawn test's patched `_spawn_git` does
+    /// (`tests/utils/test_daemon_git.py:test_deadline_includes_slow_spawn`).
+    #[cfg(test)]
+    pub spawn_delay: std::time::Duration,
 }
 
 /// Start `git -C <cwd> args` as the leader of its own process group.
@@ -169,6 +173,8 @@ pub(super) fn spawn_child(
     stdout: Stdio,
     stderr: Stdio,
 ) -> Result<Child, SpawnFailure> {
+    #[cfg(test)]
+    std::thread::sleep(plan.spawn_delay);
     if !plan.cwd.is_dir() {
         // Callers read a missing directory as Git never starting (daemon_git.py:118-120).
         return Err(SpawnFailure::MissingCwd(plan.cwd.clone()));

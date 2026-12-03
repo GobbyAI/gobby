@@ -48,6 +48,11 @@ case "$3" in
     echo "$$" > "$dir/leader"
     wait
     ;;
+  detach)
+    /bin/sleep 30 &
+    echo "$!" > "$dir/grandchild"
+    echo "$$" > "$dir/leader"
+    ;;
 esac
 exit 0
 "#;
@@ -491,6 +496,63 @@ async fn git_timeout_cancellation_and_reaping_match_python() {
         wait_dead(leader).await,
         "leader {leader} survived cancellation"
     );
+    assert!(
+        wait_dead(grandchild).await,
+        "grandchild {grandchild} survived cancellation"
+    );
+}
+
+/// `communicate` owns the child until both pipes close (daemon_git.py:637-641). When the
+/// leader exits and a descendant keeps its inherited pipes, the deadline and caller
+/// cancellation still kill the owned group.
+#[tokio::test]
+async fn git_pipe_holders_stay_owned_until_the_pipes_close() {
+    let fx = Fixture::new();
+    let git = fx.base(&[]);
+
+    let timeout = Duration::from_secs(1);
+    let started = Instant::now();
+    let outcome = git.run(request(&fx.repo, &["detach"], timeout)).await;
+    let elapsed = started.elapsed();
+    let GitOutcome::TimedOut {
+        timeout: reported,
+        stderr,
+    } = outcome
+    else {
+        panic!("timeout: {outcome:?}");
+    };
+    assert_eq!(reported, timeout);
+    let leader: i32 = fx.read("leader").trim().parse().unwrap();
+    let grandchild: i32 = fx.read("grandchild").trim().parse().unwrap();
+    assert!(
+        stderr.starts_with(&format!(
+            "Git timed out: phase=running pid={leader} elapsed_seconds="
+        )),
+        "{stderr}"
+    );
+    assert!(
+        elapsed >= timeout && elapsed < timeout + REAP_GRACE,
+        "{elapsed:?}"
+    );
+    assert!(!pid_alive(leader), "leader {leader} not reaped");
+    assert!(
+        wait_dead(grandchild).await,
+        "grandchild {grandchild} survived the deadline"
+    );
+
+    std::fs::remove_file(fx.probe.join("leader")).unwrap();
+    std::fs::remove_file(fx.probe.join("grandchild")).unwrap();
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(1),
+        git.run(request(&fx.repo, &["detach"], LONG)),
+    )
+    .await;
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    let grandchild: i32 = wait_for_file(&fx.probe.join("grandchild"))
+        .await
+        .trim()
+        .parse()
+        .unwrap();
     assert!(
         wait_dead(grandchild).await,
         "grandchild {grandchild} survived cancellation"
