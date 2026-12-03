@@ -99,8 +99,9 @@ impl ClaudeClient {
         });
         let (prepared_argv, overlay) = prepared.unzip();
         let env = launch::compose_env(&options, overlay.as_ref());
-        let flags = launch::build_flags(&options, callbacks.control.is_some())?;
-        let argv = launch::command(&options, prepared_argv, &env, flags)?;
+        let mut argv = launch::cli_command(&options, prepared_argv, &env)?;
+        launch::check_version(&options, &argv, &env).await;
+        argv.extend(launch::build_flags(&options, callbacks.control.is_some())?);
         let mut command = tokio::process::Command::new(&argv[0]);
         command
             .args(&argv[1..])

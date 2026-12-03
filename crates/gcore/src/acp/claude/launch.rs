@@ -3,8 +3,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 
 use super::super::launch::{
     AGENT_TOKEN, IDENTITY_KEYS, env_get, remove_key, resolve_executable, set_key,
@@ -14,6 +17,10 @@ use super::ClaudeLaunchOptions;
 
 /// `claude_agent_sdk.__version__`, which the SDK exports as `CLAUDE_AGENT_SDK_VERSION`.
 const SDK_VERSION: &str = "0.2.144";
+/// `MINIMUM_CLAUDE_CODE_VERSION` (`:36`).
+const MINIMUM_CLAUDE_CODE_VERSION: [u64; 3] = [2, 0, 0];
+/// `_check_claude_version`'s `fail_after(2)` (`:1150`).
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// cmd.exe metacharacters the SDK refuses in resume values on Windows (`:44`).
 const CMD_EXE_METACHARACTERS: &str = "&|<>^%!\"";
 
@@ -224,15 +231,14 @@ pub(super) fn compose_env(
     env
 }
 
-/// The full argv. A prepared launch's argv replaces the executable, as Python's
-/// `cli_path=<shim>` does, and never falls back to the unwrapped CLI.
-pub(super) fn command(
+/// The argv prefix that runs the CLI. A prepared launch's argv replaces the executable,
+/// as Python's `cli_path=<shim>` does, and never falls back to the unwrapped CLI.
+pub(super) fn cli_command(
     options: &ClaudeLaunchOptions,
     prepared: Option<Vec<OsString>>,
     env: &ChildEnvironment,
-    flags: Vec<OsString>,
 ) -> Result<Vec<OsString>, ClientError> {
-    let mut argv = match prepared {
+    let argv = match prepared {
         Some(argv) if argv.is_empty() => {
             return Err(ClientError::Launch(
                 "empty prepared Claude launch argv".into(),
@@ -261,8 +267,76 @@ pub(super) fn command(
             "refusing to run a .bat/.cmd Claude CLI through cmd.exe".into(),
         ));
     }
-    argv.extend(flags);
     Ok(argv)
+}
+
+/// `_check_claude_version` (`:799-800,1144-1185`): run `<cli> -v` and warn below the
+/// SDK minimum. Advisory only, so every failure is ignored. The probe uses the same
+/// argv prefix and scrubbed environment as the session; Python gives it the raw
+/// daemon environment. The skip is read from the daemon's environment alone.
+pub(super) async fn check_version(
+    options: &ClaudeLaunchOptions,
+    cli: &[OsString],
+    env: &ChildEnvironment,
+) {
+    if env_get(&options.parent_env, "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK")
+        .is_some_and(|value| !value.is_empty())
+    {
+        return;
+    }
+    let Ok(mut child) = tokio::process::Command::new(&cli[0])
+        .args(&cli[1..])
+        .arg("-v")
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdout) = child.stdout.take() {
+        // One read, as anyio's `stdout.receive()` with its default `max_bytes`.
+        let mut chunk = vec![0; 65_536];
+        if let Ok(Ok(length)) =
+            tokio::time::timeout(VERSION_PROBE_TIMEOUT, stdout.read(&mut chunk)).await
+            && let Ok(output) = std::str::from_utf8(&chunk[..length])
+            && let Some(version) = unsupported_version(output)
+        {
+            log::warn!(
+                "Claude Code version {version} at {} is unsupported in the Agent SDK. Minimum required version is 2.0.0. Some features may not work correctly.",
+                Path::new(&cli[0]).display()
+            );
+        }
+    }
+    super::terminate(&mut child);
+    let _ = child.wait().await;
+}
+
+/// The leading `[0-9]+\.[0-9]+\.[0-9]+` of the stripped output when it is below
+/// `MINIMUM_CLAUDE_CODE_VERSION`.
+fn unsupported_version(output: &str) -> Option<&str> {
+    // `str.strip` also strips U+001C..U+001F.
+    let output = output
+        .trim_start_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
+    let mut rest = output;
+    let mut parts = [0_u64; 3];
+    for (index, part) in parts.iter_mut().enumerate() {
+        if index > 0 {
+            rest = rest.strip_prefix('.')?;
+        }
+        let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &rest[..rest.len() - after.len()];
+        if digits.is_empty() {
+            return None;
+        }
+        // A component past `u64` is above any minimum.
+        *part = digits.parse().unwrap_or(u64::MAX);
+        rest = after;
+    }
+    (parts < MINIMUM_CLAUDE_CODE_VERSION).then(|| &output[..output.len() - rest.len()])
 }
 
 #[cfg(test)]
@@ -279,6 +353,20 @@ mod tests {
             mcp_config(Some(&servers)).unwrap().unwrap(),
             r#"{"mcpServers": {"wire": {"type": "sdk", "name": "wire"}, "ext": {"command": "caf\u00e9", "args": ["a", 1, null]}}}"#
         );
+    }
+
+    #[test]
+    fn version_parsing_matches_the_sdk_prefix_regex() {
+        assert_eq!(
+            unsupported_version("\n\u{1c}1.10.3-beta (Claude Code)"),
+            Some("1.10.3")
+        );
+        for supported in ["2.0.0", "10.0.0", "99999999999999999999.0.0"] {
+            assert_eq!(unsupported_version(supported), None, "{supported}");
+        }
+        for unmatched in ["", "v1.0.0", "1.0", "1..0", "1.0.x"] {
+            assert_eq!(unsupported_version(unmatched), None, "{unmatched}");
+        }
     }
 
     #[test]
