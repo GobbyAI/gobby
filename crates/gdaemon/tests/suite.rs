@@ -154,6 +154,10 @@ mod mcp_registry_hook;
 #[path = "mcp_rest.rs"]
 mod mcp_rest;
 
+#[cfg(unix)]
+#[path = "mcp_rest_cancel.rs"]
+mod mcp_rest_cancel;
+
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
 

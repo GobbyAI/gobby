@@ -97,7 +97,7 @@ const DISPATCH_PROJECT: &str = "4b000000-0000-4000-8000-0000000000cc";
 /// A project only the endpoint names.
 const OTHER_PROJECT: &str = "4b000000-0000-4000-8000-0000000000ee";
 /// The session an agent bearer is bound to.
-const AGENT_SESSION: &str = "4b000000-0000-4000-8000-0000000000ab";
+pub(crate) const AGENT_SESSION: &str = "4b000000-0000-4000-8000-0000000000ab";
 /// The machine the agent bearer names.
 const AGENT_MACHINE: &str = "4c000000-0000-4000-8000-0000000000dd";
 const TICKET: &str = "fixture-rest-ticket";
@@ -108,7 +108,7 @@ const DEFAULT_TOOL_TIMEOUT: f64 = 30.0;
 const WRAPPER: &str = "x-gobby-mcp-wrapper-protocol-version";
 const CLI_INTERNAL: &str = "x-gobby-cli-internal";
 const BREAK_GLASS: &str = "fixture-rest-break-glass";
-const SIGNING_KEY: [u8; 32] = [13; 32];
+pub(crate) const SIGNING_KEY: [u8; 32] = [13; 32];
 const FORGING_KEY: [u8; 32] = [14; 32];
 /// A loopback peer, which break-glass needs.
 const PEER: &str = "127.0.0.1:4000";
@@ -555,7 +555,7 @@ impl LeaseStore for CountingLeases {
 }
 
 /// Hub state under which every agent capability is live.
-struct EveryAgentLive;
+pub(crate) struct EveryAgentLive;
 
 impl AgentAuthority for EveryAgentLive {
     fn is_live<'a>(
@@ -684,7 +684,7 @@ impl Hub {
 // The doors.
 
 /// A Gobby home holding the agent bearers' signing key and the break-glass credential.
-fn credential_home() -> tempfile::TempDir {
+pub(crate) fn credential_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().expect("a temporary gobby home");
     write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
     let mut file = OpenOptions::new()
@@ -699,7 +699,7 @@ fn credential_home() -> tempfile::TempDir {
 }
 
 /// An agent bearer bound to [`AGENT_SESSION`], signed with `key`.
-fn agent_bearer(key: &[u8; 32]) -> String {
+pub(crate) fn agent_bearer(key: &[u8; 32]) -> String {
     let token = mint_agent_token(
         key,
         &AgentTokenClaims {
@@ -1252,7 +1252,9 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
             REMOTE: [{"name": "remote_tool", "brief": "r"}],
             NATIVE: [{"name": "large_tool", "brief": "q"}],
         }});
-        fixture.route("GET /api/mcp/tools", 200, python_all);
+        fixture.route("GET /api/mcp/tools", 200, python_all.clone());
+        let no_metrics = "/api/mcp/tools?include_metrics=False";
+        fixture.route(&format!("GET {no_metrics}"), 200, python_all);
         let filtered = format!("/api/mcp/tools?server_filter={NATIVE}");
         fixture.route(
             &format!("GET {filtered}"),
@@ -1271,6 +1273,7 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
             Req::get(&unknown).agent(),
             Req::get(&internal),
             Req::get("/api/mcp/tools"),
+            Req::get(no_metrics),
             Req::get(&filtered),
             Req::get(&odd),
             break_glass,
@@ -1280,6 +1283,10 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
             replies.push(fixture.send(&request).await);
         }
         let alone = json!({"success": true, "tools": all_native(), "tool_count": 3});
+        let every = ok(json!({"success": true, "tools": {
+            REMOTE: [{"name": "remote_tool", "brief": "r"}],
+            NATIVE: [native("large_tool"), native("native_tool"), native("failing_tool")],
+        }}));
         assert_eq!(
             replies,
             [
@@ -1295,10 +1302,8 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
                 })),
                 ok(alone.clone()),
                 ok(alone),
-                ok(json!({"success": true, "tools": {
-                    REMOTE: [{"name": "remote_tool", "brief": "r"}],
-                    NATIVE: [native("large_tool"), native("native_tool"), native("failing_tool")],
-                }})),
+                every.clone(),
+                every,
                 ok(json!({"success": true, "tools": {NATIVE: all_native()}})),
                 ok(python_odd),
                 ok(python_one),
