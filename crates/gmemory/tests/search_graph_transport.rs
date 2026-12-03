@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -38,7 +38,11 @@ fn compact_row(columns: &[&str], values: &[(u8, &str)]) -> String {
     response
 }
 
-async fn serve_graph_connection(stream: TcpStream, vector_queries: Arc<AtomicUsize>) {
+async fn serve_graph_connection(
+    stream: TcpStream,
+    vector_queries: Arc<AtomicUsize>,
+    traversal_timeouts: Arc<Mutex<Vec<String>>>,
+) {
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
     while stream.read_line(&mut line).await.unwrap() != 0 {
@@ -72,6 +76,17 @@ async fn serve_graph_connection(stream: TcpStream, vector_queries: Arc<AtomicUsi
                 }
             } else if cypher.contains("$memory_link_limit") {
                 compact_row(&["entity_key", "memory_id"], &[(2, "seed"), (2, HIDDEN)])
+            } else if cypher.contains("AS related_entity_key") {
+                assert_eq!(args[4], "timeout");
+                traversal_timeouts.lock().unwrap().push(args[5].clone());
+                compact_row(
+                    &["source_key", "related_entity_key"],
+                    &[(2, "seed"), (2, "neighbor")],
+                )
+            } else if cypher.contains("RETURN DISTINCT m.memory_id") {
+                assert_eq!(args[4], "timeout");
+                traversal_timeouts.lock().unwrap().push(args[5].clone());
+                compact_row(&["memory_id"], &[(2, HIDDEN)])
             } else {
                 "*3\r\n*0\r\n*0\r\n*0\r\n".to_owned()
             }
@@ -105,11 +120,17 @@ async fn graph_hybrid_search_keeps_keyword_leg_when_falkor_times_out() {
     let graph = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let graph_address = graph.local_addr().unwrap();
     let vector_queries = Arc::new(AtomicUsize::new(0));
+    let traversal_timeouts = Arc::new(Mutex::new(Vec::new()));
     let graph_server = tokio::spawn({
         let vector_queries = Arc::clone(&vector_queries);
+        let traversal_timeouts = Arc::clone(&traversal_timeouts);
         async move {
             while let Ok((stream, _)) = graph.accept().await {
-                tokio::spawn(serve_graph_connection(stream, Arc::clone(&vector_queries)));
+                tokio::spawn(serve_graph_connection(
+                    stream,
+                    Arc::clone(&vector_queries),
+                    Arc::clone(&traversal_timeouts),
+                ));
             }
         }
     });
@@ -143,6 +164,7 @@ async fn graph_hybrid_search_keeps_keyword_leg_when_falkor_times_out() {
             "databases.falkordb.graph_name": GRAPH_NAME,
             "databases.falkordb.graph_search": true,
             "databases.falkordb.graph_min_score": 0.7,
+            "memory.graph_related_expansion_timeout_seconds": 0.5,
         }),
     )
     .await;
@@ -173,6 +195,11 @@ async fn graph_hybrid_search_keeps_keyword_leg_when_falkor_times_out() {
     assert_eq!(degraded["results"][0]["search_via"], "keyword");
     assert!(degraded["results"][0]["undecayed_similarity"].is_null());
     assert_eq!(vector_queries.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *traversal_timeouts.lock().unwrap(),
+        ["14000", "14000"],
+        "the prompt neighbor reply reached the related-link query under the sub-second budget"
+    );
     graph_server.abort();
     server.abort();
 }
