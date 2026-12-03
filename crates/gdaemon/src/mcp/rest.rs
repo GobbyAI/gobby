@@ -566,7 +566,7 @@ async fn call(
     drop(encoded);
     // A Native registry server is the gateway's own, which Python's checks never cover. For
     // any other, the call route asks even for an unmarked Proxy call, for Python's server
-    // checks alone: a staging cost until MCP server resolution is native.
+    // checks alone (staging); the name they resolve, maybe a Native entry, is classified anew.
     let checked = !per_tool && ready.tools.registry().tools(&rest.server).next().is_none();
     let reply = if native || pass_runs || checked {
         let arguments = Value::Object(rest.arguments.clone());
@@ -592,6 +592,8 @@ async fn call(
     {
         return Outcome::Answer(answer);
     }
+    let backend = ready.tools.table().backend(&rest.server, &rest.tool);
+    let native = backend == Backend::Native;
     let context = if let Some(reply) = reply.filter(|_| native || pass_runs) {
         // An unbound pass-running call is never dispatched natively: Python answers it. A
         // Proxy call goes to the endpoint, behind which Python dispatches it anyway.
