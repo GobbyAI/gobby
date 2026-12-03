@@ -14,6 +14,8 @@
 
 mod adapters;
 #[cfg(test)]
+mod auth_keys;
+#[cfg(test)]
 mod auth_login;
 #[cfg(test)]
 mod auth_status;
