@@ -32,7 +32,8 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::grant::presentation::{sign_grant, signature_matches};
 use gobby_core::grant::{
     AGENT_RUN_HEADER, CALLER_PROJECT_HEADER, GRANT_HEADER, GrantBundle, MANAGED_EXECUTION_HEADER,
-    SESSION_HEADER, encode_grant_header, expected_schema_identity, parse_grant_json,
+    SESSION_HEADER, TARGET_PROJECT_HEADER, encode_grant_header, expected_schema_identity,
+    parse_grant_json,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -459,6 +460,7 @@ impl Recipe<'_> {
     }
 
     /// A run token's headers: the bearer, the run and session, and the caller project when bound.
+    /// The recorder names the project in `X-Gobby-Project-Id`, which a case's own header replaces.
     fn run_headers(
         &self,
         principal: &seed::Principal,
@@ -474,7 +476,7 @@ impl Recipe<'_> {
             header(SESSION_HEADER, &principal.session_id),
         ];
         if bound {
-            headers.push(header(CALLER_PROJECT_HEADER, &principal.project_id));
+            headers.push(header(TARGET_PROJECT_HEADER, &principal.project_id));
         }
         headers
     }
@@ -512,7 +514,7 @@ impl Recipe<'_> {
                 let minting = vec![
                     bearer(&self.token(principal, "session", TOKEN_MAX_TTL_SECONDS)),
                     header(SESSION_HEADER, &principal.session_id),
-                    header(CALLER_PROJECT_HEADER, &principal.project_id),
+                    header(TARGET_PROJECT_HEADER, &principal.project_id),
                 ];
                 return self.cookie(minting, false).await;
             }
@@ -521,7 +523,7 @@ impl Recipe<'_> {
                 vec![
                     bearer(&self.token(principal, "session", TOKEN_MAX_TTL_SECONDS)),
                     header(SESSION_HEADER, &principal.session_id),
-                    header(CALLER_PROJECT_HEADER, &principal.project_id),
+                    header(TARGET_PROJECT_HEADER, &principal.project_id),
                 ]
             }
             ("agent_run", label) => {
@@ -554,7 +556,7 @@ impl Recipe<'_> {
                         principal.execution_id.as_deref().unwrap_or_default(),
                     ),
                     header(SESSION_HEADER, &principal.session_id),
-                    header(CALLER_PROJECT_HEADER, &principal.project_id),
+                    header(TARGET_PROJECT_HEADER, &principal.project_id),
                 ]
             }
             // `recorder_v3_credentials._maintenance_token`: the bearer alone.
