@@ -15,6 +15,7 @@ use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use gobby_core::admission::{Refusal, py_strip};
+use gobby_core::database_concurrency::pool_budget::PoolBudget;
 use gobby_core::postgres_pool::Pool;
 use tokio::sync::Semaphore;
 
@@ -146,16 +147,19 @@ where
 /// An email `normalize_user_email` refuses, or one no user holds, is checked against the
 /// dummy hash, so it costs the same derivation as a wrong password.
 ///
-/// Python runs it on the database executor (`src/gobby/servers/http.py:587-589`), whose
-/// `executor_max_workers` threads bound how many run at once; the rest queue. `permits` is
-/// that bound here.
+/// Python runs all of it, the user lookup included, on one thread of the database executor
+/// (`src/gobby/servers/http.py:587-589`, `src/gobby/app_context.py:173-177`), whose
+/// `executor_max_workers` threads bound how many run at once; the rest wait in its queue and
+/// none is refused. One of `permits`, sized by [`verification_permits`], stands for that
+/// thread: it is awaited before the lookup and held until the derivation returns, even when
+/// the request is dropped first, as Python's thread runs on after its caller is cancelled.
 ///
 /// # Errors
 ///
 /// The user lookup failed.
 pub(super) async fn verify_password<K>(
     pool: &Pool,
-    _permits: &Semaphore,
+    permits: &Arc<Semaphore>,
     kdf: &Arc<K>,
     email: &str,
     password: &str,
@@ -163,6 +167,8 @@ pub(super) async fn verify_password<K>(
 where
     K: PasswordKdf + Send + Sync + 'static,
 {
+    // The permits are never closed, so this waits and is never refused.
+    let permit = Arc::clone(permits).acquire_owned().await?;
     let user = match normalize_user_email(email) {
         Some(email) => user_by_email(pool, email).await?,
         None => None,
@@ -173,12 +179,23 @@ where
         .to_owned();
     let kdf = Arc::clone(kdf);
     let password = password.to_owned();
-    // Argon2id is CPU-bound work, as Python runs it in `run_db`'s thread.
+    // Argon2id is CPU-bound work, as Python runs it on the executor's thread.
     let matches = tokio::task::spawn_blocking(move || {
-        verify_password_hash_with(kdf.as_ref(), &password, &stored_hash)
+        let matches = verify_password_hash_with(kdf.as_ref(), &password, &stored_hash);
+        drop(permit);
+        matches
     })
     .await?;
     Ok(user.filter(|_| matches).map(|(user_id, _)| user_id))
+}
+
+/// The verification permits login and `keys/bootstrap` share: one per thread of Python's
+/// database executor, whose size is the resolved `database_concurrency.executor_max_workers`
+/// (`src/gobby/runner_init/storage.py:104-111`).
+pub fn verification_permits(budget: &PoolBudget) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(
+        budget.resolution.executor_max_workers as usize,
+    ))
 }
 
 /// `LocalUserManager.get_by_email` after normalization: the id and stored hash of the user

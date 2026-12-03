@@ -14,11 +14,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use gobby_core::database_concurrency::MIN_EXECUTOR_WORKERS;
+use gobby_core::database_concurrency::pool_budget::{StoredKeys, resolve_pool_budget};
+use gobby_core::database_concurrency::{MIN_EXECUTOR_WORKERS, PostgresCapacity};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use tokio::sync::Semaphore;
 
-use crate::auth_family::login::verify_password;
+use crate::auth_family::login::{verification_permits, verify_password};
 use crate::auth_family::password::{DIGEST_LEN, PasswordKdf};
 
 /// An email `normalize_user_email` refuses (`src/gobby/identity.py:40-47`), so every
@@ -120,6 +121,28 @@ async fn finish(
         results.push(result.map_err(|error| error.to_string()));
     }
     results
+}
+
+/// The permits number the executor's threads: a stored `executor_max_workers` of 11, which
+/// Python's `DatabaseExecutor(max_workers=...)` takes as resolved
+/// (`src/gobby/runner_init/storage.py:104-111`), gives 11 permits.
+#[test]
+fn permits_number_the_resolved_executor_workers() {
+    let stored = StoredKeys {
+        executor_max_workers: Some("11".to_owned()),
+        ..StoredKeys::default()
+    };
+    let capacity = PostgresCapacity {
+        max_connections: 100,
+        superuser_reserved_connections: 3,
+        reserved_connections: 0,
+    };
+    let budget = resolve_pool_budget(&stored, &capacity, 8).expect("11 workers fit the pool");
+
+    let permits = verification_permits(&budget);
+
+    assert_eq!(budget.resolution.executor_max_workers, 11);
+    assert_eq!(permits.available_permits(), 11);
 }
 
 #[tokio::test]
