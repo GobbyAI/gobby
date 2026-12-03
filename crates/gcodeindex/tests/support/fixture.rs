@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use gobby_codeindex::CodeIndexFamily;
 use gobby_core::admission::{Admission, Caller};
-use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
@@ -106,7 +106,7 @@ impl Fixture {
     pub fn router(&self, graph_enabled: bool) -> Router {
         family()
             .router()
-            .with_state(self.context(self.home(graph_enabled)))
+            .with_state(self.context(self.home(graph_enabled), Extensions::new()))
     }
 
     pub fn home(&self, graph_enabled: bool) -> &Path {
@@ -121,7 +121,7 @@ impl Fixture {
         &self.run
     }
 
-    fn context(&self, home: &Path) -> FamilyContext {
+    pub fn context(&self, home: &Path, extensions: Extensions) -> FamilyContext {
         let base = FamilyContext::unconfigured();
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let pool = Pool::build(
@@ -144,7 +144,7 @@ impl Fixture {
             degraded: Default::default(),
             config_publisher,
             startup: None,
-            extensions: Default::default(),
+            extensions,
         })
     }
 }

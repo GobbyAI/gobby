@@ -389,6 +389,17 @@ impl Presenter {
         }
     }
 
+    /// The headers of this credential, and the grant header `grant`.
+    pub(crate) fn headers(&self, grant: Option<&str>) -> Vec<(String, String)> {
+        let grant = grant.map(|grant| ("x-gobby-runtime-grant", grant.to_owned()));
+        self.headers
+            .iter()
+            .cloned()
+            .chain(grant)
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect()
+    }
+
     /// This credential's POST of `route` for `project`, presenting the grant header `grant`.
     pub(crate) fn post(
         &self,
@@ -406,11 +417,8 @@ impl Presenter {
         let mut request = Request::post(uri)
             .header("host", "127.0.0.1:60887")
             .header("content-type", "application/json");
-        for (name, value) in &self.headers {
-            request = request.header(*name, value);
-        }
-        if let Some(grant) = grant {
-            request = request.header("x-gobby-runtime-grant", grant);
+        for (name, value) in self.headers(grant) {
+            request = request.header(name, value);
         }
         request.body(body).expect("request")
     }
