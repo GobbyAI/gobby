@@ -10,7 +10,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use fernet::Fernet;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use openssl::md::Md;
 use openssl::pkey::Id;
 use openssl::pkey_ctx::PkeyCtx;
@@ -57,11 +57,18 @@ fn database(error: impl std::error::Error + Send + Sync + 'static) -> SecretErro
     SecretError::Database(Box::new(error))
 }
 
+impl From<TransactionError> for SecretError {
+    fn from(error: TransactionError) -> Self {
+        database(error)
+    }
+}
+
 pub struct SecretStore {
     pool: Arc<Pool>,
     home: PathBuf,
     kek_passphrase: Option<String>,
-    envelope: OnceCell<Envelope>,
+    /// Only key material that is committed.
+    envelope: OnceCell<Arc<Envelope>>,
 }
 
 struct Envelope {
@@ -75,6 +82,14 @@ impl Envelope {
             cipher: Fernet::new(dek).ok_or(SecretError::Unavailable)?,
             seal_key: seal_key(dek)?,
         })
+    }
+
+    fn decrypt(&self, encrypted: &str) -> Result<String, SecretError> {
+        let value = self
+            .cipher
+            .decrypt_at_time(encrypted, None, UNCHECKED_TIME)
+            .map_err(|_| SecretError::Undecryptable)?;
+        String::from_utf8(value).map_err(|_| SecretError::Undecryptable)
     }
 }
 
@@ -102,31 +117,51 @@ impl SecretStore {
         self
     }
 
+    /// Loads the key material, or creates it on a hub that has none.
     pub async fn ensure_ready(&self) -> Result<(), SecretError> {
         self.envelope().await.map(|_| ())
+    }
+
+    /// Loads the key material of a hub that has some, and writes nothing.
+    pub(crate) async fn preload(&self) -> Result<(), SecretError> {
+        if self.envelope.initialized() {
+            return Ok(());
+        }
+        let material = self
+            .pool
+            .transaction(None, async |tx| key_material(tx).await)
+            .await?;
+        if let Some(material) = material {
+            let load = || async { self.unwrap_envelope(&material).await.map(Arc::new) };
+            self.envelope.get_or_try_init(load).await?;
+        }
+        Ok(())
     }
 
     pub async fn secret(&self, name: &str) -> Result<Option<String>, SecretError> {
         let Some(encrypted) = self.encrypted_value(&name.trim().to_lowercase()).await? else {
             return Ok(None);
         };
-        self.decrypt(&encrypted).await.map(Some)
+        self.envelope().await?.decrypt(&encrypted).map(Some)
     }
 
     /// The plaintext of a stored `encrypted_value`.
-    pub(crate) async fn decrypt(&self, encrypted: &str) -> Result<String, SecretError> {
-        let value = self
-            .envelope()
-            .await?
-            .cipher
-            .decrypt_at_time(encrypted, None, UNCHECKED_TIME)
-            .map_err(|_| SecretError::Undecryptable)?;
-        String::from_utf8(value).map_err(|_| SecretError::Undecryptable)
+    pub(crate) async fn decrypt_in(
+        &self,
+        tx: &Transaction<'_>,
+        encrypted: &str,
+    ) -> Result<String, SecretError> {
+        self.envelope_in(tx).await?.decrypt(encrypted)
     }
 
     /// The `encrypted_value` that [`Self::secret`] decrypts to `plaintext`.
-    pub(crate) async fn encrypt(&self, plaintext: &str) -> Result<String, SecretError> {
-        Ok(self.envelope().await?.cipher.encrypt(plaintext.as_bytes()))
+    pub(crate) async fn encrypt_in(
+        &self,
+        tx: &Transaction<'_>,
+        plaintext: &str,
+    ) -> Result<String, SecretError> {
+        let envelope = self.envelope_in(tx).await?;
+        Ok(envelope.cipher.encrypt(plaintext.as_bytes()))
     }
 
     pub async fn seal(&self, plaintext: &[u8], aad: &[u8]) -> Result<String, SecretError> {
@@ -147,23 +182,40 @@ impl SecretStore {
             .map_err(unavailable)?
     }
 
-    async fn envelope(&self) -> Result<&Envelope, SecretError> {
-        self.envelope.get_or_try_init(|| self.load_envelope()).await
+    async fn envelope(&self) -> Result<&Arc<Envelope>, SecretError> {
+        let load = || {
+            self.pool
+                .transaction(None, async |tx| self.load_envelope(tx).await)
+        };
+        self.envelope.get_or_try_init(load).await
     }
 
-    async fn load_envelope(&self) -> Result<Envelope, SecretError> {
-        let dek = match self.key_material().await? {
-            Some(material) => self.unwrap_dek(&material).await?,
+    /// The envelope as `tx` sees it, with no second connection. One loaded here is not
+    /// cached, because `tx` may have created it and may still roll back.
+    async fn envelope_in(&self, tx: &Transaction<'_>) -> Result<Arc<Envelope>, SecretError> {
+        match self.envelope.get() {
+            Some(envelope) => Ok(Arc::clone(envelope)),
+            None => self.load_envelope(tx).await,
+        }
+    }
+
+    async fn load_envelope(&self, tx: &Transaction<'_>) -> Result<Arc<Envelope>, SecretError> {
+        let envelope = match key_material(tx).await? {
+            Some(material) => self.unwrap_envelope(&material).await?,
             None => {
                 // Python's guard: a missing envelope beside encrypted secrets is
                 // corruption, and a fresh DEK would strand those secrets.
-                if self.secrets_exist().await? {
+                if secrets_exist(tx).await? {
                     return Err(SecretError::Unavailable);
                 }
-                self.initialize_dek().await?
+                self.initialize_envelope(tx).await?
             }
         };
-        Envelope::new(&dek)
+        Ok(Arc::new(envelope))
+    }
+
+    async fn unwrap_envelope(&self, material: &KeyMaterial) -> Result<Envelope, SecretError> {
+        Envelope::new(&self.unwrap_dek(material).await?)
     }
 
     async fn encrypted_value(&self, name: &str) -> Result<Option<String>, SecretError> {
@@ -179,60 +231,25 @@ impl SecretStore {
         row.map(|row| row.try_get(0).map_err(database)).transpose()
     }
 
-    async fn secrets_exist(&self) -> Result<bool, SecretError> {
-        let client = self.pool.get().await.map_err(database)?;
-        let row = client
-            .query_opt("SELECT 1 FROM secrets LIMIT 1", &[])
-            .await
-            .map_err(database)?;
-        Ok(row.is_some())
-    }
-
-    async fn key_material(&self) -> Result<Option<KeyMaterial>, SecretError> {
-        let client = self.pool.get().await.map_err(database)?;
-        let row = client
-            .query_opt(
-                "SELECT wrapped_dek, kek_posture, kek_salt, kek_kdf_n, kek_kdf_r, kek_kdf_p \
-                 FROM secret_key_material WHERE id = $1",
-                &[&KEY_MATERIAL_ID],
-            )
-            .await
-            .map_err(database)?;
-        row.map(|row| -> Result<KeyMaterial, SecretError> {
-            Ok(KeyMaterial {
-                wrapped_dek: row.try_get(0).map_err(database)?,
-                posture: row.try_get(1).map_err(database)?,
-                salt: row.try_get(2).map_err(database)?,
-                n: row.try_get(3).map_err(database)?,
-                r: row.try_get(4).map_err(database)?,
-                p: row.try_get(5).map_err(database)?,
-            })
-        })
-        .transpose()
-    }
-
-    async fn initialize_dek(&self) -> Result<String, SecretError> {
+    async fn initialize_envelope(&self, tx: &Transaction<'_>) -> Result<Envelope, SecretError> {
         let kek = self.kek_file_or_create().await?;
         let dek = Fernet::generate_key();
         let wrapped = Fernet::new(&kek)
             .ok_or(SecretError::Unavailable)?
             .encrypt(dek.as_bytes());
-        let client = self.pool.get().await.map_err(database)?;
-        let inserted = client
+        let inserted = tx
             .query_opt(
                 "INSERT INTO secret_key_material (id, wrapped_dek, kek_posture) \
                  VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id",
                 &[&KEY_MATERIAL_ID, &wrapped, &POSTURE_KEY_FILE],
             )
-            .await
-            .map_err(database)?;
-        drop(client);
+            .await?;
         if inserted.is_some() {
-            return Ok(dek);
+            return Envelope::new(&dek);
         }
         // Lost the insert race: the winner's row is authoritative.
-        let winner = self.key_material().await?.ok_or(SecretError::Unavailable)?;
-        self.unwrap_dek(&winner).await
+        let winner = key_material(tx).await?.ok_or(SecretError::Unavailable)?;
+        self.unwrap_envelope(&winner).await
     }
 
     async fn unwrap_dek(&self, material: &KeyMaterial) -> Result<String, SecretError> {
@@ -280,6 +297,32 @@ impl SecretStore {
             .await
             .map_err(unavailable)?
     }
+}
+
+async fn secrets_exist(tx: &Transaction<'_>) -> Result<bool, SecretError> {
+    let row = tx.query_opt("SELECT 1 FROM secrets LIMIT 1", &[]).await?;
+    Ok(row.is_some())
+}
+
+async fn key_material(tx: &Transaction<'_>) -> Result<Option<KeyMaterial>, SecretError> {
+    let row = tx
+        .query_opt(
+            "SELECT wrapped_dek, kek_posture, kek_salt, kek_kdf_n, kek_kdf_r, kek_kdf_p \
+             FROM secret_key_material WHERE id = $1",
+            &[&KEY_MATERIAL_ID],
+        )
+        .await?;
+    row.map(|row| -> Result<KeyMaterial, SecretError> {
+        Ok(KeyMaterial {
+            wrapped_dek: row.try_get(0).map_err(database)?,
+            posture: row.try_get(1).map_err(database)?,
+            salt: row.try_get(2).map_err(database)?,
+            n: row.try_get(3).map_err(database)?,
+            r: row.try_get(4).map_err(database)?,
+            p: row.try_get(5).map_err(database)?,
+        })
+    })
+    .transpose()
 }
 
 fn kdf_param(value: Option<i32>, default: u64) -> Result<u64, SecretError> {

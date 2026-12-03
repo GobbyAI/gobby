@@ -182,10 +182,15 @@ fn mutate(case: &MutationCase) -> Result<Result<Accepted, CandidateError>> {
             })
             .collect(),
     };
+    let secrets = case
+        .stored_secrets
+        .iter()
+        .map(|(name, plaintext)| (name.clone(), Ok(plaintext.clone())))
+        .collect();
     Ok(validate_candidate(
         &patch,
         &stored,
-        &case.stored_secrets,
+        secrets,
         case.allow_internal,
     ))
 }
@@ -203,6 +208,7 @@ fn mutations_match_python() -> Result<()> {
                 case.invalid == Some(message) && case.key == key
             }
             Err(CandidateError::Internal(message)) => case.integrity == Some(message),
+            Err(CandidateError::Secret(_)) => false,
         };
         if !matches {
             differences.push(format!("{}: {:?}", case.name, mutate(&case)?));

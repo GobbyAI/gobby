@@ -10,7 +10,8 @@ use super::interpret::{self, Refusal};
 use super::messages::{self, LineError, Loc};
 use super::{Resolved, ValueError, carrier, validate_value};
 use crate::json::Json;
-use crate::pystr::{lower, repr, strip};
+use crate::pystr::{lower, repr};
+use crate::secret_write::{SecretWriteError, normalize_secret_name};
 
 /// What a stored secret reference starts with; the secret's name follows.
 pub(crate) const REFERENCE: &str = "$secret:";
@@ -85,6 +86,9 @@ pub enum CandidateError {
     /// The stored config, not the request, cannot be assembled or judged.
     #[error("{0}")]
     Internal(String),
+    /// A stored secret the patch names cannot be read.
+    #[error(transparent)]
+    Secret(#[from] SecretWriteError),
 }
 
 /// Why stored values give no config.
@@ -241,12 +245,12 @@ fn put(entries: &mut Vec<(String, Json)>, key: &str, value: Json) {
     }
 }
 
-/// Applies `patch` to `stored` and validates the whole result. `secrets` holds the
-/// plaintext of every stored secret the patch's values may name, by normalized name.
+/// Applies `patch` to `stored` and validates the whole result. `secrets` holds the read of
+/// every stored secret the patch's values may name, by normalized name.
 pub fn validate_candidate(
     patch: &ConfigPatch,
     stored: &StoredConfig,
-    secrets: &BTreeMap<String, String>,
+    mut secrets: BTreeMap<String, Result<String, SecretWriteError>>,
     allow_internal: bool,
 ) -> Result<Accepted, CandidateError> {
     let mut overrides = stored.overrides.clone();
@@ -273,17 +277,20 @@ pub fn validate_candidate(
                 .get(key)
                 .is_none_or(|binding| binding.reference != reference)
             {
-                let plaintext = secrets.get(&lower(strip(name))).ok_or_else(|| {
+                let name = normalize_secret_name(name);
+                let plaintext = secrets.remove(&name).ok_or_else(|| {
                     invalid(
                         key,
                         format!("Secret reference for {} cannot be resolved", repr(key)),
                     )
-                })?;
+                })??;
+                // Another key may name the same secret.
+                secrets.insert(name, Ok(plaintext.clone()));
                 bindings.insert(
                     key.clone(),
                     Binding {
                         reference: reference.to_string(),
-                        plaintext: Some(plaintext.clone()),
+                        plaintext: Some(plaintext),
                     },
                 );
             }

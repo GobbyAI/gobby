@@ -111,6 +111,7 @@ impl From<CandidateError> for ConfigWriteError {
         match error {
             CandidateError::Invalid { message, key } => ConfigWriteError::Invalid { message, key },
             CandidateError::Internal(message) => ConfigWriteError::Internal(message),
+            CandidateError::Secret(error) => error.into(),
         }
     }
 }
@@ -129,17 +130,14 @@ pub async fn commit(
     write: &ConfigWrite<'_>,
 ) -> Result<Committed, ConfigWriteError> {
     check_request(write)?;
-    // Loaded now so the transaction needs no second connection. Only a write that meets a
+    // Loaded now to keep a slow key derivation out of the locks. Only a write that meets a
     // secret needs the key, and that one tries again and reports the failure.
-    let _ = store.ensure_ready().await;
+    let _ = store.preload().await;
     pool.transaction(None, async |tx| apply(tx, store, write).await)
         .await
 }
 
 /// Applies `write` inside the caller's transaction.
-///
-/// Call [`SecretStore::ensure_ready`] before opening `tx`: loading the key material
-/// takes a second connection from the pool.
 pub async fn commit_in(
     tx: &Transaction<'_>,
     store: &SecretStore,
@@ -150,7 +148,6 @@ pub async fn commit_in(
 }
 
 /// Takes the mutation lock and the revision row's, then reads the stored config.
-/// The same [`SecretStore::ensure_ready`] rule as [`commit_in`] applies.
 pub async fn locked_snapshot(
     tx: &Transaction<'_>,
     store: &SecretStore,
@@ -182,8 +179,8 @@ async fn apply(
     }
     let patch = patch.as_ref();
     admit(patch, &stored)?;
-    let secrets = named_secrets(tx, store, patch, &stored).await?;
-    let accepted = validate_candidate(patch, &stored, &secrets, write.allow_internal)?;
+    let secrets = named_secrets(tx, store, patch, &stored).await;
+    let accepted = validate_candidate(patch, &stored, secrets, write.allow_internal)?;
     let changed = effective_changes(patch, &accepted, &stored)?;
     if changed.is_empty() {
         return Ok(Committed { revision, changed });
@@ -408,7 +405,8 @@ fn admit(patch: &ConfigPatch, stored: &StoredConfig) -> Result<(), ConfigWriteEr
     let run = match stored.value(EMBEDDING_JOURNAL) {
         None | Some(Json::Null) => return Ok(()),
         Some(Json::Object(entries)) => entries.iter().find_map(|(name, value)| match value {
-            Json::Str(run) if name == "run_id" && !run.is_empty() => Some(run),
+            // `unknown` is what Python calls a run it cannot read.
+            Json::Str(run) if name == "run_id" && !run.is_empty() && run != "unknown" => Some(run),
             _ => None,
         }),
         Some(_) => None,
@@ -419,13 +417,14 @@ fn admit(patch: &ConfigPatch, stored: &StoredConfig) -> Result<(), ConfigWriteEr
     }))
 }
 
-/// The plaintexts of the secrets the patch newly points keys at, by normalized name.
+/// The secrets the patch newly points keys at, by normalized name. One that cannot be read
+/// is refused when validation reaches it, after any earlier refusal.
 async fn named_secrets(
     tx: &Transaction<'_>,
     store: &SecretStore,
     patch: &ConfigPatch,
     stored: &StoredConfig,
-) -> Result<BTreeMap<String, String>, ConfigWriteError> {
+) -> BTreeMap<String, Result<String, SecretWriteError>> {
     let mut secrets = BTreeMap::new();
     for (key, value) in &patch.values {
         let Json::Str(reference) = value else {
@@ -444,11 +443,12 @@ async fn named_secrets(
         if bound || !points {
             continue;
         }
-        if let Some(plaintext) = secret_write::get(tx, store, name).await? {
-            secrets.insert(normalize_secret_name(name), plaintext);
+        if let Some(secret) = secret_write::get(tx, store, name).await.transpose() {
+            // The first failure is the cause: a failed statement fails the later reads too.
+            secrets.entry(normalize_secret_name(name)).or_insert(secret);
         }
     }
-    Ok(secrets)
+    secrets
 }
 
 /// `_effective_changes`.
