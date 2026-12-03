@@ -40,12 +40,13 @@ impl DecisionHook {
                 _ => false,
             });
         }
+        let native_deny = fields
+            .get("hookSpecificOutput")
+            .and_then(|output| output.get("permissionDecision"))
+            .and_then(Value::as_str)
+            == Some("deny");
         if source == "grok"
-            && fields
-                .get("hookSpecificOutput")
-                .and_then(|output| output.get("permissionDecision"))
-                .and_then(Value::as_str)
-                == Some("deny")
+            && native_deny
             && !matches!(
                 fields.get("decision").and_then(Value::as_str),
                 Some("deny" | "block")
@@ -58,6 +59,7 @@ impl DecisionHook {
                 "continue" | "suppressOutput" => value.is_boolean(),
                 "reason" | "stopReason" | "systemMessage" => value.is_string(),
                 "decision" if source == "grok" => matches!(value.as_str(), Some("block" | "deny")),
+                "decision" if source == "codex" => value.as_str() == Some("block") && native_deny,
                 "hookSpecificOutput" => self.accepts_hook_output(source, value),
                 _ => false,
             })
