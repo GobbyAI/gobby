@@ -122,6 +122,9 @@ mod mcp_guards;
 #[path = "mcp_gw2_harness.rs"]
 mod mcp_gw2_harness;
 
+#[path = "mcp_gw2_stdio.rs"]
+mod mcp_gw2_stdio;
+
 #[path = "mcp_hosts.rs"]
 mod mcp_hosts;
 
