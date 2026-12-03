@@ -185,7 +185,7 @@ pub(super) fn run_claims(seat: &Seat, lifetime: i64) -> AgentClaims {
 }
 
 /// The verified claims of a tool_chat capability for `execution` in the seat's session.
-fn tool_claims(seat: &Seat, execution: Uuid, lifetime: i64) -> AgentClaims {
+pub(super) fn tool_claims(seat: &Seat, execution: Uuid, lifetime: i64) -> AgentClaims {
     let now = unix_now();
     AgentClaims {
         kind: "tool_chat".into(),
@@ -212,7 +212,7 @@ pub(super) fn agent_request(claims: &AgentClaims, body: &Value) -> Request<Body>
     caller_request(Caller::Agent(claims.clone()), body)
 }
 
-fn caller_request(caller: Caller, body: &Value) -> Request<Body> {
+pub(super) fn caller_request(caller: Caller, body: &Value) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
         .uri(HANDSHAKE_PATH)

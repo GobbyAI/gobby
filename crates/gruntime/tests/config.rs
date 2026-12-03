@@ -620,13 +620,17 @@ async fn proxied_handshake_check_reads_the_admitted_caller_class_not_the_key_hea
         actual.push((label, checked));
     }
 
-    // Only an admitted API key is checked; the unreachable hub then fails the check at
-    // the first published-state read.
+    // Only an admitted caller is checked. The API key's check fails at the first
+    // published-state read of the unreachable hub; the agent's body is one the handshake
+    // refuses, so a 200 is wrong before any read.
     assert_eq!(
         actual,
         vec![
             ("key header, no admission", ProxiedCheck::Skipped),
-            ("key header, an agent admitted", ProxiedCheck::Skipped),
+            (
+                "key header, an agent admitted",
+                ProxiedCheck::Mismatch("/status".into())
+            ),
             ("key header, unauthenticated", ProxiedCheck::Skipped),
             (
                 "an api key admitted, no key header",

@@ -103,7 +103,7 @@ fn assert_refused(answer: &Answer, case: &str) {
 }
 
 /// Runs `sql` with the execution as `$1` against the test's auth schema, named `{auth}`.
-async fn change(db: &TestDb, sql: &str, execution: Uuid) -> Result<()> {
+pub(super) async fn change(db: &TestDb, sql: &str, execution: Uuid) -> Result<()> {
     let sql = sql.replace("{auth}", &format!("\"{}\"", db.auth));
     let changed = db.admin().execute(&sql, &[&execution]).await?;
     ensure!(changed == 1, "the fixture changes one binding: {changed}");

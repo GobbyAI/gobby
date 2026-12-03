@@ -38,29 +38,29 @@ const AGENT_TOKEN_VECTORS: &str = include_str!(concat!(
 ));
 
 /// The two Python-minted managed tokens: an agent_run seat and a tool_chat execution.
-const MANAGED_CASES: [&str; 2] = [
+pub(super) const MANAGED_CASES: [&str; 2] = [
     "minted_agent_run_token_timed_verifies",
     "minted_tool_chat_token_verifies",
 ];
 
 /// The nonce REC-PILOT recorded for the managed challenge (a1_runtime_challenge_managed_ok).
-const NONCE: &str = "c3ludGhldGljLW5vbmNl";
+pub(super) const NONCE: &str = "c3ludGhldGljLW5vbmNl";
 
 /// A pool that never connects: the challenge reads no database.
 const UNREACHABLE_HUB: &str = "postgresql://test@127.0.0.1:1/test";
 
 /// One Python-minted managed token: the claims its payload carries and the proof Python
 /// answers for them.
-struct Vector {
-    claims: Value,
-    proof: String,
+pub(super) struct Vector {
+    pub(super) claims: Value,
+    pub(super) proof: String,
 }
 
 fn vectors_document() -> Result<Value> {
     Ok(serde_json::from_str(AGENT_TOKEN_VECTORS)?)
 }
 
-fn signing_key() -> Result<[u8; 32]> {
+pub(super) fn signing_key() -> Result<[u8; 32]> {
     let hex = vectors_document()?["signing_key_hex"]
         .as_str()
         .ok_or_else(|| anyhow!("the vectors name their signing key"))?
@@ -93,7 +93,7 @@ fn hmac_hex(key: &[u8], message: &[u8]) -> Result<String> {
         .collect())
 }
 
-fn vector(name: &str) -> Result<Vector> {
+pub(super) fn vector(name: &str) -> Result<Vector> {
     let document = vectors_document()?;
     let case = document["cases"]
         .as_array()
@@ -124,7 +124,7 @@ fn vector(name: &str) -> Result<Vector> {
 
 /// A Gobby home with the machine identity, a bootstrap and `key` as the capability signing key
 /// file: a regular file of mode 0600 owned by this process.
-fn home_with_key(key: &[u8]) -> Result<tempfile::TempDir> {
+pub(super) fn home_with_key(key: &[u8]) -> Result<tempfile::TempDir> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -138,12 +138,12 @@ fn home_with_key(key: &[u8]) -> Result<tempfile::TempDir> {
     Ok(home)
 }
 
-fn runtime(home: &Path) -> Result<RuntimeFamily> {
+pub(super) fn runtime(home: &Path) -> Result<RuntimeFamily> {
     family(UNREACHABLE_HUB, home)
 }
 
 /// The public challenge as the front door hands it on: no credential, so `Unauthenticated`.
-fn challenge(body: &Value, authorization: Option<&str>) -> Request<Body> {
+pub(super) fn challenge(body: &Value, authorization: Option<&str>) -> Request<Body> {
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(CHALLENGE_PATH)
@@ -171,7 +171,7 @@ fn claimed(family: &RuntimeFamily, request: &Request<Body>) -> bool {
 }
 
 /// Python's `grant_error_response` body for a challenge rejection.
-fn rejection(code: &str, message: &str) -> Value {
+pub(super) fn rejection(code: &str, message: &str) -> Value {
     json!({"code": code, "error": code, "message": message})
 }
 
