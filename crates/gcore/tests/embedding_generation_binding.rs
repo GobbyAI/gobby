@@ -1,13 +1,13 @@
 #![cfg(feature = "postgres-pool")]
 
-use std::time::Duration;
+use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
 use gobby_core::{
     config::EmbeddingConfig,
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingConfigRow, EmbeddingGenerationError,
-        EmbeddingGenerationSnapshot, ProjectionSourceKind, managed_projection_targets,
-        serving_binding,
+        EmbeddingGenerationSnapshot, EmbeddingGenerationState, ProjectionSourceKind,
+        managed_projection_targets, serving_binding,
     },
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
@@ -23,6 +23,60 @@ const COMPLETED: &str = "ai.embeddings.completed_switch";
 const JOURNAL: &str = "ai.embeddings.switch_run";
 const MODEL: &str = "ai.embeddings.model";
 const DIM: &str = "ai.embeddings.dim";
+
+const PYTHON_LIFECYCLE: &str = r#"
+import json
+import os
+import sys
+
+from gobby.ai.embedding_switch import complete_switch, get_switch_status
+from gobby.config.embedding_keys import EMBEDDING_SWITCH_JOURNAL_KEY
+from gobby.storage.config_store import ConfigStore
+from gobby.storage.hub.postgres import PostgresHubDatabase
+
+db = PostgresHubDatabase(os.environ['DATABASE_URL'])
+try:
+    store = ConfigStore(db)
+    if sys.argv[1] == 'seed':
+        value = json.loads(sys.argv[2])
+        store.set_internal_lifecycle(EMBEDDING_SWITCH_JOURNAL_KEY, value)
+        result = None
+    else:
+        assert sys.argv[1] == 'complete'
+        journal = get_switch_status(store)
+        assert journal is not None
+        result = complete_switch(store, journal).committed_revision
+    print(json.dumps(result))
+finally:
+    db.close()
+"#;
+
+fn python_lifecycle(dsn: &str, operation: &str, input: &Value) -> Value {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let home = tempfile::tempdir().expect("isolated Python state");
+    let result = Command::new("uv")
+        .args([
+            "run",
+            "--no-sync",
+            "python",
+            "-c",
+            PYTHON_LIFECYCLE,
+            operation,
+        ])
+        .arg(input.to_string())
+        .current_dir(&repository)
+        .env("PYTHONPATH", repository.join("src"))
+        .env("GOBBY_HOME", home.path())
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("DATABASE_URL", dsn)
+        .output()
+        .expect("run the isolated Python lifecycle oracle");
+    assert!(
+        result.status.success(),
+        "Python lifecycle {operation} failed"
+    );
+    serde_json::from_slice(&result.stdout).expect("decode the Python lifecycle result")
+}
 
 fn row(key: &str, value: Value, revision: i64) -> EmbeddingConfigRow {
     EmbeddingConfigRow {
@@ -297,4 +351,113 @@ fn snapshot_reads_global_and_per_row_revisions_with_json_nulls() {
     assert_eq!(values.len(), 2);
     assert_eq!(values[DIM], (&json!(3), 8));
     assert_eq!(values["ai.embeddings.query_prefix"], (&Value::Null, 9));
+}
+
+#[test]
+fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => return,
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let run = start_run_database(&guard).expect("start an isolated run database");
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
+    SchemaRunner::new(&mut client, "public")
+        .and_then(|mut runner| runner.apply())
+        .expect("apply the schema");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pool = Arc::new(
+        Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-test-embedding-lifecycle".into(),
+                acquire_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap(),
+    );
+    let state = EmbeddingGenerationState::new(Arc::clone(&pool));
+
+    let run_id = "1024-cafe4080";
+    let physical = "memories@1024-cafe4080";
+    let config = EmbeddingConfig {
+        api_base: "http://127.0.0.1:11434/v1".into(),
+        model: "qwen3-embedding:0.6b-q8_0".into(),
+        api_key: None,
+        query_prefix: Some("Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: ".into()),
+        timeout_seconds: 10,
+    };
+    python_lifecycle(
+        run.url(),
+        "seed",
+        &json!({
+            "run_id": run_id,
+            "catalog_key": "qwen3-0.6b-q8",
+            "target_dim": 1024,
+            "target_model": config.model,
+            "target_query_prefix": config.query_prefix,
+            "target_api_base": config.api_base,
+            "provider": "ollama",
+            "phase": "flipping",
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "caught_up_watermark": 15,
+            "physical_names": {"memories": physical, "tool_embeddings": "tool_embeddings@1024-cafe4080"}
+        }),
+    );
+    client
+        .batch_execute(
+            "INSERT INTO config_store (key, value, revision, is_secret) VALUES
+          ('ai.embeddings.model', '\"fixture-restricted\"', 0, true),
+          ('ai.embeddings.dim', '768', 0, false);",
+        )
+        .expect("persist the old dimension and seed an unrelated secret-marked key");
+    let staged = runtime
+        .block_on(EmbeddingGenerationSnapshot::read(&pool))
+        .unwrap();
+    assert!(!staged.rows.iter().any(|row| row.key == MODEL));
+    let journal_visible = staged.rows.iter().any(|row| row.key == JOURNAL);
+    let staged_target_visible = runtime
+        .block_on(state.projection_targets(ProjectionSourceKind::Memory, "memories"))
+        .unwrap()
+        .iter()
+        .any(|target| target == physical);
+
+    let revision = python_lifecycle(run.url(), "complete", &Value::Null)
+        .as_i64()
+        .expect("Python completion revision");
+    let completed = runtime
+        .block_on(EmbeddingGenerationSnapshot::read(&pool))
+        .unwrap();
+    let proof_visible = completed.rows.iter().any(|row| row.key == COMPLETED);
+    let binding = serving_binding(
+        &completed,
+        CapturedEmbeddingConfig {
+            config,
+            dim: 1024,
+            revision,
+        },
+        0,
+    );
+    let binding_uses_physical = binding.is_ok_and(|binding| {
+        binding
+            .collection(ProjectionSourceKind::Memory, "memories")
+            .is_ok_and(|name| name == physical)
+    });
+    assert_eq!(
+        (
+            journal_visible,
+            staged_target_visible,
+            proof_visible,
+            binding_uses_physical
+        ),
+        (true, true, true, true),
+        "Python journal, staged projection target, proof and physical serving collection must be visible"
+    );
 }
