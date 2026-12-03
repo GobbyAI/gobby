@@ -40,6 +40,9 @@ mod admission_local;
 mod admission_wiring;
 
 #[cfg(unix)]
+mod attachment_config;
+
+#[cfg(unix)]
 #[path = "attachment_owner_relay.rs"]
 mod attachment_owner_relay;
 
