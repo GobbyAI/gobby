@@ -354,7 +354,12 @@ impl Dialer {
 
     /// The credential for `thread`, cached or exchanged from the daemon. None until the
     /// thread's start has registered it to this worker and its session row exists.
-    fn thread_binding(&self, base: &str, thread: &str) -> Option<SessionCredential> {
+    fn thread_binding(
+        &self,
+        base: &str,
+        thread: &str,
+        _dispatch: Option<&CallDispatch>,
+    ) -> Option<SessionCredential> {
         if let Some(credential) = self.thread_credentials.lock().ok()?.get(thread) {
             return Some(credential.clone());
         }
@@ -389,7 +394,7 @@ impl Dialer {
             bound_thread = call_thread();
             binding = bound_thread
                 .as_deref()
-                .and_then(|thread| self.thread_binding(&base, thread));
+                .and_then(|thread| self.thread_binding(&base, thread, options.dispatch));
         }
         if !managed && binding.is_none() {
             return Ok(Answer::Final(unbound_refusal()));
