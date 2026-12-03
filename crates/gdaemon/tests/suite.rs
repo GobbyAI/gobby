@@ -214,6 +214,8 @@ mod startup_readiness_config;
 #[cfg(unix)]
 mod startup_sequence;
 
+mod terminal_family_ws;
+
 #[path = "waivers.rs"]
 mod waivers;
 
