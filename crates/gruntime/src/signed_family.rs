@@ -12,6 +12,7 @@ use axum::http::header::{CONTENT_TYPE, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Response, StatusCode};
 use axum::routing::post;
+use gobby_core::admission::{json_media_type, json_text};
 use gobby_core::capability_token::urlsafe_decode;
 use gobby_core::family::lifecycle::{Activation, FamilyMode, HookError};
 use gobby_core::json::{HTTP, Json, dumps};
@@ -77,7 +78,7 @@ async fn issue_nonce(headers: HeaderMap, body: Bytes) -> Response<Body> {
 
 fn is_capability_payload(payload: &str) -> bool {
     urlsafe_decode(payload)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|bytes| json_text(&bytes))
         .is_some_and(|text| matches!(Json::parse(&text), Ok(Json::Object(_))))
 }
 
@@ -94,14 +95,14 @@ fn payload(headers: &HeaderMap, body: &[u8]) -> Result<String, Box<Response<Body
         ));
     }
     let body = if is_json(headers) {
-        let Ok(body) = std::str::from_utf8(body) else {
+        let Some(body) = json_text(body) else {
             return Err(Box::new(json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"detail": "There was an error parsing the body"}),
             )));
         };
         // Python also reports where its decoder stopped, and why.
-        Json::parse(body).map_err(|_| {
+        Json::parse(&body).map_err(|_| {
             Box::new(json_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"detail": "invalid nonce request"}),
@@ -171,17 +172,9 @@ fn payload(headers: &HeaderMap, body: &[u8]) -> Result<String, Box<Response<Body
 
 /// FastAPI reads a body as JSON only under `application/json` or an `application/*+json` type.
 fn is_json(headers: &HeaderMap) -> bool {
-    let Some(value) = headers
+    headers
         .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let essence = value.split(';').next().unwrap_or_default().trim();
-    let essence = essence.to_ascii_lowercase();
-    essence
-        .strip_prefix("application/")
-        .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
+        .is_some_and(|value| json_media_type(value.as_bytes()))
 }
 
 /// FastAPI's 422 for one validation error.
