@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -230,8 +230,9 @@ impl GatewayHarness {
     }
 
     /// One operator JSON POST of `body` to `path` through the front door, with the extra header
-    /// lines `headers`, each ending in CRLF. The read waits 120 s, or only until `deadline`
-    /// when that comes first; a `deadline` already passed panics.
+    /// lines `headers`, each ending in CRLF. Each read waits at most 120 s. With a `deadline`,
+    /// the connect, the write and every read wait only for the time left before it, and a
+    /// response that is not complete by the deadline panics as a deadline failure.
     fn post(
         &self,
         path: &str,
@@ -239,14 +240,14 @@ impl GatewayHarness {
         body: &Value,
         deadline: Option<Instant>,
     ) -> (u16, Vec<(String, String)>, String) {
-        let mut read_timeout = Duration::from_secs(120);
-        if let Some(deadline) = deadline {
-            let remaining = deadline
+        let read_wait = Duration::from_secs(120);
+        // The time left before `deadline`; a deadline already reached fails the request.
+        let left = |deadline: Instant, step: &str| {
+            deadline
                 .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-                .unwrap_or_else(|| panic!("POST {path} would start after its deadline"));
-            read_timeout = read_timeout.min(remaining);
-        }
+                .filter(|left| !left.is_zero())
+                .unwrap_or_else(|| panic!("POST {path} reached its deadline before the {step}"))
+        };
         let front_door = self.daemon.front_door();
         let authority = front_door
             .strip_prefix("http://")
@@ -261,17 +262,48 @@ impl GatewayHarness {
             self.daemon.operator_key(),
             payload.len()
         );
-        let mut stream = TcpStream::connect(&authority).expect("connect to the front door");
-        stream
-            .set_read_timeout(Some(read_timeout))
-            .expect("a read timeout");
+        let mut stream = match deadline {
+            Some(deadline) => {
+                let address: SocketAddr = authority.parse().expect("the front door is an address");
+                TcpStream::connect_timeout(&address, left(deadline, "connect"))
+            }
+            None => TcpStream::connect(&authority),
+        }
+        .expect("connect to the front door");
+        if let Some(deadline) = deadline {
+            stream
+                .set_write_timeout(Some(left(deadline, "write")))
+                .expect("a write timeout");
+        }
         stream
             .write_all(request.as_bytes())
             .expect("write the POST request");
+        let mut reader = BufReader::new(stream);
         let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .expect("read the POST response");
+        loop {
+            let wait = deadline.map_or(read_wait, |deadline| read_wait.min(left(deadline, "read")));
+            reader
+                .get_ref()
+                .set_read_timeout(Some(wait))
+                .expect("a read timeout");
+            let chunk = match reader.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => panic!("read the POST {path} response: {error}"),
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            let read = chunk.len();
+            raw.extend_from_slice(chunk);
+            reader.consume(read);
+        }
+        if let Some(deadline) = deadline {
+            assert!(
+                Instant::now() < deadline,
+                "POST {path} completed after its deadline"
+            );
+        }
         parse_response(&raw)
     }
 
@@ -294,7 +326,9 @@ impl GatewayHarness {
             if answered.0 != 503 {
                 break answered;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(
+                Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())),
+            );
             if Instant::now() >= deadline {
                 break answered;
             }
