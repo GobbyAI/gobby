@@ -49,6 +49,9 @@ pub struct HarnessOptions {
     pub backend_script: Option<&'static str>,
     /// Serves `/mcp` through the native gateway mount instead of the compiled default.
     pub native_mount: bool,
+    /// Adds the fixture stdio server through the MCP add route while the harness starts, which
+    /// connects it, instead of seeding a row that the first request connects lazily.
+    pub connect_fixture: bool,
 }
 
 pub struct GatewayHarness {
