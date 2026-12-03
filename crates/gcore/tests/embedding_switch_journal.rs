@@ -173,6 +173,13 @@ fn pending_config_notifications(client: &mut postgres::Client) -> Vec<String> {
     payloads
 }
 
+fn assert_restricted_lifecycle_row(client: &mut postgres::Client, key: &str) {
+    let row = client
+        .query_one("SELECT is_secret FROM config_store WHERE key = $1", &[&key])
+        .expect("read the lifecycle row's secrecy classification");
+    assert!(row.get::<_, bool>(0), "{key} must be marked restricted");
+}
+
 #[test]
 fn journal_interoperates_with_python() {
     with_journal(|dsn, pool, state, runtime| {
@@ -204,6 +211,7 @@ fn journal_interoperates_with_python() {
             ))
             .expect("valid same-run CAS");
         assert_eq!(revision, before.revision + 1);
+        assert_restricted_lifecycle_row(&mut listener, JOURNAL_KEY);
         assert_eq!(
             pending_config_notifications(&mut listener),
             [revision.to_string()]
@@ -385,6 +393,8 @@ fn completion_commits_five_keys_proof_and_gc_obligation_together() {
         let proof = runtime
             .block_on(state.complete_embedding_switch(before.revision, &journal))
             .expect("valid completion");
+        assert_restricted_lifecycle_row(&mut admin, JOURNAL_KEY);
+        assert_restricted_lifecycle_row(&mut admin, PROOF_KEY);
         let after = runtime
             .block_on(EmbeddingGenerationSnapshot::read(pool))
             .unwrap();
