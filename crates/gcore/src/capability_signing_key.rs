@@ -81,14 +81,25 @@ pub fn read_capability_signing_key(
 pub fn ensure_capability_signing_key(
     gobby_home: &Path,
 ) -> Result<CapabilitySigningKey, SigningKeyUnavailable> {
+    ensure_capability_signing_key_with(gobby_home, || {})
+}
+
+/// [`ensure_capability_signing_key`], calling `after_check` once the staging directory is
+/// checked and before anything is created in it.
+fn ensure_capability_signing_key_with(
+    gobby_home: &Path,
+    after_check: impl FnOnce(),
+) -> Result<CapabilitySigningKey, SigningKeyUnavailable> {
     #[cfg(unix)]
     {
         let path = capability_signing_key_path(gobby_home);
         // A dangling symlink counts as present.
         if std::fs::symlink_metadata(&path).is_err() {
-            publish_new_key(gobby_home, &path).map_err(|_| SigningKeyUnavailable)?;
+            publish_new_key(gobby_home, &path, after_check).map_err(|_| SigningKeyUnavailable)?;
         }
     }
+    #[cfg(not(unix))]
+    let _ = after_check;
     read_capability_signing_key(gobby_home)
 }
 
@@ -99,11 +110,16 @@ pub fn ensure_capability_signing_key(
 /// deny like the key itself, and hard-linked into place. The key path therefore never
 /// holds a partial key, and the link never replaces an existing file.
 #[cfg(unix)]
-fn publish_new_key(gobby_home: &Path, path: &Path) -> std::io::Result<()> {
+fn publish_new_key(
+    gobby_home: &Path,
+    path: &Path,
+    after_check: impl FnOnce(),
+) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let staging = gobby_home.join(format!(".{CAPABILITY_SIGNING_KEY_FILENAME}-staging"));
     ensure_staging_directory(&staging)?;
+    after_check();
     let staged = staging.join(format!(
         ".{CAPABILITY_SIGNING_KEY_FILENAME}-{}",
         uuid::Uuid::new_v4()

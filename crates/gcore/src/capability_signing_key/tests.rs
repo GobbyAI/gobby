@@ -427,3 +427,110 @@ fn a_missing_gobby_home_is_refused_and_not_created() {
     assert!(ensure_bytes(&absent).is_none(), "no home, no key");
     assert!(!absent.exists(), "the home is not created");
 }
+
+fn entries(directory: &Path) -> usize {
+    fs::read_dir(directory).expect("list directory").count()
+}
+
+fn private_dir(path: &Path) {
+    fs::create_dir(path).expect("create directory");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("set mode");
+}
+
+#[test]
+fn a_staging_directory_swapped_after_its_check_gets_no_key() {
+    let home = home();
+    let staging = staging_path(home.path());
+    let moved = home.path().join("moved");
+    let created = ensure_capability_signing_key_with(home.path(), || {
+        fs::rename(&staging, &moved).expect("move staging");
+        private_dir(&staging);
+    });
+    assert!(created.is_err(), "the swap is refused");
+    assert!(
+        fs::symlink_metadata(key_path(home.path())).is_err(),
+        "no key is published"
+    );
+    assert_eq!(
+        (entries(&staging), entries(&moved)),
+        (0, 0),
+        "nothing is left in either directory"
+    );
+}
+
+#[test]
+fn a_gobby_home_swapped_after_its_check_gets_no_key() {
+    let root = home();
+    let gobby_home = root.path().join("home");
+    let moved = root.path().join("moved");
+    private_dir(&gobby_home);
+    let created = ensure_capability_signing_key_with(&gobby_home, || {
+        fs::rename(&gobby_home, &moved).expect("move home");
+        private_dir(&gobby_home);
+        private_dir(&staging_path(&gobby_home));
+    });
+    assert!(created.is_err(), "the swap is refused");
+    for directory in [&gobby_home, &moved] {
+        assert!(
+            fs::symlink_metadata(key_path(directory)).is_err(),
+            "no key is published"
+        );
+        assert_eq!(entries(&staging_path(directory)), 0, "nothing is staged");
+    }
+}
+
+#[test]
+fn a_gobby_home_others_can_write_to_gets_no_key() {
+    for (home_mode, usable) in [(0o770, false), (0o702, false), (0o755, true)] {
+        let home = home();
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(home_mode)).expect("set mode");
+        assert_eq!(
+            ensure_bytes(home.path()).is_some(),
+            usable,
+            "home mode {home_mode:o}"
+        );
+        assert_eq!(
+            entries(home.path()) != 0,
+            usable,
+            "home mode {home_mode:o}: a refused home is left as it was"
+        );
+    }
+}
+
+/// The umask is process-wide, so the case runs alone in a child of this test binary.
+#[test]
+fn a_restrictive_umask_leaves_no_unusable_key_or_staging_directory() {
+    const CHILD: &str = "GOBBY_TEST_SIGNING_KEY_UMASK_CHILD";
+    const NAME: &str = "capability_signing_key::tests::\
+                        a_restrictive_umask_leaves_no_unusable_key_or_staging_directory";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "the child case passes: {stdout}"
+        );
+        return;
+    }
+
+    let staged = home();
+    private_dir(&staging_path(staged.path()));
+    let fresh = home();
+    // SAFETY: `umask` cannot fail, and this process runs only this test.
+    let normal = unsafe { libc::umask(0o777) };
+    let created = ensure_bytes(staged.path());
+    let _ = ensure_bytes(fresh.path());
+    // SAFETY: as above.
+    unsafe { libc::umask(normal) };
+
+    assert!(created.is_some(), "the created key is readable");
+    assert_eq!(mode(&key_path(staged.path())), 0o600, "the key is 0600");
+    assert!(
+        ensure_bytes(fresh.path()).is_some(),
+        "a home first tried under the restrictive umask still gets its key"
+    );
+}
