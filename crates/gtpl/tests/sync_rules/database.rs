@@ -611,6 +611,66 @@ fn rule_sync_enforces_the_configured_regex_code_point_cap() {
 }
 
 #[test]
+fn rule_sync_enforces_the_regex_cap_in_nested_fields_and_lists() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    fixture
+        .client
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&"workflow.definition_regex_max_length", &"8"],
+        )
+        .unwrap();
+    let source = r"rules:
+  synth-negated-pattern:
+    event: before_tool
+    effect: {type: block, reason: denied, command_not_pattern: xxxxxxxxx}
+  synth-second-effect:
+    event: before_tool
+    effects:
+      - {type: set_variable, variable: v, value: 1}
+      - {type: block, reason: denied, command_pattern: xxxxxxxxx}
+  synth-tool-argument:
+    event: before_tool
+    effect:
+      type: mcp_call
+      server: fixture-server
+      tool: fixture-tool
+      arguments: {pattern: xxxxxxxxx}
+  synth-variable-list:
+    event: before_tool
+    effect:
+      type: set_variable
+      variable: v
+      value: {my_regex: [ok, xxxxxxxxx]}
+  synth-variable-regex:
+    event: before_tool
+    effect:
+      type: set_variable
+      variable: v
+      value: {regex: xxxxxxxxx}
+";
+    let fields = [
+        ("synth-negated-pattern", "effects[0].command_not_pattern"),
+        ("synth-second-effect", "effects[1].command_pattern"),
+        ("synth-tool-argument", "effects[0].arguments.pattern"),
+        ("synth-variable-list", "effects[0].value.my_regex[1]"),
+        ("synth-variable-regex", "effects[0].value.regex"),
+    ];
+    let errors = fields.map(|(name, field)| {
+        format!(
+            "Failed to sync rule '{name}' from forms.yaml: Definition '{name}' field '{field}': regex length 9 exceeds configured cap 8"
+        )
+    });
+    let files = BTreeMap::from([(format!("{RULE_ROOT}/forms.yaml"), source.to_owned())]);
+    assert_eq!(fixture.sync(&files, &Value::Null)["errors"], json!(errors));
+    assert!(fixture.rows().is_empty());
+}
+
+#[test]
 fn rule_sync_uses_the_default_regex_code_point_cap() {
     let Some(db) = isolated_database() else {
         return;
