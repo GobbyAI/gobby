@@ -1,8 +1,8 @@
 //! ACP client filesystem requests (`acp_filesystem.py`), confined to caller roots.
 //!
-//! A root is pinned as an open directory when it is admitted. Every request walks from
-//! that handle without following links, so a path swapped after the containment check
-//! cannot redirect the read or the write.
+//! A root's directory identity is pinned when it is admitted. Every request opens that
+//! directory again, checks the identity and walks from the handle without following links,
+//! so a path swapped after the containment check cannot redirect the read or the write.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -146,16 +146,21 @@ fn url_scheme(value: &str) -> Option<(&str, &str)> {
     valid.then_some((scheme, rest))
 }
 
+/// What a directory is, whatever its path: (device, inode).
+#[cfg(unix)]
+type Identity = (u64, u64);
+/// What a directory is, whatever its path: (volume serial number, 128-bit file ID).
+#[cfg(windows)]
+type Identity = (u64, [u8; 16]);
+
+/// What a replaced target passes on to its replacement.
+#[cfg(unix)]
+type Existing = fs::Permissions;
+
 /// An open directory that no link was followed to reach.
 #[derive(Clone, Debug)]
 struct Directory {
     handle: Arc<File>,
-    /// Windows calls take paths. Neither this directory nor one above it can be renamed
-    /// or replaced while these handles are held without delete sharing.
-    #[cfg(windows)]
-    path: PathBuf,
-    #[cfg(windows)]
-    _above: Option<Arc<Directory>>,
 }
 
 impl Directory {
@@ -217,8 +222,7 @@ impl Directory {
         })
     }
 
-    /// (device, inode), which stays unique while the handle is open.
-    fn identity(&self) -> io::Result<(u64, u64)> {
+    fn identity(&self) -> io::Result<Identity> {
         use std::os::unix::fs::MetadataExt;
 
         let metadata = self.handle.metadata()?;
@@ -244,7 +248,7 @@ impl Directory {
     /// The target's permissions, or `None` for an absent target or a dangling link.
     // `mode_t` is `u16` on macOS and `u32` on Linux, so the cast is a no-op on one.
     #[allow(clippy::unnecessary_cast)]
-    fn existing(&self, name: &OsStr) -> io::Result<Option<fs::Permissions>> {
+    fn existing(&self, name: &OsStr) -> io::Result<Option<Existing>> {
         use std::os::unix::fs::PermissionsExt;
 
         match sys::stat_at(self.handle.as_raw_fd(), &sys::c_name(name.as_bytes())?) {
@@ -261,8 +265,15 @@ impl Directory {
         sys::open_at(self.handle.as_raw_fd(), &name, sys::TEMP_FLAGS, 0o600).map(File::from)
     }
 
-    /// Rename the staged file, whose mode is already set, over the target.
-    fn install(&self, staged: &OsStr, target: &OsStr, _replaces: bool) -> io::Result<()> {
+    /// Rename the staged file over the target.
+    fn install(
+        &self,
+        file: File,
+        staged: &OsStr,
+        target: &OsStr,
+        _replaces: bool,
+    ) -> io::Result<()> {
+        drop(file);
         let directory = self.handle.as_raw_fd();
         sys::rename_at(
             directory,
@@ -277,102 +288,381 @@ impl Directory {
     }
 }
 
-/// NEVER COMPILED on any Windows target; see the record.
+/// Every entry is opened relative to its directory's handle. Only a volume root is opened
+/// by path. Type-checked for Windows but never run there; see the record.
 #[cfg(windows)]
 impl Directory {
     fn anchor(path: &Path) -> io::Result<Self> {
-        Self::open_held(path.to_path_buf(), None)
-    }
-
-    fn child(&self, name: &OsStr) -> io::Result<Self> {
-        Self::open_held(self.path.join(name), Some(Arc::new(self.clone())))
-    }
-
-    /// Listing access takes part in share checks; attribute-only access does not.
-    fn open_held(path: PathBuf, above: Option<Arc<Self>>) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
         };
 
-        let handle = open_no_reparse(&path, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS)?;
-        if !handle.metadata()?.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        refuse_reparse_point(&handle)?;
         Ok(Self {
             handle: Arc::new(handle),
-            path,
-            _above: above,
         })
     }
 
-    /// (volume serial number, file index), which stays unique while the handle is open.
-    fn identity(&self) -> io::Result<(u64, u64)> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
+    fn child(&self, name: &OsStr) -> io::Result<Self> {
+        use windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE;
+        use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
 
-        let mut information = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: an open handle and writable storage for one result.
-        let read =
-            unsafe { GetFileInformationByHandle(self.handle.as_raw_handle(), &mut information) };
-        if read == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let index =
-            (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
-        Ok((u64::from(information.dwVolumeSerialNumber), index))
+        let handle = self.open_entry(name, FILE_TRAVERSE, FILE_DIRECTORY_FILE)?;
+        Ok(Self {
+            handle: Arc::new(handle),
+        })
+    }
+
+    /// A filesystem that cannot supply the 128-bit ID fails the check.
+    fn identity(&self) -> io::Result<Identity> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo};
+
+        // SAFETY: `FileIdInfo` fills a `FILE_ID_INFO`.
+        let id: FILE_ID_INFO = unsafe { handle_information(&self.handle, FileIdInfo)? };
+        Ok((id.VolumeSerialNumber, id.FileId.Identifier))
     }
 
     /// Open a file for reading, refusing a link or any other reparse point.
     fn open_file(&self, name: &OsStr) -> io::Result<File> {
         use windows_sys::Win32::Foundation::GENERIC_READ;
 
-        open_no_reparse(&self.path.join(name), GENERIC_READ, 0)
+        self.open_entry(name, GENERIC_READ, 0)
     }
 
-    /// The target's permissions, or `None` for an absent target or a dangling link.
-    fn existing(&self, name: &OsStr) -> io::Result<Option<fs::Permissions>> {
-        match fs::symlink_metadata(self.path.join(name)) {
-            Ok(metadata) if metadata.is_symlink() => Ok(None),
-            Ok(metadata) => Ok(Some(metadata.permissions())),
+    /// The target's metadata, read from one handle, or `None` for an absent target. A link
+    /// or any other reparse point is refused.
+    fn existing(&self, name: &OsStr) -> io::Result<Option<Existing>> {
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
+        match self.open_entry(name, READ_CONTROL, 0) {
+            Ok(file) => Existing::read(&file).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
 
+    /// A new staging file, shared with nobody, whose protected DACL grants only its owner.
     fn create_private(&self, name: &OsStr) -> io::Result<File> {
-        create_private(&self.path.join(name))
+        use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_NON_DIRECTORY_FILE};
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, WRITE_DAC};
+
+        let security = super::supervisor::OwnerOnlySecurity::new()?;
+        self.nt_create(
+            name,
+            GENERIC_WRITE | DELETE | WRITE_DAC,
+            0,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            Some(&security),
+        )
     }
 
-    fn install(&self, staged: &OsStr, target: &OsStr, replaces: bool) -> io::Result<()> {
-        install(&self.path.join(staged), &self.path.join(target), replaces)
+    /// Rename the staged file through its handle. A simple name with no root directory
+    /// renames within the file's own directory. A target that was absent must still be absent.
+    fn install(
+        &self,
+        file: File,
+        _staged: &OsStr,
+        target: &OsStr,
+        replaces: bool,
+    ) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
+        };
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+        let name = entry_name(target)?;
+        let name_bytes = name.len() * 2;
+        let size = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let information = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        // SAFETY: the buffer is zeroed, aligned for the structure and large enough for it and
+        // the name, and it and the handle outlive the call. `entry_name` bounds the sizes.
+        let status = unsafe {
+            (*information).Anonymous.ReplaceIfExists = replaces;
+            (*information).FileNameLength = name_bytes as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                (&raw mut (*information).FileName).cast::<u16>(),
+                name.len(),
+            );
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status_block,
+                information.cast(),
+                size as u32,
+                FileRenameInformation,
+            )
+        };
+        nt_result(status)
     }
 
     fn remove(&self, name: &OsStr) -> io::Result<()> {
-        fs::remove_file(self.path.join(name))
+        use windows_sys::Wdk::Storage::FileSystem::FILE_DELETE_ON_CLOSE;
+        use windows_sys::Win32::Storage::FileSystem::DELETE;
+
+        self.open_entry(name, DELETE, FILE_DELETE_ON_CLOSE)
+            .map(drop)
+    }
+
+    /// Open an existing entry itself, without delete sharing, and refuse a reparse point.
+    fn open_entry(&self, name: &OsStr, access: u32, options: u32) -> io::Result<File> {
+        use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let file = self.nt_create(name, access, share, FILE_OPEN, options, None)?;
+        refuse_reparse_point(&file)?;
+        Ok(file)
+    }
+
+    /// `NtCreateFile` on one name in this directory. Win32 has no handle-relative open.
+    fn nt_create(
+        &self,
+        name: &OsStr,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        security: Option<&super::supervisor::OwnerOnlySecurity>,
+    ) -> io::Result<File> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+        };
+        use windows_sys::Win32::Foundation::{OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, SYNCHRONIZE,
+        };
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+        let mut name = entry_name(name)?;
+        let name_bytes = (name.len() * 2) as u16;
+        let object_name = UNICODE_STRING {
+            Length: name_bytes,
+            MaximumLength: name_bytes,
+            Buffer: name.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: self.handle.as_raw_handle(),
+            ObjectName: &object_name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: security.map_or(std::ptr::null(), |security| {
+                security
+                    .attributes()
+                    .lpSecurityDescriptor
+                    .cast_const()
+                    .cast()
+            }),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        let mut handle = std::ptr::null_mut();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        // SAFETY: the directory handle, name, descriptor and out-parameters outlive the call.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                &attributes,
+                &mut status_block,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                share,
+                disposition,
+                options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        nt_result(status)?;
+        // SAFETY: a valid handle this function exclusively owns.
+        Ok(unsafe { File::from_raw_handle(handle) })
     }
 }
 
-/// Open an entry itself, without delete sharing, and refuse it when it is a reparse point.
-/// NEVER COMPILED on any Windows target; see the record.
+/// A refusal whose reason is passed on to the provider.
 #[cfg(windows)]
-fn open_no_reparse(path: &Path, access: u32, flags: u32) -> io::Result<File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
-    };
+fn refused(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, reason)
+}
 
-    let file = fs::OpenOptions::new()
-        .access_mode(access)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | flags)
-        .open(path)?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::ErrorKind::NotFound.into());
+/// One name for a handle-relative call. A separator would name an entry elsewhere, and a
+/// colon would name a stream of another file. The length fits a `UNICODE_STRING`.
+#[cfg(windows)]
+fn entry_name(name: &OsStr) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = name.encode_wide().collect();
+    if wide.contains(&u16::from(b':')) {
+        return Err(refused("a name that contains ':' is refused"));
     }
-    Ok(file)
+    let separator = |unit: &u16| [u16::from(b'\\'), u16::from(b'/'), 0].contains(unit);
+    if wide.is_empty()
+        || name == "."
+        || name == ".."
+        || wide.iter().any(separator)
+        || wide.len() > usize::from(u16::MAX / 2)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(wide)
+}
+
+#[cfg(windows)]
+fn nt_result(status: windows_sys::Win32::Foundation::NTSTATUS) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+
+    if status >= 0 {
+        return Ok(());
+    }
+    // SAFETY: a pure conversion of the status value.
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    Err(io::Error::from_raw_os_error(code as i32))
+}
+
+#[cfg(windows)]
+fn refuse_reparse_point(file: &File) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(refused("a link or other reparse point is refused"));
+    }
+    Ok(())
+}
+
+/// One fixed-size information class, read from an open handle.
+///
+/// # Safety
+/// `class` must fill a `T`, and `T` must be valid when zeroed.
+#[cfg(windows)]
+unsafe fn handle_information<T>(
+    file: &File,
+    class: windows_sys::Win32::Storage::FileSystem::FILE_INFO_BY_HANDLE_CLASS,
+) -> io::Result<T> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
+    // SAFETY: the caller promises that a zeroed `T` is valid.
+    let mut information: T = unsafe { std::mem::zeroed() };
+    // SAFETY: an open handle and writable storage of the size the class fills.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            class,
+            (&raw mut information).cast(),
+            size_of::<T>() as u32,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(information)
+}
+
+/// The DACL, attributes and creation time that a replaced target passes on.
+#[cfg(windows)]
+struct Existing {
+    /// A self-relative security descriptor, in units that keep it aligned.
+    security: Vec<u64>,
+    basic: windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO,
+}
+
+#[cfg(windows)]
+impl Existing {
+    /// Read everything from one verified handle. A read-only target is refused, and so is an
+    /// encrypted one, because its replacement would be written unencrypted.
+    fn read(file: &File) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, GetKernelObjectSecurity};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FileBasicInfo,
+        };
+
+        // SAFETY: `FileBasicInfo` fills a `FILE_BASIC_INFO`.
+        let basic: FILE_BASIC_INFO = unsafe { handle_information(file, FileBasicInfo)? };
+        if basic.FileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+            return Err(refused("a read-only file is not replaced"));
+        }
+        if basic.FileAttributes & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+            return Err(refused("an encrypted file is not replaced"));
+        }
+        let mut security: Vec<u64> = Vec::new();
+        let mut needed = 0;
+        // The first call only reports the size.
+        for _ in 0..2 {
+            // SAFETY: an open handle and writable storage of the stated size.
+            let read = unsafe {
+                GetKernelObjectSecurity(
+                    file.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION,
+                    security.as_mut_ptr().cast(),
+                    (security.len() * 8) as u32,
+                    &mut needed,
+                )
+            };
+            if read != 0 {
+                return Ok(Self { security, basic });
+            }
+            security.resize((needed as usize).div_ceil(8), 0);
+        }
+        Err(io::Error::last_os_error())
+    }
+
+    fn apply(&self, file: &File) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
+            FileBasicInfo, SetFileInformationByHandle,
+        };
+
+        let settable = FILE_ATTRIBUTE_ARCHIVE
+            | FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+            | FILE_ATTRIBUTE_SYSTEM;
+        // Zero leaves a time as it is, and zero attributes would leave those too.
+        let basic = FILE_BASIC_INFO {
+            CreationTime: self.basic.CreationTime,
+            FileAttributes: match self.basic.FileAttributes & settable {
+                0 => FILE_ATTRIBUTE_NORMAL,
+                attributes => attributes,
+            },
+            ..Default::default()
+        };
+        // SAFETY: an open handle, one `FILE_BASIC_INFO` of the stated size and the descriptor
+        // that `read` filled, all of which outlive the calls.
+        let applied = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw const basic).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+                && SetKernelObjectSecurity(
+                    file.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION,
+                    self.security.as_ptr().cast_mut().cast(),
+                ) != 0
+        };
+        if !applied {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// A filesystem root pinned when it was admitted.
@@ -381,20 +671,24 @@ pub(crate) struct Root {
     path: PathBuf,
     /// `None` when the root could not be opened at admission. It then stays unusable,
     /// and stays listed so that the session cwd does not take its place.
-    directory: Option<Directory>,
+    identity: Option<Identity>,
+    /// Keeps the inode from being reused. Windows holds no handle between requests, because
+    /// it would block renaming or deleting directories there.
+    #[cfg(unix)]
+    _pinned: Option<Directory>,
 }
 
 impl Root {
-    /// The pinned directory, if `current` (what the root's path names now) is still it.
-    fn verify(&self, current: io::Result<Directory>) -> io::Result<&Directory> {
-        let pinned = self.directory.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        if !current?.is_same(pinned)? {
+    /// `current` (what the root's path names now), if it is the directory that was admitted.
+    fn verify(&self, current: io::Result<Directory>) -> io::Result<Directory> {
+        let current = current?;
+        if Some(current.identity()?) != self.identity {
             return Err(io::Error::other("the ACP root was replaced"));
         }
-        Ok(pinned)
+        Ok(current)
     }
 
-    fn directory(&self) -> io::Result<&Directory> {
+    fn directory(&self) -> io::Result<Directory> {
         self.verify(Directory::open(&self.path))
     }
 }
@@ -404,7 +698,15 @@ impl Root {
 pub(crate) fn admit_root(value: &str) -> Option<Root> {
     let path = root_path_from_value(value)?;
     let directory = Directory::open(&path).ok();
-    Some(Root { path, directory })
+    let identity = directory
+        .as_ref()
+        .and_then(|directory| directory.identity().ok());
+    Some(Root {
+        path,
+        identity,
+        #[cfg(unix)]
+        _pinned: directory,
+    })
 }
 
 /// The directory that holds a request's target, reached from a pinned root.
@@ -424,7 +726,7 @@ impl<'a> Parent<'a> {
         let mut names: Vec<&OsStr> = relative.iter().collect();
         // The root itself is not a file. `.` fails as one without leaving the root.
         let name = names.pop().unwrap_or(OsStr::new("."));
-        let directory = root.directory()?.clone().descend(names.iter().copied())?;
+        let directory = root.directory()?.descend(names.iter().copied())?;
         let parent = Self {
             root,
             names,
@@ -437,11 +739,7 @@ impl<'a> Parent<'a> {
 
     /// Refuse when the root's path or the way from the root no longer leads here.
     fn check(&self) -> io::Result<()> {
-        let reached = self
-            .root
-            .directory()?
-            .clone()
-            .descend(self.names.iter().copied())?;
+        let reached = self.root.directory()?.descend(self.names.iter().copied())?;
         if !reached.is_same(&self.directory)? {
             return Err(io::Error::other("the directory was replaced"));
         }
@@ -587,6 +885,16 @@ pub(crate) fn commit_atomic_write(
     })
 }
 
+/// `message`, with the reason when the error is a refusal of our own rather than the
+/// operating system's.
+fn with_refusal(message: &str, error: &io::Error) -> FsError {
+    if error.kind() == io::ErrorKind::Unsupported && error.raw_os_error().is_none() {
+        server(format!("{message}: {error}"))
+    } else {
+        server(message)
+    }
+}
+
 /// `write_text_file`: stage beside the target, fsync, keep the existing mode
 /// (new files are private), then replace atomically. Returns the byte count.
 pub(crate) fn write_text_file(
@@ -599,12 +907,12 @@ pub(crate) fn write_text_file(
     let content = content
         .as_str()
         .ok_or_else(|| invalid("content must be a string"))?;
-    let parent =
-        Parent::open(root, &target).map_err(|_| server("parent directory does not exist"))?;
+    let parent = Parent::open(root, &target)
+        .map_err(|error| with_refusal("parent directory does not exist", &error))?;
     let directory = &parent.directory;
     let existing = directory
         .existing(parent.name)
-        .map_err(|_| server("failed to inspect target file"))?;
+        .map_err(|error| with_refusal("failed to inspect target file", &error))?;
     let mut staged = OsString::from(".");
     staged.push(parent.name);
     staged.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
@@ -615,81 +923,20 @@ pub(crate) fn write_text_file(
         || {
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
-            #[cfg(unix)]
-            if let Some(permissions) = &existing {
-                file.set_permissions(permissions.clone())?;
+            if let Some(existing) = &existing {
+                #[cfg(unix)]
+                file.set_permissions(existing.clone())?;
+                #[cfg(windows)]
+                existing.apply(&file)?;
             }
-            drop(file);
             parent.check()?;
-            directory.install(&staged, parent.name, existing.is_some())?;
+            directory.install(file, &staged, parent.name, existing.is_some())?;
             parent.check()
         },
         || directory.remove(&staged),
     )
     .map_err(|_| server("failed to write file"))?;
     Ok(content.len())
-}
-
-/// A new staging file whose protected DACL grants only its owner.
-/// NEVER COMPILED on any Windows target; see the record.
-#[cfg(windows)]
-fn create_private(path: &Path) -> io::Result<fs::File> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
-
-    let security = super::supervisor::OwnerOnlySecurity::new()?;
-    let attributes = security.attributes();
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: a NUL-terminated path and attributes that outlive the call.
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a valid handle this function exclusively owns.
-    Ok(unsafe { fs::File::from_raw_handle(handle) })
-}
-
-/// ReplaceFileW keeps an existing target's ACL and attributes; a new target is
-/// renamed into place with the owner-only staging ACL.
-/// NEVER COMPILED on any Windows target; see the record.
-#[cfg(windows)]
-fn install(staged: &Path, target: &Path, replaces: bool) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
-
-    if !replaces {
-        return fs::rename(staged, target);
-    }
-    let wide =
-        |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
-    let (target, staged) = (wide(target), wide(staged));
-    // SAFETY: NUL-terminated paths; no backup file and no reserved arguments.
-    let replaced = unsafe {
-        ReplaceFileW(
-            target.as_ptr(),
-            staged.as_ptr(),
-            std::ptr::null(),
-            REPLACEFILE_IGNORE_MERGE_ERRORS,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    if replaced == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

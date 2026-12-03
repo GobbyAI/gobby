@@ -13,6 +13,7 @@ use super::diagnostics::{
 use super::filesystem::{Root, admit_root};
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
+use super::session::accepted_directories;
 use super::transport::{LineReader, ShutdownStep, StderrDrain, Writer, stop_ladder};
 use super::{
     AcpCallbacks, AcpClient, AcpLaunchOptions, AcpPrompt, ClientError, PreToolCallback,
@@ -27,11 +28,11 @@ fn lossy(path: &std::path::Path) -> String {
 
 /// Pin each value that names a local path, on the blocking pool. A failed worker is an
 /// error, because an empty list would widen the scope to the session cwd.
-async fn admit_roots(values: Vec<String>) -> Result<Vec<(String, Root)>, ClientError> {
+async fn admit_roots(values: Vec<String>) -> Result<Vec<Root>, ClientError> {
     tokio::task::spawn_blocking(move || {
         values
-            .into_iter()
-            .filter_map(|value| admit_root(&value).map(|root| (value, root)))
+            .iter()
+            .filter_map(|value| admit_root(value))
             .collect()
     })
     .await
@@ -39,8 +40,7 @@ async fn admit_roots(values: Vec<String>) -> Result<Vec<(String, Root)>, ClientE
 }
 
 async fn admit_cwd(cwd: Option<String>) -> Result<Option<Root>, ClientError> {
-    let admitted = admit_roots(cwd.into_iter().collect()).await?;
-    Ok(admitted.into_iter().next().map(|(_, root)| root))
+    Ok(admit_roots(cwd.into_iter().collect()).await?.pop())
 }
 
 impl AcpClient {
@@ -93,7 +93,7 @@ impl AcpClient {
                 display_name: options.display_name.clone(),
                 cwd: options.cwd.clone(),
                 cwd_root,
-                caller_roots: caller_roots.into_iter().map(|(_, root)| root).collect(),
+                caller_roots,
                 base_env: options.base_env.clone(),
                 request_timeout: options.request_timeout,
                 prompt_timeout: prompt_idle_timeout(
@@ -217,12 +217,12 @@ impl AcpClient {
         result: &Value,
     ) -> Result<(), ClientError> {
         let cwd_root = admit_cwd(Some(cwd.clone())).await?;
-        let pinned = admit_roots(requested.clone()).await?;
+        let additional = admit_roots(accepted_directories(&requested, result)).await?;
         {
             let mut state = self.conn.state();
             state.update_session_info(result, fallback);
             state.enter_session(cwd, &requested, result);
-            state.pin_session(cwd_root, pinned);
+            state.pin_session(cwd_root, additional);
         }
         self.refresh_session_id();
         Ok(())

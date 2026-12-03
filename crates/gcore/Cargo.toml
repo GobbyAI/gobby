@@ -80,6 +80,8 @@ axum = { version = "0.8", default-features = false, optional = true }
 # The ACP client's Windows leg: owner-only pipe and staging ACLs, the job-object watchdog.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

@@ -49,6 +49,25 @@ pub fn extract_session_infos(payload: &Value) -> Vec<Value> {
     }
 }
 
+/// The requested directories that a session result's `additionalDirectories` accepted.
+pub(crate) fn accepted_directories(requested: &[String], result: &Value) -> Vec<String> {
+    let accepted = result
+        .get("additionalDirectories")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    requested
+        .iter()
+        .filter(|directory| {
+            !directory.is_empty()
+                && accepted
+                    .iter()
+                    .any(|item| item.as_str() == Some(directory.as_str()))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Mutable state derived from initialize and session responses.
 #[derive(Default)]
 pub(crate) struct SessionState {
@@ -117,34 +136,16 @@ impl SessionState {
     /// `additionalDirectories` accepted (`acp_client.py:433-445`); nothing from an
     /// earlier session survives.
     pub(crate) fn enter_session(&mut self, cwd: String, requested: &[String], result: &Value) {
-        let accepted = result
-            .get("additionalDirectories")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
         self.session_cwd = Some(cwd);
-        self.accepted_additional = requested
-            .iter()
-            .filter(|directory| {
-                !directory.is_empty()
-                    && accepted
-                        .iter()
-                        .any(|item| item.as_str() == Some(directory.as_str()))
-            })
-            .cloned()
-            .collect();
+        self.accepted_additional = accepted_directories(requested, result);
         self.cwd_root = None;
         self.additional_roots.clear();
     }
 
-    /// Pin the entered session's scope. Directories it did not accept are dropped.
-    pub(crate) fn pin_session(&mut self, cwd: Option<Root>, requested: Vec<(String, Root)>) {
+    /// Set the entered session's pinned scope.
+    pub(crate) fn pin_session(&mut self, cwd: Option<Root>, additional: Vec<Root>) {
         self.cwd_root = cwd;
-        self.additional_roots = requested
-            .into_iter()
-            .filter(|(directory, _)| self.accepted_additional.contains(directory))
-            .map(|(_, root)| root)
-            .collect();
+        self.additional_roots = additional;
     }
 
     pub(crate) fn clear_session(&mut self) {
