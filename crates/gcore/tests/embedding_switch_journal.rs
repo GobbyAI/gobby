@@ -46,6 +46,12 @@ try:
 
         journal = get_switch_status(store)
         result = journal.to_dict() if journal is not None else None
+    elif operation == 'complete':
+        from gobby.ai.embedding_switch import complete_switch, get_switch_status
+
+        journal = get_switch_status(store)
+        assert journal is not None
+        result = complete_switch(store, journal).committed_revision
     elif operation == 'structural_patch':
         try:
             store.patch(expected_revision=value, patch=ConfigPatch(values={
@@ -137,6 +143,16 @@ fn legacy_journal(phase: &str) -> Value {
         "started_at": "2026-01-01T00:00:00+00:00",
         "updated_at": "2026-01-01T00:00:00+00:00"
     })
+}
+
+fn flipping_journal() -> Value {
+    let mut journal = legacy_journal("flipping");
+    journal["physical_names"] = json!({
+        "memories": format!("memories@{RUN_ID}"),
+        "tool_embeddings": format!("tool_embeddings@{RUN_ID}")
+    });
+    journal["caught_up_watermark"] = json!(15);
+    journal
 }
 
 fn row<'a>(
@@ -245,15 +261,77 @@ fn journal_interoperates_with_python() {
 }
 
 #[test]
+fn native_reader_uses_only_the_python_restricted_lifecycle_rows() {
+    with_journal(|dsn, pool, state, runtime| {
+        let stored = python_journal(dsn, "seed", &flipping_journal());
+        let journal: SwitchJournal = serde_json::from_value(stored).unwrap();
+        let mut admin = connect_readwrite_without_grant(dsn).unwrap();
+        admin
+            .execute(
+                "INSERT INTO config_store (key, value, revision, is_secret)
+                 VALUES ('ai.embeddings.model', '\"fixture-restricted\"', 0, true)",
+                &[],
+            )
+            .unwrap();
+
+        let staged = runtime
+            .block_on(EmbeddingGenerationSnapshot::read(pool))
+            .unwrap();
+        assert!(
+            !staged
+                .rows
+                .iter()
+                .any(|row| row.key == "ai.embeddings.model")
+        );
+        let staged_journal_visible = staged.rows.iter().any(|row| row.key == JOURNAL_KEY);
+        let physical = format!("memories@{RUN_ID}");
+        let staged_target_visible = runtime
+            .block_on(state.projection_targets(ProjectionSourceKind::Memory, "memories"))
+            .unwrap()
+            .iter()
+            .any(|target| target == &physical);
+
+        let completed_revision = python_journal(dsn, "complete", &Value::Null)
+            .as_i64()
+            .expect("Python completion revision");
+        let completed = runtime
+            .block_on(EmbeddingGenerationSnapshot::read(pool))
+            .unwrap();
+        let completed_proof_visible = completed.rows.iter().any(|row| row.key == PROOF_KEY);
+        let captured = CapturedEmbeddingConfig {
+            config: EmbeddingConfig {
+                api_base: journal.target_api_base.unwrap(),
+                model: journal.target_model,
+                api_key: None,
+                query_prefix: journal.target_query_prefix,
+                timeout_seconds: 10,
+            },
+            revision: completed_revision,
+            dim: journal.target_dim,
+        };
+        let binding_uses_physical = serving_binding(&completed, captured, 0).is_ok_and(|binding| {
+            binding
+                .collection(ProjectionSourceKind::Memory, "memories")
+                .is_ok_and(|name| name == physical)
+        });
+
+        assert_eq!(
+            (
+                staged_journal_visible,
+                staged_target_visible,
+                completed_proof_visible,
+                binding_uses_physical
+            ),
+            (true, true, true, true),
+            "Python lifecycle journal, staged projection target, completion proof and physical serving collection must all be visible"
+        );
+    });
+}
+
+#[test]
 fn completion_commits_five_keys_proof_and_gc_obligation_together() {
     with_journal(|dsn, pool, state, runtime| {
-        let mut seed = legacy_journal("flipping");
-        seed["physical_names"] = json!({
-            "memories": format!("memories@{RUN_ID}"),
-            "tool_embeddings": format!("tool_embeddings@{RUN_ID}")
-        });
-        seed["caught_up_watermark"] = json!(15);
-        let stored = python_journal(dsn, "seed", &seed);
+        let stored = python_journal(dsn, "seed", &flipping_journal());
         let before = runtime
             .block_on(EmbeddingGenerationSnapshot::read(pool))
             .unwrap();
