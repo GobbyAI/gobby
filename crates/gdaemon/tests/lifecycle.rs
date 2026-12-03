@@ -2337,7 +2337,7 @@ async fn the_supervised_lifetime_spawns_only_after_a_heartbeat_on_the_lease_sess
 }
 
 #[tokio::test]
-async fn failed_periodic_admission_preserves_the_lease_and_spawns_no_worker() -> Result<()> {
+async fn failed_periodic_admission_releases_the_lease_and_spawns_no_worker() -> Result<()> {
     use gobby_core::{bootstrap::RunMode, family::FamilyContext, recovery_step::RecoveryProgress};
     use gobby_daemon::lifecycle::{recovery::driver::RecoveryDriver, worker_handshake::RunnerMode};
     use gobby_daemon::periodic::{AdmissionDeps, Cadence, GroupSpec, Registry};
@@ -2346,7 +2346,6 @@ async fn failed_periodic_admission_preserves_the_lease_and_spawns_no_worker() ->
         let home = TempDir::new()?;
         let mut lease = db.lease("periodic-admission-owner")?;
         ensure!(lease.try_acquire().await?, "fixture must hold the lease");
-        let fence = lease.fence().context("initial lease fence")?.epoch;
         let lease = Arc::new(NamedLock::new(lease));
         let claim =
             claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
@@ -2390,9 +2389,16 @@ async fn failed_periodic_admission_preserves_the_lease_and_spawns_no_worker() ->
 
         assert!(format!("{error:#}").contains("UnknownStep"), "{error:#}");
         assert!(!home.path().join("ready").exists());
-        let mut held = lease.lock_as("test").await;
-        assert_eq!(held.fence().map(|fence| fence.epoch), Some(fence));
-        held.release().await
+        assert!(
+            lease.lock_as("test").await.fence().is_none(),
+            "the failed lifetime kept its lease"
+        );
+        let mut after = db.lease("after-failed-admission")?;
+        assert!(
+            after.try_acquire().await?,
+            "the lease was released at the failure"
+        );
+        after.release().await
     })
     .await
 }
