@@ -5,6 +5,7 @@
 //! focused follow-up modules so this baseline crate remains small.
 
 mod daemon_source;
+mod effective_value;
 mod machine_config;
 mod resolve;
 mod runtime_contract;
@@ -14,6 +15,10 @@ mod types;
 pub const CODE_GRAPH_NAME: &str = "gobby_code";
 
 pub use daemon_source::{DaemonOrPrimary, DaemonServedConfig};
+pub use effective_value::{
+    CapturedConfig, CapturedConfigRow, EffectiveValue, EffectiveValueError,
+    classify_effective_values,
+};
 pub use machine_config::{MachineConfig, RUNTIME_CONFIG_PATH, fetch_machine_config};
 pub use resolve::{
     ConfigSource, EnvOnlySource, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY,

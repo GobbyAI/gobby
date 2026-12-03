@@ -76,11 +76,16 @@ fn a_secret_marked_row_is_unavailable_even_when_it_equals_the_default() {
 #[test]
 fn a_secret_row_with_a_wrong_flag_or_an_embedded_marker_is_unavailable() {
     let marker = format!("\"{}name\"", secret_marker_prefix());
-    for key in ["ai.embeddings.api_key", MODEL] {
+    let escaped = marker.replace('$', "\\u0024");
+    for (key, stored) in [
+        ("ai.embeddings.api_key", &marker),
+        (MODEL, &marker),
+        (MODEL, &escaped),
+    ] {
         assert_eq!(
-            classify_one(vec![row(key, &marker, 6)], key),
+            classify_one(vec![row(key, stored, 6)], key),
             EffectiveValue::Unavailable,
-            "{key}"
+            "{key} = {stored}"
         );
     }
 }

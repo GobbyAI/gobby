@@ -205,6 +205,20 @@ pub fn public_policy(key: &str) -> Option<ValuePolicy> {
     (resolved.meta().visibility == Visibility::Public).then(|| resolved.value_policy(key))
 }
 
+/// How a registered key's stored value is represented, whatever its visibility.
+pub(super) fn value_policy(key: &str) -> Option<ValuePolicy> {
+    resolve(key).map(|resolved| resolved.value_policy(key))
+}
+
+/// The config model's declared default of an exact key. A pattern's `default` is the
+/// whole map, so a single pattern entry has none.
+pub(super) fn declared_default(key: &str) -> Option<&'static Value> {
+    match resolve(key)? {
+        Resolved::Exact(spec) => spec.meta.default.as_ref(),
+        Resolved::Pattern(_) => None,
+    }
+}
+
 /// The registry-declared identity field of a structured secret-bearing list.
 pub fn structured_identity_field(key: &str) -> Option<&'static str> {
     resolve(key)?.meta().identity_field.as_deref()
