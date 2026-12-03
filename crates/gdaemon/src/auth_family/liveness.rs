@@ -18,9 +18,11 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 
 use crate::front_door::admission::agent::{
-    ACTIVE_AGENT_RUN_STATUSES, LIVE_SESSION_STATUSES, login_capable, status_in,
+    ACTIVE_AGENT_RUN_STATUSES, AgentAuthority, AuthorityUnavailable, LIVE_SESSION_STATUSES,
+    login_capable, status_in,
 };
 use crate::front_door::admission::browser::CapabilityLiveness;
+use crate::front_door::admission::session_ref;
 
 /// Capability liveness read from the hub through its pool.
 pub struct HubCapabilityLiveness {
@@ -71,6 +73,37 @@ impl CapabilityLiveness for HubCapabilityLiveness {
                 tracing::warn!(error = %error, "capability liveness read failed; read as not live");
                 false
             })
+        })
+    }
+}
+
+/// The authority behind `AuthService.verified_agent_claims`
+/// (`src/gobby/servers/auth_service.py:602-610`), where a hub that cannot be reached leaves a
+/// capability not live and a session reference unresolved, and is never an answer of its own.
+impl AgentAuthority for HubCapabilityLiveness {
+    fn is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(CapabilityLiveness::is_live(self, claims).await) })
+    }
+
+    /// `_resolve_agent_session_ref` (`src/gobby/servers/auth_service.py:723-729`).
+    fn resolve_session<'a>(
+        &'a self,
+        reference: &'a str,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async move {
+            let resolved: anyhow::Result<Option<String>> = async {
+                let client = self.pool.get().await?;
+                Ok(session_ref::resolve(&client, reference, Some(project_id)).await?)
+            }
+            .await;
+            Ok(resolved.unwrap_or_else(|error| {
+                tracing::warn!(error = %error, "session reference lookup failed; unresolved");
+                None
+            }))
         })
     }
 }

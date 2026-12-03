@@ -184,7 +184,7 @@ pub(super) fn lookup_unavailable() -> Admission {
 }
 
 /// The header value decoded as latin-1, as Starlette's `Headers` decodes it.
-pub(super) fn latin1(value: &HeaderValue) -> String {
+pub(crate) fn latin1(value: &HeaderValue) -> String {
     value
         .as_bytes()
         .iter()

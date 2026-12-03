@@ -300,28 +300,38 @@ async fn list_for_user(pool: &Pool, user_id: &str) -> anyhow::Result<String> {
 /// and be owned by the principal's user, then `ApiKeyManager.mint`
 /// (`src/gobby/storage/api_keys.py:71-91`) stores the key's hash and hint, never the key.
 async fn mint_owned(pool: &Pool, principal: &Principal, label: &str) -> anyhow::Result<Minted> {
-    // `LocalMachineManager.get` (`src/gobby/storage/machines.py:255-262`).
     let machine = canonical_uuid(&principal.machine_id)?;
     let client = pool.get().await?;
-    let row = client
-        .query_opt(
-            "SELECT owner_user_id::text FROM machines WHERE id = $1::text::uuid",
-            &[&machine],
-        )
-        .await?;
-    let Some(row) = row else {
-        return Ok(Minted::NotOwned);
-    };
-    // `Machine.from_row` (`src/gobby/storage/machines.py:79-81`) raises on a missing owner.
-    let owner: String = row
-        .try_get::<_, Option<String>>(0)?
-        .context("Machine row is missing owner_user_id")?;
-    if owner != principal.user_id {
+    if machine_owner(&client, &machine).await?.as_ref() != Some(&principal.user_id) {
         return Ok(Minted::NotOwned);
     }
     mint_key(&client, &principal.user_id, &machine, label)
         .await
         .map(Minted::Issued)
+}
+
+/// The owner `LocalMachineManager.get` (`src/gobby/storage/machines.py:255-262`) reads for a
+/// canonical `machine_id`, or `None` for a machine with no row.
+///
+/// # Errors
+///
+/// A statement that fails, or a row with no owner, which `Machine.from_row` refuses
+/// (`src/gobby/storage/machines.py:79-81`).
+pub(super) async fn machine_owner(
+    client: &deadpool_postgres::Client,
+    machine_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let row = client
+        .query_opt(
+            "SELECT owner_user_id::text FROM machines WHERE id = $1::text::uuid",
+            &[&machine_id],
+        )
+        .await?;
+    row.map(|row| {
+        row.try_get::<_, Option<String>>(0)?
+            .context("Machine row is missing owner_user_id")
+    })
+    .transpose()
 }
 
 /// `ApiKeyManager.mint` (`src/gobby/storage/api_keys.py:71-91`) as one autocommit statement:
@@ -394,11 +404,11 @@ async fn revoke_owned(pool: &Pool, key_id: &str, user_id: &str) -> anyhow::Resul
 }
 
 /// `require_hub_database`'s answer when no hub database is configured.
-fn no_database() -> Response<Body> {
+pub(super) fn no_database() -> Response<Body> {
     json_response(StatusCode::SERVICE_UNAVAILABLE, NO_DATABASE_BODY.to_owned())
 }
 
-fn json_response(status: StatusCode, body: String) -> Response<Body> {
+pub(super) fn json_response(status: StatusCode, body: String) -> Response<Body> {
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
     response

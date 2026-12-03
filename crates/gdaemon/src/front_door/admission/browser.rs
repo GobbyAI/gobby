@@ -364,10 +364,8 @@ pub async fn decide(
 
 /// `request.url.hostname` as Starlette builds the URL: from the `Host` header when it
 /// parses with a valid port, otherwise from the listener's address, otherwise none.
-fn hostname(host: Option<&str>, local: Option<SocketAddr>) -> Option<String> {
-    if let Some(parsed) = host.and_then(parse_host_header)
-        && parsed.port.is_none_or(valid_port)
-    {
+pub(crate) fn hostname(host: Option<&str>, local: Option<SocketAddr>) -> Option<String> {
+    if let Some(parsed) = host.and_then(usable_host) {
         // `urlsplit(...).hostname`: brackets dropped, lowercased, empty reads as none.
         let bare = parsed
             .host
@@ -377,6 +375,33 @@ fn hostname(host: Option<&str>, local: Option<SocketAddr>) -> Option<String> {
         return (!bare.is_empty()).then(|| bare.to_ascii_lowercase());
     }
     local.map(|address| address.ip().to_string())
+}
+
+/// `request.url.netloc` as Starlette builds the URL: a usable `Host` header as it was sent,
+/// otherwise the listener's address without its scheme's `default_port`, otherwise none.
+pub(crate) fn netloc(
+    host: Option<&str>,
+    local: Option<SocketAddr>,
+    default_port: u16,
+) -> Option<String> {
+    if let Some(host) = host.filter(|host| usable_host(host).is_some()) {
+        return Some(host.to_owned());
+    }
+    let address = local?;
+    let ip = match address.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    Some(if address.port() == default_port {
+        ip
+    } else {
+        format!("{ip}:{}", address.port())
+    })
+}
+
+/// The `Host` header Starlette builds a URL from: one that parses, with a valid port.
+fn usable_host(header: &str) -> Option<ParsedHost<'_>> {
+    parse_host_header(header).filter(|parsed| parsed.port.is_none_or(valid_port))
 }
 
 /// A `Host` header split as Starlette's `parse_host_header` splits it.
@@ -459,7 +484,7 @@ fn valid_port(port: &str) -> bool {
 /// Python's `is_loopback_host` (`src/gobby/config/bootstrap.py:298-306`): `localhost`, or a
 /// loopback IP literal, with either bracket dropped by itself. An IPv4-mapped loopback
 /// address counts, as it does in Python 3.13 and later.
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let stripped = py_strip(host);
     if stripped.eq_ignore_ascii_case("localhost") {
         return true;

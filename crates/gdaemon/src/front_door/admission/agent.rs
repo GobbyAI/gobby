@@ -29,15 +29,15 @@ use super::matrix::capability_allows;
 use super::session_ref;
 
 /// The caller's project header, which wins over the target project when it is non-empty.
-const CALLER_PROJECT_HEADER: &str = "x-gobby-caller-project-id";
+pub(crate) const CALLER_PROJECT_HEADER: &str = "x-gobby-caller-project-id";
 /// The target project header.
-const TARGET_PROJECT_HEADER: &str = "x-gobby-project-id";
+pub(crate) const TARGET_PROJECT_HEADER: &str = "x-gobby-project-id";
 /// The session header: the session id, or any reference that resolves to it.
-const SESSION_HEADER: &str = "x-gobby-session-id";
+pub(crate) const SESSION_HEADER: &str = "x-gobby-session-id";
 /// The agent run owner header.
-const AGENT_RUN_HEADER: &str = "x-gobby-agent-run-id";
+pub(crate) const AGENT_RUN_HEADER: &str = "x-gobby-agent-run-id";
 /// The managed execution owner header.
-const MANAGED_EXECUTION_HEADER: &str = "x-gobby-managed-execution-id";
+pub(crate) const MANAGED_EXECUTION_HEADER: &str = "x-gobby-managed-execution-id";
 
 /// Python's `LIVE_SESSION_STATUSES`.
 pub(crate) const LIVE_SESSION_STATUSES: [&str; 8] = [
