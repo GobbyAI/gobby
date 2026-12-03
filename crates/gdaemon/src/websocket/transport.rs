@@ -39,7 +39,7 @@ use gobby_core::admission::Caller;
 
 use super::broker::{Batch, BroadcastBroker, ConnectionId, MAX_QUEUED_BYTES, Registration};
 use super::connection::{Connection, ConnectionRuntime};
-use super::dispatch::{self, Claims};
+use super::dispatch;
 use super::registry::WsRegistry;
 use super::subscriptions::EntryMode;
 use super::transport_support::{
@@ -836,11 +836,7 @@ impl NativeWs {
                     .await;
             }
             (registry, _) => {
-                let claims = Claims {
-                    registry,
-                    verified: None,
-                };
-                self.pump(&mut relay, claims, Vec::new()).await;
+                self.serve_raw(&mut relay, entry, registry).await;
             }
         }
         self.release(&captured.generation, id);

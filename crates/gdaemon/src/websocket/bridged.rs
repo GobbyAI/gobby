@@ -14,6 +14,7 @@ use crate::websocket::broker::{Batch, MAX_QUEUED_BATCHES, MAX_QUEUED_BYTES};
 use crate::websocket::connection::Connection;
 use crate::websocket::dispatch::{Claims, Verified};
 use crate::websocket::registry::WsRegistry;
+use crate::websocket::subscriptions::EntryMode;
 use crate::websocket::transport_support::{close_frame, close_leg, send_leg};
 
 use super::leg_free::json_text;
@@ -67,6 +68,38 @@ impl NativeWs {
                 },
             )
             .await;
+    }
+
+    pub(super) async fn serve_raw(
+        &self,
+        relay: &mut Relay,
+        entry: EntryMode,
+        registry: Option<Arc<WsRegistry>>,
+    ) {
+        let early_frames = if entry == EntryMode::Browser {
+            let Some((welcome, early_frames)) = self.welcome(relay).await else {
+                return;
+            };
+            if self
+                .inner
+                .broker
+                .greet(&relay.registration, welcome)
+                .await
+                .is_err()
+            {
+                let frame = self.writer_stop_frame(&mut relay.stop);
+                close_leg(&mut relay.leg_tx, frame).await;
+                return;
+            }
+            early_frames
+        } else {
+            Vec::new()
+        };
+        let claims = Claims {
+            registry,
+            verified: None,
+        };
+        self.pump(relay, claims, early_frames).await;
     }
 
     fn writer_stop_frame(&self, stop: &mut oneshot::Receiver<CloseFrame>) -> CloseFrame {
@@ -148,12 +181,7 @@ impl NativeWs {
     /// family registered. Every exit path either closes or retires the registration
     /// itself. None of them calls `disconnect` after an ordered close, which would drop
     /// the queued close frame ahead of the broker's retirement.
-    pub(super) async fn pump(
-        &self,
-        relay: &mut Relay,
-        mut claims: Claims<'_>,
-        early_frames: Vec<Message>,
-    ) {
+    async fn pump(&self, relay: &mut Relay, mut claims: Claims<'_>, early_frames: Vec<Message>) {
         let Relay {
             registration,
             public,
