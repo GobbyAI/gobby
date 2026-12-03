@@ -444,8 +444,9 @@ async fn agent_run_issue_reuse_rotate() -> Result<()> {
                 (1, 1),
                 "{kind:?}: generation 1 is issued and materialized"
             );
-            assert_eq!(
-                first.dsn, url,
+            // DSNs carry role passwords: compared without printing either side.
+            assert!(
+                first.dsn == url,
                 "{kind:?}: the DSN is the bootstrap's database_url"
             );
             assert_eq!(first.role, role, "{kind:?}: the role is the bootstrap's");
@@ -468,10 +469,11 @@ async fn agent_run_issue_reuse_rotate() -> Result<()> {
                 (2, 2),
                 "{kind:?}: rotation"
             );
-            assert_eq!(
-                (second.dsn.as_str(), second.role.as_str()),
-                (url.as_str(), role.as_str())
+            assert!(
+                second.dsn == url,
+                "{kind:?}: the DSN is the successor bootstrap's"
             );
+            assert_eq!(second.role, role, "{kind:?}: the role is the successor's");
             assert_ne!(
                 second.role, first.role,
                 "{kind:?}: the successor is a new role"
@@ -486,19 +488,13 @@ async fn agent_run_issue_reuse_rotate() -> Result<()> {
             let reused = granted(&seat, &handshake(&seat.family, &claims).await)?;
             let third = direct(&reused)?;
             assert_eq!(
-                (
-                    third.generation,
-                    third.role.as_str(),
-                    third.dsn.as_str(),
-                    third.valid_until
-                ),
-                (
-                    2,
-                    second.role.as_str(),
-                    second.dsn.as_str(),
-                    second.valid_until
-                ),
+                (third.generation, third.role.as_str(), third.valid_until),
+                (2, second.role.as_str(), second.valid_until),
                 "{kind:?}: the current binding is reused during the drain"
+            );
+            assert!(
+                third.dsn == second.dsn,
+                "{kind:?}: the reused DSN is the current binding's"
             );
             assert_eq!(
                 bindings(db, execution).await?,
@@ -620,22 +616,15 @@ async fn lost_race_reuses_winner() -> Result<()> {
         let second = direct(&granted(&seat, &second)?)?;
         assert!(parked >= 1, "a handshake parks on the rotation's lock");
         assert_eq!(
-            (
-                first.generation,
-                first.role.as_str(),
-                first.dsn.as_str(),
-                first.valid_until
-            ),
-            (
-                2,
-                second.role.as_str(),
-                second.dsn.as_str(),
-                second.valid_until
-            ),
+            (first.generation, first.role.as_str(), first.valid_until),
+            (2, second.role.as_str(), second.valid_until),
             "both handshakes carry the one successor"
         );
+        // DSNs carry role passwords: compared without printing either side.
+        assert!(first.dsn == second.dsn, "both handshakes carry one DSN");
         let (url, role, generation) = bootstrap(seat.home.path(), seat.run)?;
-        assert_eq!((first.dsn, first.role, 2), (url, role, generation));
+        assert_eq!((first.role, 2), (role, generation));
+        assert!(first.dsn == url, "the DSN is the successor bootstrap's");
         assert_eq!(
             bindings(db, seat.run).await?,
             vec![(1, false, true, true), (2, false, false, false)],
