@@ -654,7 +654,13 @@ impl CallEntry {
                     offload,
                     intent,
                 };
-                proxy_backend::dispatch_rest(proxy, &**self.tools.post_dispatch(), leg).await
+                if let Some(compare) = &self.tools.compare
+                    && table.backend(&canonical.server, &canonical.tool) == Backend::Compare
+                {
+                    compare.rest(&self.tools, proxy, leg).await
+                } else {
+                    proxy_backend::dispatch_rest(proxy, &**self.tools.post_dispatch(), leg).await
+                }
             }
             (Target::Proxy, None) => RestAnswer::plain(proxy_backend::error_answer(
                 &canonical,

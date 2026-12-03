@@ -102,6 +102,10 @@ mod mcp_cancel;
 #[path = "mcp_compat_client.rs"]
 mod mcp_compat_client;
 
+#[cfg(unix)]
+#[path = "mcp_compare_tools.rs"]
+mod mcp_compare_tools;
+
 #[path = "mcp_completion.rs"]
 mod mcp_completion;
 

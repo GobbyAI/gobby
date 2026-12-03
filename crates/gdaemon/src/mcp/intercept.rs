@@ -93,6 +93,7 @@ pub struct NativeTools {
     post_dispatch: Arc<dyn PostDispatch>,
     leases: Option<Arc<Leases>>,
     proxy: Option<Arc<ProxyBackend>>,
+    pub(super) compare: Option<super::compare::CompareBackend>,
 }
 
 impl NativeTools {
@@ -110,7 +111,14 @@ impl NativeTools {
             post_dispatch: Arc::new(NoPostDispatch),
             leases: None,
             proxy: None,
+            compare: None,
         }
+    }
+
+    /// Binds Compare for a table explicitly constructed with Compare entries.
+    pub fn with_compare(mut self, backend: super::compare::CompareBackend) -> Self {
+        self.compare = Some(backend);
+        self
     }
 
     /// These tools with every call whose decided target is not Native dispatched by
@@ -248,7 +256,13 @@ impl Call<'_> {
             Some(Value::Object(parameters)) => parameters.clone(),
             Some(_) => return None,
         };
-        match params.get("name").and_then(Value::as_str)? {
+        let name = params.get("name").and_then(Value::as_str)?;
+        if let Some(compare) = &self.tools.compare
+            && let Some(response) = compare.discovery(self, &id, name, &parameters).await
+        {
+            return Some(response);
+        }
+        match name {
             "call_tool" => self.call_tool(&id, &parameters).await,
             "list_tools" => discovery::list_tools(self, &id, &parameters).await,
             "get_tool_schema" => discovery::get_tool_schema(self, &id, &parameters).await,
@@ -369,8 +383,14 @@ impl Call<'_> {
                     intent: read.intent.as_deref(),
                     limit: guard.limit(),
                 };
-                let answered =
-                    proxy_backend::dispatch_mcp(proxy, hook, leg, (effect, running)).await;
+                let compare = self.tools.compare.as_ref().filter(|_| {
+                    self.tools.table().backend(&call.server, &call.tool)
+                        == super::routing::Backend::Compare
+                });
+                let answered = match compare {
+                    Some(compare) => compare.mcp(self.tools, proxy, leg, (effect, running)).await,
+                    None => proxy_backend::dispatch_mcp(proxy, hook, leg, (effect, running)).await,
+                };
                 match answered {
                     Some(McpAnswer::Shaped(result)) => result,
                     Some(McpAnswer::ToolResult(result)) => {

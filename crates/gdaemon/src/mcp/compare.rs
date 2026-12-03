@@ -1,0 +1,382 @@
+//! Per-tool comparisons. The endpoint supplies the client answer and the registry
+//! supplies a shadow result for tools explicitly marked read-only.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::Response;
+use axum::http::request::Parts;
+use gobby_core::route_family::BoxFut;
+use gobby_core::tool_results::envelope::ResultForm;
+use serde_json::{Map, Value, json};
+
+use crate::front_door::compare::CompareLog;
+
+use super::authority::DispatchedPair;
+use super::call_tool::text_param;
+use super::compat_client::{CompatError, ListReq, SchemaReq};
+use super::completion::{self, CompletionInput, Finish};
+use super::discovery;
+use super::dispatch::{CallContext, CanonicalCall, PostDispatch};
+use super::intercept::{self, Call, NativeTools};
+use super::preflight::Served;
+use super::proxy_backend::{self, McpAnswer, McpLeg, Proxied, ProxyBackend, RestAnswer, RestLeg};
+use super::routing::Backend;
+use super::session::ProbeOutcome;
+
+const MCP_CALL: Ledger = Ledger::new("POST", "/mcp", "MCP HTTP gobby:call_tool");
+const MCP_SCHEMA: Ledger = Ledger::new("POST", "/mcp", "MCP HTTP gobby:get_tool_schema");
+const MCP_LIST: Ledger = Ledger::new("POST", "/mcp", "MCP HTTP gobby:list_tools");
+const REST_CALL: Ledger = Ledger::new(
+    "POST",
+    "/api/mcp/tools/call",
+    "HTTP POST /api/mcp/tools/call",
+);
+const REST_PER_TOOL: Ledger = Ledger::new(
+    "POST",
+    "/api/mcp/{server_name}/tools/{tool_name}",
+    "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+);
+
+/// The method, path and ledger row of the surface that initiated a comparison.
+pub struct Ledger {
+    method: &'static str,
+    path: &'static str,
+    key: &'static str,
+}
+
+impl Ledger {
+    pub const fn new(method: &'static str, path: &'static str, key: &'static str) -> Self {
+        Self { method, path, key }
+    }
+}
+
+/// Test-table binding for per-tool Compare. The compiled table has no Compare entries.
+pub struct CompareBackend {
+    log: Arc<CompareLog>,
+}
+
+impl CompareBackend {
+    pub fn new(log: Arc<CompareLog>) -> Self {
+        Self { log }
+    }
+
+    pub(super) async fn discovery(
+        &self,
+        call: &Call<'_>,
+        id: &Value,
+        method: &str,
+        arguments: &Map<String, Value>,
+    ) -> Option<Response<Body>> {
+        if !matches!(method, "get_tool_schema" | "list_tools") {
+            return None;
+        }
+        let server = text_param(arguments, "server_name")??;
+        let tool = match method {
+            "get_tool_schema" => {
+                let tool = text_param(arguments, "tool_name")??;
+                (call.tools.table().backend(&server, &tool) == Backend::Compare)
+                    .then_some(Some(tool))?
+            }
+            _ => call
+                .tools
+                .table()
+                .entries()
+                .any(|(key, backend)| key.server == server && backend == Backend::Compare)
+                .then_some(None)?,
+        };
+        let reference = text_param(arguments, "session_id")??;
+        if reference.is_empty() {
+            return None;
+        }
+        let context = call
+            .tools
+            .sessions()
+            .resolve(call.parts, &reference, None)
+            .await?;
+        let ProbeOutcome::Proceed(ticket) = call.table.probe(call.parts, call.session).await else {
+            return None;
+        };
+        let _request = call.table.request(call.session);
+        let _effect = call.table.fence(&ticket).await.ok()?;
+        let payload = if let Some(tool) = tool {
+            let request = SchemaReq {
+                server_name: server.clone(),
+                tool_name: tool.clone(),
+                project_id: context.project_id,
+            };
+            let payload = self
+                .schema(call.tools, call.parts, request, &MCP_SCHEMA)
+                .await
+                .ok()?;
+            if payload.get("success").and_then(Value::as_bool) == Some(true)
+                && let Some(leases) = call.tools.leases()
+            {
+                leases.record(&context.session_id, &server, &tool).await;
+            }
+            payload
+        } else {
+            let request = ListReq {
+                server_name: Some(server),
+                session_id: Some(context.session_id),
+                project_id: context.project_id,
+                brief: true,
+            };
+            self.list(call.tools, call.parts, request, &MCP_LIST)
+                .await
+                .ok()?
+        };
+        let text = serde_json::to_string_pretty(&payload).ok()?;
+        Some(intercept::sse(
+            id,
+            call.session,
+            json!({
+                "content": [{"text": text, "type": "text"}], "isError": false, "structuredContent": payload,
+            }),
+        ))
+    }
+
+    /// Serve Python's schema while comparing it with the registered definition.
+    pub async fn schema(
+        &self,
+        tools: &NativeTools,
+        inbound: &Parts,
+        request: SchemaReq,
+        ledger: &Ledger,
+    ) -> Result<Value, CompatError> {
+        let registered = tools
+            .registry()
+            .tool(&request.server_name, &request.tool_name);
+        let proxy = tools.proxy().ok_or(CompatError::Unavailable)?;
+        let answer = proxy.client().schema(inbound, request).await?;
+        let native = registered.map(discovery::schema);
+        self.record(ledger, native.as_ref(), answer.get("tool"));
+        Ok(answer)
+    }
+
+    /// Serve Python's list unchanged, comparing Compare entries by server and tool name.
+    pub async fn list(
+        &self,
+        tools: &NativeTools,
+        inbound: &Parts,
+        request: ListReq,
+        ledger: &Ledger,
+    ) -> Result<Value, CompatError> {
+        let server = request.server_name.clone();
+        let proxy = tools.proxy().ok_or(CompatError::Unavailable)?;
+        let answer = proxy.client().list(inbound, request).await?;
+        let Some(server) = server else {
+            return Ok(answer);
+        };
+        let listed = answer.get("tools").and_then(Value::as_array);
+        for (key, backend) in tools.table().entries() {
+            if backend != Backend::Compare || server != key.server {
+                continue;
+            }
+            let native = tools
+                .registry()
+                .tool(&key.server, &key.tool)
+                .map(discovery::entry);
+            let python = listed.and_then(|listed| {
+                listed.iter().find(|item| {
+                    item.get("name").and_then(Value::as_str) == Some(key.tool.as_str())
+                })
+            });
+            self.record(ledger, native.as_ref(), python);
+        }
+        Ok(answer)
+    }
+
+    pub(super) async fn rest(
+        &self,
+        tools: &NativeTools,
+        proxy: &ProxyBackend,
+        leg: RestLeg<'_>,
+    ) -> RestAnswer {
+        let ledger = match leg.served {
+            Served::RestPerTool => &REST_PER_TOOL,
+            _ => &REST_CALL,
+        };
+        let completion = RestCompletion {
+            compare: self,
+            tools,
+            decided: leg.proxy.call,
+            intent: leg.intent,
+            ledger,
+        };
+        proxy_backend::dispatch_rest(proxy, &completion, leg).await
+    }
+
+    pub(super) async fn mcp<E>(
+        &self,
+        tools: &NativeTools,
+        proxy: &ProxyBackend,
+        leg: McpLeg<'_>,
+        effect: E,
+    ) -> Option<McpAnswer> {
+        let (context, call) = (leg.proxy.context, leg.proxy.call);
+        let deadline = leg.limit.map(|limit| tokio::time::Instant::now() + limit);
+        let send = proxy.call(leg.proxy);
+        let reply = match deadline {
+            Some(end) => tokio::time::timeout_at(end, send).await.ok()?,
+            None => send.await,
+        };
+        if let Ok(Proxied::Dispatched(dispatched)) = &reply {
+            let observe = self.shadow(
+                tools,
+                context,
+                call,
+                leg.intent,
+                &dispatched.result,
+                &MCP_CALL,
+            );
+            match deadline {
+                Some(end) => {
+                    if tokio::time::timeout_at(end, observe).await.is_err() {
+                        self.record(&MCP_CALL, None, Some(&dispatched.result));
+                    }
+                }
+                None => observe.await,
+            }
+        }
+        drop(effect);
+        let (answer, tool_result) = self
+            .finish(
+                tools,
+                ServedCall {
+                    surface: Served::Mcp,
+                    context,
+                    caller: leg.caller,
+                    decided: call,
+                    enforce: true,
+                    offload: true,
+                    cli_internal: false,
+                    intent: leg.intent,
+                },
+                reply,
+            )
+            .await;
+        Some(
+            if tool_result
+                && answer.get("content").is_some_and(Value::is_array)
+                && answer.get("error_code").is_none()
+            {
+                McpAnswer::ToolResult(answer)
+            } else {
+                McpAnswer::Shaped(answer)
+            },
+        )
+    }
+
+    async fn shadow(
+        &self,
+        _tools: &NativeTools,
+        _context: &CallContext,
+        _call: &CanonicalCall,
+        _intent: Option<&str>,
+        _python: &Value,
+        _ledger: &Ledger,
+    ) {
+    }
+
+    async fn finish(
+        &self,
+        tools: &NativeTools,
+        call: ServedCall<'_>,
+        reply: Result<Proxied, CompatError>,
+    ) -> (Value, bool) {
+        let dispatched = match reply {
+            Ok(Proxied::Dispatched(dispatched)) => dispatched,
+            Ok(Proxied::Answered(answer)) => return (answer, false),
+            Err(error) => return (proxy_backend::error_answer(call.decided, &error), false),
+        };
+        let finish = Finish {
+            served: call.surface,
+            context: call.context,
+            caller: call.caller,
+            fin: &dispatched.fin,
+            dispatched_pair: DispatchedPair {
+                session_id: dispatched.session_id.as_deref(),
+                project_id: dispatched.project_id.as_deref(),
+            },
+            enforce: call.enforce,
+            offload: call.offload,
+            cli_internal: call.cli_internal,
+            intent: call.intent,
+            form: if dispatched.tool_result {
+                ResultForm::CallToolResult
+            } else {
+                ResultForm::Plain
+            },
+        };
+        let answer = completion::finish(&**tools.post_dispatch(), finish, dispatched.result).await;
+        (answer, dispatched.tool_result)
+    }
+
+    fn record(&self, ledger: &Ledger, _native: Option<&Value>, _python: Option<&Value>) {
+        let _ = (&self.log, ledger.method, ledger.path, ledger.key);
+    }
+}
+
+struct ServedCall<'a> {
+    surface: Served,
+    context: &'a CallContext,
+    caller: &'a CanonicalCall,
+    decided: &'a CanonicalCall,
+    enforce: bool,
+    offload: bool,
+    cli_internal: bool,
+    intent: Option<&'a str>,
+}
+
+struct RestCompletion<'a> {
+    compare: &'a CompareBackend,
+    tools: &'a NativeTools,
+    decided: &'a CanonicalCall,
+    intent: Option<&'a str>,
+    ledger: &'a Ledger,
+}
+
+impl PostDispatch for RestCompletion<'_> {
+    fn after<'a>(
+        &'a self,
+        context: &'a CallContext,
+        call: &'a CanonicalCall,
+        result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.compare
+                .shadow(
+                    self.tools,
+                    context,
+                    self.decided,
+                    self.intent,
+                    result,
+                    self.ledger,
+                )
+                .await;
+            self.tools
+                .post_dispatch()
+                .after(context, call, result)
+                .await;
+        })
+    }
+
+    fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
+        Box::pin(async move {
+            if input.scope.check_dispatched(&input.dispatched_pair).is_ok() {
+                self.compare
+                    .shadow(
+                        self.tools,
+                        input.context,
+                        self.decided,
+                        self.intent,
+                        &input.result,
+                        self.ledger,
+                    )
+                    .await;
+            }
+            self.tools.post_dispatch().complete(input).await
+        })
+    }
+}

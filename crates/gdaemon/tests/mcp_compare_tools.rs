@@ -1,0 +1,541 @@
+//! Per-tool comparisons on the native gateway with an isolated compatibility endpoint.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::http::request::Parts;
+use axum::{Router, extract::State, response::Response, routing::post};
+use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
+use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::auth::AuthState;
+use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record};
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::internal_call::InternalCaller;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::lifecycle::worker_exchange::ExchangeDriver;
+use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+use gobby_daemon::mcp::authority::EffectAuthority;
+use gobby_daemon::mcp::cancel::{CallEntry, Registry, RestEntryCall, Scope, Upstream};
+use gobby_daemon::mcp::compare::CompareBackend;
+use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CompatClient};
+use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PostDispatch};
+use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::preflight::{Served, WorkerHandle};
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::runtime::NativeRuntime;
+use gobby_daemon::mcp::serve_proxy;
+use gobby_daemon::mcp::surface::GatewayMount;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+
+use crate::mcp_intercept::{
+    CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, Probe, SESSION, api_key_owner, auth,
+    bearer_key, json_response, send, stub_backend,
+};
+use crate::mcp_runtime::{ContextHandles, no_node_name};
+
+const SERVER: &str = "fixture-compare";
+const KEY: &str = "fixture-compare-key";
+const READ: &str = "read_sample";
+const WRITE: &str = "write_sample";
+const DEFAULT: &str = "default_sample";
+
+#[derive(Default)]
+struct Trace(Mutex<Vec<(&'static str, Value)>>);
+
+impl Trace {
+    fn push(&self, name: &'static str, value: Value) {
+        self.0.lock().unwrap().push((name, value));
+    }
+
+    fn take(&self) -> Vec<(&'static str, Value)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Input {
+    sample: String,
+}
+
+struct Family(Arc<Trace>);
+
+impl ToolFamily for Family {
+    fn server(&self) -> ToolServer {
+        let tool = |name| {
+            let trace = Arc::clone(&self.0);
+            ToolDefinition::new(
+                name,
+                "Native description.",
+                move |context: ToolContext, input: Input| {
+                    let trace = Arc::clone(&trace);
+                    async move {
+                        trace.push("native", json!({"session": context.session_id, "project": context.project_id, "sample": input.sample}));
+                        Ok(json!({"ok": "native answer"}))
+                    }
+                },
+            )
+        };
+        ToolServer::new(
+            SERVER,
+            "Compare fixtures",
+            vec![
+                tool(READ).brief("Native description.").read_only(true),
+                tool(WRITE).read_only(false),
+                tool(DEFAULT),
+            ],
+        )
+    }
+}
+
+struct Sessions(Pool);
+
+impl CallerSessions for Sessions {
+    fn resolve<'a>(
+        &'a self,
+        parts: &'a Parts,
+        reference: &'a str,
+        _project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async move {
+            if reference != CALLER_REF {
+                return None;
+            }
+            let authority = EffectAuthority::from_verified(parts, &self.0).await.ok()?;
+            Some(
+                CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into()))
+                    .with_authority(authority),
+            )
+        })
+    }
+}
+
+struct Completion(Arc<Trace>);
+
+impl PostDispatch for Completion {
+    fn after<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        _call: &'a CanonicalCall,
+        result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.0.push("complete", result.clone()) })
+    }
+}
+
+struct Worker(Arc<Trace>);
+
+impl WorkerChannel for Worker {
+    async fn exchange(&mut self, bytes: &[u8], _limit: usize) -> Result<Vec<u8>, ChannelError> {
+        let frame: Value = serde_json::from_slice(bytes).map_err(|_| ChannelError)?;
+        let request = &frame["body"]["params"]["request"];
+        self.0.push("policy", request.clone());
+        let result = json!({
+            "decision": "allow", "outcome_class": "allowed", "ticket": "fixture-ticket",
+            "server_name": request["server_name"], "tool_name": request["tool_name"],
+            "arguments": {"sample": "decided"}, "effective_session_id": CALLER_SESSION,
+            "project_id": CALLER_PROJECT, "dispatch_project_id": CALLER_PROJECT,
+        });
+        Ok(serde_json::to_vec(&json!({
+            "protocol_version": 1, "operation_id": frame["operation_id"],
+            "generation": frame["generation"], "result": result,
+        }))
+        .unwrap())
+    }
+}
+
+async fn endpoint_call(State(trace): State<Arc<Trace>>, bytes: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    trace.push("endpoint", request.clone());
+    json_response(
+        200,
+        &json!({
+            "compat": 1, "dispatched": true, "outcome_class": "executed", "result_type": "dict",
+            "server_name": request["server_name"], "tool_name": request["tool_name"],
+            "arguments": request["arguments"], "effective_session_id": CALLER_SESSION,
+            "project_id": CALLER_PROJECT, "result": {"ok": "python answer"},
+        }),
+    )
+}
+
+async fn endpoint_schema(bytes: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    json_response(
+        200,
+        &json!({"success": true, "tool": {"name": request["tool_name"], "description": "Python description."}}),
+    )
+}
+
+fn listed() -> Value {
+    json!({"success": true, "tools": [
+        {"name": WRITE, "brief": "Python brief."},
+        {"name": "python_only", "brief": "Python only."},
+        {"name": READ, "brief": "Native description."}
+    ], "tool_count": 3})
+}
+
+struct NoUpstream;
+
+impl Upstream for NoUpstream {
+    fn send<'a>(
+        &'a self,
+        _: &'a Parts,
+        _: &'a CallContext,
+        _: &'a CanonicalCall,
+    ) -> BoxFut<'a, Value> {
+        panic!("the REST entry must use the bound compatibility endpoint")
+    }
+}
+
+struct SessionProbe;
+
+impl InternalCall for SessionProbe {
+    fn forward<'a>(
+        &'a self,
+        _: &'a Parts,
+        outbound: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response, InternalCallError>> {
+        Box::pin(async move {
+            let bytes = axum::body::to_bytes(outbound.body, 64 * 1024)
+                .await
+                .unwrap();
+            let message: Value = serde_json::from_slice(&bytes).unwrap();
+            Ok(json_response(
+                200,
+                &json!({"jsonrpc": "2.0", "id": message["id"], "result": {}}),
+            ))
+        })
+    }
+}
+
+struct Fixture {
+    door: FrontDoor,
+    home: tempfile::TempDir,
+    trace: Arc<Trace>,
+    tools: Arc<NativeTools>,
+    state: FrontDoorState,
+    _worker: ExchangeDriver,
+    _endpoint: tokio::task::JoinHandle<()>,
+    _status: watch::Sender<BackendStatus>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let trace = Arc::new(Trace::default());
+        let router = Router::new()
+            .route(COMPAT_CALL_PATH, post(endpoint_call))
+            .route(
+                "/api/internal/mcp-compat/tools/schema",
+                post(endpoint_schema),
+            )
+            .route(
+                "/api/internal/mcp-compat/tools/list",
+                post(|| async { json_response(200, &listed()) }),
+            )
+            .with_state(Arc::clone(&trace));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let secret =
+            Arc::new(AuthState::new("fixture-secret".into(), None, Default::default()).unwrap());
+        let client = CompatClient::new(
+            InternalCaller::new(FrontDoorState::new(address, BackendState::Down, secret)),
+            16 * 1024 * 1024,
+            2,
+        );
+        let (retire, _retired) = mpsc::unbounded_channel();
+        let (worker, exchange) = ExchangeDriver::spawn(
+            Worker(Arc::clone(&trace)),
+            WorkerSession::new(1).unwrap(),
+            retire,
+        );
+        let (_publish, current) = watch::channel(Some(exchange));
+        let proxy = serve_proxy(WorkerHandle::new(current), client);
+        let home = tempfile::tempdir().unwrap();
+        let log = Arc::new(CompareLog::open(home.path()).unwrap());
+        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&trace)))]).unwrap();
+        let table = BackendTable::new(
+            [READ, WRITE, DEFAULT].map(|tool| (ToolKey::new(SERVER, tool), Backend::Compare)),
+            None,
+        )
+        .unwrap();
+        // API-key resolution only checks the verified request. It never checks out this pool.
+        let url = gobby_test_support::hub_guard::database_url_for_tests().unwrap();
+        let pool = Pool::build(
+            &url,
+            PoolSettings {
+                application_name: "gobby-gdaemon-compare-test".into(),
+                max_size: 2,
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let tools = NativeTools::new(registry, table, Arc::new(Sessions(pool)))
+            .with_proxy(proxy)
+            .with_compare(CompareBackend::new(Arc::clone(&log)))
+            .with_post_dispatch(Arc::new(Completion(Arc::clone(&trace))));
+        let mut extensions = Extensions::new();
+        extensions.insert(tools);
+        extensions.insert(Arc::new(SessionProbe) as Arc<dyn InternalCall>);
+        let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
+        let context = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+            .install(extensions, GatewayMount::Native, no_node_name())
+            .await;
+        let runtime = context.extension::<NativeRuntime>().unwrap();
+        let tools = Arc::clone(runtime.tools().unwrap());
+        let sessions = runtime.sessions().unwrap();
+        sessions.admit(SESSION, api_key_owner(KEY), &sessions.snapshot());
+        let (backend, _) = stub_backend(Arc::new(Mutex::new(200))).await;
+        let auth = auth(Arc::new(FixedKey(KEY)));
+        let state = FrontDoorState {
+            context: Arc::new(context),
+            compare_log: Some(log),
+            ..FrontDoorState::new(backend, BackendState::Down, auth)
+        };
+        let routes = RouteTable::new(
+            &GatewayMount::Native.families(FAMILIES),
+            &BTreeMap::from([("health".into(), RouteBackend::Compare)]),
+            &state,
+        );
+        Self {
+            door: FrontDoor::new(state.clone(), routes),
+            home,
+            trace,
+            tools,
+            state,
+            _worker: worker,
+            _endpoint: endpoint,
+            _status: status,
+        }
+    }
+
+    async fn mcp(&self, method: &str, mut arguments: Value) -> Value {
+        arguments["session_id"] = json!(CALLER_REF);
+        arguments["server_name"] = json!(SERVER);
+        let response = send(
+            &self.door,
+            &Probe::post(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": method, "arguments": arguments},
+            })),
+        )
+        .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        let event = response
+            .body
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        serde_json::from_str::<Value>(event).unwrap()["result"].clone()
+    }
+
+    fn records(&self) -> Vec<Record> {
+        let file = self
+            .home
+            .path()
+            .join("logs")
+            .join(gobby_daemon::front_door::compare::LOG_FILE);
+        std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn read_compares_the_decided_call_and_completes_the_python_answer_once() {
+    let fixture = Fixture::new().await;
+    let answer = fixture
+        .mcp(
+            "call_tool",
+            json!({"tool_name": READ, "arguments": {"sample": "original"}}),
+        )
+        .await;
+    assert!(answer.to_string().contains("python answer"), "{answer}");
+    let events = fixture.trace.take();
+    assert_eq!(
+        events.iter().map(|(event, _)| *event).collect::<Vec<_>>(),
+        ["policy", "endpoint", "native", "complete"],
+        "Compare read must run both legs after one policy pass"
+    );
+    assert_eq!(events[1].1["prepared"]["ticket"], "fixture-ticket");
+    assert_eq!(events[1].1["arguments"], json!({"sample": "decided"}));
+    assert_eq!(
+        events[2].1,
+        json!({"session": CALLER_SESSION, "project": CALLER_PROJECT, "sample": "decided"})
+    );
+    assert_eq!(events[3].1, json!({"ok": "python answer"}));
+    let records = fixture.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].ledger_key.as_deref(),
+        Some("MCP HTTP gobby:call_tool")
+    );
+    assert_eq!(records[0].outcome, Outcome::Diff);
+}
+
+#[tokio::test]
+async fn writes_and_unmarked_tools_run_python_once() {
+    let fixture = Fixture::new().await;
+    for tool in [WRITE, DEFAULT] {
+        let result = fixture
+            .mcp(
+                "call_tool",
+                json!({"tool_name": tool, "arguments": {"sample": "original"}}),
+            )
+            .await;
+        assert!(result.to_string().contains("python answer"), "{result}");
+        assert_eq!(
+            fixture
+                .trace
+                .take()
+                .into_iter()
+                .map(|(event, _)| event)
+                .collect::<Vec<_>>(),
+            ["policy", "endpoint", "complete"]
+        );
+    }
+    assert!(fixture.records().is_empty());
+}
+
+#[tokio::test]
+async fn schema_and_list_serve_python_and_compare_by_tool_name() {
+    let fixture = Fixture::new().await;
+    let schema = fixture
+        .mcp("get_tool_schema", json!({"tool_name": READ}))
+        .await;
+    assert_eq!(
+        schema["structuredContent"]["tool"]["description"],
+        "Python description."
+    );
+    let list = fixture.mcp("list_tools", json!({})).await;
+    assert_eq!(list["structuredContent"], listed());
+    assert!(fixture.trace.take().is_empty());
+    let records = fixture.records();
+    assert_eq!(records.len(), 4);
+    assert_eq!(
+        records[0].ledger_key.as_deref(),
+        Some("MCP HTTP gobby:get_tool_schema")
+    );
+    assert_eq!(records[0].outcome, Outcome::Diff);
+    assert!(
+        records[1..]
+            .iter()
+            .all(|row| row.ledger_key.as_deref() == Some("MCP HTTP gobby:list_tools"))
+    );
+    assert_eq!(
+        records[1..]
+            .iter()
+            .filter(|row| row.outcome == Outcome::Match)
+            .count(),
+        1
+    );
+    assert_eq!(
+        records[1..]
+            .iter()
+            .filter(|row| row.detail.as_deref() == Some("endpoint entry missing"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn whole_family_comparison_has_no_per_tool_ledger_key() {
+    let fixture = Fixture::new().await;
+    let request = axum::http::Request::get("/api/health")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = fixture
+        .door
+        .handle(request, "127.0.0.1:31337".parse().unwrap(), false)
+        .await;
+    assert_eq!(response.status(), 200);
+    let records = fixture.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].family, "health");
+    assert_eq!(records[0].ledger_key, None);
+}
+
+#[tokio::test]
+async fn rest_reads_take_one_admit_and_skip_the_policy_for_an_unmarked_key() {
+    let fixture = Fixture::new().await;
+    let mut request = axum::http::Request::post("/api/mcp/tools/call")
+        .header("authorization", bearer_key())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert!(fixture.state.auth.authenticate(&mut request).await.is_ok());
+    assert!(
+        gobby_daemon::front_door::admission::attach(&fixture.state, &mut request)
+            .await
+            .is_none()
+    );
+    let (inbound, _) = request.into_parts();
+    let registry = Arc::new(Registry::new());
+    let entry = CallEntry::new(
+        Arc::clone(&fixture.tools),
+        Arc::clone(&registry),
+        Arc::new(NoUpstream),
+    );
+    let scope = Scope::new(CALLER_SESSION.to_owned());
+    let arguments = json!({"sample": "original"});
+    let body = json!({"server_name": SERVER, "tool_name": READ, "arguments": arguments});
+    let request = |context, pass_runs| RestEntryCall {
+        inbound: &inbound,
+        scope: Some(&scope),
+        call_id: Some("fixture-id"),
+        context,
+        served: Served::RestCall,
+        pass_runs,
+        offload: true,
+        cli_internal: false,
+        timeout: None,
+        intent: None,
+        body: &body,
+        call: CanonicalCall {
+            server: SERVER.into(),
+            tool: READ.into(),
+            arguments: arguments.as_object().unwrap().clone(),
+        },
+    };
+    // The route passes false for an unmarked API-key request.
+    let context = fixture
+        .tools
+        .sessions()
+        .resolve(&inbound, CALLER_REF, None)
+        .await
+        .unwrap();
+    let answer = entry.call_rest(request(context, false)).await;
+    assert_eq!(answer.result, json!({"ok": "python answer"}));
+    let events = fixture.trace.take();
+    assert_eq!(
+        events.iter().map(|(event, _)| *event).collect::<Vec<_>>(),
+        ["endpoint", "native", "complete"]
+    );
+    assert!(events[0].1.get("prepared").is_none());
+    assert_eq!(events[1].1["sample"], "original");
+    assert_eq!(
+        fixture.records()[0].ledger_key.as_deref(),
+        Some("HTTP POST /api/mcp/tools/call")
+    );
+
+    let context = fixture
+        .tools
+        .sessions()
+        .resolve(&inbound, CALLER_REF, None)
+        .await
+        .unwrap();
+    let duplicate = entry.call_rest(request(context, false)).await;
+    assert_eq!(duplicate.result["error_code"], "DUPLICATE_CALL_ID");
+    assert!(fixture.trace.take().is_empty());
+    assert_eq!(registry.held(&scope), 1);
+}
