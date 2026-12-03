@@ -304,6 +304,44 @@ async fn put_matches_python() {
     );
 }
 
+/// Python decodes an unpaired surrogate escape and then fails with its generic 500.
+#[tokio::test]
+#[cfg(unix)]
+async fn an_unpaired_surrogate_is_not_json() {
+    refuses_as_not_json(&[r#"{"content":"\ud800"}"#, r#"{"content":"\udc00"}"#]).await;
+}
+
+/// Python accepts these constants in a key it ignores.
+#[tokio::test]
+#[cfg(unix)]
+async fn non_finite_numbers_are_not_json() {
+    refuses_as_not_json(&[
+        r#"{"content":"replacement","ignored":NaN}"#,
+        r#"{"content":"replacement","ignored":Infinity}"#,
+        r#"{"content":"replacement","ignored":-Infinity}"#,
+    ])
+    .await;
+}
+
+#[cfg(unix)]
+async fn refuses_as_not_json(bodies: &[&'static str]) {
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let profile = fixture.files.join(PROFILE);
+    fs::write(&profile, "saved profile").unwrap();
+    for body in bodies {
+        assert_eq!(
+            reply(&family, request(Method::PUT, Body::from(*body))).await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({ "detail": "USER.md body must be JSON" })
+            ),
+            "{body}"
+        );
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "saved profile");
+    }
+}
+
 #[tokio::test]
 async fn user_remote_refuses_before_body() {
     let fixture = Fixture::new();

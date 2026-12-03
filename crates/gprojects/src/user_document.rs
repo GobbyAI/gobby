@@ -329,7 +329,10 @@ mod tests {
             })),
             Err(Refused::Internal(_))
         ));
-        assert_eq!(published(Err(FilesHomeError::Replaced)), Ok(()));
+        assert!(matches!(
+            published(Err(FilesHomeError::Replaced)),
+            Err(Refused::Internal(_))
+        ));
         for unpublished in [
             FilesHomeError::Io(ErrorKind::StorageFull.into()),
             FilesHomeError::IdentityChanged,
