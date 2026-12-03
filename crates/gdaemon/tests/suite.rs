@@ -49,6 +49,9 @@ mod compare;
 #[path = "cron_runtime.rs"]
 mod cron_runtime;
 
+#[path = "cron_system_jobs.rs"]
+mod cron_system_jobs;
+
 #[path = "decoded_path.rs"]
 mod decoded_path;
 

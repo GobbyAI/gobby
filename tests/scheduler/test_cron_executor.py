@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -17,8 +18,10 @@ from gobby.storage.cron_children import ChildActionType
 from gobby.storage.cron_models import CronJob, CronRun
 from gobby.storage.pipelines import LocalPipelineExecutionManager
 from gobby.storage.sessions import SessionManager, ensure_system_session, system_session_id
+from gobby.worker.gate import owner_scope
+from gobby.worker.ops import OPS, resolve
 from gobby.workflows.agent_models import AgentDefinitionBody
-from gobby.workflows.pipeline_state import ExecutionStatus
+from gobby.workflows.pipeline_state import ExecutionStatus, StepStatus
 
 if TYPE_CHECKING:
     from gobby.storage.hub.protocol import HubDatabase
@@ -936,6 +939,49 @@ async def test_execute_pipeline_background_timeout_closes_pipeline_child(
     )
     assert child is not None
     assert child.status == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_worker_pipeline_timeout_closes_the_execution_child(
+    cron_storage: CronJobStorage,
+    temp_db: HubDatabase,
+) -> None:
+    """The typed worker failure call uses the existing execution and session owner."""
+    op = OPS.get("cron.pipeline_failure")
+    assert op is not None, "the daemon needs an explicit pipeline failure operation"
+    assert set(op.params) == {"project_id", "execution_id", "error"}
+    manager = LocalPipelineExecutionManager(temp_db, project_id=PROJECT_ID)
+    sessions = SessionManager(temp_db)
+    execution = manager.create_execution("synthetic-timeout")
+    manager.update_execution_status(execution.id, status=ExecutionStatus.RUNNING)
+    step = manager.create_step_execution(execution.id, "synthetic-step")
+    manager.update_step_execution(step.id, status=StepStatus.RUNNING)
+    child = sessions.register(
+        external_id=f"pipeline-{execution.id}",
+        machine_id=None,
+        source="pipeline",
+        project_id=PROJECT_ID,
+    )
+    pipeline_executor = MagicMock()
+    pipeline_executor.execution_manager = manager
+    executor = CronExecutor(storage=cron_storage, pipeline_executor=pipeline_executor)
+    owner = SimpleNamespace(cron_scheduler=SimpleNamespace(executor=executor))
+
+    with owner_scope(owner):
+        pending = resolve(op)(
+            project_id=PROJECT_ID,
+            execution_id=execution.id,
+            error="Pipeline execution timed out",
+        )
+        assert isinstance(pending, Awaitable)
+        await pending
+
+    failed = manager.get_execution(execution.id)
+    assert failed is not None and failed.status == ExecutionStatus.FAILED
+    steps = manager.get_steps_for_execution(execution.id)
+    assert len(steps) == 1 and steps[0].status == StepStatus.FAILED
+    closed = sessions.get(child.id)
+    assert closed is not None and closed.status == "deleted"
 
 
 @pytest.mark.asyncio
