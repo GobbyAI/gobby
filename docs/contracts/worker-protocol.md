@@ -32,7 +32,7 @@ This contract is private to the daemon and its worker. It is not a public API.
   - `GOBBY_WORKER_CHANNEL_FD` names the child end of the connection.
   - `GOBBY_WORKER_CREDENTIAL_FD` names the read end of the credential pipe.
   - `GOBBY_WORKER_FENCING_EPOCH` is the fencing epoch of the lease gdaemon held at the spawn,
-    in plain decimal digits.
+    as 1 to 19 ASCII decimal digits in PostgreSQL BIGINT range.
   The Python default spawn sets none of them. Its argv, environment and inherited descriptors are
   unchanged.
 - The credential is drawn per spawn: 32 random bytes, encoded as URL-safe base64 without padding
@@ -40,18 +40,20 @@ This contract is private to the daemon and its worker. It is not a public API.
   read end is inherited and named by `GOBBY_WORKER_CREDENTIAL_FD`. The credential is never in argv
   or in any environment value.
 - Python's `take_worker_boot` consumes all four variables before the inherited descriptors are
-  sealed:
+  sealed. It then checks them in this order:
   - With no marker, the start is an ordinary start and takes no boot.
   - A marker other than `1` refuses the start. So does a marker on Windows.
   - A channel or credential variable that is missing, is not an integer, or does not name an
     inherited descriptor above stderr refuses the start, and the message names the variable.
+  - The credential is read to end of stream and its descriptor is closed. A descriptor that cannot
+    be read, or a payload that is not UTF-8, refuses the start, and the message names the
+    credential variable.
   - A channel descriptor that is closed, or is open but is not a socket, refuses the start before
     the channel is used, and the message names the channel variable.
-  - An epoch that is missing, is not plain decimal digits or is over 2^63 - 1 refuses the start,
-    and the message names the epoch variable. Such a worker could not fence its own writes. The
-    epoch is bound once and is never read from the database instead.
-  - Otherwise the credential is read to end of stream and its descriptor is closed. The channel
-    descriptor stays open for the worker.
+  - An epoch that is missing, is not 1 to 19 ASCII decimal digits or is over 2^63 - 1 refuses the
+    start, and the message names the epoch variable. Such a worker could not fence its own writes.
+    The epoch is bound once and is never read from the database instead.
+  - Otherwise the start takes the boot, and the channel descriptor stays open for the worker.
   A refusal exits with status 78, and the supervisor treats that exit as sticky.
 - A marked start serves the worker facade over the channel and does not construct the full runner.
   The worker-only boot registers no lifecycle phase and no domain op.
