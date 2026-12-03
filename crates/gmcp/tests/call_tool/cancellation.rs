@@ -275,7 +275,7 @@ fn check_cancellation(original: &Pending, cancelled: &Pending) {
 fn cancelled_call_does_not_start_inventory_while_waiting_for_the_lookup_lock() -> Result<()> {
     with_inventory_control(|daemon, runtime, dialer| {
         let mut other = pin!(direct_call(Arc::clone(&dialer), 1, pending()));
-        start_waiting(runtime, other.as_mut());
+        start_waiting(&runtime, other.as_mut());
         let inventory = daemon.recv_inventory()?;
 
         // The call polls its blocking worker first, but the other lookup holds the lock.
@@ -303,11 +303,51 @@ fn cancelled_call_does_not_renew_credentials_after_inventory_retry_expires() -> 
     Ok(())
 }
 
+#[test]
+fn cancelled_call_does_not_replace_cached_credential_after_inventory_unauthorized() -> Result<()> {
+    with_inventory_control(|daemon, runtime, dialer| {
+        let (cancel, cancelled) = oneshot::channel();
+        let mut call = pin!(direct_call(Arc::clone(&dialer), 1, async {
+            cancelled.await.unwrap()
+        }));
+        start_waiting(&runtime, call.as_mut());
+        let inventory = daemon.recv_inventory()?;
+        let original = inventory.header("authorization").map(str::to_owned);
+        assert_eq!(original.as_deref(), Some("bearer fixture-token"));
+
+        cancel.send(()).expect("call is waiting for inventory");
+        assert_eq!(runtime.block_on(call), cancelled_reply());
+        temp_env::with_var(
+            "GOBBY_AGENT_API_TOKEN",
+            Some("rotated-fixture-token"),
+            || {
+                inventory.answer(401, json!({"error": "unauthorized"}))?;
+                // Keep the rotated token visible until the cancelled blocking lookup has exited.
+                drop(runtime);
+                Ok::<(), anyhow::Error>(())
+            },
+        )?;
+
+        thread::scope(|scope| {
+            let next = scope.spawn(|| dialer.request("POST", CALL, None, Default::default()));
+            let target = daemon.recv(CALL)?;
+            let actual = target.header("authorization").map(str::to_owned);
+            target.succeed()?;
+            assert_eq!(
+                next.join().expect("uncancelled direct request")["success"],
+                true
+            );
+            assert_eq!(actual, original, "cancelled lookup replaced shared auth");
+            Ok(())
+        })
+    })
+}
+
 fn cancel_in_flight_inventory(retry_first: bool) -> Result<Value> {
     with_inventory_control(|daemon, runtime, dialer| {
         let (cancel, cancelled) = oneshot::channel();
         let mut call = pin!(direct_call(dialer, 1, async { cancelled.await.unwrap() }));
-        start_waiting(runtime, call.as_mut());
+        start_waiting(&runtime, call.as_mut());
         let first = daemon.recv_inventory()?;
         let (pending, answer) = if retry_first {
             first.answer(401, json!({"error": "unauthorized"}))?;
@@ -327,7 +367,7 @@ fn cancel_in_flight_inventory(retry_first: bool) -> Result<Value> {
 }
 
 fn with_inventory_control<T>(
-    run: impl FnOnce(&Daemon, &Runtime, Arc<Dialer>) -> Result<T>,
+    run: impl FnOnce(&Daemon, Runtime, Arc<Dialer>) -> Result<T>,
 ) -> Result<T> {
     let daemon = Daemon::start_with_inventory(true)?;
     let home = tempfile::tempdir()?;
@@ -343,9 +383,8 @@ fn with_inventory_control<T>(
         || {
             let runtime = Builder::new_current_thread().enable_time().build()?;
             let dialer = Arc::new(Dialer::with_context(home.path(), Default::default())?);
-            let outcome = run(&daemon, &runtime, dialer)?;
-            // The cancelled async waiter can return while its blocking worker still runs.
-            drop(runtime);
+            // Hand over the runtime so workers join before checking the remaining requests.
+            let outcome = run(&daemon, runtime, dialer)?;
             daemon.finish()?;
             Ok(outcome)
         },
