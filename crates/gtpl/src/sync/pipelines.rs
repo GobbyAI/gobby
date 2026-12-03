@@ -7,12 +7,12 @@ use gobby_assets::BUNDLED;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value};
 
-use crate::agent_model::python::{lax_bool, repr, strip};
-use crate::rule_digest::canonical_rule_json;
+use crate::agent_model::python::{lax_bool, strip};
 use crate::yaml;
 
 use super::BUNDLED_TAG;
 use super::pipeline_store::{self, Publication};
+use super::python_value::value_repr;
 use super::revisions::database_error;
 
 const WORKFLOWS_ROOT: &str = "workflows";
@@ -167,7 +167,7 @@ fn prepare_body(body: Value) -> Option<PipelineTemplate> {
     let version = match fields.get("version") {
         None => "1.0".to_owned(),
         Some(Value::String(value)) => value.clone(),
-        Some(value) => version_repr(value),
+        Some(value) => value_repr(value),
     };
     let mut tags = BTreeSet::from([BUNDLED_TAG.to_owned()]);
     if let Some(value) = fields.get("tags") {
@@ -212,28 +212,4 @@ fn valid_steps(fields: &Map<String, Value>) -> bool {
                 .count()
                 == 1
     })
-}
-
-fn version_repr(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(number) if number.is_f64() => {
-            canonical_rule_json(&number.to_string()).expect("a finite JSON number")
-        }
-        Value::Number(number) => number.to_string(),
-        Value::String(text) => repr(text),
-        Value::Array(items) => {
-            let items: Vec<_> = items.iter().map(version_repr).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(fields) => {
-            let items: Vec<_> = fields
-                .iter()
-                .map(|(key, value)| format!("{}: {}", repr(key), version_repr(value)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-    }
 }

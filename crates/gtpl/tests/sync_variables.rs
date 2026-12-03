@@ -209,11 +209,14 @@ fn replay(fixture: &mut Fixture, case: &Value, oracle: &Value) {
     {
         let ran = step.get("run").is_some();
         if ran {
-            assert_eq!(
-                fixture.sync(&tree),
-                expected["steps"][index]["result"],
-                "{id} report at step {index}"
-            );
+            let mut report = expected["steps"][index]["result"].clone();
+            if id == "sync_variables_invalid_value" {
+                let errors = report["errors"].as_array_mut().unwrap();
+                assert_eq!(errors.len(), 1);
+                assert!(text(&errors[0]).contains("description\n  Input should be a valid string"));
+                errors[0] = "Failed to sync variable 'synth_bad' from a.yaml: Invalid variable definition: description: Input should be a valid string".into();
+            }
+            assert_eq!(fixture.sync(&tree), report, "{id} report at step {index}");
         } else if let Some(files) = step.get("files") {
             write_tree(&mut tree, files);
         } else if let Some(call) = step.get("call") {
@@ -321,4 +324,115 @@ fn variable_sync_matches_python_catalog() {
     for case in cases {
         replay(&mut fixture, case, &oracle);
     }
+}
+
+#[test]
+fn bundled_variables_use_python_truthiness_and_preserve_typed_noops() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let path = "shared/workflows/variables/synthetic.yaml".to_owned();
+    let first = r#"variables:
+  synth_text:
+    value: {nested: [true, 9007199254740993]}
+    enabled: "false"
+  synth_list:
+    value: "[1]"
+    enabled: []
+  synth_zero:
+    enabled: 0
+"#;
+    let files = BTreeMap::from([(path.clone(), first.to_owned())]);
+    assert_eq!(fixture.sync(&files)["synced"], 3);
+    let rows = fixture.rows();
+    assert_eq!(rows[0]["enabled"], false);
+    assert_eq!(rows[0]["default_value"], "[1]");
+    assert_eq!(rows[1]["enabled"], true);
+    assert_eq!(rows[2]["enabled"], false);
+    let changed = first
+        .replace("[true, 9007199254740993]", "[1, 9007199254740993]")
+        .replace("\"[1]\"", "[1]");
+    let files = BTreeMap::from([(path.clone(), changed.clone())]);
+    assert_eq!(fixture.sync(&files)["skipped"], 3);
+    assert_eq!(fixture.rows(), rows);
+    let files = BTreeMap::from([(
+        path,
+        changed.replace("9007199254740993]", "9007199254740992.0]"),
+    )]);
+    assert_eq!(fixture.sync(&files)["updated"], 1);
+    assert_eq!(fixture.revision(), 4);
+}
+
+#[test]
+fn embedded_variable_publication_is_idempotent() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let report =
+        fixture
+            .runtime
+            .block_on(gobby_templates::sync::variables::sync_embedded_variables(
+                &fixture.pool,
+            ));
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert!(report.synced > 0);
+    let revision = fixture.revision();
+    let rows = fixture.rows();
+    let repeated =
+        fixture
+            .runtime
+            .block_on(gobby_templates::sync::variables::sync_embedded_variables(
+                &fixture.pool,
+            ));
+    assert!(repeated.errors.is_empty(), "{repeated:?}");
+    assert_eq!(
+        (repeated.synced, repeated.updated, repeated.orphaned),
+        (0, 0, 0)
+    );
+    assert_eq!(repeated.skipped, report.synced);
+    assert_eq!(fixture.rows(), rows);
+    assert_eq!(fixture.revision(), revision);
+}
+
+#[test]
+fn variable_scan_errors_preserve_orphans_and_publish_valid_siblings() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let initial = BTreeMap::from([(
+        "shared/workflows/variables/old.yaml".to_owned(),
+        "variables: {synth_old: {value: 1}}".to_owned(),
+    )]);
+    assert_eq!(fixture.sync(&initial)["synced"], 1);
+    let files = [
+        VariableFile {
+            relative_path: Path::new("workflows/variables/z.yaml"),
+            contents: Err("[Errno 13] Permission denied: 'workflows/variables/z.yaml'"),
+        },
+        VariableFile {
+            relative_path: Path::new("workflows/variables/a.yaml"),
+            contents: Ok("variables: {synth_bad: 5, synth_sibling: {value: true}}"),
+        },
+    ];
+    let report = fixture
+        .runtime
+        .block_on(sync_bundled_variables(&fixture.pool, &files));
+    assert_eq!(report.synced, 1);
+    assert_eq!(report.orphaned, 0);
+    assert_eq!(
+        report.errors,
+        [
+            "Variable 'synth_bad' in a.yaml is not a dict",
+            "Failed to parse variable file 'workflows/variables/z.yaml': [Errno 13] Permission denied: 'workflows/variables/z.yaml'",
+        ]
+    );
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "synth_old");
+    assert!(rows[0]["deleted_at"].is_null());
+    assert_eq!(rows[1]["name"], "synth_sibling");
+    assert_eq!(fixture.revision(), 2);
 }

@@ -49,9 +49,9 @@ fn expected(described: &Value) -> Value {
 
 /// Pins the reader's tags as they are (Josh's ruling: no new parser dependency; the
 /// divergence is a `debt:TPL` line in `docs/port/record.md`). A local `!` tag refuses the
-/// file. Every other tag is dropped and its plain value read. That includes tags Python
-/// refuses with `ConstructorError`, and tags whose Python value (bytes, date, set, tuple)
-/// lies outside the JSON body model.
+/// file. The recorded unsupported non-local tags are dropped and their underlying values
+/// read. That includes tags Python refuses with `ConstructorError` and tags whose Python
+/// value (bytes, date, set, tuple) lies outside the JSON body model.
 #[test]
 fn yaml_reader_drops_non_local_tags_and_refuses_local_tags() {
     for (label, native_body) in [
