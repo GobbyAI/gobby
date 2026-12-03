@@ -554,7 +554,12 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
         // The handshake claims a refused admission, so the door answers it (R25).
         let handshake = row.path == "/api/runtime/handshake";
         let unadmitted = [
-            ("unauthenticated", false, Some(Admission::Unauthenticated), false),
+            (
+                "unauthenticated",
+                false,
+                Some(Admission::Unauthenticated),
+                false,
+            ),
             (
                 "rejected",
                 false,
