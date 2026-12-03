@@ -459,6 +459,7 @@ async def run_gobby(
             deployment_token=deployment_token(),
             expected_epoch=worker.fencing_epoch,
         )
+        from gobby.providers.version_gate import probe_and_publish_agy_support
         from gobby.worker.channel import serve_worker
         from gobby.worker.services import listener_lost
 
@@ -471,6 +472,8 @@ async def run_gobby(
             logger.warning("Could not create break-glass credential", exc_info=True)
         try:
             await asyncio.to_thread(worker_lease.bind)
+            # The worker's HTTP startup refuses to run until this has published a record.
+            await probe_and_publish_agy_support()
             await serve_worker(worker, config_path=config_path, verbose=verbose, lease=worker_lease)
         except asyncio.CancelledError:
             # http_serve cancels this task when its bound listener ends unannounced. That
