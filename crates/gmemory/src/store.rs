@@ -4,8 +4,9 @@ use std::sync::{
 };
 
 use gobby_core::{
+    embedding_generation::EmbeddingGenerationError,
     family::FamilyContext,
-    postgres_pool::{Pool, PoolError},
+    postgres_pool::{Pool, PoolError, TransactionError},
     search::sanitize_pg_search_query,
 };
 use serde::Deserialize;
@@ -27,14 +28,25 @@ pub(crate) enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("memory query returned an invalid timestamp")]
     Timestamp(#[from] chrono::ParseError),
-    #[error("memory query embedding failed")]
+    #[error("memory embedding failed")]
     Embedding,
+    #[error("memory transaction failed: {0}")]
+    Transaction(#[from] TransactionError),
+    #[error("memory projection state failed: {0}")]
+    Generation(#[from] EmbeddingGenerationError),
+    #[error("memory projection failed: {0}")]
+    Projection(&'static str),
+    #[error("memory not found")]
+    NotFound,
+    /// A write rule refused the values. The message is safe to return to the caller.
+    #[error("memory write rejected")]
+    Rejected(String),
 }
 
 const PROJECT_VISIBLE: &str =
     "($1::text IS NULL OR m.project_id = $1::text::uuid OR m.is_global IS TRUE)";
 
-const RECORD: &str = "jsonb_build_object(
+pub(crate) const RECORD: &str = "jsonb_build_object(
     'id', m.id, 'memory_type', m.memory_type, 'content', m.content,
     'created_at', m.created_at, 'updated_at', m.updated_at,
     'project_id', m.project_id, 'is_global', m.is_global,
@@ -117,6 +129,28 @@ impl MemoryStore {
 
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn shared_pool(&self) -> Arc<Pool> {
+        Arc::clone(&self.pool)
+    }
+
+    pub(crate) fn extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.context.extension()
+    }
+
+    /// Whether the memory exists and, with an owner, belongs to it.
+    pub(crate) async fn is_owned_by(&self, id: Uuid, owner: Option<Uuid>) -> Result<bool> {
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_opt(
+                "SELECT 1 FROM memories WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2)",
+                &[&id, &owner],
+            )
+            .await?;
+        Ok(row.is_some())
     }
 
     pub(crate) fn settings(&self) -> SearchSettings {
@@ -360,6 +394,6 @@ fn search_scope(include_global: bool) -> &'static str {
     }
 }
 
-fn decode(row: &Row, column: &str) -> Result<Value> {
+pub(crate) fn decode(row: &Row, column: &str) -> Result<Value> {
     Ok(serde_json::from_str(row.try_get(column)?)?)
 }

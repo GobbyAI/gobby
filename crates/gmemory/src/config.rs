@@ -32,6 +32,12 @@ pub(crate) struct GraphRead {
     pub tuning: GraphTuning,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CrossrefSettings {
+    pub threshold: f64,
+    pub max_links: usize,
+}
+
 pub(crate) struct SearchSettings {
     epoch: ConfigEpoch,
     source: DaemonServedConfig,
@@ -58,7 +64,25 @@ impl SearchSettings {
     }
 
     pub fn has_vector_store(&mut self) -> bool {
-        resolve_qdrant_config(&mut self.source).is_some()
+        self.qdrant().is_some()
+    }
+
+    pub fn qdrant(&mut self) -> Option<QdrantConfig> {
+        resolve_qdrant_config(&mut self.source)
+    }
+
+    /// The link rules, or `None` when automatic cross-references are off.
+    pub fn crossref(&self) -> Option<CrossrefSettings> {
+        if !self.boolean("memory.auto_crossref", false) {
+            return None;
+        }
+        let threshold = self.number("memory.crossref_threshold", 0.3);
+        let max_links = self.integer("memory.crossref_max_links", 5) as usize;
+        Some(CrossrefSettings {
+            // Python reads a zero in either setting as unset and falls back to these values.
+            threshold: if threshold == 0.0 { 0.7 } else { threshold },
+            max_links: if max_links == 0 { 5 } else { max_links },
+        })
     }
 
     pub async fn vector(&mut self, pool: &Pool) -> Option<VectorRead> {
@@ -116,6 +140,11 @@ impl SearchSettings {
         if !self.boolean("databases.falkordb.graph_search", true) {
             return None;
         }
+        self.graph_store()
+    }
+
+    /// The graph that writes clean up, whether or not searches use it.
+    pub fn graph_store(&mut self) -> Option<GraphRead> {
         let config = resolve_falkordb_config(&mut self.source)?;
         config.password.as_ref()?;
         let edge_half_life_days = if self.boolean("memory.graph_edge_decay", false) {

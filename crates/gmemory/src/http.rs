@@ -1,3 +1,5 @@
+mod writes;
+
 use std::sync::{Arc, OnceLock};
 
 use axum::{
@@ -41,6 +43,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Rou
         .route(STATS, get(stats))
         .route(SEARCH, get(search))
         .route("/api/memories/{memory_id}", get(one))
+        .merge(writes::router())
         .with_state(state)
 }
 

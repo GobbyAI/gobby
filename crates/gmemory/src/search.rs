@@ -15,6 +15,8 @@ use crate::{
     store::{ListFilter, MemoryStore, MemoryType, Result, StoreError, Visibility},
 };
 
+pub(crate) use transport::{embed, remove_memory_node};
+
 const VECTOR_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Search<'a> {

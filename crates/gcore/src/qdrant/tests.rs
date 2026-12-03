@@ -494,6 +494,59 @@ fn collection_lifecycle_ensures_schema_and_deletes_filtered_points() {
 }
 
 #[test]
+fn point_writes_by_id_require_a_completed_operation() {
+    let ids = ["point-1".to_string(), "point-2".to_string()];
+    let payload = Map::from_iter([("memory_type".to_string(), json!("fact"))]);
+    let run = |status, body, update: bool| {
+        let (url, handle) = spawn_qdrant_response(status, body);
+        let config = QdrantConfig {
+            url: Some(url),
+            api_key: None,
+        };
+        let result = if update {
+            set_payload(&config, "memories", &ids, &payload)
+        } else {
+            delete_points(&config, "memories", &ids)
+        };
+        (result, handle.join().expect("request thread").unwrap())
+    };
+    let sent = |request: &str| -> Value {
+        let (_, body) = request.split_once("\r\n\r\n").expect("request body");
+        serde_json::from_str(body).expect("JSON body")
+    };
+    let completed = json!({"status": "ok", "result": {"status": "completed"}});
+    let acknowledged = json!({"status": "ok", "result": {"status": "acknowledged"}});
+
+    let (result, request) = run(200, completed.clone(), false);
+    result.expect("delete by ID");
+    assert!(request.starts_with("POST /collections/memories/points/delete?wait=true HTTP/1.1"));
+    assert_eq!(sent(&request), json!({"points": ["point-1", "point-2"]}));
+
+    let (result, request) = run(200, completed, true);
+    result.expect("payload update");
+    assert!(request.starts_with("POST /collections/memories/points/payload?wait=true HTTP/1.1"));
+    assert_eq!(
+        sent(&request),
+        json!({"payload": {"memory_type": "fact"}, "points": ["point-1", "point-2"]})
+    );
+
+    for update in [false, true] {
+        let (result, _) = run(200, acknowledged.clone(), update);
+        let error = result.expect_err("an unfinished operation fails");
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(QdrantError::OperationStatus { operation_status, .. })
+                if operation_status == "acknowledged"
+        ));
+    }
+
+    // A missing collection holds nothing to delete, but a payload update did not happen.
+    let missing = json!({"status": {"error": "Not found"}});
+    run(404, missing.clone(), false).0.expect("already deleted");
+    run(404, missing, true).0.expect_err("nothing was updated");
+}
+
+#[test]
 fn concurrent_collection_creation_reuses_only_compatible_schema() {
     let (url, handle) = spawn_qdrant_responses(vec![
         (404, json!({"status": "not found"})),

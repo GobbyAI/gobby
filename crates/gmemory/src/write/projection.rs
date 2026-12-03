@@ -1,0 +1,556 @@
+//! Vector, graph and cross-reference updates that follow a committed memory write.
+//!
+//! The committed row is authoritative. A projection that fails leaves `vector_needs_reindex`
+//! set, so nothing here can fail the write that scheduled it.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gobby_core::{
+    config::QdrantConfig,
+    embedding_generation::{
+        EmbeddingGenerationState, EmbeddingServingSlot, ProjectionSourceKind, ServingGeneration,
+    },
+    postgres_pool::{DedicatedSession, Pool},
+    project_fence::ProjectWriteFence,
+    qdrant::{self, UpsertRequest},
+};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::{
+    crossref,
+    policy::{embedding_text, lock_key},
+    store::Scope,
+};
+use crate::{
+    config::{CrossrefSettings, GraphRead},
+    search::{embed, remove_memory_node},
+    store::{MemoryStore, Result, StoreError},
+};
+
+const PRIMARY_COLLECTION: &str = "memories";
+/// Bounds each wait for the memory's lock and each SQL step.
+const SQL_BUDGET: Duration = Duration::from_secs(5);
+/// Bounds the embedding, vector and graph calls of one reconciliation.
+const IO_BUDGET: Duration = Duration::from_secs(60);
+/// Bounds the whole cleanup of one superseded memory.
+const SUPERSESSION_BUDGET: Duration = Duration::from_secs(5);
+
+/// The values a projection was computed from. A row that no longer has them is left for the
+/// writer that changed it.
+#[derive(Clone)]
+pub(super) struct Snapshot {
+    pub id: Uuid,
+    pub content: String,
+    pub rationale: Option<String>,
+    pub project_id: Uuid,
+    pub is_global: bool,
+    pub memory_type: String,
+}
+
+impl Snapshot {
+    fn of(record: &Value) -> Option<Self> {
+        if !record["deleted_at"].is_null() {
+            return None;
+        }
+        Some(Self {
+            id: record["id"].as_str()?.parse().ok()?,
+            content: record["content"].as_str()?.to_owned(),
+            rationale: record["rationale"].as_str().map(str::to_owned),
+            project_id: record["project_id"].as_str()?.parse().ok()?,
+            is_global: record["is_global"].as_bool()?,
+            memory_type: record["memory_type"].as_str()?.to_owned(),
+        })
+    }
+
+    fn text(&self) -> String {
+        embedding_text(&self.content, self.rationale.as_deref())
+    }
+
+    fn payload(&self) -> Map<String, Value> {
+        Map::from_iter([
+            ("project_id".to_owned(), json!(self.project_id.to_string())),
+            ("is_global".to_owned(), json!(self.is_global)),
+            ("memory_type".to_owned(), json!(self.memory_type)),
+        ])
+    }
+}
+
+/// Rebuild an active memory's projections and clear the record's repair flag if all converged.
+/// `previous` is the visibility its graph node was written under, or `None` for a new memory.
+pub(crate) async fn reconcile(
+    store: &MemoryStore,
+    record: &mut Value,
+    previous: Option<&Scope>,
+    payload_only: bool,
+) {
+    let Some(snapshot) = Snapshot::of(record) else {
+        return;
+    };
+    let projector = Projector::new(store);
+    let previous = previous.cloned();
+    let converged = within(snapshot.id, IO_BUDGET + SQL_BUDGET * 3, async move {
+        projector.reconcile(&snapshot, previous, payload_only).await
+    })
+    .await;
+    if converged == Some(true) {
+        record["vector_needs_reindex"] = json!(false);
+    }
+}
+
+/// Remove a superseded memory's projections while it stays hidden.
+pub(crate) async fn purge_hidden(store: &MemoryStore, id: Uuid) {
+    let projector = Projector::new(store);
+    within(id, SUPERSESSION_BUDGET, async move {
+        let deadline = Instant::now() + SUPERSESSION_BUDGET;
+        let session = projector.lock_memory(id, SUPERSESSION_BUDGET).await?;
+        begin(&session, SUPERSESSION_BUDGET / 2).await?;
+        let hidden = session
+            .query(
+                "SELECT project_id::text AS project_id, is_global FROM memories
+                 WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        commit(&session).await?;
+        if let Some(row) = hidden.first() {
+            let scope = Scope {
+                project_id: row.try_get("project_id")?,
+                is_global: row.try_get("is_global")?,
+            };
+            projector.remove(id, scope, deadline).await;
+        }
+        Ok(())
+    })
+    .await;
+}
+
+/// Remove a deleted memory's projections. If a writer recreated it meanwhile, mark the new row
+/// for repair, because this removal may have taken its vector.
+pub(crate) async fn purge_deleted(store: &MemoryStore, id: Uuid, scope: &Scope) {
+    let projector = Projector::new(store);
+    let scope = scope.clone();
+    within(id, IO_BUDGET + SQL_BUDGET, async move {
+        projector
+            .remove(id, scope, Instant::now() + IO_BUDGET)
+            .await;
+        let session = projector.pool.dedicated_session().await?;
+        begin(&session, SQL_BUDGET).await?;
+        session
+            .query(
+                "UPDATE memories
+                 SET vector_needs_reindex = TRUE, graph_processed = FALSE, graph_attempts = 0,
+                     graph_status = 'pending'
+                 WHERE id = $1 AND deleted_at IS NULL",
+                &[&id],
+            )
+            .await?;
+        commit(&session).await
+    })
+    .await;
+}
+
+/// Wait for `work` up to `budget`. Work that runs over finishes in the background, still holding
+/// its lock, so a slow call can never write after the memory's lock was released.
+async fn within<T: Send + 'static>(
+    id: Uuid,
+    budget: Duration,
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Option<T> {
+    match tokio::time::timeout(budget, tokio::spawn(work)).await {
+        Ok(Ok(Ok(done))) => Some(done),
+        Ok(Ok(Err(error))) => {
+            log::warn!("Memory projection failed for {id}: {error}");
+            None
+        }
+        Ok(Err(_)) => {
+            log::warn!("Memory projection worker failed for {id}");
+            None
+        }
+        Err(_) => {
+            log::warn!("Memory projection deadline expired for {id}");
+            None
+        }
+    }
+}
+
+enum Serving {
+    /// No embedding generation is published to this process.
+    Absent,
+    /// This process lost its serving lease and may not touch any collection.
+    Lost,
+    Current(Arc<ServingGeneration>),
+}
+
+struct Projector {
+    pool: Arc<Pool>,
+    qdrant: Option<QdrantConfig>,
+    graph: Option<GraphRead>,
+    crossref: Option<CrossrefSettings>,
+    serving: Serving,
+}
+
+impl Projector {
+    fn new(store: &MemoryStore) -> Self {
+        let mut settings = store.settings();
+        let serving = match store.extension::<Arc<EmbeddingServingSlot>>() {
+            None => Serving::Absent,
+            Some(slot) => slot.current().map_or(Serving::Lost, Serving::Current),
+        };
+        Self {
+            pool: store.shared_pool(),
+            qdrant: settings.qdrant(),
+            graph: settings.graph_store(),
+            crossref: settings.crossref(),
+            serving,
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        snapshot: &Snapshot,
+        previous: Option<Scope>,
+        payload_only: bool,
+    ) -> Result<bool> {
+        let session = self.lock_memory(snapshot.id, SQL_BUDGET).await?;
+        begin(&session, SQL_BUDGET).await?;
+        let current = is_current(&session, snapshot).await?;
+        // Commit before any I/O, so that this holds no row lock while it waits.
+        commit(&session).await?;
+        if !current {
+            return Ok(false);
+        }
+
+        let deadline = Instant::now() + IO_BUDGET;
+        let (indexed, embedding) = self.index(snapshot, payload_only, deadline).await;
+        let mut links = None;
+        if !payload_only {
+            if let Some(previous) = previous {
+                self.remove_from_graph(snapshot.id, previous, deadline)
+                    .await;
+            }
+            links = self.links(snapshot, embedding, deadline).await?;
+        }
+        if Instant::now() >= deadline {
+            return Err(StoreError::Projection("secondary I/O deadline expired"));
+        }
+
+        begin(&session, SQL_BUDGET).await?;
+        let converged = self
+            .record_outcome(&session, snapshot, payload_only, indexed, links)
+            .await?;
+        commit(&session).await?;
+        Ok(converged)
+    }
+
+    /// Write the vector, or only its payload, to every collection. Returns whether all of them
+    /// took it, and the embedding if one was computed.
+    async fn index(
+        &self,
+        snapshot: &Snapshot,
+        payload_only: bool,
+        deadline: Instant,
+    ) -> (bool, Option<Vec<f32>>) {
+        let (Some(qdrant), Serving::Current(serving)) = (&self.qdrant, &self.serving) else {
+            return (false, None);
+        };
+        // Read before admission: the fence takes its own connection.
+        let targets = match self.targets().await {
+            Ok(targets) => targets,
+            Err(error) => {
+                log::warn!("Memory vector targets unavailable: {error}");
+                return (false, None);
+            }
+        };
+        let write = async {
+            let id = snapshot.id.to_string();
+            let payload = snapshot.payload();
+            let qdrant = qdrant.clone();
+            if payload_only {
+                let ids = [id];
+                let written = self
+                    .write_each(targets, deadline, move |collection| {
+                        qdrant::set_payload(&qdrant, collection, &ids, &payload).map(drop)
+                    })
+                    .await;
+                return (written, None);
+            }
+            let Some(embedding) = embed_document(serving, snapshot.text(), deadline).await else {
+                log::warn!("Embedding failed for memory {id}");
+                return (false, None);
+            };
+            let vector = embedding.clone();
+            let written = self
+                .write_each(targets, deadline, move |collection| {
+                    let point = UpsertRequest {
+                        id: id.clone(),
+                        vector: vector.clone(),
+                        payload: payload.clone(),
+                    };
+                    qdrant::upsert(&qdrant, collection, vec![point]).map(drop)
+                })
+                .await;
+            (written, Some(embedding))
+        };
+        ProjectWriteFence::new(Arc::clone(&self.pool))
+            .writer(snapshot.project_id, write)
+            .await
+            .unwrap_or_else(|error| {
+                log::warn!(
+                    "Memory vector write not admitted for {}: {error}",
+                    snapshot.id
+                );
+                (false, None)
+            })
+    }
+
+    /// The similar memories to link, or `None` when links are off or cannot be searched.
+    async fn links(
+        &self,
+        snapshot: &Snapshot,
+        embedding: Option<Vec<f32>>,
+        deadline: Instant,
+    ) -> Result<Option<Vec<(Uuid, f64)>>> {
+        let (Some(crossref), Some(qdrant), Serving::Current(serving)) =
+            (&self.crossref, &self.qdrant, &self.serving)
+        else {
+            return Ok(None);
+        };
+        let embedding = match embedding {
+            Some(embedding) => embedding,
+            // Links only read vectors, so they are searched even when the index write failed.
+            None => embed_document(serving, snapshot.text(), deadline)
+                .await
+                .ok_or(StoreError::Embedding)?,
+        };
+        let collection = serving
+            .binding
+            .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?
+            .to_owned();
+        let (qdrant, snapshot, crossref) = (qdrant.clone(), snapshot.clone(), *crossref);
+        tokio::task::spawn_blocking(move || {
+            crossref::candidates(
+                &qdrant,
+                &collection,
+                &snapshot,
+                embedding,
+                crossref,
+                deadline,
+            )
+        })
+        .await
+        .map_err(|_| StoreError::Projection("cross-reference search worker failed"))?
+        .map(Some)
+    }
+
+    async fn record_outcome(
+        &self,
+        session: &DedicatedSession,
+        snapshot: &Snapshot,
+        payload_only: bool,
+        indexed: bool,
+        links: Option<Vec<(Uuid, f64)>>,
+    ) -> Result<bool> {
+        if !is_current(session, snapshot).await? {
+            return Ok(false);
+        }
+        let mut linked = true;
+        if !payload_only {
+            session
+                .query(
+                    "UPDATE memories
+                     SET graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending'
+                     WHERE id = $1",
+                    &[&snapshot.id],
+                )
+                .await?;
+            match (&self.crossref, links) {
+                (Some(crossref), Some(links)) => {
+                    crossref::replace(session, snapshot, &links, *crossref).await?;
+                }
+                (crossref, _) => {
+                    linked = crossref.is_none();
+                    session
+                        .query(
+                            "DELETE FROM memory_crossrefs WHERE source_id = $1 OR target_id = $1",
+                            &[&snapshot.id],
+                        )
+                        .await?;
+                }
+            }
+        }
+        if !indexed || !linked {
+            return Ok(false);
+        }
+        // The row is still the snapshot: `is_current` locked it in this transaction.
+        session
+            .query(
+                "UPDATE memories SET vector_needs_reindex = FALSE WHERE id = $1",
+                &[&snapshot.id],
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Remove a memory's vector and graph node. Neither waits for a project purge.
+    async fn remove(&self, id: Uuid, scope: Scope, deadline: Instant) {
+        if let Some(qdrant) = self.qdrant.clone() {
+            match self.targets().await {
+                Ok(targets) => {
+                    let ids = [id.to_string()];
+                    self.write_each(targets, deadline, move |collection| {
+                        qdrant::delete_points(&qdrant, collection, &ids)
+                    })
+                    .await;
+                }
+                Err(error) => log::warn!("Memory vector targets unavailable: {error}"),
+            }
+        }
+        self.remove_from_graph(id, scope, deadline).await;
+    }
+
+    async fn remove_from_graph(&self, id: Uuid, scope: Scope, deadline: Instant) {
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        let removed = tokio::task::spawn_blocking(move || {
+            let budget = deadline.saturating_duration_since(Instant::now());
+            !budget.is_zero()
+                && remove_memory_node(
+                    &graph,
+                    &id.to_string(),
+                    &scope.project_id,
+                    scope.is_global,
+                    budget,
+                )
+                .is_ok()
+        })
+        .await;
+        if !matches!(removed, Ok(true)) {
+            log::warn!("Failed to delete memory node {id} from the graph");
+        }
+    }
+
+    /// Every collection that holds or is being built to hold this projection.
+    async fn targets(&self) -> Result<Vec<String>> {
+        let mut targets = EmbeddingGenerationState::new(Arc::clone(&self.pool))
+            .projection_targets(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)
+            .await?;
+        if let Serving::Current(serving) = &self.serving {
+            let served = serving
+                .binding
+                .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?;
+            if !targets.iter().any(|target| target == served) {
+                targets.push(served.to_owned());
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Run `write` on each collection, checking the lease and the deadline before each one.
+    async fn write_each<E: std::fmt::Display>(
+        &self,
+        targets: Vec<String>,
+        deadline: Instant,
+        write: impl Fn(&str) -> std::result::Result<(), E> + Send + 'static,
+    ) -> bool {
+        let lease = match &self.serving {
+            Serving::Absent => None,
+            Serving::Lost => return false,
+            Serving::Current(serving) => Some(Arc::clone(&serving.lease)),
+        };
+        tokio::task::spawn_blocking(move || {
+            targets.iter().all(|collection| {
+                if lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.assert_serving().is_err())
+                {
+                    log::warn!("Memory vector write stopped: the serving lease was lost");
+                    return false;
+                }
+                if Instant::now() >= deadline {
+                    log::warn!("Memory vector write stopped: the deadline expired");
+                    return false;
+                }
+                write(collection)
+                    .inspect_err(|error| log::warn!("Memory vector write failed: {error}"))
+                    .is_ok()
+            })
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Hold the memory's advisory lock until the session drops, with no open transaction.
+    async fn lock_memory(&self, id: Uuid, budget: Duration) -> Result<DedicatedSession> {
+        let session = self.pool.dedicated_session().await?;
+        begin(&session, budget).await?;
+        session
+            .query("SELECT pg_advisory_lock($1)", &[&lock_key(id)])
+            .await?;
+        commit(&session).await?;
+        Ok(session)
+    }
+}
+
+/// Embed stored text. The configured prefix is for queries only.
+async fn embed_document(
+    serving: &ServingGeneration,
+    text: String,
+    deadline: Instant,
+) -> Option<Vec<f32>> {
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
+    if remaining == 0 {
+        return None;
+    }
+    let mut config = serving.binding.config.clone();
+    config.query_prefix = None;
+    config.timeout_seconds = config.timeout_seconds.min(remaining);
+    let dim = serving.binding.dim;
+    tokio::task::spawn_blocking(move || embed(&config, &text, dim))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Start a transaction whose statements and lock waits stop at `budget`. An error leaves it open,
+/// and dropping the session then rolls it back.
+async fn begin(session: &DedicatedSession, budget: Duration) -> Result<()> {
+    let budget = budget.as_millis();
+    session
+        .simple_query(&format!(
+            "BEGIN; SET LOCAL statement_timeout = {budget}; SET LOCAL lock_timeout = {budget}"
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn commit(session: &DedicatedSession) -> Result<()> {
+    session.simple_query("COMMIT").await?;
+    Ok(())
+}
+
+/// Whether the active row still holds the snapshot. Locks it against writers if so.
+async fn is_current(session: &DedicatedSession, snapshot: &Snapshot) -> Result<bool> {
+    let rows = session
+        .query(
+            "SELECT 1 FROM memories
+             WHERE id = $1 AND content = $2 AND rationale IS NOT DISTINCT FROM $3
+               AND project_id = $4 AND is_global = $5 AND memory_type = $6
+               AND deleted_at IS NULL
+             FOR SHARE",
+            &[
+                &snapshot.id,
+                &snapshot.content,
+                &snapshot.rationale,
+                &snapshot.project_id,
+                &snapshot.is_global,
+                &snapshot.memory_type,
+            ],
+        )
+        .await?;
+    Ok(!rows.is_empty())
+}

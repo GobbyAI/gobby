@@ -6,6 +6,7 @@ mod http;
 mod model;
 pub mod search;
 mod store;
+mod write;
 
 use std::sync::{Arc, OnceLock};
 
@@ -42,6 +43,9 @@ pub enum RestoreFixtureError {
     /// The fixture or its restore store is unavailable.
     #[error("memory restore fixture unavailable")]
     Unavailable,
+    /// The restore transaction rolled back.
+    #[error("memory restore failed")]
+    Failed,
 }
 
 impl MemoryFamily {
@@ -58,9 +62,17 @@ impl MemoryFamily {
     #[doc(hidden)]
     pub async fn restore_upsert_fixture(
         &self,
-        _records: &[serde_json::Value],
+        records: &[serde_json::Value],
     ) -> Result<usize, RestoreFixtureError> {
-        Err(RestoreFixtureError::Unavailable)
+        let store = self
+            .state()
+            .get()
+            .filter(|_| self.records_bound)
+            .ok_or(RestoreFixtureError::Unavailable)?;
+        store.restore_records(records).await.map_err(|error| {
+            log::error!("Memory restore failed: {error}");
+            RestoreFixtureError::Failed
+        })
     }
 
     fn state(&self) -> &Arc<OnceLock<MemoryStore>> {

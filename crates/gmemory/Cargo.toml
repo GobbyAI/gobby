@@ -25,9 +25,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking"] 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 tokio-postgres = { version = "0.7.18", features = ["with-uuid-1"] }
-uuid = "1"
+uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

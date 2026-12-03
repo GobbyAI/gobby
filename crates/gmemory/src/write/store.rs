@@ -1,0 +1,633 @@
+//! Authoritative memory transactions. Each one appends its projection change before it commits.
+
+use std::collections::{BTreeSet, HashMap};
+
+use gobby_core::{
+    embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind},
+    postgres_pool::Transaction,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::policy::{PROJECTION_FENCE, lock_key, memory_id, py_strip};
+use crate::{
+    model::normalize_timestamps,
+    store::{MemoryStore, MemoryType, RECORD, Result, StoreError, decode},
+};
+
+pub(crate) struct NewMemory {
+    pub content: String,
+    pub project_id: String,
+    pub is_global: bool,
+    pub memory_type: MemoryType,
+    pub source_type: String,
+    pub source_session_id: Option<String>,
+    pub rationale: String,
+    pub source_task_id: Option<String>,
+    pub created_by_agent: Option<String>,
+    pub tags: Vec<String>,
+    /// Canonical and without duplicates.
+    pub supersedes: Vec<Uuid>,
+}
+
+pub(crate) struct Created {
+    pub record: Value,
+    /// The content already had a live row, whose projections stay as they are.
+    pub deduped: bool,
+}
+
+pub(crate) enum Change {
+    Update {
+        content: Option<String>,
+        tags: Option<Vec<String>>,
+        memory_type: Option<MemoryType>,
+    },
+    Move(String),
+    SetGlobal(bool),
+    Restore,
+}
+
+/// The visibility a memory's graph node was written under.
+#[derive(Clone)]
+pub(crate) struct Scope {
+    pub project_id: String,
+    pub is_global: bool,
+}
+
+/// The projections a committed change made stale.
+pub(crate) enum Stale {
+    Nothing,
+    Payload,
+    Everything,
+}
+
+pub(crate) struct Changed {
+    pub record: Value,
+    pub previous: Scope,
+    pub stale: Stale,
+}
+
+impl MemoryStore {
+    /// Port of `create_memory_with_outcome` without restore metadata.
+    pub(crate) async fn create(&self, new: &NewMemory) -> Result<Created> {
+        let content = py_strip(&new.content);
+        if content.is_empty() {
+            return Err(StoreError::Rejected(EMPTY_CONTENT.into()));
+        }
+        let derived_id = memory_id(content, &new.project_id, new.is_global, None);
+        let final_id = self.resolve_id(new, content, derived_id).await?;
+        let state = EmbeddingGenerationState::new(self.shared_pool());
+        self.pool()
+            .transaction(None, async |tx| {
+                create_in(tx, &state, new, content, derived_id, final_id).await
+            })
+            .await
+    }
+
+    /// The row this content belongs to: a live duplicate, the derived ID, or its alternate when
+    /// a row with other content holds the derived one.
+    async fn resolve_id(&self, new: &NewMemory, content: &str, derived_id: Uuid) -> Result<Uuid> {
+        let connection = self.pool().get().await?;
+        let duplicate = connection
+            .query_opt(
+                "SELECT id FROM memories
+                 WHERE content = $1 AND deleted_at IS NULL
+                   AND (is_global IS TRUE OR (NOT $2 AND project_id = $3::text::uuid))
+                 ORDER BY is_global, created_at, id LIMIT 1",
+                &[&content, &new.is_global, &new.project_id],
+            )
+            .await?;
+        if let Some(row) = duplicate {
+            return Ok(row.try_get("id")?);
+        }
+        if let Some(session) = new.source_session_id.as_deref().filter(|id| !id.is_empty()) {
+            let recent = connection
+                .query_opt(
+                    "SELECT id, content FROM memories
+                     WHERE source_session_id = $1::text::uuid AND project_id = $2::text::uuid
+                       AND is_global = $3 AND deleted_at IS NULL
+                       AND created_at >= now() - interval '60 seconds'
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
+                    &[&session, &new.project_id, &new.is_global],
+                )
+                .await?;
+            if let Some(row) = recent
+                && py_strip(row.try_get("content")?) == content
+            {
+                return Ok(row.try_get("id")?);
+            }
+        }
+        let alternate_id = memory_id(content, &new.project_id, new.is_global, Some(derived_id));
+        for id in [derived_id, alternate_id] {
+            let holder = connection
+                .query_opt("SELECT content FROM memories WHERE id = $1", &[&id])
+                .await?;
+            match holder {
+                Some(row) if py_strip(row.try_get("content")?) != content => {}
+                _ => return Ok(id),
+            }
+        }
+        Err(StoreError::Rejected("Memory ID collision".into()))
+    }
+
+    /// Change one memory. With an owner, a memory of any other project is not found.
+    pub(crate) async fn change(
+        &self,
+        id: Uuid,
+        owner: Option<Uuid>,
+        change: &Change,
+    ) -> Result<Changed> {
+        let state = EmbeddingGenerationState::new(self.shared_pool());
+        self.pool()
+            .transaction(None, async |tx| {
+                change_in(tx, &state, id, owner, change).await
+            })
+            .await
+    }
+
+    /// Delete one memory and return the visibility it had.
+    pub(crate) async fn delete(&self, id: Uuid, owner: Option<Uuid>) -> Result<Scope> {
+        let state = EmbeddingGenerationState::new(self.shared_pool());
+        self.pool()
+            .transaction(None, async |tx| {
+                let row = tx
+                    .query_opt(
+                        "DELETE FROM memories
+                         WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2)
+                         RETURNING project_id::text AS project_id, is_global",
+                        &[&id, &owner],
+                    )
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+                append(tx, &state, id, true).await?;
+                Ok(Scope {
+                    project_id: row.try_get("project_id")?,
+                    is_global: row.try_get("is_global")?,
+                })
+            })
+            .await
+    }
+
+    /// Restore validated backup records, newest write winning, and return Python's count.
+    pub(crate) async fn restore_records(&self, records: &[Value]) -> Result<usize> {
+        let state = EmbeddingGenerationState::new(self.shared_pool());
+        self.pool()
+            .transaction(None, async |tx| restore_in(tx, &state, records).await)
+            .await
+    }
+}
+
+const EMPTY_CONTENT: &str = "Memory content cannot be empty";
+
+async fn create_in(
+    tx: &Transaction<'_>,
+    state: &EmbeddingGenerationState,
+    new: &NewMemory,
+    content: &str,
+    derived_id: Uuid,
+    final_id: Uuid,
+) -> Result<Created> {
+    lock_memories(
+        tx,
+        new.supersedes.iter().copied().chain([derived_id, final_id]),
+    )
+    .await?;
+
+    let mut ids = new.supersedes.clone();
+    ids.push(final_id);
+    let rows = tx
+        .query(
+            "SELECT id, project_id::text AS project_id, is_global, deleted_at IS NOT NULL AS hidden,
+                    COALESCE(tags, '[]'::jsonb)::text AS tags
+             FROM memories WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            &[&ids],
+        )
+        .await?;
+    let find = |id: Uuid| rows.iter().find(|row| row.get::<_, Uuid>("id") == id);
+
+    let existing = find(final_id);
+    let existing_tags: Vec<String> = match existing {
+        Some(row) => serde_json::from_str(row.try_get("tags")?)?,
+        None => Vec::new(),
+    };
+    let provenance = new.supersedes.iter().map(|id| format!("supersedes:{id}"));
+    let tags = merge_tags(&existing_tags, new.tags.iter().cloned().chain(provenance));
+
+    let mut hide = Vec::new();
+    for &id in &new.supersedes {
+        let superseded = find(id)
+            .filter(|_| id != final_id)
+            .filter(|row| {
+                row.get::<_, &str>("project_id") == new.project_id
+                    && row.get::<_, bool>("is_global") == new.is_global
+            })
+            .ok_or_else(|| cannot_supersede(id))?;
+        if !superseded.get::<_, bool>("hidden") {
+            hide.push(id);
+        } else if !existing_tags.contains(&format!("supersedes:{id}")) {
+            return Err(cannot_supersede(id));
+        }
+    }
+
+    // A conflict reactivates a hidden row and keeps a live one. Both take the merged tags.
+    let sql = format!(
+        "INSERT INTO memories AS m (
+             id, project_id, is_global, memory_type, content, source_type, source_session_id,
+             rationale, source_task_id, created_by_agent, access_count, surfaced_count, tags,
+             vector_needs_reindex
+         ) VALUES ($1, $2::text::uuid, $3, $4, $5, $6, $7::text::uuid, $8, $9::text::uuid, $10,
+                   0, 0, $11::text::jsonb, TRUE)
+         ON CONFLICT (id) DO UPDATE SET
+             deleted_at = NULL, dream_action = NULL, last_dreamed_at = NULL,
+             tags = excluded.tags,
+             vector_needs_reindex = m.deleted_at IS NOT NULL OR m.vector_needs_reindex,
+             updated_at = CASE WHEN m.deleted_at IS NOT NULL THEN excluded.updated_at
+                               ELSE m.updated_at END
+         RETURNING ({RECORD})::text AS record"
+    );
+    let row = tx
+        .query_one(
+            &sql,
+            &[
+                &final_id,
+                &new.project_id,
+                &new.is_global,
+                &new.memory_type.as_str(),
+                &content,
+                &new.source_type,
+                &new.source_session_id,
+                &new.rationale,
+                &new.source_task_id,
+                &new.created_by_agent,
+                &tags_json(&tags),
+            ],
+        )
+        .await?;
+    tx.execute(
+        "UPDATE memories SET last_dreamed_at = now(), deleted_at = now(), dream_action = 'delete'
+         WHERE id = ANY($1)",
+        &[&hide],
+    )
+    .await?;
+
+    let deduped = existing.is_some_and(|row| !row.get::<_, bool>("hidden"));
+    if !deduped || existing_tags != tags || !hide.is_empty() {
+        append(tx, state, final_id, false).await?;
+        for id in hide {
+            append(tx, state, id, true).await?;
+        }
+    }
+    Ok(Created {
+        record: record(&row)?,
+        deduped,
+    })
+}
+
+async fn change_in(
+    tx: &Transaction<'_>,
+    state: &EmbeddingGenerationState,
+    id: Uuid,
+    owner: Option<Uuid>,
+    change: &Change,
+) -> Result<Changed> {
+    let before = tx
+        .query_opt(
+            "SELECT project_id::text AS project_id, is_global, content, memory_type,
+                    vector_needs_reindex
+             FROM memories WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2) FOR UPDATE",
+            &[&id, &owner],
+        )
+        .await?
+        .ok_or(StoreError::NotFound)?;
+    let previous = Scope {
+        project_id: before.try_get("project_id")?,
+        is_global: before.try_get("is_global")?,
+    };
+    let returning = format!("WHERE m.id = $1 RETURNING ({RECORD})::text AS record");
+
+    let (row, stale) = match change {
+        Change::Update {
+            content: None,
+            tags: None,
+            memory_type: None,
+        } => {
+            let sql =
+                format!("SELECT ({RECORD})::text AS record FROM memories AS m WHERE m.id = $1");
+            return Ok(Changed {
+                record: record(&tx.query_one(&sql, &[&id]).await?)?,
+                previous,
+                stale: Stale::Nothing,
+            });
+        }
+        Change::Update {
+            content,
+            tags,
+            memory_type,
+        } => {
+            let content = content.as_deref().map(py_strip);
+            if let Some(content) = content {
+                require_unique_content(tx, id, content, &previous).await?;
+            }
+            let memory_type = memory_type.map(MemoryType::as_str);
+            let new_content =
+                content.is_some_and(|content| content != before.get::<_, &str>("content"));
+            let new_type =
+                memory_type.is_some_and(|kind| kind != before.get::<_, &str>("memory_type"));
+            let sql = format!(
+                "UPDATE memories AS m SET
+                     content = COALESCE($2, m.content),
+                     tags = COALESCE($3::text::jsonb, m.tags),
+                     memory_type = COALESCE($4, m.memory_type),
+                     vector_needs_reindex = m.vector_needs_reindex OR $5,
+                     updated_at = now()
+                 {returning}"
+            );
+            let tags = tags.as_ref().map(|tags| json!(tags).to_string());
+            let row = tx
+                .query_one(
+                    &sql,
+                    &[
+                        &id,
+                        &content,
+                        &tags,
+                        &memory_type,
+                        &(new_content || new_type),
+                    ],
+                )
+                .await?;
+            let stale = match (new_content, new_type) {
+                (true, _) => Stale::Everything,
+                (false, true) => Stale::Payload,
+                (false, false) => Stale::Nothing,
+            };
+            (row, stale)
+        }
+        Change::Move(project_id) => {
+            let found = tx
+                .query_opt(
+                    "SELECT 1 FROM projects WHERE id = $1::text::uuid",
+                    &[project_id],
+                )
+                .await?;
+            if found.is_none() {
+                return Err(StoreError::Rejected(format!(
+                    "Project {project_id} not found"
+                )));
+            }
+            let sql = format!(
+                "UPDATE memories AS m
+                 SET project_id = $2::text::uuid, vector_needs_reindex = TRUE {returning}"
+            );
+            let row = tx.query_one(&sql, &[&id, project_id]).await?;
+            (row, Stale::Everything)
+        }
+        Change::SetGlobal(is_global) => {
+            let sql = format!(
+                "UPDATE memories AS m
+                 SET is_global = $2, vector_needs_reindex = TRUE {returning}"
+            );
+            let row = tx.query_one(&sql, &[&id, is_global]).await?;
+            (row, Stale::Everything)
+        }
+        Change::Restore => {
+            if before.try_get("vector_needs_reindex")? {
+                tx.execute(
+                    "DELETE FROM memory_crossrefs WHERE source_id = $1 OR target_id = $1",
+                    &[&id],
+                )
+                .await?;
+            }
+            let sql = format!(
+                "UPDATE memories AS m
+                 SET deleted_at = NULL, dream_action = NULL, last_dreamed_at = now(),
+                     vector_needs_reindex = TRUE, graph_processed = FALSE, graph_attempts = 0,
+                     graph_status = 'pending' {returning}"
+            );
+            (tx.query_one(&sql, &[&id]).await?, Stale::Everything)
+        }
+    };
+    append(tx, state, id, false).await?;
+    Ok(Changed {
+        record: record(&row)?,
+        previous,
+        stale,
+    })
+}
+
+/// Hidden rows count as duplicates here, unlike on create.
+async fn require_unique_content(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    content: &str,
+    scope: &Scope,
+) -> Result<()> {
+    if content.is_empty() {
+        return Err(StoreError::Rejected(EMPTY_CONTENT.into()));
+    }
+    let duplicate = tx
+        .query_opt(
+            "SELECT 1 FROM memories
+             WHERE content = $1 AND project_id = $2::text::uuid AND is_global = $3 AND id <> $4
+             LIMIT 1",
+            &[&content, &scope.project_id, &scope.is_global, &id],
+        )
+        .await?;
+    if duplicate.is_some() {
+        return Err(StoreError::Rejected(
+            "Memory content already exists in this project/global scope".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct Incoming<'a> {
+    id: Uuid,
+    record: &'a Value,
+}
+
+impl<'a> Incoming<'a> {
+    fn new(record: &'a Value) -> Result<Self> {
+        let id = record["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(|| StoreError::Rejected("Invalid memory backup ID".into()))?;
+        Ok(Self { id, record })
+    }
+
+    fn text(&self, field: &str) -> Option<&'a str> {
+        self.record[field].as_str()
+    }
+}
+
+async fn restore_in(
+    tx: &Transaction<'_>,
+    state: &EmbeddingGenerationState,
+    records: &[Value],
+) -> Result<usize> {
+    let incoming = records
+        .iter()
+        .map(Incoming::new)
+        .collect::<Result<Vec<_>>>()?;
+    // Python decides what to skip and count before it waits for any lock.
+    let mut counted = Vec::new();
+    for memory in incoming {
+        let row = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $2::text::uuid) AS owned,
+                        EXISTS (SELECT 1 FROM memories
+                                WHERE id = $1 AND updated_at >= $3::text::timestamptz) AS kept",
+                &[
+                    &memory.id,
+                    &memory.text("project_id"),
+                    &memory.text("updated_at"),
+                ],
+            )
+            .await?;
+        if !row.try_get::<_, bool>("owned")? {
+            return Err(StoreError::Rejected(format!(
+                "Memory {}: owner project does not exist",
+                memory.id
+            )));
+        }
+        if !row.try_get::<_, bool>("kept")? {
+            counted.push(memory);
+        }
+    }
+    if counted.is_empty() {
+        return Ok(0);
+    }
+
+    let ids: Vec<Uuid> = counted.iter().map(|memory| memory.id).collect();
+    lock_memories(tx, ids.iter().copied()).await?;
+    let mut existing_tags = HashMap::new();
+    for row in tx
+        .query(
+            "SELECT id, COALESCE(tags, '[]'::jsonb)::text AS tags
+             FROM memories WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+            &[&ids],
+        )
+        .await?
+    {
+        let tags: Vec<String> = serde_json::from_str(row.try_get("tags")?)?;
+        existing_tags.insert(row.try_get::<_, Uuid>("id")?, tags);
+    }
+    for memory in &counted {
+        restore_one(tx, state, memory, existing_tags.get(&memory.id)).await?;
+    }
+    Ok(counted.len())
+}
+
+async fn restore_one(
+    tx: &Transaction<'_>,
+    state: &EmbeddingGenerationState,
+    memory: &Incoming<'_>,
+    existing_tags: Option<&Vec<String>>,
+) -> Result<()> {
+    let content = py_strip(memory.text("content").unwrap_or_default());
+    if content.is_empty() {
+        return Err(StoreError::Rejected(EMPTY_CONTENT.into()));
+    }
+    let incoming_tags: Vec<String> = match &memory.record["tags"] {
+        Value::Null => Vec::new(),
+        tags => serde_json::from_value(tags.clone())?,
+    };
+    let current_tags = existing_tags.map_or(&[][..], Vec::as_slice);
+    let tags = merge_tags(current_tags, incoming_tags);
+
+    // The guard keeps a row that a writer updated after it was counted.
+    let written = tx
+        .query_opt(
+            "INSERT INTO memories AS m (
+                 id, project_id, is_global, memory_type, content, source_type, source_session_id,
+                 rationale, source_task_id, created_by_agent, access_count, surfaced_count, tags,
+                 vector_needs_reindex, created_at, updated_at
+             ) VALUES ($1, $2::text::uuid, $3, $4, $5, $6,
+                       (SELECT id FROM sessions WHERE id = $7::text::uuid), $8,
+                       (SELECT id FROM tasks WHERE id = $9::text::uuid), $10, 0, 0,
+                       $11::text::jsonb, TRUE, $12::text::timestamptz, $13::text::timestamptz)
+             ON CONFLICT (id) DO UPDATE SET
+                 project_id = excluded.project_id, is_global = excluded.is_global,
+                 memory_type = excluded.memory_type, content = excluded.content,
+                 source_type = excluded.source_type,
+                 source_session_id = excluded.source_session_id,
+                 rationale = excluded.rationale, source_task_id = excluded.source_task_id,
+                 created_by_agent = excluded.created_by_agent, tags = excluded.tags,
+                 updated_at = excluded.updated_at, vector_needs_reindex = TRUE,
+                 deleted_at = NULL, dream_action = NULL,
+                 last_dreamed_at = CASE WHEN m.deleted_at IS NOT NULL THEN NULL
+                                        ELSE m.last_dreamed_at END
+             WHERE excluded.updated_at > m.updated_at
+             RETURNING 1",
+            &[
+                &memory.id,
+                &memory.text("project_id"),
+                &memory.record["is_global"].as_bool().unwrap_or_default(),
+                &memory.text("type"),
+                &content,
+                &memory.text("source").unwrap_or("agent"),
+                &memory.text("source_id"),
+                &memory.text("rationale"),
+                &memory.text("source_task_id"),
+                &memory.text("created_by_agent"),
+                &tags_json(&tags),
+                &memory.text("created_at"),
+                &memory.text("updated_at"),
+            ],
+        )
+        .await?;
+    if written.is_some() || current_tags != tags {
+        append(tx, state, memory.id, false).await?;
+    }
+    Ok(())
+}
+
+/// Take the shared fence, then each memory's key in ascending order, as Python does.
+async fn lock_memories(tx: &Transaction<'_>, ids: impl Iterator<Item = Uuid>) -> Result<()> {
+    let keys: BTreeSet<i64> = ids.map(lock_key).collect();
+    for key in [PROJECTION_FENCE].into_iter().chain(keys) {
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&key])
+            .await?;
+    }
+    Ok(())
+}
+
+async fn append(
+    tx: &Transaction<'_>,
+    state: &EmbeddingGenerationState,
+    id: Uuid,
+    is_tombstone: bool,
+) -> Result<()> {
+    state
+        .append_change(
+            tx,
+            ProjectionSourceKind::Memory,
+            &id.to_string(),
+            is_tombstone,
+        )
+        .await?;
+    Ok(())
+}
+
+fn merge_tags(existing: &[String], added: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for tag in existing.iter().cloned().chain(added) {
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
+fn tags_json(tags: &[String]) -> Option<String> {
+    (!tags.is_empty()).then(|| json!(tags).to_string())
+}
+
+fn cannot_supersede(id: Uuid) -> StoreError {
+    StoreError::Rejected(format!("Memory {id} cannot be superseded by this memory"))
+}
+
+fn record(row: &tokio_postgres::Row) -> Result<Value> {
+    let mut record = decode(row, "record")?;
+    normalize_timestamps(&mut record)?;
+    Ok(record)
+}

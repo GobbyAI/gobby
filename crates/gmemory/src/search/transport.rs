@@ -23,7 +23,7 @@ use crate::{
 
 const GRAPH_SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(super) fn embed(config: &EmbeddingConfig, text: &str, dim: u32) -> Option<Vec<f32>> {
+pub(crate) fn embed(config: &EmbeddingConfig, text: &str, dim: u32) -> Option<Vec<f32>> {
     let timeout = Duration::from_secs(config.timeout_seconds);
     let client = dial_localhost_as_loopback(reqwest::blocking::Client::builder())
         .timeout(timeout)
@@ -187,6 +187,38 @@ pub(super) async fn graph(
         log::warn!("Memory graph search worker failed");
         GraphSearchResult::default()
     }
+}
+
+/// Delete a memory's node and then the entities of its scope that nothing else refers to.
+pub(crate) fn remove_memory_node(
+    config: &GraphRead,
+    memory_id: &str,
+    project_id: &str,
+    is_global: bool,
+    budget: Duration,
+) -> Result<(), GraphQueryError> {
+    let budget = budget.min(GRAPH_SOCKET_TIMEOUT);
+    let mut client = open_graph(config, budget)?;
+    let mut run =
+        |cypher: &str, params: Value| run_cypher(&mut client, cypher, &params, Some(budget));
+    run(
+        "MATCH (m:Memory {memory_id: $memory_id}) DETACH DELETE m",
+        json!({"memory_id": memory_id}),
+    )?;
+    let (scope, params) = if is_global {
+        ("e.is_global = true", json!({}))
+    } else {
+        (
+            "e.project_id = $project_id AND e.is_global = false",
+            json!({"project_id": project_id}),
+        )
+    };
+    let orphans = format!(
+        "MATCH (e:_Entity) WHERE {scope} AND NOT (e)-[:MENTIONED_IN]->(:Memory) \
+         AND NOT (e)-[:RELATES_TO_CODE]->(:CodeSymbol)"
+    );
+    run(&format!("{orphans} DETACH DELETE e"), params)?;
+    Ok(())
 }
 
 fn open_graph(
