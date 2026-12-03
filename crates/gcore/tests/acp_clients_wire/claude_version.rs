@@ -143,17 +143,29 @@ async fn claude_version_probe_ignores_missing_output_and_failure() {
 
 #[tokio::test]
 async fn claude_version_probe_can_be_skipped_from_launch_environment() {
-    for (skip, order) in [("1", "session\n"), ("", "probe\nsession\n")] {
+    for (parent, child_override, order) in [
+        (Some("1"), None, "session\n"),
+        (Some(""), None, "probe\nsession\n"),
+        (None, Some("1"), "probe\nsession\n"),
+        (Some("1"), Some(""), "session\n"),
+    ] {
         let (fixture, mut options) = probe_fixture("2.0.0");
         let cli_path = options.cli_path.clone().unwrap();
-        options
-            .env_overrides
-            .insert(SKIP_VERSION_CHECK.into(), skip.into());
+        if let Some(value) = parent {
+            options
+                .parent_env
+                .insert(SKIP_VERSION_CHECK.into(), value.into());
+        }
+        if let Some(value) = child_override {
+            options
+                .env_overrides
+                .insert(SKIP_VERSION_CHECK.into(), value.into());
+        }
         complete_session(options).await;
         assert_eq!(
             fs::read_to_string(fixture.root.join("launch-order")).unwrap(),
             order,
-            "skip value {skip:?}"
+            "skip setting in parent {parent:?}, child override {child_override:?}"
         );
         assert!(warning_for(&cli_path).is_empty());
     }
