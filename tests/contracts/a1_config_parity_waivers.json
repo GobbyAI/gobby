@@ -102,23 +102,23 @@
     {
       "id": "a1-config.patch.timezone-names",
       "surface": "HTTP PATCH /api/config/values",
-      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac.",
+      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac. On Windows, Python also checks a malformed name with Windows path rules, so its 422 says that C:/UTC may not be an absolute path.",
       "decision": "#25968",
-      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling."
+      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling. Its text follows POSIX path rules on every host, so C:/UTC is not a valid IANA timezone."
     },
     {
       "id": "a1-config.template-put.timezone-names",
       "surface": "HTTP PUT /api/config/template",
-      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac.",
+      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac. On Windows, Python also checks a malformed name with Windows path rules, so its 422 says that C:/UTC may not be an absolute path.",
       "decision": "#25968",
-      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling."
+      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling. Its text follows POSIX path rules on every host, so C:/UTC is not a valid IANA timezone."
     },
     {
       "id": "a1-config.import.timezone-names",
       "surface": "HTTP POST /api/config/import",
-      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac.",
+      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac. On Windows, Python also checks a malformed name with Windows path rules, so its 422 says that C:/UTC may not be an absolute path.",
       "decision": "#25968",
-      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling."
+      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling. Its text follows POSIX path rules on every host, so C:/UTC is not a valid IANA timezone."
     },
     {
       "id": "a1-config.values.read-failure",
