@@ -17,15 +17,21 @@ import subprocess
 import sys
 from collections.abc import Callable, Coroutine
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
+from fastapi import FastAPI
 
 import gobby
 from gobby.agents.constants import GOBBY_AGENT_API_TOKEN, IDENTITY_ENV_VARS
+from gobby.providers.version_gate import AGY_UNPUBLISHED_REASON, peek_agy_support
 from gobby.runner import main, run_gobby
 from gobby.runner_init import StartRefusal
 from gobby.runtime_grants.lease_view import RuntimeLeaseView
+from gobby.servers._app_lifecycle import create_lifespan
+from gobby.servers.http import HTTPServer
 from gobby.storage.hub import write_fence
 from gobby.storage.hub.write_fence import EPOCH_ENV
 from gobby.storage.schema_contract import expected_schema_identity
@@ -469,6 +475,57 @@ async def test_a_marked_start_provisions_break_glass_before_serving(
 
     assert present_at_serve == [True]
     assert credential.stat().st_mode & 0o077 == 0
+
+
+async def test_a_marked_start_passes_the_http_version_gate_outside_test_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The worker's HTTP startup refuses to run until the version probe has published."""
+
+    class PastTheGate(Exception):
+        """Raised by the first lifespan step after the gate, which ends the startup there."""
+
+    def past_the_gate() -> None:
+        raise PastTheGate
+
+    server = SimpleNamespace(port=0, test_mode=False, resolve_runtime_config=past_the_gate)
+    lifespan = create_lifespan(
+        cast(HTTPServer, server),
+        None,
+        hook_manager_factory_getter=lambda: SimpleNamespace,
+        codex_adapter_cls_getter=lambda: SimpleNamespace,
+    )
+    outcomes: list[str] = []
+
+    async def serve_http(_boot: WorkerBoot, **_kwargs: object) -> None:
+        try:
+            async with lifespan(FastAPI()):
+                outcomes.append("started")
+        except (PastTheGate, RuntimeError) as exc:
+            outcomes.append(str(exc) or type(exc).__name__)
+
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", serve_http)
+    config_path = tmp_path / "bootstrap.yaml"
+    config_path.write_text(
+        f"database_url: postgresql://localhost/gobby\nfiles_home: {tmp_path / 'files'}\n",
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+
+    await run_gobby(
+        config_path=config_path,
+        worker=WorkerBoot(
+            channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+        ),
+    )
+
+    assert outcomes == ["PastTheGate"]
+    # No agy is installed in these tests, and an absent one still publishes a record.
+    record = peek_agy_support()
+    assert record.supported is False
+    assert record.installed_version is None
+    assert record.reason != AGY_UNPUBLISHED_REASON
 
 
 def _recording_integers(values: list[int]) -> Callable[[str], int]:
