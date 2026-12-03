@@ -8,7 +8,7 @@ use anyhow::{Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_runtime::config_write::{
-    Committed, ConfigWrite, ConfigWriteError, commit, commit_in, locked_snapshot,
+    Committed, ConfigWrite, ConfigWriteError, commit, commit_in, commit_switch_in, locked_snapshot,
 };
 use gobby_runtime::json::{self, Json};
 use gobby_runtime::secret_write;
@@ -26,6 +26,7 @@ const QDRANT: &str = "databases.qdrant.api_key";
 const FALKOR: &str = "databases.falkordb.password";
 const DECISIONS: &str = "ai.decisions.api_key";
 const JOURNAL: &str = "ai.embeddings.switch_run";
+const COMPLETED: &str = "ai.embeddings.completed_switch";
 const MODEL: &str = "ai.embeddings.model";
 
 /// `(key, value, source, is_secret, revision)`.
@@ -188,6 +189,19 @@ impl Hub {
             ..user(patch, expected_revision)
         };
         commit(&self.pool, &self.store, &write).await
+    }
+
+    async fn switch(
+        &self,
+        run_id: &str,
+        patch: &ConfigPatch,
+        expected_revision: i64,
+    ) -> Result<Committed, ConfigWriteError> {
+        self.pool
+            .transaction(None, async |tx| {
+                commit_switch_in(tx, &self.store, run_id, patch, expected_revision).await
+            })
+            .await
     }
 }
 
@@ -1044,6 +1058,181 @@ async fn composes_inside_a_callers_transaction() -> Result<()> {
                 1
             )
         );
+        Ok(())
+    })
+    .await
+}
+
+/// `ConfigStore.complete_embedding_switch` (src/gobby/storage/config_store.py:300-327) writes
+/// the values, the proof and the journal's change in one revision. Python unsets the journal
+/// there; the native switch keeps it for its cleanup and unsets it afterwards.
+#[tokio::test]
+async fn a_switch_completes_in_one_revision_and_then_clears_its_journal() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 4).await?;
+        hub.seed(JOURNAL, r#"{"run_id": "run-1", "phase": "flipping"}"#)
+            .await?;
+        hub.seed(MODEL, r#""stored""#).await?;
+        hub.seed("ui.host", r#""stored""#).await?;
+        let values = [
+            ("ai.embeddings.api_base", r#""http://127.0.0.1:1234/v1""#),
+            ("ai.embeddings.catalog_key", r#""new-key""#),
+            (COMPLETED, r#"{"run_id": "run-1", "committed_revision": 5}"#),
+            ("ai.embeddings.dim", "1024"),
+            (MODEL, r#""new""#),
+            ("ai.embeddings.query_prefix", r#""query: ""#),
+            (JOURNAL, r#"{"run_id": "run-1", "phase": "gc"}"#),
+        ];
+        let completion = patch(&values, &[])?;
+
+        let outcome = hub.switch("run-1", &completion, 3).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(ConfigWriteError::Conflict {
+                    expected: 3,
+                    actual: 4
+                })
+            ),
+            "{outcome:?}"
+        );
+
+        let written = hub.switch("run-1", &completion, 4).await?;
+        assert_eq!(written.revision, 5);
+        assert_eq!(written.changed, strings(&values.map(|(key, _)| key)));
+        // The lifecycle records are marked secret; the values are not.
+        let mut expected: Vec<Row> = values
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string(),
+                    value.to_string(),
+                    "embedding_switch".to_string(),
+                    [COMPLETED, JOURNAL].contains(key),
+                    5,
+                )
+            })
+            .collect();
+        expected.push((
+            "ui.host".to_string(),
+            r#""stored""#.to_string(),
+            "seed".to_string(),
+            false,
+            0,
+        ));
+        assert_eq!(hub.rows().await?, expected);
+
+        let cleared = hub.switch("run-1", &patch(&[], &[JOURNAL])?, 5).await?;
+        assert_eq!(cleared.revision, 6);
+        assert_eq!(cleared.changed, strings(&[JOURNAL]));
+        expected.retain(|row| row.0 != JOURNAL);
+        assert_eq!(hub.rows().await?, expected);
+        Ok(())
+    })
+    .await
+}
+
+/// `ConfigMutations._validate_embedding_admission` and `_journal_run_id`
+/// (src/gobby/storage/config_mutations.py:321-346, 725-731), and the owner check of
+/// `delete_internal_lifecycle` (config_store.py:261-270) for a patch of the journal alone.
+#[tokio::test]
+async fn a_switch_writes_only_under_its_own_journal() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 0).await?;
+        let requests = [patch(&[(MODEL, r#""new""#)], &[])?, patch(&[], &[JOURNAL])?];
+        let mismatch =
+            |active: &str| format!("Embedding switch owner mismatch: expected {active}, got run-1");
+        for request in &requests {
+            let outcome = hub.switch("run-1", request, 0).await;
+            assert!(
+                matches!(&outcome, Err(ConfigWriteError::Blocked(message))
+                    if *message == mismatch("none")),
+                "no journal: {outcome:?}"
+            );
+        }
+
+        hub.seed(JOURNAL, "null").await?;
+        let malformed = "Malformed embedding switch journal".to_string();
+        for (journal, refusal) in [
+            ("null", mismatch("none")),
+            (r#"{"run_id": "run-2"}"#, mismatch("run-2")),
+            (r#"{"run_id": ""}"#, malformed.clone()),
+            (r#"{"run_id": 1}"#, malformed.clone()),
+            (r#"{"run_id": "unknown"}"#, malformed.clone()),
+            (r#""run-1""#, malformed),
+        ] {
+            hub.admin
+                .execute(
+                    "UPDATE config_store SET value = $2 WHERE key = $1",
+                    &[&JOURNAL, &journal],
+                )
+                .await?;
+            for request in &requests {
+                let outcome = hub.switch("run-1", request, 0).await;
+                assert!(
+                    matches!(&outcome, Err(ConfigWriteError::Blocked(message))
+                        if *message == refusal),
+                    "{journal}: {outcome:?}"
+                );
+            }
+        }
+        assert_eq!(hub.keys().await?, [JOURNAL]);
+        assert_eq!(hub.revision().await?, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_switch_writes_only_its_own_keys() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 0).await?;
+        hub.seed(JOURNAL, r#"{"run_id": "run-1"}"#).await?;
+        let mut plaintext = patch(&[(MODEL, r#""new""#)], &[])?;
+        plaintext.secrets = vec![secret("ai.embeddings.api_key", "plaintext", None)];
+
+        for request in [
+            patch(&[(MODEL, r#""new""#), ("ui.host", r#""new""#)], &[])?,
+            patch(&[(MODEL, r#""new""#)], &["ai.embeddings.timeout_seconds"])?,
+            patch(&[("ai.embeddings.api_key", r#""$secret:name""#)], &[])?,
+            plaintext,
+        ] {
+            assert_eq!(
+                invalid(hub.switch("run-1", &request, 0).await)?,
+                (
+                    "Embedding switch owner may write only canonical embedding values".to_string(),
+                    None
+                )
+            );
+        }
+        assert_eq!(hub.keys().await?, [JOURNAL]);
+        Ok(())
+    })
+    .await
+}
+
+/// Only the switch's own entry point gets past an active journal: an ordinary write's source
+/// and `allow_internal` do not.
+#[tokio::test]
+async fn an_internal_write_is_still_blocked_by_an_active_switch() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 0).await?;
+        hub.seed(JOURNAL, r#"{"run_id": "run-1"}"#).await?;
+        let request = patch(&[(MODEL, r#""new""#)], &[JOURNAL])?;
+        let write = ConfigWrite {
+            source: "embedding_switch",
+            allow_internal: true,
+            ..user(&request, 0)
+        };
+
+        let outcome = commit(&hub.pool, &hub.store, &write).await;
+
+        assert!(
+            matches!(&outcome, Err(ConfigWriteError::Blocked(message))
+                if message == "Embedding switch run-1 is active; config mutation is blocked"),
+            "{outcome:?}"
+        );
+        assert_eq!(hub.keys().await?, [JOURNAL]);
         Ok(())
     })
     .await
