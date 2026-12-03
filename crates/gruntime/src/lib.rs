@@ -2,6 +2,7 @@
 //! gdaemon from Python's published state, with Python as the proxy target.
 
 pub mod capabilities;
+mod challenge;
 pub mod config;
 mod conninfo;
 mod grant;
@@ -15,10 +16,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
-use axum::routing::{MethodFilter, MethodRouter, on};
-use gobby_core::admission::{self, CallerClass};
+use axum::routing::{MethodFilter, MethodRouter, on, post};
+use gobby_core::admission::{self, Admission, CallerClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 
@@ -52,6 +54,18 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
         gate: None,
     },
 ];
+
+/// The family's one public row (R29): a managed challenge, claimed only for an
+/// unauthenticated request that carries no Authorization header. The front door's
+/// challenge surface answers interactive proofs and unknown kinds before this row is reached.
+const MANAGED_CHALLENGE_PATH: &str = "/api/runtime/handshake/challenge";
+
+fn claims_managed_challenge(parts: &Parts) -> bool {
+    parts.method == Method::POST
+        && parts.uri.path() == MANAGED_CHALLENGE_PATH
+        && matches!(admission::of(parts), Admission::Unauthenticated)
+        && !parts.headers.contains_key(AUTHORIZATION)
+}
 
 /// State shared by every native handler of the family.
 pub(crate) struct RuntimeState {
@@ -113,12 +127,16 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         &["/api/runtime", "/api/config"]
     }
     fn router(&self) -> Router<S> {
-        let routes = NATIVE_ROUTES.iter().fold(Router::new(), |routes, row| {
-            routes.route(row.path, handler(row))
-        });
+        let routes = NATIVE_ROUTES.iter().fold(
+            Router::new().route(MANAGED_CHALLENGE_PATH, post(challenge::answer_managed)),
+            |routes, row| routes.route(row.path, handler(row)),
+        );
         routes.with_state(self.state.clone())
     }
     fn claims(&self, parts: &Parts) -> bool {
+        if claims_managed_challenge(parts) {
+            return true;
+        }
         let Some(caller) = admission::of(parts).class() else {
             return false;
         };
