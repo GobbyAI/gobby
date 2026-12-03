@@ -24,7 +24,6 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::routing::{MethodFilter, MethodRouter, on, post};
 use gobby_core::admission::{self, Admission, CallerClass};
-use gobby_core::capability_token::TokenRefusal;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 
@@ -54,7 +53,11 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     NativeRoute {
         method: Method::POST,
         path: HANDSHAKE_PATH,
-        callers: &[CallerClass::ApiKey, CallerClass::Agent],
+        callers: &[
+            CallerClass::ApiKey,
+            CallerClass::Agent,
+            CallerClass::AgentRenewal,
+        ],
         gate: None,
     },
 ];
@@ -62,16 +65,14 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
 pub(crate) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
 
 /// R25's refusal arm: a refused admission on the handshake is the family's, so the door answers
-/// the refusal and never proxies it. An expired agent capability is still Python's: it may renew
-/// at the handshake (auth_service.py:337-351), which the family does not serve yet. Only an
-/// attached admission is read; a request the door never admitted is not claimed.
+/// the refusal and never proxies it. Only an attached admission is read; a request the door never
+/// admitted is not claimed.
 fn claims_handshake_refusal(parts: &Parts) -> bool {
     parts.method == Method::POST
         && parts.uri.path() == HANDSHAKE_PATH
         && matches!(
             parts.extensions.get::<Admission>(),
-            Some(Admission::Rejected(refusal))
-                if refusal.code != Some(TokenRefusal::CapabilityExpired.code())
+            Some(Admission::Rejected(_))
         )
 }
 

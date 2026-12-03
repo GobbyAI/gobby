@@ -47,6 +47,7 @@ use crate::managed::{
     CredentialError, ManagedCredentials, OwnedGrantSigning, OwnerKind, ReuseRequest, RotationError,
     is_pool_unavailable, issue_managed_with_retry,
 };
+use crate::notice::{CapabilityExpiryNotice as _, HubNotice};
 use crate::secrets::{SecretError, SecretStore};
 
 pub(crate) const GRANT_TTL_SECONDS: i64 = 3600;
@@ -121,7 +122,16 @@ async fn serve(
     };
     match extensions.get::<Admission>() {
         Some(Admission::Admitted(Caller::Agent(claims))) => {
-            issue_for_agent(state, pool, signing, claims, &request).await
+            issue_for_agent(state, pool, signing, claims, &request, Some(claims.exp)).await
+        }
+        Some(Admission::Admitted(Caller::AgentRenewal(claims))) => {
+            let reply = issue_for_agent(state, pool, signing, claims, &request, None).await;
+            if let Err(refusal) = &reply
+                && refusal.extensions().get::<IssuanceFailed>().is_some()
+            {
+                HubNotice::new(pool.clone()).report(claims).await;
+            }
+            reply
         }
         _ => issue_for_operator(state, pool, signing, headers, &request).await,
     }
@@ -305,13 +315,15 @@ fn signed_reply(
 /// (runner_init/servers.py:540-574): the body names the claims' machine and project, the kind
 /// is managed, the execution and session come from the claims (never the body), and the
 /// principal is issued, reused or rotated by `_issue_managed_with_retry`. The grant lives at
-/// most an hour, the token's remaining lifetime and the credential's (handshake.py:222-229).
+/// most an hour, the remaining lifetime of a token that expires at `token_exp` and the
+/// credential's (handshake.py:222-229). A renewal's token has expired and bounds nothing.
 async fn issue_for_agent(
     state: &RuntimeState,
     pool: &Arc<Pool>,
     signing: Signing<'_>,
     claims: &AgentClaims,
     request: &HandshakeRequest,
+    token_exp: Option<i64>,
 ) -> Result<Response<Body>, Box<Response<Body>>> {
     if claims.machine_id != request.machine_id || claims.project_id != request.project_id {
         return Err(Box::new(rejection(
@@ -392,8 +404,10 @@ async fn issue_for_agent(
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
         .ok_or_else(credential_failed)?;
     let now = unix_now();
-    let ttl = GRANT_TTL_SECONDS
-        .min((claims.exp - now).max(1))
+    let ttl = token_exp
+        .map_or(GRANT_TTL_SECONDS, |exp| {
+            GRANT_TTL_SECONDS.min((exp - now).max(1))
+        })
         .min((valid_until - now).max(1));
     let postgres = PostgresCapability::Direct {
         dsn,
@@ -705,8 +719,14 @@ fn rejection(code: &str, message: &str) -> Response<Body> {
     )
 }
 
+/// Marks the `credential_issuance_failed` refusal, the one a renewal reports to the run's parent.
+#[derive(Clone, Copy)]
+struct IssuanceFailed;
+
 fn credential_failed() -> Response<Body> {
-    rejection("credential_issuance_failed", "credential issuance failed")
+    let mut refusal = rejection("credential_issuance_failed", "credential issuance failed");
+    refusal.extensions_mut().insert(IssuanceFailed);
+    refusal
 }
 
 /// Issuer refusals of the requested overlay are claim mismatches; anything else in the

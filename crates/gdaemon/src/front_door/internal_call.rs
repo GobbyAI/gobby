@@ -94,7 +94,7 @@ impl VerifiedCredential {
                 .map(|ResolvedKey(identity)| Self::ApiKey(identity.clone())),
             Caller::Browser { .. } => class_a_candidate(headers).map(Self::BrowserCookie),
             Caller::BrowserConfined(_) => session_cookie(headers).map(Self::BrowserConfinedCookie),
-            Caller::Agent(_) => Self::bearer(headers),
+            Caller::Agent(_) | Caller::AgentRenewal(_) => Self::bearer(headers),
             // A runtime-grant caller forwards the credential that presented its grant: an
             // agent bearer as a bearer and a front-door identity as its key. Break-glass and
             // a cookie operator carry none.
@@ -107,10 +107,7 @@ impl VerifiedCredential {
                     .map(|ResolvedKey(identity)| Self::ApiKey(identity.clone())),
                 GrantBearer::Operator { key_id: None, .. } | GrantBearer::BreakGlass => None,
             },
-            Caller::AgentRenewal(_)
-            | Caller::BreakGlass
-            | Caller::Internal { .. }
-            | Caller::DaemonOwned { .. } => None,
+            Caller::BreakGlass | Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
         }
     }
 
