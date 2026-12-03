@@ -13,6 +13,7 @@ use crate::admin_lifecycle::tests::support::{
     Script, context_with_backend, key, native_door, peer, ports, request, state,
 };
 
+mod lease_drop;
 mod reexec;
 mod supervisor_races;
 
