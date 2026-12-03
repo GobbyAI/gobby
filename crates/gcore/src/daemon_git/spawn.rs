@@ -163,10 +163,12 @@ pub(super) struct SpawnPlan {
     pub spawn_delay: std::time::Duration,
 }
 
-/// Start `git -C <cwd> args` as the leader of its own process group.
+/// Start Git in `cwd` as the leader of its own process group.
 ///
-/// POSIX uses `process_group(0)` without `pre_exec`, so std launches with posix_spawn and
-/// never forks the daemon. Windows launches the direct child.
+/// POSIX runs `git -C <cwd> args` with `process_group(0)` and no `pre_exec`, so std
+/// launches with posix_spawn and never forks the daemon. Windows launches the direct
+/// child with the original argv and its cwd set, as Python's Popen fallback does
+/// (`daemon_git.py:131-139`).
 pub(super) fn spawn_child(
     plan: &SpawnPlan,
     stdin: Stdio,
@@ -179,15 +181,25 @@ pub(super) fn spawn_child(
         // Callers read a missing directory as Git never starting (daemon_git.py:118-120).
         return Err(SpawnFailure::MissingCwd(plan.cwd.clone()));
     }
-    let exec_path =
-        lookup(&plan.env, "PATH").map_or_else(|| DEFAULT_EXEC_PATH.into(), OsStr::to_os_string);
-    let executable =
-        which(GIT, &exec_path).ok_or_else(|| SpawnFailure::MissingExecutable(GIT.into()))?;
-    let executable = absolute(&executable).map_err(|error| SpawnFailure::Os(error.to_string()))?;
-    let mut command = Command::new(executable);
+    #[cfg(unix)]
+    let mut command = {
+        let exec_path =
+            lookup(&plan.env, "PATH").map_or_else(|| DEFAULT_EXEC_PATH.into(), OsStr::to_os_string);
+        let executable =
+            which(GIT, &exec_path).ok_or_else(|| SpawnFailure::MissingExecutable(GIT.into()))?;
+        let executable =
+            absolute(&executable).map_err(|error| SpawnFailure::Os(error.to_string()))?;
+        let mut command = Command::new(executable);
+        command.arg("-C").arg(&plan.cwd);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new(GIT);
+        command.current_dir(&plan.cwd);
+        command
+    };
     command
-        .arg("-C")
-        .arg(&plan.cwd)
         .args(&plan.args)
         .env_clear()
         .envs(plan.env.iter().map(|(key, value)| (key, value)))

@@ -177,7 +177,15 @@ impl Control {
     }
 
     /// Wait for the leader, enforcing the deadline and any kill request, then reap it.
-    pub(super) fn supervise(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
+    ///
+    /// The leader is reaped only once `drained` holds, as `communicate` reads its pipes
+    /// to EOF before it waits (`daemon_git.py:640`). Until then the unreaped leader
+    /// keeps the group's id, so a kill still reaches every descendant holding a pipe.
+    pub(super) fn supervise(
+        &self,
+        child: &mut Child,
+        drained: impl Fn() -> bool,
+    ) -> std::io::Result<ExitStatus> {
         let mut killed = false;
         loop {
             self.expire_if_due();
@@ -185,7 +193,9 @@ impl Control {
                 kill_group(child);
                 killed = true;
             }
-            if let Some(status) = child.try_wait()? {
+            if drained()
+                && let Some(status) = child.try_wait()?
+            {
                 return Ok(status);
             }
             std::thread::sleep(REAP_POLL);
@@ -211,8 +221,17 @@ pub(super) async fn finish<T>(
     report: oneshot::Receiver<T>,
 ) -> Result<T, GitOutcome> {
     let mut guard = CancelGuard(Some(Arc::clone(control)));
-    let wait = control.deadline.saturating_duration_since(Instant::now()) + UNREAPED_GRACE;
-    let received = tokio::time::timeout(wait, report).await;
+    let mut report = report;
+    let until_deadline = control.deadline.saturating_duration_since(Instant::now());
+    let received = match tokio::time::timeout(until_deadline, &mut report).await {
+        Ok(received) => Ok(received),
+        Err(_) => {
+            // The deadline timer (`daemon_git.py:534`): expire here, because the worker
+            // may still be blocked in spawn and cannot record its own phase.
+            control.expire();
+            tokio::time::timeout(UNREAPED_GRACE, report).await
+        }
+    };
     guard.0 = None;
     match received {
         Ok(Ok(value)) => match control.expired_diagnostic() {

@@ -64,7 +64,13 @@ pub(super) fn run_worker(
         child.stdout.take().map(read_all),
         child.stderr.take().map(read_all),
     ];
-    let status = control.supervise(&mut child);
+    let status = control.supervise(&mut child, || {
+        readers
+            .iter()
+            .flatten()
+            .all(thread::JoinHandle::is_finished)
+            && writer.as_ref().is_none_or(thread::JoinHandle::is_finished)
+    });
     let [stdout, stderr] = readers.map(|reader| {
         reader
             .and_then(|handle| handle.join().ok())
@@ -125,7 +131,8 @@ pub(super) fn stream_worker(plan: &SpawnPlan, control: &Arc<Control>) -> Report<
         }
     };
     control.attach(child.id());
-    let outcome = control.supervise(&mut child).and_then(|status| {
+    // Python's stream worker waits on the leader alone; its output goes to files.
+    let outcome = control.supervise(&mut child, || true).and_then(|status| {
         stderr_file.seek(SeekFrom::Start(0))?;
         let mut stderr = Vec::new();
         (&mut stderr_file)
