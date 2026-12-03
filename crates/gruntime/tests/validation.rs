@@ -1,5 +1,6 @@
 //! Per-key config validation: the carrier, its census, `validate_value` over
-//! Python's recorded per-key corpus, `json.rs` and `pystr` casefolding.
+//! Python's recorded per-key corpus, the validator ports' model-level and
+//! per-key cases, `json.rs` and `pystr` casefolding.
 
 use std::collections::BTreeSet;
 
@@ -89,7 +90,66 @@ fn reachable_census_is_validators_md() -> Result<()> {
         per_key.len() < listed.len(),
         "every validator is reachable per key"
     );
+    let measured: BTreeSet<String> = array(&corpus()?, "perKeyFunctions")?
+        .iter()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        per_key, measured,
+        "per-key functions differ from what _validate_value reaches"
+    );
     Ok(())
+}
+
+/// Every recorded case of one port file: a model-level input validated against
+/// the candidate schema's model, or a per-key write through `validate_value`.
+fn port_cases_match(port: &str) -> Result<()> {
+    let corpus = corpus()?;
+    let mut failures = Vec::new();
+    let mut seen = 0usize;
+    for case in array(&corpus, "ports")? {
+        if text(case, "port")? != port {
+            continue;
+        }
+        seen += 1;
+        let input = parse(text(case, "input")?)?;
+        let answer = match case.get("key").and_then(Value::as_str) {
+            Some(key) => validate_value(key, &input).map_err(|error| error.to_string()),
+            None => validation::validate_model(text(case, "model")?, &input)
+                .map_err(|error| error.to_string()),
+        };
+        let matched = match (case.get("stored").and_then(Value::as_str), &answer) {
+            (Some(stored), Ok(value)) => json::dumps(value) == stored,
+            (None, Err(error)) => error == text(case, "error")?,
+            _ => false,
+        };
+        if !matched {
+            failures.push(format!("{case} -> {answer:?}"));
+        }
+    }
+    ensure!(seen > 0, "no {port} port cases recorded");
+    ensure!(
+        failures.is_empty(),
+        "{} {port} cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn url_ports_match_python() -> Result<()> {
+    port_cases_match("urls")
+}
+
+#[test]
+fn ai_ports_match_python() -> Result<()> {
+    port_cases_match("ai")
+}
+
+#[test]
+fn validation_detection_ports_match_python() -> Result<()> {
+    port_cases_match("validation_detection")
 }
 
 #[test]
