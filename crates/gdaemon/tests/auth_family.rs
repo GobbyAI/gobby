@@ -1,5 +1,7 @@
 //! Auth family integration tests against the isolated test hub.
 
+#[path = "auth_family/admission.rs"]
+mod admission;
 #[path = "auth_family/bootstrap.rs"]
 mod bootstrap;
 #[path = "auth_family/keys.rs"]
