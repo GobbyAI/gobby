@@ -16,6 +16,7 @@ use crate::websocket::dispatch::{Claims, Verified};
 use crate::websocket::registry::WsRegistry;
 use crate::websocket::transport_support::{close_frame, close_leg, send_leg};
 
+use super::leg_free::json_text;
 use super::{BRIDGE_GONE, KEEPALIVE, Keepalive, NativeWs, Relay, SHUTDOWN, TOO_BIG, pong_due};
 
 impl NativeWs {
@@ -144,9 +145,11 @@ impl NativeWs {
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
-                        if !claims.take(broker, registration, &bytes).await
-                            && !send_leg(leg_tx, Message::Binary(bytes)).await
-                        {
+                        let claimed = match json_text(&bytes) {
+                            Some(text) => claims.take(broker, registration, text.as_bytes()).await,
+                            None => false,
+                        };
+                        if !claimed && !send_leg(leg_tx, Message::Binary(bytes)).await {
                             broker.close(registration, close_frame(CloseCode::Error, BRIDGE_GONE));
                             break;
                         }

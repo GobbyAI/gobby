@@ -869,7 +869,24 @@ async fn bridged_binary_claim_and_unclaimed_opcode() {
         event,
         Some(BridgeEvent::Handled(fixture_caller(), MESSAGE_TYPE, frame))
     );
-    let unknown = Message::binary(br#"{ "type": "unclaimed_fixture" }"#.as_slice());
+    let encode = |text: &str| {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let frame = json!({"type":MESSAGE_TYPE,"tag":"wide binary"});
+    public
+        .send(Message::binary(encode(&frame.to_string())))
+        .await;
+    let event = tokio::select! {
+        event = within("UTF-16 JSON reaches the native claim", fixture.events.recv()) => event,
+        _ = leg.next("unexpected UTF-16 claim relay") => panic!("UTF-16 claim reached the Python leg"),
+    };
+    assert_eq!(
+        event,
+        Some(BridgeEvent::Handled(fixture_caller(), MESSAGE_TYPE, frame))
+    );
+    let unknown = Message::binary(encode(r#"{ "type": "unclaimed_fixture" }"#));
     public.send(unknown.clone()).await;
     assert_eq!(leg.next("unclaimed binary relay").await, unknown);
     assert!(fixture.events.try_recv().is_err());

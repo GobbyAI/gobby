@@ -256,7 +256,7 @@ async fn application(
 
 /// The text `json.loads` reads from a binary frame: the encoding `json.detect_encoding`
 /// names, with its byte order mark removed. `None` when the bytes do not decode.
-fn json_text(bytes: &[u8]) -> Option<Cow<'_, str>> {
+pub(super) fn json_text(bytes: &[u8]) -> Option<Cow<'_, str>> {
     match bytes {
         [0, 0, 0xFE, 0xFF, rest @ ..] => utf32(rest, u32::from_be_bytes),
         [0xFF, 0xFE, 0, 0, rest @ ..] => utf32(rest, u32::from_le_bytes),
