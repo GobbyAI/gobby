@@ -1818,6 +1818,73 @@ fn method_not_allowed() -> Value {
     json!({"detail": "Method Not Allowed"})
 }
 
+/// Numbers in another script's digits name the task Python's `int()` reads them as. A digit
+/// `str.isdigit` takes and `int()` refuses answers `int()`'s own `ValueError` when bare
+/// (`routes/tasks.py:134-145`, `storage/tasks/_id.py:61-67`).
+#[test]
+fn tasks_http_unicode_digit_refs_match_python() {
+    let run = seeded(&["tasks_http_get_numeric"]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let operator = harness.operator();
+        let mut failures = Vec::new();
+
+        let numeric = Exchange::recorded("tasks_http_get_numeric");
+        let named = |case: &str, reference: &str| {
+            let mut exchange = numeric.clone();
+            exchange.case = case.to_owned();
+            exchange.target = format!("{TASKS_PREFIX}/{reference}");
+            exchange
+        };
+        let refused = |case: &str, reference: &str, status: u16, detail: &str| {
+            let target = format!("{TASKS_PREFIX}/{reference}");
+            Exchange::cited(
+                case,
+                Method::GET,
+                &target,
+                status,
+                json!({"detail": detail}),
+            )
+            .with_headers(numeric.headers.clone())
+        };
+        let literal = "invalid literal for int() with base 10: '\u{b2}'";
+        let references = [
+            named("bare_arabic_two", "%D9%A2"),
+            named("hash_arabic_two", "%23%D9%A2"),
+            refused("bare_superscript_two", "%C2%B2", 404, literal),
+            refused(
+                "hash_superscript_two",
+                "%23%C2%B2",
+                404,
+                "Invalid seq_num format: #\u{b2}",
+            ),
+            refused("comments_superscript_two", "%C2%B2/comments", 400, literal),
+        ];
+        for exchange in &references {
+            harness.python.answer_exchange(exchange);
+            let proxy = harness
+                .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                .await;
+            proxy_leg(&harness, &proxy, exchange, &operator).await;
+            let native = harness
+                .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                .await;
+            check(
+                &mut failures,
+                &exchange.case,
+                native_leg(&harness, &native, exchange, &operator)
+                    .await
+                    .map(drop),
+            );
+        }
+        report(
+            &failures,
+            "task references in any script's digits answer as Python does",
+        );
+    });
+    run.teardown().expect("drop the run database");
+}
+
 /// Dotted and absent-UUID references answer each object path's Python error; HEAD and plain
 /// OPTIONS answer 405 with `Allow: GET` and an actual preflight is answered by the shared CORS
 /// layer, each on every one of the four paths, with no handler and no Python.

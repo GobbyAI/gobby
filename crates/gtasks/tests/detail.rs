@@ -124,6 +124,48 @@ fn task_detail_matches_python() -> Result<()> {
                 "{reference}"
             );
         }
+        // `str.isdigit` and `int()` read every script's digits, and `int()` refuses a digit that
+        // is not decimal or a number past 4300 digits. The tool hands a bare number on as `#N`.
+        for reference in [
+            "#\u{663}",
+            "\u{663}",
+            "\u{660}\u{663}",
+            "# +\u{660}_\u{663} ",
+        ] {
+            assert_eq!(
+                get_task(&client, reference, PROJECT, true).await?["id"],
+                BLOCKED,
+                "{reference}"
+            );
+        }
+        let long = "1".repeat(4301);
+        for (reference, error) in [
+            (
+                "\u{664}\u{662}",
+                "Task #\u{664}\u{662} not found in project".to_owned(),
+            ),
+            (
+                "#\u{660}",
+                "Invalid seq_num: #\u{660} (must be positive)".to_owned(),
+            ),
+            (
+                "#-\u{663}",
+                "Invalid seq_num: #-\u{663} (must be positive)".to_owned(),
+            ),
+            ("\u{b2}", "Invalid seq_num format: #\u{b2}".to_owned()),
+            ("#3\u{b2}", "Invalid seq_num format: #3\u{b2}".to_owned()),
+            (long.as_str(), format!("Invalid seq_num format: #{long}")),
+            (
+                "\u{661}.\u{b2}",
+                "Task with path '\u{661}.\u{b2}' not found in project".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                get_task(&client, reference, PROJECT, true).await?,
+                json!({"error": error, "found": false}),
+                "{reference}"
+            );
+        }
         // A UUID resolves without project scope for callers outside confinement (H1).
         assert_eq!(
             get_task(&client, FOREIGN, PROJECT, true).await?["id"],
