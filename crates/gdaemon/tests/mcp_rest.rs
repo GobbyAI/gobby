@@ -1252,7 +1252,9 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
             REMOTE: [{"name": "remote_tool", "brief": "r"}],
             NATIVE: [{"name": "large_tool", "brief": "q"}],
         }});
-        fixture.route("GET /api/mcp/tools", 200, python_all);
+        fixture.route("GET /api/mcp/tools", 200, python_all.clone());
+        let no_metrics = "/api/mcp/tools?include_metrics=False";
+        fixture.route(&format!("GET {no_metrics}"), 200, python_all);
         let filtered = format!("/api/mcp/tools?server_filter={NATIVE}");
         fixture.route(
             &format!("GET {filtered}"),
@@ -1271,6 +1273,7 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
             Req::get(&unknown).agent(),
             Req::get(&internal),
             Req::get("/api/mcp/tools"),
+            Req::get(no_metrics),
             Req::get(&filtered),
             Req::get(&odd),
             break_glass,
@@ -1280,6 +1283,10 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
             replies.push(fixture.send(&request).await);
         }
         let alone = json!({"success": true, "tools": all_native(), "tool_count": 3});
+        let every = ok(json!({"success": true, "tools": {
+            REMOTE: [{"name": "remote_tool", "brief": "r"}],
+            NATIVE: [native("large_tool"), native("native_tool"), native("failing_tool")],
+        }}));
         assert_eq!(
             replies,
             [
@@ -1295,10 +1302,8 @@ fn the_list_routes_overlay_native_entries_on_pythons_answer() {
                 })),
                 ok(alone.clone()),
                 ok(alone),
-                ok(json!({"success": true, "tools": {
-                    REMOTE: [{"name": "remote_tool", "brief": "r"}],
-                    NATIVE: [native("large_tool"), native("native_tool"), native("failing_tool")],
-                }})),
+                every.clone(),
+                every,
                 ok(json!({"success": true, "tools": {NATIVE: all_native()}})),
                 ok(python_odd),
                 ok(python_one),
