@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::http::header::COOKIE;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use futures_util::future::Fuse;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -65,10 +66,10 @@ const BRIDGE_GONE: &str = "Bridge unavailable";
 const TOO_BIG: &str = "Message too big";
 const KEEPALIVE: &str = "keepalive ping timeout";
 
-/// Public request headers copied to the bridge, first value only.
-const FORWARDED: [&str; 8] = [
+/// Public request headers copied to the bridge, first value only. `leg_request` joins
+/// every Cookie header separately.
+const FORWARDED: [&str; 7] = [
     "authorization",
-    "cookie",
     "x-gobby-break-glass",
     "origin",
     "user-agent",
@@ -392,11 +393,14 @@ impl NativeWs {
             return self.unavailable_for(entry, response, upgrade);
         };
         if ready.admitted {
+            // Either principal's confinement holds the broker, so a disagreement between
+            // the front door and Python narrows the socket's authority and never widens it.
+            let confined = ready.confined || matches!(caller, Some(Caller::BrowserConfined(_)));
             let admitted = Admitted {
                 entry,
                 id,
                 captured,
-                confined: ready.confined,
+                confined,
                 native: Native {
                     registry,
                     caller: dispatch::agreed(caller, ready.confined),
@@ -692,6 +696,20 @@ impl NativeWs {
             if let Some(value) = request.headers().get(name) {
                 leg_headers.insert(name, value.clone());
             }
+        }
+        // The front door reads every Cookie header in order (`session_cookie`), and the
+        // bridge keeps only the first, so the leg gets them all joined into one.
+        let cookies: Vec<&[u8]> = request
+            .headers()
+            .get_all(COOKIE)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect();
+        if !cookies.is_empty() {
+            leg_headers.insert(
+                COOKIE,
+                HeaderValue::from_bytes(&cookies.join(&b"; "[..])).ok()?,
+            );
         }
 
         Some(leg_request)
