@@ -129,6 +129,7 @@ pub enum AcpEvent {
 }
 
 pub mod claude;
+pub mod codex;
 
 mod client;
 mod content;
