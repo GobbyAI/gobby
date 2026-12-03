@@ -26,9 +26,10 @@ from gobby.workflows.checkout_fingerprint import file_fingerprint
 from gobby.workflows.state_manager import SessionVariableManager
 from gobby.workflows.task_claim_state import (
     active_task_id_for_edit,
+    checkout_edit_hashes,
+    checkout_edit_times,
     normalize_task_checkout_root,
     task_checkout_edit_hashes,
-    task_checkout_edit_times,
 )
 from gobby.workflows.worktree_shell_attribution import CALLS_VARIABLE, overlapped_worktree_paths
 
@@ -55,96 +56,100 @@ def claimed_task_owned_paths(
     tasks recorded, so a write made outside Gobby over that content owns nothing.
     """
     root = normalize_task_checkout_root(checkout_root)
-    own_tasks = _claimed_task_ids(db, session_id)
-    if root is None or not own_tasks:
+    if root is None:
         return {}
-    ledger = claimed_task_ledger_paths(db, task_ids=own_tasks, checkout_root=root)
-    owners = _checkout_path_ownership(
-        db, checkout_root=root, paths={path for paths in ledger.values() for path in paths}
-    )
+    own_tasks = _claimed_task_ids(db, session_id, recorded_in=root)
+    if not own_tasks:
+        return {}
+    ledgers = _checkout_ledgers(db, root)
+    paths = {path for ledger in ledgers if ledger.task in own_tasks for path in ledger.hashes}
+    owners = _checkout_path_ownership(root, ledgers, paths)
     return {path: owner for path, owner in owners.items() if owner[0] in own_tasks}
 
 
-def _claimed_task_ids(db: HubDatabase, session_id: str) -> frozenset[str]:
+def _claimed_task_ids(
+    db: HubDatabase, session_id: str, *, recorded_in: str | None = None
+) -> frozenset[str]:
+    """For a shell snapshot, skip competing ledgers if no claim recorded a path here."""
     rows = db.fetchall(
-        "SELECT id::text AS task_id FROM tasks WHERE claimed_by_session_id = %s",
-        (session_id,),
+        """
+        SELECT t.id::text AS task_id FROM tasks AS t
+        WHERE t.claimed_by_session_id = %s
+          AND (%s::text IS NULL OR EXISTS (
+              SELECT 1 FROM session_variables AS v
+              WHERE NULLIF(v.variables #> ARRAY['task_edited_checkout_hashes', t.id::text, %s],
+                           '{}'::jsonb) IS NOT NULL
+          ))
+        """,
+        (session_id, recorded_in, recorded_in),
     )
     return frozenset(str(row["task_id"]) for row in rows)
 
 
-def claimed_task_ledger_paths(
-    db: HubDatabase, *, task_ids: Iterable[str], checkout_root: str
-) -> dict[str, set[str]]:
-    """Return, per task, every path any session's ledger recorded for it in one checkout."""
-    root = normalize_task_checkout_root(checkout_root)
-    tasks = sorted(set(task_ids))
-    if root is None or not tasks:
-        return {}
+@dataclass(frozen=True)
+class _CheckoutLedger:
+    task: str
+    hashes: dict[str, str | None]
+    times: dict[str, float]
+
+
+def _checkout_ledgers(db: HubDatabase, root: str) -> list[_CheckoutLedger]:
+    """Read this checkout across sessions, including records from released claims."""
     rows = db.fetchall(
         """
-        SELECT (session_variables.variables -> 'task_edited_checkout_hashes')::text AS hashes
-        FROM session_variables
-        WHERE (session_variables.variables -> 'task_edited_checkout_hashes') ?| %s
+        SELECT h.task, (h.checkouts -> %s)::text AS hashes,
+               (v.variables -> 'task_edited_checkout_times' -> h.task -> %s)::text AS times
+        FROM session_variables AS v
+        CROSS JOIN LATERAL jsonb_each(
+            CASE WHEN jsonb_typeof(v.variables -> 'task_edited_checkout_hashes') = 'object'
+                 THEN v.variables -> 'task_edited_checkout_hashes' ELSE '{}'::jsonb END
+        ) AS h(task, checkouts)
+        WHERE jsonb_typeof(h.checkouts -> %s) = 'object'
         """,
-        (tasks,),
+        (root, root, root),
     )
-    paths: dict[str, set[str]] = {task_id: set() for task_id in tasks}
-    for row in rows:
-        variables = {"task_edited_checkout_hashes": _json_object(row["hashes"])}
-        for task_id in tasks:
-            paths[task_id].update(task_checkout_edit_hashes(variables, task_id, root))
-    return paths
+    return [
+        _CheckoutLedger(
+            row["task"],
+            checkout_edit_hashes(_json_object(row["hashes"])),
+            checkout_edit_times(_json_object(row["times"])),
+        )
+        for row in rows
+    ]
 
 
 def checkout_path_owners(
     db: HubDatabase, *, checkout_root: str, paths: Iterable[str]
 ) -> dict[str, str]:
     """Map owned paths to the task that owns their current content."""
-    owners = _checkout_path_ownership(db, checkout_root=checkout_root, paths=paths)
+    root = normalize_task_checkout_root(checkout_root)
+    wanted = set(paths)
+    if root is None or not wanted:
+        return {}
+    owners = _checkout_path_ownership(root, _checkout_ledgers(db, root), wanted)
     return {path: task_id for path, (task_id, _) in owners.items()}
 
 
 def _checkout_path_ownership(
-    db: HubDatabase, *, checkout_root: str, paths: Iterable[str]
+    root: str, ledgers: list[_CheckoutLedger], wanted: set[str]
 ) -> dict[str, tuple[str, str | None]]:
-    """Map each ledger path among ``paths`` to the task whose recorded content it still holds.
+    """Map each wanted ledger path to the task whose recorded content it still holds.
 
     A record counts while the path's current content matches the hash it had after that
     task's Gobby action. Among matching records the newest edit owns the path, and ledger
     key order never decides the owner. Every session's ledger counts.
     """
-    root = normalize_task_checkout_root(checkout_root)
-    wanted = set(paths)
-    if root is None or not wanted:
-        return {}
-    rows = db.fetchall(
-        """
-        SELECT (session_variables.variables -> 'task_edited_checkout_hashes')::text AS hashes,
-               (session_variables.variables -> 'task_edited_checkout_times')::text AS times
-        FROM session_variables
-        WHERE session_variables.variables ? 'task_edited_checkout_hashes'
-        """
-    )
     current: dict[str, str | None] = {}
     newest: dict[str, tuple[float, str]] = {}
-    for row in rows:
-        variables = {
-            "task_edited_checkout_hashes": _json_object(row["hashes"]),
-            "task_edited_checkout_times": _json_object(row["times"]),
-        }
-        for task_id in variables["task_edited_checkout_hashes"]:
-            stamps = task_checkout_edit_times(variables, task_id, root)
-            for entry, digest in task_checkout_edit_hashes(variables, task_id, root).items():
-                if entry not in wanted:
-                    continue
-                if entry not in current:
-                    current[entry] = _current_digest(root, entry)
-                if current[entry] == _UNREADABLE or digest != current[entry]:
-                    continue
-                candidate = (stamps.get(entry, 0.0), task_id)
-                if entry not in newest or candidate > newest[entry]:
-                    newest[entry] = candidate
+    for ledger in ledgers:
+        for entry in wanted & ledger.hashes.keys():
+            if entry not in current:
+                current[entry] = _current_digest(root, entry)
+            if current[entry] == _UNREADABLE or ledger.hashes[entry] != current[entry]:
+                continue
+            candidate = (ledger.times.get(entry, 0.0), ledger.task)
+            if entry not in newest or candidate > newest[entry]:
+                newest[entry] = candidate
     return {entry: (task_id, current[entry]) for entry, (_, task_id) in newest.items()}
 
 
