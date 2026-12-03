@@ -1123,6 +1123,31 @@ fn padded_session_ids_are_refused_and_send_nothing() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn padded_project_ids_are_refused_and_send_nothing() -> Result<()> {
+    let daemon = start_daemon(
+        (0..8)
+            .map(|_| Response::json(200, json!({"success": true})))
+            .collect(),
+    )?;
+    let home = tempfile::tempdir()?;
+    let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
+    daemon.wait_for_requests(1);
+    gmcp.initialize()?;
+    for (project, shown) in [(" 5 ", " 5 "), ("5\t", "5\\t"), (" ", " ")] {
+        let arguments = json!({"server_name": "a", "tool_name": "b", "project_id": project});
+        assert_eq!(
+            canonical(gmcp.call_tool("call_tool", arguments)?),
+            local_refusal(&format!("Illegal header value b'{shown}'")),
+            "{project:?}"
+        );
+    }
+    let mut sent = request_targets(&daemon);
+    sent.retain(|target| target != "GET /api/mcp/bridge/tool-timeouts");
+    assert!(sent.is_empty(), "{sent:?}");
+    Ok(())
+}
+
 /// The method and raw request-target of each daemon request, without its query string.
 fn request_targets(daemon: &StubDaemon) -> Vec<String> {
     daemon
