@@ -1884,8 +1884,9 @@ async fn a_ping_queued_across_a_rebind_writes_nothing_and_the_next_ping_writes()
 
         peer.send(PeerMessage::Ping(vec![2].into())).await?;
         timeout(TIMEOUT, async {
+            let mut poll = tokio::time::interval(Duration::from_millis(5));
             while db.row().await?.0 <= admitted.0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                poll.tick().await;
             }
             anyhow::Ok(())
         })
@@ -1913,8 +1914,9 @@ async fn a_hello_queued_across_a_rebind_is_refused() -> Result<()> {
                 hello(&mut second, "second").await?;
                 // The second channel registers as it queues its first heartbeat.
                 timeout(TIMEOUT, async {
+                    let mut poll = tokio::time::interval(Duration::from_millis(5));
                     while registry.connection_id(db.machine) == Some(connection) {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        poll.tick().await;
                     }
                 })
                 .await?;

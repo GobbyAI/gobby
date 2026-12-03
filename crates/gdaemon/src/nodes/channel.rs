@@ -186,17 +186,18 @@ fn hello_version(message: Message) -> Option<String> {
         .then_some(hello.node_version)
 }
 
+/// Writes one hello's or ping's heartbeat under the serve pool's binding as the frame arrived.
+/// One that waits across a rebind is refused; the channel's next ping takes the new binding.
 fn persist_heartbeat(
     nodes: Arc<HubNodes>,
     machine: Uuid,
     connection: Uuid,
     version: String,
 ) -> tokio::task::JoinHandle<PersistOutcome<anyhow::Result<()>>> {
-    tokio::spawn(async move {
+    let fence = nodes.db.capture_fence();
+    tokio::spawn(fence.scope(async move {
         nodes
             .registry
-            // Detached from any request: it runs under the serve pool's binding at its start,
-            // so a channel outliving its lifetime is refused until the next one rebinds.
             .persist(machine, connection, async {
                 nodes
                     .db
@@ -213,7 +214,7 @@ fn persist_heartbeat(
                     .map_err(|error: TransactionError| anyhow::Error::from(error))
             })
             .await
-    })
+    }))
 }
 
 async fn hub_channel(mut socket: WebSocket, nodes: Arc<HubNodes>, machine: Uuid, key: Uuid) {
