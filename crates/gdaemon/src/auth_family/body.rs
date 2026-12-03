@@ -21,8 +21,9 @@ use http_body_util::{BodyExt, LengthLimitError, Limited};
 use uuid::Uuid;
 
 pub use fields::{Fields, Issue};
-pub use value::{PyStr, PyValue};
+pub use value::{PyStr, PyValue, UnicodeEncodeError};
 
+use fields::Input;
 use scan::ScanError;
 
 /// The most bytes an auth JSON body may hold: 2 MiB, axum's default body limit.
@@ -38,12 +39,17 @@ const SERVER_ERROR_BODY: &str =
     r#"{"status":"error","message":"Internal server error","error_logged":true}"#;
 
 /// A body as FastAPI hands it to validation once it is read and decoded.
-#[derive(Debug)]
 pub struct RequestBody {
     content: Content,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for RequestBody {
+    /// Names the type only: the content may hold a password and nest as deep as it is long.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestBody").finish_non_exhaustive()
+    }
+}
+
 enum Content {
     /// An empty body, or JSON `null`: FastAPI passes `None`.
     Absent,
@@ -138,21 +144,25 @@ fn json_answer(status: StatusCode, body: String) -> Response {
 }
 
 /// FastAPI's 422 listing `issues`, or the server error when Python could not render it.
-fn validation_failure(issues: &[Issue]) -> Response {
+fn validation_failure(issues: &[Issue<'_>]) -> Response {
     let mut out = String::from(r#"{"detail":["#);
     for (index, issue) in issues.iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
         if issue.render(&mut out).is_err() {
-            return json_answer(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                SERVER_ERROR_BODY.to_owned(),
-            );
+            return server_error();
         }
     }
     out.push_str("]}");
     json_answer(StatusCode::UNPROCESSABLE_ENTITY, out)
+}
+
+fn server_error() -> Response {
+    json_answer(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        SERVER_ERROR_BODY.to_owned(),
+    )
 }
 
 impl RequestBody {
@@ -162,26 +172,20 @@ impl RequestBody {
     ///
     /// FastAPI's 422 `{"detail":[...]}` answer listing every failed field.
     pub fn validate<M: RequestModel>(&self) -> Result<M, Box<Response>> {
-        let fail = |issue: Issue| Box::new(validation_failure(&[issue]));
+        let fail = |issue: Issue<'_>| Box::new(validation_failure(&[issue]));
         let input = match &self.content {
             Content::Absent => return Err(fail(Issue::missing_body())),
             // `jsonable_encoder` decodes the bytes it echoes as strict UTF-8.
             Content::Raw(bytes) => {
-                let echoed = match String::from_utf8(bytes.clone()) {
-                    Ok(text) => PyValue::Str(PyStr::from_text(text)),
-                    Err(_) => {
-                        return Err(Box::new(json_answer(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            SERVER_ERROR_BODY.to_owned(),
-                        )));
-                    }
-                };
-                return Err(fail(Issue::not_a_mapping(echoed)));
+                return Err(match std::str::from_utf8(bytes) {
+                    Ok(text) => fail(Issue::not_a_mapping(Input::Text(text))),
+                    Err(_) => Box::new(server_error()),
+                });
             }
             Content::Json(value) => value,
         };
         let PyValue::Dict(entries) = input else {
-            return Err(fail(Issue::not_a_mapping(input.clone())));
+            return Err(fail(Issue::not_a_mapping(Input::Body(input))));
         };
         let mut fields = Fields::new(input, entries);
         match M::from_fields(&mut fields) {
@@ -201,8 +205,8 @@ pub trait RequestModel: Sized {
 /// `LoginRequest` (`src/gobby/servers/routes/auth.py:86-91`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginRequest {
-    pub email: String,
-    pub password: String,
+    pub email: PyStr,
+    pub password: PyStr,
     pub remember_me: bool,
 }
 
@@ -215,18 +219,18 @@ pub struct MintKeyRequest {
 /// `BootstrapKeyRequest` (`src/gobby/servers/routes/api_keys.py:54-60`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootstrapKeyRequest {
-    pub email: String,
-    pub password: String,
+    pub email: PyStr,
+    pub password: PyStr,
     pub machine_id: Uuid,
-    pub hostname: Option<String>,
-    pub os: Option<String>,
+    pub hostname: Option<PyStr>,
+    pub os: Option<PyStr>,
     pub label: String,
 }
 
 impl RequestModel for LoginRequest {
     fn from_fields(fields: &mut Fields<'_>) -> Option<Self> {
-        let email = fields.string("email", 0);
-        let password = fields.string("password", 0);
+        let email = fields.string("email");
+        let password = fields.string("password");
         let remember_me = fields.boolean("remember_me", false);
         Some(Self {
             email: email?,
@@ -238,19 +242,19 @@ impl RequestModel for LoginRequest {
 
 impl RequestModel for MintKeyRequest {
     fn from_fields(fields: &mut Fields<'_>) -> Option<Self> {
-        let label = fields.string("label", 1);
+        let label = fields.non_empty_string("label");
         Some(Self { label: label? })
     }
 }
 
 impl RequestModel for BootstrapKeyRequest {
     fn from_fields(fields: &mut Fields<'_>) -> Option<Self> {
-        let email = fields.string("email", 0);
-        let password = fields.string("password", 0);
+        let email = fields.string("email");
+        let password = fields.string("password");
         let machine_id = fields.uuid("machine_id");
         let hostname = fields.optional_string("hostname");
         let os = fields.optional_string("os");
-        let label = fields.string("label", 1);
+        let label = fields.non_empty_string("label");
         Some(Self {
             email: email?,
             password: password?,

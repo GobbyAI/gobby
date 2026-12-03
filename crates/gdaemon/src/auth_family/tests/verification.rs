@@ -19,6 +19,7 @@ use gobby_core::database_concurrency::{MIN_EXECUTOR_WORKERS, PostgresCapacity};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use tokio::sync::Semaphore;
 
+use crate::auth_family::body::PyStr;
 use crate::auth_family::login::{verification_permits, verify_password};
 use crate::auth_family::password::{DIGEST_LEN, PasswordKdf};
 
@@ -167,7 +168,9 @@ async fn verifications_beyond_the_executor_size_queue_and_never_exceed_it() {
         .map(|_| {
             let (pool, permits, kdf) = (Arc::clone(&pool), Arc::clone(&permits), Arc::clone(&kdf));
             Box::pin(async move {
-                verify_password(&pool, &permits, &kdf, MALFORMED_EMAIL, "a password").await
+                let email = PyStr::from_text(MALFORMED_EMAIL.to_owned());
+                let password = PyStr::from_text("a password".to_owned());
+                verify_password(&pool, &permits, &kdf, &email, &password).await
             }) as Verification
         })
         .collect();

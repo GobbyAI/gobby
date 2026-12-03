@@ -80,6 +80,11 @@ pub fn verify_password_hash_with(
     valid_format && password_matches
 }
 
+/// Whether `stored_hash` is the canonical encoding, the only one a password is derived for.
+pub(super) fn is_canonical_hash(stored_hash: &str) -> bool {
+    canonical_components(stored_hash).is_some()
+}
+
 /// The salt and digest of a canonical hash: exactly six `$` parts, the canonical prefix,
 /// two components that decode as Python decodes them, a salt of at least 8 bytes and a
 /// digest of exactly 32. The stored value is not trimmed.

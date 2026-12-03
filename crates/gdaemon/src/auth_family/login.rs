@@ -19,12 +19,15 @@ use gobby_core::database_concurrency::pool_budget::PoolBudget;
 use gobby_core::postgres_pool::Pool;
 use tokio::sync::Semaphore;
 
-use super::body::{LoginRequest, read_request_body};
+use super::body::{LoginRequest, PyStr, UnicodeEncodeError, read_request_body};
 use super::limiter::{
     KeyConfig, LoginLimiter, MonotonicClock, SystemClock, lockout_response, login_client_key,
 };
-use super::password::{Argon2idKdf, DUMMY_PASSWORD_HASH, PasswordKdf, verify_password_hash_with};
+use super::password::{
+    Argon2idKdf, DUMMY_PASSWORD_HASH, PasswordKdf, is_canonical_hash, verify_password_hash_with,
+};
 use super::sessions::AuthSessions;
+use super::status::global_handler_answer;
 use crate::front_door::admission::cookie::SESSION_COOKIE;
 
 /// The 401 for a failed verification (`src/gobby/servers/routes/auth.py:149-152`).
@@ -33,7 +36,7 @@ const INVALID_CREDENTIALS_BODY: &str = r#"{"ok":false,"error":"Invalid email or 
 const SUCCESS_BODY: &str = r#"{"ok":true}"#;
 /// The cookie's `Max-Age` with remember-me: 30 days (`src/gobby/servers/routes/auth.py:172`).
 const REMEMBER_ME_MAX_AGE: u64 = 30 * 24 * 60 * 60;
-/// The deadline on the user lookup, as the sessions store's statements use.
+/// The deadline on the user lookup.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest email `normalize_user_email` accepts (`src/gobby/identity.py:44`).
 const MAX_EMAIL_LEN: usize = 254;
@@ -74,7 +77,8 @@ where
     /// A database error answers 503 `key_resolver_unavailable`, the front door's form for an
     /// unavailable hub, where Python's global handler answers 500. The limiter moves as
     /// Python's does around the failing call: a failed user lookup counts nothing, and a
-    /// failed session insert follows the reset.
+    /// failed session insert follows the reset. A password Python cannot encode is no database
+    /// error: it answers the global handler's 500 and counts nothing.
     pub async fn serve(
         &self,
         peer: Option<IpAddr>,
@@ -108,6 +112,9 @@ where
                 self.limiter.record_failure(&client_id);
                 tracing::warn!(client_id = %client_id, "Failed login attempt");
                 return json_response(StatusCode::UNAUTHORIZED, INVALID_CREDENTIALS_BODY);
+            }
+            Err(error) if error.is::<UnicodeEncodeError>() => {
+                return global_handler_answer("POST", "/api/auth/login", &error);
             }
             Err(error) => {
                 tracing::warn!(client_id = %client_id, error = %error, "login user lookup failed");
@@ -156,20 +163,22 @@ where
 ///
 /// # Errors
 ///
-/// The user lookup failed.
+/// The user lookup failed, or it succeeded and `password` holds a lone surrogate: a
+/// [`UnicodeEncodeError`], raised where Python encodes the password for the derivation.
 pub(super) async fn verify_password<K>(
     pool: &Pool,
     permits: &Arc<Semaphore>,
     kdf: &Arc<K>,
-    email: &str,
-    password: &str,
+    email: &PyStr,
+    password: &PyStr,
 ) -> anyhow::Result<Option<String>>
 where
     K: PasswordKdf + Send + Sync + 'static,
 {
     // The permits are never closed, so this waits and is never refused.
     let permit = Arc::clone(permits).acquire_owned().await?;
-    let user = match normalize_user_email(email) {
+    // An email with a lone surrogate matches no pattern, so `normalize_user_email` refuses it.
+    let user = match email.as_str().and_then(normalize_user_email) {
         Some(email) => user_by_email(pool, email).await?,
         None => None,
     };
@@ -178,14 +187,23 @@ where
         .map_or(DUMMY_PASSWORD_HASH, |(_, hash)| hash.as_str())
         .to_owned();
     let kdf = Arc::clone(kdf);
-    let password = password.to_owned();
+    let password = password.clone();
     // Argon2id is CPU-bound work, as Python runs it on the executor's thread.
     let matches = tokio::task::spawn_blocking(move || {
-        let matches = verify_password_hash_with(kdf.as_ref(), &password, &stored_hash);
+        let matches = match password.encode() {
+            Ok(password) => Ok(verify_password_hash_with(
+                kdf.as_ref(),
+                password,
+                &stored_hash,
+            )),
+            // Python encodes the password only to derive under a canonical hash.
+            Err(_) if !is_canonical_hash(&stored_hash) => Ok(false),
+            Err(error) => Err(error),
+        };
         drop(permit);
         matches
     })
-    .await?;
+    .await??;
     Ok(user.filter(|_| matches).map(|(user_id, _)| user_id))
 }
 

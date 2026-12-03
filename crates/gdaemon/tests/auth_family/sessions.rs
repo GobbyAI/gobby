@@ -35,7 +35,7 @@ struct Fixture {
     store: AuthSessions,
     client: postgres::Client,
     runtime: Runtime,
-    _run: RunDatabase,
+    run: RunDatabase,
 }
 
 impl Fixture {
@@ -75,7 +75,7 @@ impl Fixture {
             store: AuthSessions::new(Arc::new(pool)),
             client,
             runtime,
-            _run: run,
+            run,
         })
     }
 
@@ -296,4 +296,118 @@ fn delete_by_hash() {
     assert!(!fx.on(fx.store.delete("unknown-token")).expect("delete"));
     assert_eq!(fx.rows_for(OTHER_TOKEN), 1, "another user's row stays");
     assert_eq!(fx.total_rows(), 1);
+}
+
+/// Run `statement` while `lock` is held by another connection of the database at `url`, let
+/// an hour pass on the store's clock once the statement waits for that lock, then release the
+/// lock and answer what `statement` gave.
+///
+/// The clock is tokio's paused one. It stands still while a blocking task runs, so the pool's
+/// acquisition is not cut short before the statement is sent.
+async fn waiting_an_hour<T>(
+    url: &str,
+    lock: &'static str,
+    statement: impl Future<Output = T>,
+) -> T {
+    tokio::time::pause();
+    let mut statement = std::pin::pin!(statement);
+    let url = url.to_owned();
+    let (locked, wait_for_lock) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (blocked, wait_for_block) = tokio::sync::oneshot::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let mut holder = connect_readwrite_without_grant(&url).expect("connect the lock holder");
+        let mut watcher = connect_readwrite_without_grant(&url).expect("connect the watcher");
+        let mut transaction = holder.transaction().expect("begin");
+        transaction.batch_execute(lock).expect("take the lock");
+        locked.send(()).expect("the test waits for the lock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while watcher
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .expect("read waiting statements")
+            .get::<_, i64>(0)
+            == 0
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no statement waits for the lock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        blocked.send(()).expect("the test waits for the block");
+        released.recv().expect("the test releases the lock");
+        transaction.commit().expect("release the lock");
+    });
+    wait_for_lock.await.expect("the lock is held");
+    tokio::select! {
+        biased;
+        _ = &mut statement => panic!("the statement did not wait for {lock}"),
+        waiting = wait_for_block => waiting.expect("the statement waits"),
+    }
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    assert!(
+        futures_util::poll!(&mut statement).is_pending(),
+        "the statement was given up while {lock} was held"
+    );
+    release.send(()).expect("the holder waits for its release");
+    let answer = statement.await;
+    holder.await.expect("the lock holder");
+    tokio::time::resume();
+    answer
+}
+
+/// `AuthStore` runs ordinary hub operations (`src/gobby/storage/auth.py:42-96`), and the hub
+/// bounds a statement only under an active operation deadline
+/// (`src/gobby/storage/hub/postgres_pool.py:405-425`,
+/// `src/gobby/storage/hub/transaction_deadline.py:119-145`). No auth route opens one
+/// (`src/gobby/servers/routes/auth.py:137-198`, `src/gobby/servers/routes/api_keys.py:67-118`),
+/// so a statement that waits for a lock waits as long as the lock is held, then answers.
+#[test]
+fn statements_wait_for_locks_without_a_bound() {
+    const TABLE: &str = "LOCK TABLE auth_sessions IN ACCESS EXCLUSIVE MODE";
+    const EXPIRED_ROWS: &str = "SELECT id FROM auth_sessions WHERE expires_at < now() FOR UPDATE";
+    let Some(mut fx) = Fixture::open() else {
+        return;
+    };
+    let url = fx.run.url().to_owned();
+    fx.plant(USER, LIVE_TOKEN, "1 hour");
+
+    assert!(
+        fx.on(waiting_an_hour(&url, TABLE, fx.store.validate(LIVE_TOKEN)))
+            .expect("a waiting validate answers")
+    );
+    assert_eq!(
+        fx.on(waiting_an_hour(
+            &url,
+            TABLE,
+            fx.store.session_user_id(LIVE_TOKEN)
+        ))
+        .expect("a waiting read answers"),
+        Some(USER.to_owned())
+    );
+    let inserted = fx
+        .on(waiting_an_hour(&url, TABLE, fx.store.create(USER, false)))
+        .expect("a waiting insert answers");
+    assert_eq!(fx.rows_for(&inserted.token), 1);
+
+    fx.plant(OTHER_USER, EXPIRED_TOKEN, "-1 second");
+    let cleaned = fx
+        .on(waiting_an_hour(
+            &url,
+            EXPIRED_ROWS,
+            fx.store.create(USER, false),
+        ))
+        .expect("a waiting cleanup answers");
+    assert_eq!(fx.rows_for(&cleaned.token), 1);
+    assert_eq!(fx.rows_for(EXPIRED_TOKEN), 0, "the cleanup ran");
+
+    assert!(
+        fx.on(waiting_an_hour(&url, TABLE, fx.store.delete(LIVE_TOKEN)))
+            .expect("a waiting delete answers")
+    );
+    assert_eq!(fx.rows_for(LIVE_TOKEN), 0);
 }

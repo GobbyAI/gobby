@@ -47,7 +47,7 @@ const NOT_OWNED_BODY: &str =
 const KEYS_PATH: &str = "/api/auth/keys";
 const KEY_PATH: &str = "/api/auth/keys/{key_id}";
 
-/// The deadline on each statement, as the sessions store's statements use.
+/// The deadline on each statement.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Python's `isoformat()` of a column's UTC value, rendered by the hub with six fractional

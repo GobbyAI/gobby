@@ -437,6 +437,78 @@ fn fifth_failure_401_sixth_429_retry_after() {
     assert_eq!(open.status, 200, "{}", open.body);
 }
 
+/// A lone surrogate in the email or password passes validation, and the request fails only
+/// where Python encodes the string:
+/// - a locked client is answered 429 first (`src/gobby/servers/routes/auth.py:140-143`);
+/// - an email with one never matches `normalize_user_email`, so the dummy hash is checked, the
+///   answer is 401 and the failure is counted (`src/gobby/servers/auth_service.py:739-747`);
+/// - a password with one is encoded for the derivation, after the user lookup, and the
+///   uncaught `UnicodeEncodeError` is the global handler's 500, which counts no failure;
+/// - a stored hash that is not canonical runs no derivation, so nothing is encoded and the
+///   answer is a counted 401 (`src/gobby/identity.py:94-123`).
+#[test]
+fn lone_surrogate_fails_where_encoded() {
+    const INTERNAL_BODY: &str =
+        r#"{"status":"error","message":"Internal server error","error_logged":true}"#;
+    const SURROGATE_EMAIL: &str = r#"{"email":"login\ud800@example.test","password":"p"}"#;
+    const SURROGATE_PASSWORD: &str = r#"{"email":"login@example.test","password":"\ud800"}"#;
+    const UNKNOWN_USER: &str = r#"{"email":"nobody@example.test","password":"\ud800"}"#;
+    let Some(mut fx) = Fixture::open(&stand_in_hash(PASSWORD)) else {
+        return;
+    };
+    let kdf = Arc::new(StandInKdf::default());
+
+    let login = fx.login(Arc::clone(&kdf), TestClock::new());
+    for attempt in 1..=5 {
+        let reply = fx.on(post(&login, Body::from(SURROGATE_EMAIL)));
+        assert_eq!(
+            (reply.status, reply.body.as_str()),
+            (401, INVALID_BODY),
+            "surrogate email {attempt}"
+        );
+    }
+    assert_eq!(kdf.salts(), vec![DUMMY_SALT.to_vec(); 5]);
+    for body in [SURROGATE_EMAIL, SURROGATE_PASSWORD] {
+        let reply = fx.on(post(&login, Body::from(body)));
+        assert_eq!(
+            (reply.status, reply.body.as_str()),
+            (429, LOCKOUT_BODY),
+            "{body}"
+        );
+    }
+
+    let kdf = Arc::new(StandInKdf::default());
+    let login = fx.login(Arc::clone(&kdf), TestClock::new());
+    for body in [SURROGATE_PASSWORD, UNKNOWN_USER].repeat(3) {
+        let reply = fx.on(post(&login, Body::from(body)));
+        assert_eq!(
+            (reply.status, reply.body.as_str()),
+            (500, INTERNAL_BODY),
+            "{body}"
+        );
+        assert_eq!(reply.header(CONTENT_TYPE), Some("application/json"));
+        assert!(reply.set_cookies().is_empty());
+    }
+    assert_eq!(kdf.salts().len(), 0, "nothing was derived");
+    fx.execute("ALTER TABLE users RENAME TO users_moved");
+    let reply = fx.on(post(&login, Body::from(SURROGATE_PASSWORD)));
+    fx.execute("ALTER TABLE users_moved RENAME TO users");
+    assert_eq!(reply.status, 503, "the lookup fails first: {}", reply.body);
+
+    fx.execute("UPDATE users SET password_hash = 'not-canonical'");
+    for attempt in 1..=5 {
+        let reply = fx.on(post(&login, Body::from(SURROGATE_PASSWORD)));
+        assert_eq!(
+            (reply.status, reply.body.as_str()),
+            (401, INVALID_BODY),
+            "malformed stored hash {attempt}"
+        );
+    }
+    let reply = fx.on(post(&login, Body::from(SURROGATE_PASSWORD)));
+    assert_eq!(reply.status, 429, "each of those failures was counted");
+    assert_eq!(fx.total_rows(), 0);
+}
+
 /// A database error answers 503 `key_resolver_unavailable` in the front door's form and sets
 /// no cookie. This is a deliberate difference from Python, whose global handler answers 500
 /// (`src/gobby/servers/exception_handlers.py:135-145`). The limiter moves as Python's does

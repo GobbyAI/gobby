@@ -4,6 +4,10 @@
 //! A port of `AuthStore` (`src/gobby/storage/auth.py:14-96`). A row stores the sha256 hex of
 //! its token, never the token. Expiry is judged on this process's clock, as Python judges
 //! it with `utc_now()`.
+//!
+//! No statement here has a time bound. Python's hub bounds one only under an active operation
+//! deadline (`src/gobby/storage/hub/postgres_pool.py:405-425`), and no caller of `AuthStore`
+//! opens one.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,9 +26,6 @@ use crate::front_door::admission::session_ref::python_uuid;
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// A session's lifetime with remember-me (`REMEMBER_ME_DURATION`).
 pub const REMEMBER_ME_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-
-/// The deadline on each statement, as the front door's session cookie lookup uses.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A session just created: the token for the cookie and when its row expires.
 #[derive(Clone, Debug)]
@@ -68,22 +69,18 @@ impl AuthSessions {
         let expires_at = whole_micros(SystemTime::now() + ttl)?;
         let hash = token_hash(&token);
         let client = self.pool.get().await?;
-        tokio::time::timeout(
-            STATEMENT_TIMEOUT,
-            client.execute(
+        client
+            .execute(
                 "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
                  VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5)",
                 &[&id, &user, &hash, &expires_at, &remember_me],
-            ),
-        )
-        .await??;
+            )
+            .await?;
         // `_cleanup_expired`.
         let now = SystemTime::now();
-        tokio::time::timeout(
-            STATEMENT_TIMEOUT,
-            client.execute("DELETE FROM auth_sessions WHERE expires_at < $1", &[&now]),
-        )
-        .await??;
+        client
+            .execute("DELETE FROM auth_sessions WHERE expires_at < $1", &[&now])
+            .await?;
         Ok(NewSession { token, expires_at })
     }
 
@@ -132,28 +129,24 @@ impl AuthSessions {
     /// A statement that fails.
     pub async fn delete(&self, token: &str) -> anyhow::Result<bool> {
         let client = self.pool.get().await?;
-        let removed = tokio::time::timeout(
-            STATEMENT_TIMEOUT,
-            client.execute(
+        let removed = client
+            .execute(
                 "DELETE FROM auth_sessions WHERE token_hash = $1",
                 &[&token_hash(token)],
-            ),
-        )
-        .await??;
+            )
+            .await?;
         Ok(removed > 0)
     }
 
     /// The user and expiry of the row `token` names.
     async fn row(&self, token: &str) -> anyhow::Result<Option<(String, SystemTime)>> {
         let client = self.pool.get().await?;
-        let row = tokio::time::timeout(
-            STATEMENT_TIMEOUT,
-            client.query_opt(
+        let row = client
+            .query_opt(
                 "SELECT user_id::text, expires_at FROM auth_sessions WHERE token_hash = $1",
                 &[&token_hash(token)],
-            ),
-        )
-        .await??;
+            )
+            .await?;
         row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
             .transpose()
     }

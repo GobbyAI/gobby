@@ -4,8 +4,9 @@
 
 use std::fmt::Write as _;
 
-/// A Python object `json.loads` can build.
-#[derive(Clone, Debug, PartialEq)]
+/// A Python object `json.loads` can build. Only the body limit bounds how deep one nests, so
+/// it derives no `Clone`, `Debug` or `PartialEq`, which would recurse, and is dropped without
+/// recursion.
 pub enum PyValue {
     None,
     Bool(bool),
@@ -26,10 +27,22 @@ pub struct PyStr {
     surrogates: Option<Vec<u32>>,
 }
 
-/// A value Python fails to render: a non-finite float (`allow_nan=False`) or a lone
-/// surrogate (the UTF-8 encode).
+/// A value Python fails to render: a non-finite float (`allow_nan=False`), a lone surrogate
+/// (the UTF-8 encode) or nesting past the recursion limit.
 #[derive(Debug)]
-pub struct Unrenderable;
+pub(super) struct Unrenderable;
+
+/// Python's `UnicodeEncodeError`: a string encoded as UTF-8 held a lone surrogate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnicodeEncodeError;
+
+impl std::fmt::Display for UnicodeEncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string with a lone surrogate has no UTF-8 encoding")
+    }
+}
+
+impl std::error::Error for UnicodeEncodeError {}
 
 impl PyStr {
     /// The string of `code_points`, which may hold lone surrogates.
@@ -52,7 +65,7 @@ impl PyStr {
     }
 
     /// A string with no lone surrogate.
-    pub(super) fn from_text(text: String) -> Self {
+    pub(crate) fn from_text(text: String) -> Self {
         Self {
             text,
             surrogates: None,
@@ -64,26 +77,54 @@ impl PyStr {
         self.surrogates.is_none().then_some(self.text.as_str())
     }
 
+    /// Python's `str.encode("utf-8")`.
+    ///
+    /// # Errors
+    ///
+    /// The string holds a lone surrogate.
+    pub fn encode(&self) -> Result<&str, UnicodeEncodeError> {
+        self.as_str().ok_or(UnicodeEncodeError)
+    }
+
     /// The text with any lone surrogate as U+FFFD.
     pub fn lossy(&self) -> &str {
         &self.text
     }
+}
 
-    /// Python's `len`: the number of code points.
-    pub fn char_len(&self) -> usize {
-        self.surrogates
-            .as_ref()
-            .map_or_else(|| self.text.chars().count(), Vec::len)
+impl Drop for PyValue {
+    /// Every nested container moves to one list and is dropped from there, so the deepest
+    /// value costs no call stack.
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.take_containers(&mut pending);
+        while let Some(mut container) = pending.pop() {
+            container.take_containers(&mut pending);
+        }
     }
 }
 
 impl PyValue {
-    /// The value as JSON text, as Starlette's `JSONResponse` renders it.
+    /// Move the containers directly inside this one to `pending` and drop its other members.
+    fn take_containers(&mut self, pending: &mut Vec<Self>) {
+        let is_container = |value: &Self| matches!(value, Self::List(_) | Self::Dict(_));
+        match self {
+            Self::List(items) => pending.extend(items.drain(..).filter(is_container)),
+            Self::Dict(entries) => {
+                let values = entries.drain(..).map(|(_, value)| value);
+                pending.extend(values.filter(is_container));
+            }
+            _ => {}
+        }
+    }
+
+    /// The value as JSON text, as Starlette's `JSONResponse` renders it, when it nests at
+    /// most `levels` containers deep. The render recurses once per level.
     ///
     /// # Errors
     ///
     /// [`Unrenderable`] where Python's render raises.
-    pub fn render(&self, out: &mut String) -> Result<(), Unrenderable> {
+    pub(super) fn render(&self, out: &mut String, levels: usize) -> Result<(), Unrenderable> {
         match self {
             Self::None => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
@@ -92,16 +133,18 @@ impl PyValue {
             Self::Float(value) => out.push_str(&py_float_repr(*value).ok_or(Unrenderable)?),
             Self::Str(text) => render_str(text.as_str().ok_or(Unrenderable)?, out),
             Self::List(items) => {
+                let levels = levels.checked_sub(1).ok_or(Unrenderable)?;
                 out.push('[');
                 for (index, item) in items.iter().enumerate() {
                     if index > 0 {
                         out.push(',');
                     }
-                    item.render(out)?;
+                    item.render(out, levels)?;
                 }
                 out.push(']');
             }
             Self::Dict(entries) => {
+                let levels = levels.checked_sub(1).ok_or(Unrenderable)?;
                 out.push('{');
                 for (index, (key, value)) in entries.iter().enumerate() {
                     if index > 0 {
@@ -109,7 +152,7 @@ impl PyValue {
                     }
                     render_str(key.as_str().ok_or(Unrenderable)?, out);
                     out.push(':');
-                    value.render(out)?;
+                    value.render(out, levels)?;
                 }
                 out.push('}');
             }

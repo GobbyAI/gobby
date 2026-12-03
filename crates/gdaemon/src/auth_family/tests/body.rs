@@ -82,16 +82,22 @@ async fn answer(
     };
     let dumped = match model {
         "login" => read.validate::<LoginRequest>().map(|req| {
-            json!({"email": req.email, "password": req.password, "remember_me": req.remember_me})
+            json!({
+                "email": req.email.as_str(),
+                "password": req.password.as_str(),
+                "remember_me": req.remember_me,
+            })
         }),
-        "mint" => read.validate::<MintKeyRequest>().map(|req| json!({"label": req.label})),
+        "mint" => read
+            .validate::<MintKeyRequest>()
+            .map(|req| json!({"label": req.label})),
         "bootstrap" => read.validate::<BootstrapKeyRequest>().map(|req| {
             json!({
-                "email": req.email,
-                "password": req.password,
+                "email": req.email.as_str(),
+                "password": req.password.as_str(),
                 "machine_id": req.machine_id.to_string(),
-                "hostname": req.hostname,
-                "os": req.os,
+                "hostname": req.hostname.as_ref().map(|text| text.as_str()),
+                "os": req.os.as_ref().map(|text| text.as_str()),
                 "label": req.label,
             })
         }),
@@ -419,4 +425,396 @@ async fn accepted_bodies_match_pydantic() {
         ROWS.len(),
         wrong.join("\n")
     );
+}
+
+/// The global handler's answer to an uncaught exception
+/// (`src/gobby/servers/exception_handlers.py:123-145`), which is what Python sends when a
+/// validation error's echoed input cannot be rendered.
+const GLOBAL_500: &str =
+    r#"{"status":"error","message":"Internal server error","error_logged":true}"#;
+
+/// One JSON answer's status and body.
+async fn json_reply(model: &str, body: String) -> (u16, String) {
+    let (status, content, bytes) = answer(model, JSON, Body::from(body)).await;
+    assert_eq!(content.as_deref(), JSON);
+    (
+        status.as_u16(),
+        String::from_utf8(bytes).expect("a UTF-8 answer"),
+    )
+}
+
+/// `levels` arrays, each the only item of the one around it.
+fn nested(levels: usize) -> String {
+    format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+}
+
+/// CPython reads at most 4,300 decimal digits into an `int`
+/// (`sys.get_int_max_str_digits()`), sign aside, and raises `ValueError` past that, which
+/// FastAPI answers with its 400 (`fastapi/routing.py:445-449`) even for an ignored member. A
+/// float has no such limit.
+#[tokio::test]
+async fn integer_digit_limit_400() {
+    let (at, over) = ("1".repeat(4300), "1".repeat(4301));
+    for sign in ["", "-"] {
+        let ignored = |digits: &str| format!(r#"{{"label":"a","x":{sign}{digits}}}"#);
+        assert_eq!(
+            json_reply("mint", ignored(&at)).await,
+            (200, r#"{"ok":{"label":"a"}}"#.to_owned()),
+            "{sign:?} 4300 digits"
+        );
+        assert_eq!(
+            json_reply("mint", ignored(&over)).await,
+            (
+                400,
+                r#"{"detail":"There was an error parsing the body"}"#.to_owned()
+            ),
+            "{sign:?} 4301 digits"
+        );
+        assert_eq!(
+            json_reply("mint", format!(r#"{{"label":{sign}{at}}}"#)).await,
+            (
+                422,
+                format!(
+                    r#"{{"detail":[{{"type":"string_type","loc":["body","label"],"msg":"Input should be a valid string","input":{sign}{at}}}]}}"#
+                )
+            ),
+            "{sign:?} 4300 digits echoed"
+        );
+    }
+    let long_float = format!(r#"{{"label":"a","x":{over}.5}}"#);
+    assert_eq!(
+        json_reply("mint", long_float).await,
+        (200, r#"{"ok":{"label":"a"}}"#.to_owned())
+    );
+}
+
+/// Python's 422 echoes the input through `json.dumps(..., allow_nan=False)` and a UTF-8
+/// encode, so a non-finite float or a lone surrogate anywhere in it raises, and the global
+/// handler answers 500 (`src/gobby/servers/exception_handlers.py:123-145`). So do bytes that
+/// are not UTF-8 in a body FastAPI does not decode. The same values in an ignored member of a
+/// valid body are accepted.
+#[tokio::test]
+async fn unrenderable_echo_500() {
+    for value in [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e999",
+        r#"["\udc00"]"#,
+        r#"{"\ud800":1}"#,
+    ] {
+        for body in [
+            format!(r#"{{"label":{value}}}"#),
+            format!(r#"{{"x":{value}}}"#),
+            format!("[{value}]"),
+        ] {
+            assert_eq!(
+                json_reply("mint", body.clone()).await,
+                (500, GLOBAL_500.to_owned()),
+                "{body}"
+            );
+        }
+        let ignored = format!(r#"{{"label":"a","x":{value}}}"#);
+        assert_eq!(
+            json_reply("mint", ignored.clone()).await,
+            (200, r#"{"ok":{"label":"a"}}"#.to_owned()),
+            "{ignored}"
+        );
+    }
+    const ROWS: &[Row] = &[
+        (
+            "mint",
+            Some("text/plain"),
+            b"{\"label\":\"\xff\"}",
+            500,
+            GLOBAL_500.as_bytes(),
+        ),
+        (
+            "login",
+            JSON,
+            b"{\"email\":\"a@b\",\"password\":\"p\",\"remember_me\":NaN}",
+            500,
+            GLOBAL_500.as_bytes(),
+        ),
+        (
+            "login",
+            JSON,
+            b"{\"email\":\"a@b\",\"password\":\"p\",\"remember_me\":\"\\ud800\"}",
+            500,
+            GLOBAL_500.as_bytes(),
+        ),
+    ];
+    assert_eq!(mismatches(ROWS).await, Vec::<String>::new());
+}
+
+/// pydantic's lax bool reads a number that is exactly a machine integer as that integer: 0
+/// and 1 are booleans and any other is `bool_parsing`. A fraction, an integer past `i64` and
+/// a float of 2^63 or more in size, either sign, are `bool_type`.
+#[tokio::test]
+async fn lax_boolean_numbers() {
+    for (number, read) in [
+        ("1.0", true),
+        ("1e0", true),
+        ("0.0", false),
+        ("-0.0", false),
+        ("-0", false),
+    ] {
+        let body = format!(r#"{{"email":"a@b","password":"p","remember_me":{number}}}"#);
+        assert_eq!(
+            json_reply("login", body).await,
+            (
+                200,
+                format!(r#"{{"ok":{{"email":"a@b","password":"p","remember_me":{read}}}}}"#)
+            ),
+            "{number}"
+        );
+    }
+    const PARSING: (&str, &str) = (
+        "bool_parsing",
+        "Input should be a valid boolean, unable to interpret input",
+    );
+    const TYPE: (&str, &str) = ("bool_type", "Input should be a valid boolean");
+    for (number, (kind, msg), echoed) in [
+        ("2.0", PARSING, "2.0"),
+        ("-1.0", PARSING, "-1.0"),
+        ("1e18", PARSING, "1e+18"),
+        ("9223372036854775807", PARSING, "9223372036854775807"),
+        ("-9223372036854775808", PARSING, "-9223372036854775808"),
+        ("-9223372036854774784.0", PARSING, "-9.223372036854775e+18"),
+        ("-9223372036854775808.0", TYPE, "-9.223372036854776e+18"),
+        ("9223372036854775808.0", TYPE, "9.223372036854776e+18"),
+        ("9223372036854775808", TYPE, "9223372036854775808"),
+        ("0.5", TYPE, "0.5"),
+        ("1e300", TYPE, "1e+300"),
+    ] {
+        let body = format!(r#"{{"email":"a@b","password":"p","remember_me":{number}}}"#);
+        assert_eq!(
+            json_reply("login", body).await,
+            (
+                422,
+                format!(
+                    r#"{{"detail":[{{"type":"{kind}","loc":["body","remember_me"],"msg":"{msg}","input":{echoed}}}]}}"#
+                )
+            ),
+            "{number}"
+        );
+    }
+}
+
+/// The UUID error texts of the `uuid` release pydantic-core links. Positions count from 1 in
+/// the whole text, except that a braced or URN text of a full UUID's length is reported
+/// without its wrapping.
+#[tokio::test]
+async fn uuid_error_texts() {
+    const HEX: &str = "invalid character: expected an optional prefix of `urn:uuid:` followed by [0-9a-fA-F-], found ";
+    for (text, prefix, error) in [
+        (
+            "",
+            "",
+            "invalid length: expected length 32 for simple format, found 0",
+        ),
+        (
+            "6f1d0b2a7c3e4a519b8d0a0a0a0a0b0",
+            "",
+            "invalid length: expected length 32 for simple format, found 31",
+        ),
+        ("6f1d0b2a7c3e4a519b8d0a0a0a0a0b0g", HEX, "`g` at 32"),
+        (
+            "6f1d0b2a-7c3e4a519b8d0a0a0a0a0b02",
+            "",
+            "invalid group count: expected 5, found 2",
+        ),
+        (
+            "6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02-00",
+            "",
+            "invalid group count: expected 5, found 6",
+        ),
+        (
+            "6f1d0b2-a7c3e-4a51-9b8d-0a0a0a0a0b02",
+            "",
+            "invalid group length in group 0: expected 8, found 7",
+        ),
+        (
+            "6f1d0b2a-7c3-e4a51-9b8d-0a0a0a0a0b02",
+            "",
+            "invalid group length in group 1: expected 4, found 3",
+        ),
+        (
+            "----",
+            "",
+            "invalid group length in group 0: expected 8, found 0",
+        ),
+        (" 6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02", HEX, "` ` at 1"),
+        (
+            "6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b0\u{e9}",
+            HEX,
+            "`\u{e9}` at 36",
+        ),
+        (
+            "URN:UUID:6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02",
+            HEX,
+            "`U` at 1",
+        ),
+        ("{6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02", HEX, "`{` at 1"),
+        ("{}", "", "invalid group count: expected 5, found 1"),
+        ("{g}", HEX, "`g` at 2"),
+        (
+            "{6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b0}",
+            "",
+            "invalid group length in group 4: expected 12, found 13",
+        ),
+        ("{6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b0g}", HEX, "`g` at 36"),
+        (
+            "{6f1d0b2a-7c3e-4a51-9b8-d0a0a0a0a0b02}",
+            "",
+            "invalid group length in group 3: expected 4, found 3",
+        ),
+        (
+            "{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}",
+            "",
+            "invalid length: expected length 32 for simple format, found 36",
+        ),
+        ("urn:uuid:g", HEX, "`g` at 10"),
+        (
+            "urn:uuid:6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b0g",
+            HEX,
+            "`g` at 36",
+        ),
+        (
+            "urn:uuid:6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b0",
+            "",
+            "invalid group length in group 4: expected 12, found 20",
+        ),
+    ] {
+        let body = format!(r#"{{"email":"e","password":"p","label":"l","machine_id":"{text}"}}"#);
+        assert_eq!(
+            json_reply("bootstrap", body).await,
+            (
+                422,
+                format!(
+                    r#"{{"detail":[{{"type":"uuid_parsing","loc":["body","machine_id"],"msg":"Input should be a valid UUID, {prefix}{error}","input":"{text}","ctx":{{"error":"{prefix}{error}"}}}}]}}"#
+                )
+            ),
+            "{text:?}"
+        );
+    }
+}
+
+/// A validation error echoes its input, and Python's `jsonable_encoder` recurses over the
+/// echo, so a deep enough one raises `RecursionError` and the global handler answers 500
+/// (`src/gobby/servers/exception_handlers.py:123-145`). Natively that is an echo reaching more
+/// than 1,000 containers deep in the body, Python's `sys.getrecursionlimit()`. Python gives
+/// the same answers at 970 and 1,001. In between, its answer depends on its stack; it
+/// answered 500 to all three shapes at 1,000. An error that echoes only a shallow member is a
+/// 422 whatever an ignored member holds.
+#[tokio::test]
+async fn deep_echo_500_past_recursion_limit() {
+    for (depth, status) in [(970, 422), (1000, 422), (1001, 500)] {
+        let member = nested(depth - 1);
+        let missing = format!(r#"{{"password":"p","x":{member}}}"#);
+        let wrong_type = format!(r#"{{"email":{member},"password":"p"}}"#);
+        let list = nested(depth);
+        for (body, kind, loc, msg, echoed) in [
+            (
+                &missing,
+                "missing",
+                r#""body","email""#,
+                "Field required",
+                &missing,
+            ),
+            (
+                &wrong_type,
+                "string_type",
+                r#""body","email""#,
+                "Input should be a valid string",
+                &member,
+            ),
+            (
+                &list,
+                "model_attributes_type",
+                r#""body""#,
+                "Input should be a valid dictionary or object to extract fields from",
+                &list,
+            ),
+        ] {
+            let want = if status == 422 {
+                format!(
+                    r#"{{"detail":[{{"type":"{kind}","loc":[{loc}],"msg":"{msg}","input":{echoed}}}]}}"#
+                )
+            } else {
+                GLOBAL_500.to_owned()
+            };
+            assert_eq!(
+                json_reply("login", body.clone()).await,
+                (status, want),
+                "{kind} at depth {depth}"
+            );
+        }
+    }
+    let shallow = format!(r#"{{"email":1,"password":"p","x":{}}}"#, nested(1100));
+    assert_eq!(
+        json_reply("login", shallow).await,
+        (
+            422,
+            r#"{"detail":[{"type":"string_type","loc":["body","email"],"msg":"Input should be a valid string","input":1}]}"#.to_owned()
+        )
+    );
+}
+
+/// Nesting in an ignored member is no error: Python accepts 1,100 levels, and the body limit
+/// is the only bound here. The deepest bodies that fit are read, answered and dropped on an
+/// ordinary test thread's stack, whether accepted, refused by the model or cut off.
+#[tokio::test]
+async fn deep_ignored_member_accepted() {
+    const ACCEPTED: &str = r#"{"ok":{"email":"a@b","password":"p","remember_me":false}}"#;
+    let with_member = |member: &str| format!(r#"{{"email":"a@b","password":"p","x":{member}}}"#);
+    let arrays = nested((AUTH_JSON_BODY_LIMIT - 64) / 2);
+    let levels = (AUTH_JSON_BODY_LIMIT - 64) / 5;
+    let objects = format!("{}1{}", r#"{"":"#.repeat(levels), "}".repeat(levels));
+    for (shape, member) in [
+        ("1,100 arrays", &nested(1100)),
+        ("the deepest arrays", &arrays),
+        ("the deepest objects", &objects),
+    ] {
+        assert_eq!(
+            json_reply("login", with_member(member)).await,
+            (200, ACCEPTED.to_owned()),
+            "{shape}"
+        );
+    }
+
+    let list = nested(AUTH_JSON_BODY_LIMIT / 2);
+    assert_eq!(list.len(), AUTH_JSON_BODY_LIMIT);
+    assert_eq!(
+        json_reply("login", list).await,
+        (500, GLOBAL_500.to_owned()),
+        "a top-level list"
+    );
+    assert_eq!(
+        json_reply("login", "[".repeat(AUTH_JSON_BODY_LIMIT)).await,
+        (
+            422,
+            format!(
+                r#"{{"detail":[{{"type":"json_invalid","loc":["body",{AUTH_JSON_BODY_LIMIT}],"msg":"JSON decode error","input":{{}},"ctx":{{"error":"Expecting value"}}}}]}}"#
+            )
+        ),
+        "a cut-off list"
+    );
+}
+
+/// pydantic keeps a lone surrogate in a plain `str` field, so the models accept one in
+/// `email`, `password`, `hostname` and `os`, and the handler runs. Such a string has no UTF-8
+/// text, which these rows show as `null`. A field with `min_length` is read as text during
+/// validation and fails there, and the error's echo of it cannot be rendered.
+#[tokio::test]
+async fn lone_surrogate_accepted_in_plain_strings() {
+    const ROWS: &[Row] = &[
+        ("login", JSON, b"{\"email\":\"a\\ud800@b\",\"password\":\"p\"}", 200, b"{\"ok\":{\"email\":null,\"password\":\"p\",\"remember_me\":false}}"),
+        ("login", JSON, b"{\"email\":\"a@b\",\"password\":\"\\udfff\"}", 200, b"{\"ok\":{\"email\":\"a@b\",\"password\":null,\"remember_me\":false}}"),
+        ("login", JSON, b"{\"email\":\"a@b\",\"password\":\"\\ud83d\\ude00\"}", 200, b"{\"ok\":{\"email\":\"a@b\",\"password\":\"\xf0\x9f\x98\x80\",\"remember_me\":false}}"),
+        ("bootstrap", JSON, b"{\"email\":\"e\",\"password\":\"p\",\"label\":\"l\",\"machine_id\":\"6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02\",\"hostname\":\"h\\ud800\",\"os\":\"\\udc00\"}", 200, b"{\"ok\":{\"email\":\"e\",\"password\":\"p\",\"machine_id\":\"6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02\",\"hostname\":null,\"os\":null,\"label\":\"l\"}}"),
+        ("bootstrap", JSON, b"{\"email\":\"e\",\"password\":\"p\",\"label\":\"\\ud800\",\"machine_id\":\"6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02\"}", 500, GLOBAL_500.as_bytes()),
+        ("mint", JSON, b"{\"label\":\"a\\ud800\"}", 500, GLOBAL_500.as_bytes()),
+    ];
+    assert_eq!(mismatches(ROWS).await, Vec::<String>::new());
 }

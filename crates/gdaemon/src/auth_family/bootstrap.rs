@@ -24,7 +24,7 @@ use gobby_core::admission::py_strip;
 use gobby_core::postgres_pool::Pool;
 use tokio::sync::Semaphore;
 
-use super::body::{BootstrapKeyRequest, read_request_body};
+use super::body::{BootstrapKeyRequest, PyStr, read_request_body};
 use super::keys::{Issued, canonical_uuid, issued_response, mint_key};
 use super::limiter::{
     KeyConfig, LoginLimiter, MonotonicClock, SystemClock, lockout_response, login_client_key,
@@ -43,7 +43,7 @@ const INVALID_CREDENTIALS_BODY: &str = r#"{"ok":false,"error":"Invalid email or 
 const NOT_OWNED_BODY: &str =
     r#"{"ok":false,"error":"Machine is owned by another user","code":"machine_not_owned"}"#;
 
-/// The deadline on each statement, as the sessions store's statements use.
+/// The deadline on each statement.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `upsert_seen`'s one statement (`src/gobby/storage/machines.py:133-171`): insert the machine
@@ -185,8 +185,8 @@ where
             &mut client,
             &machine_id,
             user_id,
-            request.hostname.as_deref(),
-            request.os.as_deref(),
+            request.hostname.as_ref(),
+            request.os.as_ref(),
         )
         .await?;
         if !claimed {
@@ -203,18 +203,21 @@ where
 ///
 /// # Errors
 ///
-/// An id that is not a UUID, a statement that fails, or a machine the upsert neither claimed
-/// nor finds (Python's `RuntimeError`, `:186-188`).
+/// An id that is not a UUID, a `hostname` or `os` with a lone surrogate, which Python fails to
+/// encode as a parameter of the first statement, a statement that fails, or a machine the upsert
+/// neither claimed nor finds (Python's `RuntimeError`, `:186-188`).
 async fn upsert_seen(
     client: &mut deadpool_postgres::Client,
     machine_id: &str,
     owner_user_id: &str,
-    hostname: Option<&str>,
-    os: Option<&str>,
+    hostname: Option<&PyStr>,
+    os: Option<&PyStr>,
 ) -> anyhow::Result<bool> {
     let machine = canonical_uuid(machine_id)?;
     let owner = canonical_uuid(owner_user_id)?;
     let now = whole_micros(SystemTime::now())?;
+    let hostname = hostname.map(PyStr::encode).transpose()?;
+    let os = os.map(PyStr::encode).transpose()?;
     let no_text: Option<&str> = None;
     let row = tokio::time::timeout(
         STATEMENT_TIMEOUT,

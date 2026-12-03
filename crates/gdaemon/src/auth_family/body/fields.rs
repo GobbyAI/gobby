@@ -3,46 +3,75 @@
 
 use uuid::Uuid;
 
-use super::value::{PyStr, PyValue, render_str};
+use super::value::{PyStr, PyValue, Unrenderable, render_str};
 
-/// One pydantic error: its type, location under `body`, message, input and context.
-#[derive(Clone, Debug)]
-pub struct Issue {
+/// Python's default `sys.getrecursionlimit()`. `jsonable_encoder` recurses over an echoed
+/// input and raises `RecursionError` near this depth, so an echo reaching further into the
+/// body is not rendered. Python's own frames use part of the limit, which makes its exact
+/// depth depend on the caller.
+const MAX_ECHO_DEPTH: usize = 1000;
+
+/// One pydantic error: its type, location under `body`, message, input and context. The
+/// input is borrowed from the body, which one request's errors can each echo whole.
+pub struct Issue<'a> {
     kind: &'static str,
     field: Option<&'static str>,
     msg: String,
-    input: PyValue,
+    input: Input<'a>,
     ctx: Option<Context>,
 }
 
-#[derive(Clone, Debug)]
+/// The input an error echoes.
+pub(super) enum Input<'a> {
+    /// `None`, for a body that is absent.
+    Null,
+    /// The text of a body FastAPI does not decode.
+    Text(&'a str),
+    /// The whole decoded body.
+    Body(&'a PyValue),
+    /// The value of one of the body mapping's members, which sits one container deep.
+    Member(&'a PyValue),
+}
+
+impl Input<'_> {
+    fn render(&self, out: &mut String) -> Result<(), Unrenderable> {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Text(text) => render_str(text, out),
+            Self::Body(value) => value.render(out, MAX_ECHO_DEPTH)?,
+            Self::Member(value) => value.render(out, MAX_ECHO_DEPTH - 1)?,
+        }
+        Ok(())
+    }
+}
+
 enum Context {
     Error(String),
     MinLength(usize),
 }
 
-impl Issue {
-    fn new(kind: &'static str, msg: impl Into<String>, input: &PyValue) -> Self {
+impl<'a> Issue<'a> {
+    fn new(kind: &'static str, msg: impl Into<String>, input: Input<'a>) -> Self {
         Self {
             kind,
             field: None,
             msg: msg.into(),
-            input: input.clone(),
+            input,
             ctx: None,
         }
     }
 
     /// pydantic's `missing` error for the whole body.
     pub(super) fn missing_body() -> Self {
-        Self::new("missing", "Field required", &PyValue::None)
+        Self::new("missing", "Field required", Input::Null)
     }
 
     /// pydantic's error for a body that is not a mapping, under `from_attributes`.
-    pub(super) fn not_a_mapping(input: PyValue) -> Self {
+    pub(super) fn not_a_mapping(input: Input<'a>) -> Self {
         Self::new(
             "model_attributes_type",
             "Input should be a valid dictionary or object to extract fields from",
-            &input,
+            input,
         )
     }
 
@@ -52,7 +81,7 @@ impl Issue {
     }
 
     /// The error as FastAPI's `jsonable_encoder` and `json.dumps` write it.
-    pub(super) fn render(&self, out: &mut String) -> Result<(), super::value::Unrenderable> {
+    pub(super) fn render(&self, out: &mut String) -> Result<(), Unrenderable> {
         out.push_str("{\"type\":");
         render_str(self.kind, out);
         out.push_str(",\"loc\":[\"body\"");
@@ -85,7 +114,7 @@ impl Issue {
 pub struct Fields<'a> {
     whole: &'a PyValue,
     entries: &'a [(PyStr, PyValue)],
-    pub(super) issues: Vec<Issue>,
+    pub(super) issues: Vec<Issue<'a>>,
 }
 
 impl<'a> Fields<'a> {
@@ -104,7 +133,7 @@ impl<'a> Fields<'a> {
             .map(|(_, value)| value)
     }
 
-    fn fail(&mut self, issue: Issue, field: &'static str) {
+    fn fail(&mut self, issue: Issue<'a>, field: &'static str) {
         self.issues.push(issue.at(field));
     }
 
@@ -112,58 +141,70 @@ impl<'a> Fields<'a> {
     fn required(&mut self, name: &'static str) -> Option<&'a PyValue> {
         let value = self.get(name);
         if value.is_none() {
-            let issue = Issue::new("missing", "Field required", self.whole);
+            let issue = Issue::new("missing", "Field required", Input::Body(self.whole));
             self.fail(issue, name);
         }
         value
     }
 
-    fn text(&mut self, value: &PyValue, name: &'static str, min_length: usize) -> Option<String> {
-        let PyValue::Str(text) = value else {
-            self.fail(
-                Issue::new("string_type", "Input should be a valid string", value),
-                name,
-            );
-            return None;
-        };
-        if text.char_len() < min_length {
-            let mut issue = Issue::new(
-                "string_too_short",
-                format!("String should have at least {min_length} character"),
-                value,
-            );
-            issue.ctx = Some(Context::MinLength(min_length));
-            self.fail(issue, name);
-            return None;
+    /// `value` as a `str`, which may hold lone surrogates.
+    fn text(&mut self, value: &'a PyValue, name: &'static str) -> Option<&'a PyStr> {
+        if let PyValue::Str(text) = value {
+            return Some(text);
         }
-        let Some(text) = text.as_str() else {
-            // pydantic-core cannot read a lone surrogate as text; the error's input, the
-            // same string, then fails Python's render, so the answer is the server error.
+        self.fail(
+            Issue::new(
+                "string_type",
+                "Input should be a valid string",
+                Input::Member(value),
+            ),
+            name,
+        );
+        None
+    }
+
+    /// A required `str` field. pydantic keeps a lone surrogate in it, so the handler runs and
+    /// fails where it encodes the string.
+    pub fn string(&mut self, name: &'static str) -> Option<PyStr> {
+        let value = self.required(name)?;
+        self.text(value, name).cloned()
+    }
+
+    /// A `str | None` field defaulting to `None`. The outer `None` is an error.
+    pub fn optional_string(&mut self, name: &'static str) -> Option<Option<PyStr>> {
+        match self.get(name) {
+            None | Some(PyValue::None) => Some(None),
+            Some(value) => self.text(value, name).cloned().map(Some),
+        }
+    }
+
+    /// A required `str` field of one character or more (`min_length=1`). To count them,
+    /// pydantic-core reads the string as text, which a lone surrogate fails; the error's
+    /// input, the same string, then fails Python's render, so the answer is the server error.
+    pub fn non_empty_string(&mut self, name: &'static str) -> Option<String> {
+        let value = self.required(name)?;
+        let Some(text) = self.text(value, name)?.as_str() else {
             self.fail(
                 Issue::new(
                     "string_unicode",
                     "Input should be a valid string, unable to parse raw data as a unicode string",
-                    value,
+                    Input::Member(value),
                 ),
                 name,
             );
             return None;
         };
-        Some(text.to_owned())
-    }
-
-    /// A required `str` field with `min_length` (0 for none).
-    pub fn string(&mut self, name: &'static str, min_length: usize) -> Option<String> {
-        let value = self.required(name)?;
-        self.text(value, name, min_length)
-    }
-
-    /// A `str | None` field defaulting to `None`. The outer `None` is an error.
-    pub fn optional_string(&mut self, name: &'static str) -> Option<Option<String>> {
-        match self.get(name) {
-            None | Some(PyValue::None) => Some(None),
-            Some(value) => self.text(value, name, 0).map(Some),
+        if text.is_empty() {
+            let mut issue = Issue::new(
+                "string_too_short",
+                "String should have at least 1 character",
+                Input::Member(value),
+            );
+            issue.ctx = Some(Context::MinLength(1));
+            self.fail(issue, name);
+            return None;
         }
+        Some(text.to_owned())
     }
 
     /// A `bool` field defaulting to `default`, read as pydantic's lax mode reads it.
@@ -175,7 +216,7 @@ impl<'a> Fields<'a> {
             Issue::new(
                 "bool_parsing",
                 "Input should be a valid boolean, unable to interpret input",
-                value,
+                Input::Member(value),
             )
         };
         let read = match value {
@@ -188,10 +229,9 @@ impl<'a> Fields<'a> {
                 Ok(_) => Err(parsing()),
                 Err(_) => Err(bool_type(value)),
             },
-            // A float with no fraction that fits a machine integer is read as that integer.
-            PyValue::Float(number)
-                if number.fract() == 0.0 && (-I64_SPAN..I64_SPAN).contains(number) =>
-            {
+            // A float with no fraction inside the machine integers' range is read as that
+            // integer. pydantic-core's range leaves out both ends, -2^63 included.
+            PyValue::Float(number) if number.fract() == 0.0 && number.abs() < I64_SPAN => {
                 if *number == 0.0 {
                     Ok(false)
                 } else if *number == 1.0 {
@@ -218,7 +258,7 @@ impl<'a> Fields<'a> {
                 Issue::new(
                     "uuid_type",
                     "UUID input should be a string, bytes or UUID object",
-                    value,
+                    Input::Member(value),
                 ),
                 name,
             );
@@ -230,7 +270,7 @@ impl<'a> Fields<'a> {
                 let mut issue = Issue::new(
                     "uuid_parsing",
                     format!("Input should be a valid UUID, {error}"),
-                    value,
+                    Input::Member(value),
                 );
                 issue.ctx = Some(Context::Error(error));
                 self.fail(issue, name);
@@ -240,31 +280,28 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// 2^63: the floats in `[-2^63, 2^63)` are the ones that fit an `i64`.
+/// 2^63, the size from which a float is outside the machine integers pydantic-core reads.
 const I64_SPAN: f64 = 9_223_372_036_854_775_808.0;
 
-fn bool_type(value: &PyValue) -> Issue {
-    Issue::new("bool_type", "Input should be a valid boolean", value)
+fn bool_type(value: &PyValue) -> Issue<'_> {
+    Issue::new(
+        "bool_type",
+        "Input should be a valid boolean",
+        Input::Member(value),
+    )
 }
 
 /// The `uuid` crate's parse as the release pydantic-core links reads a string: the
 /// simple, hyphenated, braced and URN forms, and on failure that release's error text,
-/// whose character positions count from 1.
+/// whose character positions count from 1. A braced or URN text of a full UUID's length is
+/// parsed, and its error reported, without the wrapping.
 fn parse_uuid(text: &str) -> Result<Uuid, String> {
-    let bytes = text.as_bytes();
-    let hyphenated = match bytes {
-        _ if bytes.len() == 32 => Some(text),
-        _ if bytes.len() == 36 => Some(text),
-        [b'{', .., b'}'] if bytes.len() == 38 => Some(&text[1..37]),
-        _ if bytes.len() == 45 && text.starts_with("urn:uuid:") => Some(&text[9..]),
-        _ => None,
+    let candidate = match text.as_bytes() {
+        [b'{', .., b'}'] if text.len() == 38 => &text[1..37],
+        _ if text.len() == 45 => text.strip_prefix("urn:uuid:").unwrap_or(text),
+        _ => text,
     };
-    if let Some(candidate) = hyphenated
-        && let Some(parsed) = strict_form(candidate)
-    {
-        return Ok(parsed);
-    }
-    Err(uuid_error(text))
+    strict_form(candidate).ok_or_else(|| uuid_error(candidate))
 }
 
 /// 32 hex digits, or 36 characters with hyphens at 8, 13, 18 and 23 and hex elsewhere.

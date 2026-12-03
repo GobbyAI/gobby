@@ -7,13 +7,8 @@ use std::collections::HashMap;
 
 use super::value::{PyStr, PyValue};
 
-/// The deepest nesting of arrays and objects read. CPython stops at a stack-dependent
-/// depth with a `RecursionError`, which FastAPI answers as a body it could not parse; a
-/// stated depth keeps the recursive drop, clone and render of a value bounded here.
-const MAX_DEPTH: usize = 1000;
-
-/// CPython's default `sys.int_info.str_digits_check_threshold` limit: a longer decimal
-/// integer raises `ValueError`.
+/// CPython's `sys.int_info.default_max_str_digits`: a longer decimal integer raises
+/// `ValueError`.
 const MAX_INT_DIGITS: usize = 4300;
 
 /// Why the text is not a Python value.
@@ -82,28 +77,25 @@ impl Scanner<'_> {
     }
 
     /// `scan_once_unicode` with `_parse_object_unicode` and `_parse_array_unicode`: one
-    /// value at `index`. The C scanner recurses into containers; this one keeps the open
-    /// containers on a heap stack, so nesting costs no call stack, and checks the same
-    /// characters in the same order.
+    /// value at `index`. The C scanner recurses into containers, and stops at a depth its
+    /// stack decides; this one keeps the open containers on a heap stack, so the text's
+    /// length is the only bound on nesting, and checks the same characters in the same order.
     fn scan_once(&self, mut index: usize) -> Scan<PyValue> {
         let mut open: Vec<Open> = Vec::new();
         'value: loop {
             let (mut value, mut next) = match self.at(index).and_then(char::from_u32) {
                 Some(bracket @ ('{' | '[')) => {
-                    if open.len() >= MAX_DEPTH {
-                        return Err(ScanError::Other);
-                    }
                     index = self.skip_ws(index + 1);
                     if bracket == '{' {
                         if self.is(index, b'}') {
                             (PyValue::Dict(Vec::new()), index + 1)
                         } else {
                             let (key, value_at) = self.object_key(index)?;
-                            open.push(Open::Object {
+                            open.push(Open::Object(Box::new(OpenObject {
                                 entries: Vec::new(),
                                 places: HashMap::new(),
                                 key,
-                            });
+                            })));
                             index = value_at;
                             continue 'value;
                         }
@@ -124,22 +116,19 @@ impl Scanner<'_> {
                 };
                 let (close, name) = match container {
                     Open::Array(items) => {
-                        items.push(value);
+                        push_member(items, value);
                         (b']', "array")
                     }
-                    Open::Object {
-                        entries,
-                        places,
-                        key,
-                    } => {
-                        let key = std::mem::replace(key, PyStr::from_text(String::new()));
+                    Open::Object(object) => {
+                        let key =
+                            std::mem::replace(&mut object.key, PyStr::from_text(String::new()));
                         // A repeated key keeps its first place and takes the last value,
                         // as `dict` does.
-                        match places.get(&key) {
-                            Some(&place) => entries[place].1 = value,
+                        match object.places.get(&key) {
+                            Some(&place) => object.entries[place].1 = value,
                             None => {
-                                places.insert(key.clone(), entries.len());
-                                entries.push((key, value));
+                                object.places.insert(key.clone(), object.entries.len());
+                                push_member(&mut object.entries, (key, value));
                             }
                         }
                         (b'}', "object")
@@ -149,7 +138,7 @@ impl Scanner<'_> {
                 if self.is(index, close) {
                     value = match open.pop() {
                         Some(Open::Array(items)) => PyValue::List(items),
-                        Some(Open::Object { entries, .. }) => PyValue::Dict(entries),
+                        Some(Open::Object(object)) => PyValue::Dict(object.entries),
                         None => unreachable!("a container was open"),
                     };
                     next = index + 1;
@@ -170,9 +159,9 @@ impl Scanner<'_> {
                         comma,
                     );
                 }
-                if let Some(Open::Object { key, .. }) = open.last_mut() {
+                if let Some(Open::Object(object)) = open.last_mut() {
                     let (next_key, value_at) = self.object_key(index)?;
-                    *key = next_key;
+                    object.key = next_key;
                     index = value_at;
                 }
                 continue 'value;
@@ -367,13 +356,25 @@ impl Scanner<'_> {
     }
 }
 
-/// A container `scan_once` has opened and not yet closed.
+/// Append `member` to a container, with room for just one when it is the first: in a body of
+/// nested one-member containers, `Vec`'s first growth would hold four times the space used.
+fn push_member<T>(members: &mut Vec<T>, member: T) {
+    if members.is_empty() {
+        members.reserve_exact(1);
+    }
+    members.push(member);
+}
+
+/// A container `scan_once` has opened and not yet closed. A body can open one per byte, so the
+/// object's larger state is boxed.
 enum Open {
     Array(Vec<PyValue>),
-    /// An object, its keys' places, and the key of the member whose value is being read.
-    Object {
-        entries: Vec<(PyStr, PyValue)>,
-        places: HashMap<PyStr, usize>,
-        key: PyStr,
-    },
+    Object(Box<OpenObject>),
+}
+
+/// An open object, its keys' places, and the key of the member whose value is being read.
+struct OpenObject {
+    entries: Vec<(PyStr, PyValue)>,
+    places: HashMap<PyStr, usize>,
+    key: PyStr,
 }

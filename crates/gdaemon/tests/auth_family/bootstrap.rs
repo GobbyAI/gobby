@@ -364,6 +364,15 @@ fn claim(email: &str, password: &str, machine: &str) -> Value {
 /// Send one bootstrap from `peer` with Python's default configuration (`ui_exposure.mode`
 /// off, loopback `bind_host`).
 async fn post(bootstrap: &Bootstrap<StandInKdf, TestClock>, peer: IpAddr, body: &Value) -> Answer {
+    post_text(bootstrap, peer, body.to_string()).await
+}
+
+/// [`post`] with the body's JSON text, which can spell strings `Value` cannot hold.
+async fn post_text(
+    bootstrap: &Bootstrap<StandInKdf, TestClock>,
+    peer: IpAddr,
+    body: String,
+) -> Answer {
     let settings = UiSettings::from_values(&Map::new());
     let config = KeyConfig {
         settings: &settings,
@@ -371,12 +380,7 @@ async fn post(bootstrap: &Bootstrap<StandInKdf, TestClock>, peer: IpAddr, body: 
     };
     answer(
         bootstrap
-            .serve(
-                Some(peer),
-                Some(config),
-                &json_headers(),
-                Body::from(body.to_string()),
-            )
+            .serve(Some(peer), Some(config), &json_headers(), Body::from(body))
             .await,
     )
     .await
@@ -794,6 +798,68 @@ fn partial_failure_after_upsert() {
         "the owner's lowest free ref"
     );
     assert_eq!(fx.keys_for(SECOND_MACHINE).len(), 1);
+}
+
+/// A lone surrogate in the email, password, hostname or os passes validation, and the request
+/// fails only where Python encodes the string, with the global handler's 500:
+/// - a locked client is answered 429 first (`src/gobby/servers/routes/api_keys.py:123-126`);
+/// - an email with one is a counted 401, and a password with one fails in `verify_password`,
+///   counting nothing (`src/gobby/servers/auth_service.py:739-747`);
+/// - a hostname or os with one fails as the upsert's parameter, after the limiter's reset, and
+///   writes nothing (`src/gobby/storage/machines.py:133-181`).
+///
+/// A label is read as text during validation, so one there is a 500 even for a locked client.
+#[test]
+fn lone_surrogate_fails_where_encoded() {
+    let Some(mut fx) = Fixture::open() else {
+        return;
+    };
+    let kdf = Arc::new(StandInKdf::default());
+    let limiter = new_limiter(&TestClock::new());
+    let bootstrap = fx.bootstrap(&kdf, &limiter);
+    // `claim` with one member's value replaced by JSON text holding a lone surrogate.
+    let with_surrogate = |member: &str| {
+        let mut body = claim(EMAIL, PASSWORD, MACHINE);
+        body[member] = json!("@surrogate@");
+        body.to_string().replace("@surrogate@", r"x\ud800")
+    };
+    let internal = (500, Some("application/json"), INTERNAL_BODY);
+
+    let reply = fx.on(post_text(&bootstrap, PEER, with_surrogate("password")));
+    assert_eq!(reply.outcome(), internal, "password");
+    assert_eq!(kdf.derivations(), 0, "nothing was derived");
+
+    // Four failures, the failed upsert and four more failures never lock: the reset came
+    // before the upsert.
+    for member in ["hostname", "os"] {
+        for attempt in 1..=4 {
+            let reply = fx.on(post_text(&bootstrap, PEER, with_surrogate("email")));
+            assert_eq!(
+                reply.outcome(),
+                (401, Some("application/json"), INVALID_BODY),
+                "email, attempt {attempt} before {member}"
+            );
+        }
+        let reply = fx.on(post_text(&bootstrap, PEER, with_surrogate(member)));
+        assert_eq!(reply.outcome(), internal, "{member}");
+        assert_eq!(fx.machine(MACHINE), None, "{member} binds no machine");
+    }
+
+    for attempt in 1..=5 {
+        let reply = fx.on(post_text(&bootstrap, PEER, with_surrogate("email")));
+        assert_eq!(reply.status, 401, "email, attempt {attempt}");
+    }
+    for member in ["email", "password", "hostname", "os"] {
+        let reply = fx.on(post_text(&bootstrap, PEER, with_surrogate(member)));
+        assert_eq!(
+            reply.outcome(),
+            (429, Some("application/json"), LOCKOUT_BODY),
+            "{member} while locked"
+        );
+    }
+    let reply = fx.on(post_text(&bootstrap, PEER, with_surrogate("label")));
+    assert_eq!(reply.outcome(), internal, "label while locked");
+    assert_eq!(fx.key_count(), 0);
 }
 
 /// Bootstrap catches no database error, so Python's global handler answers
