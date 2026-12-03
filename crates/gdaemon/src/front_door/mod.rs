@@ -8,6 +8,7 @@ pub mod challenge;
 pub mod claims;
 pub mod compare;
 pub mod cors;
+mod files_owner;
 pub mod health;
 pub mod internal_call;
 pub mod proxy;
@@ -34,6 +35,8 @@ use axum::body::Body;
 use axum::http::header::{CONNECTION, HeaderName, HeaderValue, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, Request, Response, StatusCode};
 use gobby_core::family::FamilyContext;
+#[cfg(unix)]
+use gobby_projects::files_owner::AttachmentRoute;
 
 use health::BackendState;
 use proxy::ProxyClient;
@@ -277,6 +280,8 @@ impl FrontDoor {
                 }
                 return if ws::is_upgrade(request.headers()) {
                     node.relay.splice(request, *ws_listener).await
+                } else if let Some(route) = AttachmentRoute::of(request.method(), path) {
+                    gobby_projects::files_owner::relay(&node.relay, route, request).await
                 } else {
                     node.relay.forward(request).await
                 };
