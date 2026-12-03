@@ -4,9 +4,29 @@ import os
 from typing import Any
 
 from gobby.storage.hub.protocol import HubDatabase
-from gobby.storage.worktrees import LocalWorktreeManager
+from gobby.utils.machine_id import require_machine_id
 from gobby.utils.uuid_validation import parse_uuid_reference
 from gobby.workflows.task_claim_state import active_task_id_for_edit, task_selected_at
+
+
+def registered_checkout_owners(db: HubDatabase, project_id: str) -> dict[str, str | None]:
+    """Map this project's isolated checkouts on this machine to their owning task."""
+    machine_id = require_machine_id()
+    rows = db.fetchall(
+        """
+        SELECT worktree_path AS path, task_id FROM worktrees
+        WHERE machine_id = %s AND project_id = %s AND status <> 'deleting'
+        UNION ALL
+        SELECT clone_path AS path, task_id FROM clones
+        WHERE machine_id = %s AND project_id = %s AND status <> 'cleanup'
+        """,
+        (machine_id, project_id, machine_id, project_id),
+    )
+    owners: dict[str, str | None] = {}
+    for row in rows:
+        root = os.path.realpath(row["path"])
+        owners[root] = str(row["task_id"]) if row["task_id"] and root not in owners else None
+    return owners
 
 
 def checkout_task_selections(
@@ -33,15 +53,9 @@ def checkout_task_selections(
             raise ValueError(f"Task {selected} not found")
         lineage = {str(row["id"]) for row in rows}
     selections: dict[str, str | None] = {}
-    for checkout in LocalWorktreeManager(db).list_worktrees(project_id=project_id, limit=None):
-        if checkout.status == "deleting":
-            continue
-        owner = checkout.task_id
+    for root, owner in registered_checkout_owners(db, project_id).items():
         target = owner if owner in claimed else None
-        if owner in lineage:
-            target = selected
-        root = os.path.realpath(checkout.worktree_path)
-        selections[root] = target if root not in selections else None
+        selections[root] = selected if owner in lineage else target
     return selections
 
 
@@ -75,15 +89,7 @@ def checkout_owned_by_other_claim(
     db: HubDatabase, variables: dict[str, Any], project_id: str, task_id: str, root: str
 ) -> bool:
     """Exclude another owned leaf's checkout, preserving ambiguous and foreign checks."""
-    matches = [
-        checkout
-        for checkout in LocalWorktreeManager(db).list_worktrees(project_id=project_id, limit=None)
-        if os.path.realpath(checkout.worktree_path) == os.path.realpath(root)
-        and checkout.status != "deleting"
-    ]
-    if len(matches) != 1:
-        return False
-    target = matches[0].task_id
+    target = registered_checkout_owners(db, project_id).get(os.path.realpath(root))
     if target is None or target == task_id or target not in variables.get("claimed_tasks", {}):
         return False
     return (

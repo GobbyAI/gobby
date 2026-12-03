@@ -214,8 +214,7 @@ class ToolEventHandlerMixin(EditAttributionMixin):
                 and not unproven_shell_cwd
                 and input_data.get("canonical_read_only") is not True
             ):
-                self._snapshot_shell_writes(event, session_id)
-                self._begin_worktree_shell_call(event, session_id, project_id)
+                self._begin_shell_call(event, session_id)
 
         return HookResponse(decision="allow")
 

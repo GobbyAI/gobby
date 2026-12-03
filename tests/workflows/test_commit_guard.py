@@ -1794,14 +1794,12 @@ def test_shell_snapshot_reads_the_owned_content_once(
     _record_claimant_edit(h, path.name)
     expected = file_fingerprint(path)
     reads: list[Path] = []
-    read_bytes = Path.read_bytes
 
-    def count_read(file: Path) -> bytes:
-        if file == path:
-            reads.append(file)
-        return read_bytes(file)
+    def count_read(file: Path) -> str | None:
+        reads.append(file)
+        return file_fingerprint(file)
 
-    monkeypatch.setattr(Path, "read_bytes", count_read)
+    monkeypatch.setattr("gobby.workflows.dirty_edit_grants.file_fingerprint", count_read)
     owned = claimed_task_owned_paths(
         h.db, session_id=h.current_session.id, checkout_root=str(h.repo)
     )
