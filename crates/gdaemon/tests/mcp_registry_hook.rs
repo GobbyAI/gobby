@@ -7,7 +7,7 @@ use std::time::Duration;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_families, production_registry};
-use gobby_daemon::mcp::routing::BackendTable;
+use gobby_daemon::mcp::routing::{Backend, BackendTable};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -49,21 +49,28 @@ impl ToolFamily for Family {
 }
 
 #[test]
-fn the_production_hook_contributes_nothing_yet_and_compiles_the_current_table() {
+fn the_production_hook_contributes_the_sessions_reads_and_keeps_every_tool_on_proxy() {
     let deps = ServeDeps { pool: lazy_pool() };
-    assert!(production_families(&deps).is_empty());
+    assert_eq!(production_families(&deps).len(), 1);
     let registry = production_registry(&deps).expect("registry");
-    assert_eq!(registry.servers().count(), 0);
-    let empty = ToolRegistry::new(Vec::new()).expect("empty registry");
-    let hooked: Vec<_> = BackendTable::compiled_default(&registry)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
+    let contributed: Vec<(&str, Vec<&str>)> = registry
+        .servers()
+        .map(|(server, _)| {
+            let tools = registry.tools(server).map(|tool| tool.name()).collect();
+            (server, tools)
+        })
         .collect();
-    let current: Vec<_> = BackendTable::compiled_default(&empty)
-        .entries()
-        .map(|(key, backend)| (key.clone(), backend))
-        .collect();
-    assert_eq!(hooked, current);
+    assert_eq!(
+        contributed,
+        [("gobby-sessions", vec!["get_session", "get_current_session"])]
+    );
+    let table = BackendTable::compiled_default(&registry);
+    assert_eq!(table.entries().count(), 2);
+    assert!(
+        table
+            .entries()
+            .all(|(_, backend)| backend == Backend::Proxy)
+    );
 }
 
 #[test]

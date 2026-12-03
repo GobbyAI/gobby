@@ -7,6 +7,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
+use gobby_core::json::{Json, RAW_CANONICAL, dumps};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -14,6 +15,7 @@ use gobby_daemon::front_door::cors::CorsPolicy;
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower_service::Service;
 
 use super::fixture_database::migrated_database;
@@ -113,9 +115,8 @@ fn fixture(duplicate: bool, test: impl AsyncFnOnce(Arc<Pool>)) {
         .expect("drop the Sessions test database");
 }
 
-fn native_router(_pool: &Arc<Pool>) -> Router {
-    // Before the native Sessions registration, no handler owns either path.
-    Router::new()
+fn native_router(pool: &Arc<Pool>) -> Router {
+    gobby_sessions::http::lookup_router(Arc::clone(pool))
 }
 
 async fn post(router: &Router, path: &str, caller: Admission, body: &Value) -> (StatusCode, Value) {
@@ -378,6 +379,77 @@ fn api_key_keeps_python_unconfined_project_lookup() {
         assert_eq!(reply["id"], AWAY_SESSION);
         assert_eq!(reply["project_id"], AWAY);
     });
+}
+
+#[test]
+fn get_session_lists_task_refs_by_role() {
+    fixture(false, async |pool| {
+        pool.get()
+            .await
+            .expect("fixture connection")
+            .batch_execute(&format!(
+                "INSERT INTO tasks (id, project_id, title, seq_num, created_in_session_id)
+                 VALUES ('55000000-0000-4000-8000-000000000001', '{PROJECT}', 'later', 9, '{SESSION}'),
+                        ('55000000-0000-4000-8000-000000000002', '{AWAY}', 'sooner', 4, '{SESSION}'),
+                        ('55000000-0000-4000-8000-000000000003', '{PROJECT}', 'unnumbered', NULL, '{SESSION}');"
+            ))
+            .await
+            .expect("seed created tasks");
+        let registry = production_registry(&ServeDeps { pool }).expect("production MCP registry");
+        let reply = registry
+            .call(
+                MCP_SERVER,
+                "get_session",
+                ToolContext::default(),
+                json!({"session_id": SESSION}),
+            )
+            .await
+            .expect("session with task refs");
+        assert_eq!(reply["created_task_refs"], json!([4, 9]));
+        assert_eq!(reply["claimed_task_refs"], json!([]));
+        assert_eq!(reply["closed_task_refs"], json!([]));
+    });
+}
+
+#[tokio::test]
+async fn native_schemas_match_the_recorded_hashes() {
+    let pool = Pool::build(
+        "postgresql://test@127.0.0.1:1/test",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-sessions-schema".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )
+    .expect("lazy pool");
+    let registry = production_registry(&ServeDeps {
+        pool: Arc::new(pool),
+    })
+    .expect("production MCP registry");
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(format!("{RECORDINGS}../sessions_mcp_schema_hashes.json"))
+            .expect("recorded schema hashes"),
+    )
+    .expect("valid schema hashes");
+    for name in ["get_session", "get_current_session"] {
+        let tool = registry.tool(MCP_SERVER, name).expect("registered tool");
+        let definition = json!({
+            "name": tool.name(),
+            "description": tool.description(),
+            "inputSchema": tool.input_schema(),
+        });
+        let text = dumps(&Json::from(&definition), RAW_CANONICAL).expect("canonical schema");
+        let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let key = format!("{MCP_SERVER}:{name}");
+        let expected = recorded
+            .as_array()
+            .expect("hash list")
+            .iter()
+            .find(|entry| entry["tool"] == key)
+            .expect("recorded tool hash");
+        assert_eq!(expected["sha256"], hash, "{name}");
+        assert!(tool.read_only(), "{name}");
+    }
 }
 
 #[cfg(unix)]
