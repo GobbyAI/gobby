@@ -47,7 +47,7 @@ use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
 use super::argument_check;
-use super::authority::{AuthorityClass, DispatchedPair};
+use super::authority::{AuthorityClass, DispatchedPair, EffectAuthority};
 use super::call_tool::{self, ClientGuard};
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
@@ -585,14 +585,19 @@ pub(super) fn handler_pair(context: &CallContext) -> (Option<String>, Option<Str
 
 /// The principal a Native handler is given, on `/mcp`, REST and in process alike, from the
 /// authority of the authorized scope when the policy authorized one, else the caller
-/// context's: the operator for an API key or a class A browser session, the two callers
-/// Python's request principal reads as the operator (`servers/auth_service.py:578-595`);
-/// none for any other authority, or when the call carries none.
+/// context's (see [`authority_principal`]); none when the call carries no authority.
 pub(super) fn handler_principal(context: &CallContext) -> Option<String> {
     let authority = match context.authorized_scope.get() {
         Some(scope) => scope.authority(),
         None => context.effect_authority.as_ref()?,
     };
+    authority_principal(authority)
+}
+
+/// The principal a Native handler running under `authority` is given: the operator for an
+/// API key or a class A browser session, the two callers Python's request principal reads
+/// as the operator (`servers/auth_service.py:578-595`); none for any other authority.
+pub(super) fn authority_principal(authority: &EffectAuthority) -> Option<String> {
     match authority.class() {
         AuthorityClass::ApiKey | AuthorityClass::Browser => Some(OPERATOR_PRINCIPAL.to_owned()),
         AuthorityClass::Agent | AuthorityClass::DaemonOwned => None,

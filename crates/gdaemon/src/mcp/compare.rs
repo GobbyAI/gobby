@@ -313,9 +313,11 @@ impl CompareBackend {
         {
             return;
         }
+        // The read runs under the principal a Native dispatch in this scope is given.
         let tool_context = ToolContext {
             session_id: scope.session_id().map(str::to_owned),
             project_id: scope.dispatch_project_id().map(str::to_owned),
+            principal: intercept::authority_principal(scope.authority()),
             intent: intent.map(str::to_owned),
             ..ToolContext::default()
         };
