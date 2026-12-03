@@ -331,7 +331,6 @@ NEVER_RAISING = frozenset(
         f"{FEATURE}.coerce_legacy_candidate",
         f"{APP}.DaemonConfig.apply_generation_profile_defaults",
         "gobby.config.cron.CronConfig.validate_check_interval",
-        "gobby.config.feature_base.FeatureDefaultConfig.populate_and_validate_candidates",
         INJECTION_FORMAT,
         PATH_VALIDATOR,
     }
@@ -1317,6 +1316,44 @@ def _daemon_cases() -> list[PortCase]:
             want=(("session_summary.candidates.0.candidate", "claude/opus"),),
             scope=summary,
         ),
+        _daemon(
+            "apply_generation_profile_defaults",
+            "effect",
+            {**defaults, "session_summary": {"candidates": []}},
+            want=(("session_summary.candidates", []),),
+            scope=summary,
+        ),
+        # Another profile's static list is an explicit choice.
+        _daemon(
+            "apply_generation_profile_defaults",
+            "effect",
+            {
+                "ai": {"generation": {"profile_defaults": {"feature_mid": low}}},
+                "session_summary": {"profile": "feature_mid", "candidates": static_low},
+            },
+            want=(("session_summary.candidates.0.candidate", "codex/gpt-5.6-luna"),),
+            scope=summary,
+        ),
+        # The aliased section and the nested ones take the defaults too.
+        _daemon(
+            "apply_generation_profile_defaults",
+            "effect",
+            {
+                "ai": {
+                    "generation": {
+                        "profile_defaults": dict.fromkeys(
+                            ("feature_low", "feature_mid", "feature_high"), low
+                        )
+                    }
+                }
+            },
+            want=(
+                ("gobby_tasks.expansion.candidates.0.candidate", "claude/sonnet"),
+                ("memory.dream.candidates.0.candidate", "claude/sonnet"),
+                ("chat.candidates.0.candidate", "claude/sonnet"),
+            ),
+            scope=("gobby_tasks", "memory", "chat", "pipelines", "session_feedback"),
+        ),
     ]
 
 
@@ -1372,6 +1409,46 @@ def _misc_model_cases() -> list[PortCase]:
             {"candidates": ["claude/opus", " claude / opus "]},
             MemoryDreamConfig,
             want=(("candidates", [opus]),),
+        ),
+        # An explicit empty list is not an omitted one.
+        PortCase(
+            "misc",
+            populate,
+            "effect",
+            {"candidates": []},
+            MemoryDreamConfig,
+            want=(("candidates", []),),
+        ),
+        PortCase(
+            "misc", populate, "reject", {"candidates": ["a/b", "codex", " /m"]}, MemoryDreamConfig
+        ),
+        # A mapping the model branch refuses reaches the message as Python's repr of it.
+        PortCase(
+            "misc",
+            populate,
+            "reject",
+            {
+                "candidates": [
+                    {"candidate": QUOTED, "x": [1, 2.0, None, True, {"k'": "v"}, [], {}]},
+                    {"candidate": "a/b", "reasoning_effort": 5},
+                ]
+            },
+            MemoryDreamConfig,
+        ),
+        # The removed selector re-raises the candidate's own errors, ahead of any other refusal.
+        PortCase(
+            "misc",
+            populate,
+            "reject",
+            {"candidates": ["codex", " local:x/m", "local:y/m"]},
+            MemoryDreamConfig,
+        ),
+        PortCase(
+            "misc",
+            populate,
+            "reject",
+            {"candidates": [{"candidate": "local:x/m", "extra": 1}]},
+            MemoryDreamConfig,
         ),
         PortCase("misc", offload, "accept", {}, ToolResultOffloadConfig),
         PortCase("misc", offload, "reject", {"threshold_chars": 8000}, ToolResultOffloadConfig),
