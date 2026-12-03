@@ -32,6 +32,9 @@ pub enum ErrorKind {
     Missing,
     InvalidChoice,
     TooShort,
+    /// The stored JSON holds a value `serde_json` cannot represent: a number out of `f64` range
+    /// or nesting past its depth limit.
+    Undecodable,
     /// A model-level validator refused the body; the text names the rule, not the input.
     Invalid(&'static str),
 }
@@ -67,6 +70,7 @@ impl fmt::Display for BodyValidationError {
             ErrorKind::Missing => "field required",
             ErrorKind::InvalidChoice => "not an allowed value",
             ErrorKind::TooShort => "must not be empty",
+            ErrorKind::Undecodable => "holds a JSON value that cannot be represented",
             ErrorKind::Invalid(message) => message,
         };
         if self.path.is_empty() {

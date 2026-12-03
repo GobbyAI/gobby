@@ -39,7 +39,9 @@ pub struct StoredRule {
     pub project_id: Option<Uuid>,
     pub name: String,
     pub priority: i32,
-    pub definition: Value,
+    /// `None` when the stored JSON holds a value `serde_json` cannot represent. The cache skips
+    /// and counts that row like any other invalid body.
+    pub definition: Option<Value>,
 }
 
 /// Where rule rows and their revision come from.
@@ -123,7 +125,9 @@ impl RuleDefinitionSource for RuleRepository {
                         .try_get::<_, Option<i32>>(3)
                         .ok()?
                         .unwrap_or(DEFAULT_PRIORITY),
-                    definition: serde_json::from_str(&text).ok()?,
+                    // PostgreSQL emits only valid JSON, so a decode failure is a value out of
+                    // `serde_json`'s range, a property of the body rather than of the read.
+                    definition: serde_json::from_str(&text).ok(),
                 };
                 Some((trigger_index, stored))
             };

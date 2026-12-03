@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use uuid::Uuid;
 
-use super::{DefinitionsUnavailable, RuleDefinitionBody, RuleDefinitionSource, RuleTriggerEvent};
+use super::{
+    DefinitionsUnavailable, ErrorKind, RuleDefinitionBody, RuleDefinitionSource, RuleTriggerEvent,
+};
 
 /// A rule row whose body passed validation.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,8 +47,49 @@ type CacheKey = (Vec<RuleTriggerEvent>, Option<Uuid>);
 pub struct RuleDefinitionsCache<S> {
     source: S,
     entries: Mutex<HashMap<CacheKey, Arc<RuleSnapshot>>>,
-    /// Rows already warned about, by ID and revision.
-    warned: Mutex<HashSet<(Uuid, i64)>>,
+    warnings: Mutex<Warnings>,
+}
+
+/// Rows already warned about, by ID and revision, and the lookups still running. A record is
+/// dropped only once no running lookup can still warn at its revision.
+#[derive(Default)]
+struct Warnings {
+    warned: HashSet<(Uuid, i64)>,
+    /// Each running lookup's revision, or until its revision read returns, the newest revision
+    /// any read had returned when it began. Revisions only advance, so that is a lower bound.
+    running: HashMap<u64, i64>,
+    next_lookup: u64,
+    newest: i64,
+}
+
+/// A running lookup's registration, removed when the lookup ends or is dropped.
+struct Lookup<'a> {
+    warnings: &'a Mutex<Warnings>,
+    id: u64,
+}
+
+impl Lookup<'_> {
+    fn read(&self, revision: i64) {
+        let mut warnings = lock(self.warnings);
+        warnings.running.insert(self.id, revision);
+        warnings.newest = warnings.newest.max(revision);
+    }
+}
+
+impl Drop for Lookup<'_> {
+    /// The floor can only rise when a lookup ends, so records below it are dropped here, once per
+    /// lookup rather than once per warning.
+    fn drop(&mut self) {
+        let mut warnings = lock(self.warnings);
+        warnings.running.remove(&self.id);
+        let floor = warnings
+            .running
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(warnings.newest);
+        warnings.warned.retain(|&(_, seen)| seen >= floor);
+    }
 }
 
 impl<S: RuleDefinitionSource> RuleDefinitionsCache<S> {
@@ -54,7 +97,7 @@ impl<S: RuleDefinitionSource> RuleDefinitionsCache<S> {
         Self {
             source,
             entries: Mutex::default(),
-            warned: Mutex::default(),
+            warnings: Mutex::default(),
         }
     }
 
@@ -64,7 +107,9 @@ impl<S: RuleDefinitionSource> RuleDefinitionsCache<S> {
         triggers: &[RuleTriggerEvent],
         project_id: Option<Uuid>,
     ) -> Result<Arc<RuleSnapshot>, DefinitionsUnavailable> {
+        let lookup = self.begin();
         let revision = self.source.revision().await?;
+        lookup.read(revision);
         let key = (triggers.to_vec(), project_id);
         if let Some(entry) = lock(&self.entries).get(&key)
             && entry.revision == revision
@@ -75,7 +120,13 @@ impl<S: RuleDefinitionSource> RuleDefinitionsCache<S> {
         let mut rules = Vec::with_capacity(rows.len());
         let mut invalid_count = 0;
         for row in rows {
-            match RuleDefinitionBody::parse(&row.definition) {
+            let parsed = match &row.definition {
+                Some(definition) => {
+                    RuleDefinitionBody::parse(definition).map_err(|error| error.kind().clone())
+                }
+                None => Err(ErrorKind::Undecodable),
+            };
+            match parsed {
                 Ok(body) => rules.push(LoadedRule {
                     id: row.id,
                     project_id: row.project_id,
@@ -83,14 +134,14 @@ impl<S: RuleDefinitionSource> RuleDefinitionsCache<S> {
                     priority: row.priority,
                     body,
                 }),
-                Err(error) => {
+                Err(kind) => {
                     invalid_count += 1;
                     if self.first_warning(row.id, revision) {
                         tracing::warn!(
                             target: "gobby.workflows",
                             rule_id = %row.id,
                             revision,
-                            kind = ?error.kind(),
+                            kind = ?kind,
                             "skipping a rule definition whose body is invalid"
                         );
                     }
@@ -106,12 +157,21 @@ impl<S: RuleDefinitionSource> RuleDefinitionsCache<S> {
         Ok(snapshot)
     }
 
-    /// Records the warning for `id` at `revision`; true when none was recorded yet. Revisions only
-    /// advance, so records for older revisions are dropped.
+    fn begin(&self) -> Lookup<'_> {
+        let mut warnings = lock(&self.warnings);
+        let id = warnings.next_lookup;
+        warnings.next_lookup += 1;
+        let floor = warnings.newest;
+        warnings.running.insert(id, floor);
+        Lookup {
+            warnings: &self.warnings,
+            id,
+        }
+    }
+
+    /// Records the warning for `id` at `revision`; true when none was recorded yet.
     fn first_warning(&self, id: Uuid, revision: i64) -> bool {
-        let mut warned = lock(&self.warned);
-        warned.retain(|&(_, seen)| seen >= revision);
-        warned.insert((id, revision))
+        lock(&self.warnings).warned.insert((id, revision))
     }
 }
 
