@@ -529,7 +529,7 @@ fn persistent_managed_expiry_returns_the_typed_blocker_without_more_attempts() -
 }
 
 #[test]
-fn concurrent_managed_expiries_serialize_handshakes() -> anyhow::Result<()> {
+fn concurrent_managed_expiries_share_the_rotated_credential() -> anyhow::Result<()> {
     use std::time::Duration;
 
     let first_handshake_delay = Duration::from_millis(600);
@@ -548,41 +548,46 @@ fn concurrent_managed_expiries_serialize_handshakes() -> anyhow::Result<()> {
             success(),
             success(),
         ],
-        |_, server, dialer| {
-            let (first, second) = std::thread::scope(|scope| {
+        |root, server, dialer| {
+            let (first, second) = std::thread::scope(|scope| -> anyhow::Result<_> {
                 let first =
                     scope.spawn(|| dialer.request("GET", "/first", None, Default::default()));
-                // Start the second call once the first recovery holds the handshake lock.
                 server.wait_for_requests(3);
                 assert_eq!(server.requests()[2].path, HANDSHAKE_PATH);
-                let second = dialer.request("GET", "/second", None, Default::default());
-                (first.join().unwrap(), second)
-            });
+                let second =
+                    scope.spawn(|| dialer.request("GET", "/second", None, Default::default()));
+                server.wait_for_requests(5);
+                let overlap = server.requests();
+                assert_eq!(overlap[4].path, "/second");
+                assert_eq!(overlap[4].headers["authorization"], "Bearer renewed");
+                assert!(
+                    overlap[4].received_at < overlap[2].received_at + first_handshake_delay,
+                    "the second expiry must precede the first handshake reply"
+                );
+                fs::write(root.join("bootstrap.yaml"), "api_key: rotated\n")?;
+                Ok((first.join().unwrap(), second.join().unwrap()))
+            })?;
             assert_eq!(first, json!({"success": true}));
             assert_eq!(second, json!({"success": true}));
             let requests = server.requests();
-            assert_eq!(requests.len(), 8);
             let handshakes: Vec<_> = requests
                 .iter()
                 .filter(|request| request.path == HANDSHAKE_PATH)
                 .collect();
-            assert_eq!(handshakes.len(), 2);
-            assert!(
-                requests[4].received_at < handshakes[0].received_at + first_handshake_delay,
-                "second expiry did not enter the concurrency window"
+            assert_eq!(
+                handshakes.len(),
+                1,
+                "renewal must use the rotated credential"
             );
-            assert!(
-                handshakes[1].received_at >= handshakes[0].received_at + first_handshake_delay,
-                "second handshake arrived while the first response was held"
-            );
+            assert_eq!(requests.len(), 7);
+            assert_eq!(handshakes[0].headers["authorization"], "Bearer renewed");
             for path in ["/first", "/second"] {
-                assert_eq!(
-                    requests
-                        .iter()
-                        .filter(|request| request.path == path)
-                        .count(),
-                    3
-                );
+                let attempts: Vec<_> = requests
+                    .iter()
+                    .filter(|request| request.path == path)
+                    .collect();
+                assert_eq!(attempts.len(), 3);
+                assert_eq!(attempts[2].headers["authorization"], "Bearer rotated");
             }
             Ok(())
         },
