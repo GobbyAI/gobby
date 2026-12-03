@@ -212,6 +212,21 @@ fn managed_binding_rejects_each_mismatched_captured_setting() {
 }
 
 #[test]
+fn managed_binding_rejects_absent_non_default_overrides() {
+    for key in [DIM, MODEL] {
+        let mut snapshot = managed();
+        snapshot.rows.retain(|row| row.key != key);
+        assert!(
+            matches!(
+                serving_binding(&snapshot, captured(snapshot.revision), 0),
+                Err(EmbeddingGenerationError::InvalidCompletion)
+            ),
+            "an absent {key} cannot prove a non-default value"
+        );
+    }
+}
+
+#[test]
 fn zero_revision_cannot_prove_a_managed_completion() {
     let mut snapshot = managed();
     find_row(&mut snapshot, COMPLETED).value["committed_revision"] = json!(0);
