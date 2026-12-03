@@ -981,9 +981,8 @@ async fn purge_fence_blocks_vector_writes() {
     let transport = projection_transport(Arc::clone(&db)).await;
     let graph = graph_transport().await;
     let epoch = write_epoch(&db, &transport, Some(&graph)).await;
-    let db_pool = pool(db.url());
     let (context, lease) =
-        projection_context(Arc::clone(&db_pool), epoch, transport.embedding_base()).await;
+        projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
     let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;
     family.start(&context).await.unwrap();
@@ -991,8 +990,9 @@ async fn purge_fence_blocks_vector_writes() {
 
     let (acquired, holding) = oneshot::channel();
     let (release, released) = oneshot::channel();
+    let purge_pool = pool(db.url());
     let fence = tokio::spawn(async move {
-        ProjectWriteFence::new(db_pool)
+        ProjectWriteFence::new(purge_pool)
             .exclusive(PROJECT.parse().unwrap(), WRITE_BUDGET, async {
                 acquired.send(()).unwrap();
                 released.await.unwrap();
