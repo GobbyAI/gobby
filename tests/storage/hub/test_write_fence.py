@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import psycopg
 import pytest
@@ -24,8 +24,11 @@ from psycopg.conninfo import conninfo_to_dict
 from gobby.code_index import bm25_health
 from gobby.config.postgres_pool import PostgresPoolConfig
 from gobby.deployment import deployment_token
+from gobby.llm.model_registry import ModelInfo
 from gobby.mcp_proxy.oauth_keepalive import conninfo_for_store
+from gobby.memory.services import secondary_reconciliation as recon
 from gobby.memory.services.secondary_reconciliation import _run_sql_slice, memory_row_session
+from gobby.runner_model_metadata_refresh import replace_model_metadata_async
 from gobby.storage.agents._lifecycle import terminal_fence_key
 from gobby.storage.hub import write_fence
 from gobby.storage.hub.async_ops import run_bounded_db
@@ -38,6 +41,7 @@ from gobby.storage.hub.write_fence import (
     WriteFence,
 )
 from gobby.storage.memories import LocalMemoryManager
+from gobby.storage.memories_models import Memory
 from gobby.storage.tasks import LocalTaskManager
 
 pytestmark = pytest.mark.integration
@@ -597,3 +601,88 @@ def test_the_oauth_lock_connection_is_hub_named(armed: PostgresHubDatabase) -> N
 
     assert conninfo is not None
     assert conninfo_to_dict(conninfo)["application_name"] == f"{armed.application_name}-oauth-lock"
+
+
+# The production entry points that build each dedicated route from the worker's database.
+
+
+def _model_rows(owner: PostgresHubDatabase) -> list[str]:
+    return [str(row["model"]) for row in owner.fetchall("SELECT model FROM model_metadata")]
+
+
+async def test_model_metadata_replace_refuses_after_a_bump(
+    armed: PostgresHubDatabase, owner: PostgresHubDatabase
+) -> None:
+    def model(model_id: str) -> ModelInfo:
+        return ModelInfo(id=model_id, name=model_id, context_length=1000, max_completion_tokens=100)
+
+    assert await replace_model_metadata_async(armed, [model("fence/before")]) == 1
+    before = _model_rows(owner)
+    _bump(owner)
+
+    with pytest.raises(StaleDeploymentAuthority):
+        await replace_model_metadata_async(armed, [model("fence/after")])
+    assert _model_rows(owner) == before
+
+
+class _Crossrefs:
+    def __init__(self) -> None:
+        self.rebuilt: list[str] = []
+
+    async def rebuild_for_memory(
+        self, memory: Memory, _threshold: object, _max_links: object, *, connection: object
+    ) -> int:
+        self.rebuilt.append(memory.id)
+        return 0
+
+
+def _memory_host(armed: PostgresHubDatabase) -> tuple[recon.ReconciliationHost, _Crossrefs]:
+    crossrefs = _Crossrefs()
+    host = SimpleNamespace(storage=LocalMemoryManager(armed), _crossref_service=crossrefs)
+    return cast(recon.ReconciliationHost, host), crossrefs
+
+
+def _memory(owner: PostgresHubDatabase, project_id: str, *, hidden: bool = False) -> Memory:
+    memory = LocalMemoryManager(owner).create_memory("fenced entry memory", project_id)
+    if hidden:
+        owner.execute("UPDATE memories SET deleted_at = now() WHERE id = %s", (memory.id,))
+    return memory
+
+
+async def test_a_crossref_rebuild_refuses_after_a_bump(
+    armed: PostgresHubDatabase, owner: PostgresHubDatabase, sample_project: dict[str, Any]
+) -> None:
+    host, crossrefs = _memory_host(armed)
+    memory = _memory(owner, sample_project["id"])
+
+    assert await recon.rebuild_crossrefs_for_memory(host, memory) == 0
+    assert crossrefs.rebuilt == [memory.id]
+    _bump(owner)
+
+    with pytest.raises(StaleDeploymentAuthority):
+        await recon.rebuild_crossrefs_for_memory(host, memory)
+    assert crossrefs.rebuilt == [memory.id]
+
+
+async def test_a_hidden_purge_deletes_nothing_after_a_bump(
+    armed: PostgresHubDatabase,
+    owner: PostgresHubDatabase,
+    sample_project: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, _ = _memory_host(armed)
+    deleted: list[str] = []
+
+    async def delete_artifacts(_host: object, memory_id: str, *_args: object) -> None:
+        deleted.append(memory_id)
+
+    monkeypatch.setattr(recon, "_delete_artifacts", delete_artifacts)
+    first = _memory(owner, sample_project["id"], hidden=True)
+    await recon.purge_secondary_indices(host, first.id, require_hidden=True)
+    assert deleted == [first.id]
+
+    second = _memory(owner, sample_project["id"], hidden=True)
+    _bump(owner)
+    # The purge logs and swallows its failure, so the refusal shows as nothing deleted.
+    await recon.purge_secondary_indices(host, second.id, require_hidden=True)
+    assert deleted == [first.id]

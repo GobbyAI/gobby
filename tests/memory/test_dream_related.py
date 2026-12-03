@@ -34,6 +34,7 @@ from gobby.memory.dream.related import (
 from gobby.memory.services.keyword import MemoryKeywordSearchService
 from gobby.memory.vectorstore import VectorStore
 from gobby.storage.embedding_generation_state import EmbeddingGenerationLeaseLost
+from gobby.storage.hub.write_fence import RawRoute
 from gobby.storage.memories import LocalMemoryManager
 from gobby.storage.memories_crud import render_get_memories_statement
 from gobby.storage.memories_models import Memory, MemoryType
@@ -1139,6 +1140,8 @@ async def test_statement_timeout_server_hygiene() -> None:
     assert bounded.await_args.kwargs == {
         "conninfo": "postgresql://evidence",
         "deadline_seconds": related_module.RELATED_EVIDENCE_CHANNEL_TIMEOUT_SECONDS,
+        # The test database is no hub pool, so the route names nothing.
+        "route": RawRoute(application_name=None, fence=None),
         "read_only": True,
     }
 

@@ -321,7 +321,8 @@ def transaction_context(
                     conn.execute(READ_ONLY_SNAPSHOT_SQL)
                 with nullcontext() if bounds is None else txn._deadline.bounds(*bounds):
                     if fence is not None and not read_only_snapshot:
-                        txn._deadline.prepare()
+                        if bounds is None:
+                            txn._deadline.prepare()
                         check(conn, fence)
                     if initial_lock is not None:
                         txn._acquire_lock_target(initial_lock)

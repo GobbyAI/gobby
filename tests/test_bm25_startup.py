@@ -13,6 +13,7 @@ from gobby.code_index import bm25_health
 from gobby.config.bootstrap import BootstrapConfig
 from gobby.runner import GobbyRunner
 from gobby.runner_hook_replay import HookReplayBarrierOutcome
+from gobby.storage.hub.write_fence import RawRoute, WriteFence
 
 
 def _runner() -> SimpleNamespace:
@@ -66,13 +67,23 @@ async def test_startup_bm25_repair_allows_workers(monkeypatch: Any) -> None:
             }
         ],
     }
-    monkeypatch.setattr(bm25_health, "repair_bm25_indexes", lambda *_args, **_kwargs: status)
+    fence = WriteFence(epoch=7, deployment_token="token")
+    runner.database = SimpleNamespace(application_name="gobby-hub-token-1", write_fence=fence)
+    routes: list[object] = []
+
+    def repair(*_args: object, route: object, **_kwargs: object) -> dict[str, object]:
+        routes.append(route)
+        return status
+
+    monkeypatch.setattr(bm25_health, "repair_bm25_indexes", repair)
 
     ready = await startup_code_index._repair_code_index_bm25(cast(GobbyRunner, runner), None)
 
     assert ready is True
     assert runner.degraded_services == set()
     assert runner.code_index_bm25_verification["healthy"] is True
+    # The repair connection is named and fenced from the runner's own database.
+    assert routes == [RawRoute(application_name="gobby-hub-token-1-bm25-repair", fence=fence)]
 
 
 @pytest.mark.asyncio

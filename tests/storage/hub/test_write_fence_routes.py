@@ -37,8 +37,8 @@ ROUTES: dict[tuple[str, str], str] = {
         "runs on the fenced pool"
     ),
     ("storage/hub/async_ops.py", "_run_child"): (
-        f"{FENCED}; run_bounded_db takes the hub name and the fence from the runner database, "
-        "or runs READ ONLY"
+        f"{FENCED}; run_bounded_db takes the hub name and the fence from the runner database; "
+        "a READ ONLY caller keeps the hub name and runs no prelude"
     ),
     ("memory/services/secondary_reconciliation.py", "memory_row_session"): (
         f"{FENCED}; every SQL slice and the crossref rebuild run the prelude"
@@ -91,6 +91,25 @@ READ_ONLY_SNAPSHOT_SITES = frozenset(
         ("mcp_proxy/tools/sessions/_readonly_query.py", "_run"),
     }
 )
+# The pool forwards the snapshot flag as read_only_snapshot, and only through these frames.
+SNAPSHOT_FORWARDERS = frozenset(
+    {
+        ("storage/hub/postgres.py", "PostgresHubDatabase.bounded_transaction"),
+        ("storage/hub/postgres.py", "PostgresHubDatabase.bounded_transaction.opener"),
+        ("storage/hub/postgres.py", "PostgresHubDatabase._native_transaction"),
+        ("storage/hub/postgres.py", "PostgresHubDatabase._transaction_context"),
+    }
+)
+SNAPSHOT_KEYWORDS = frozenset({"repeatable_read_read_only", "read_only_snapshot"})
+# Raw bounded reads that run READ ONLY instead of the prelude.
+RAW_READ_ONLY_CALLS = frozenset({"run_bounded_db", "_run_child"})
+RAW_READ_ONLY_SITES = frozenset(
+    {
+        ("memory/dream/related.py", "_keyword_hits_bulk"),
+        ("memory/dream/related.py", "_hydrate_hits"),
+        ("storage/hub/async_ops.py", "run_bounded_db"),
+    }
+)
 
 
 def _attribute_parts(node: ast.expr) -> list[str]:
@@ -110,6 +129,7 @@ class _Sites(ast.NodeVisitor):
         self._scope: list[str] = []
         self.connections: list[tuple[str, int]] = []
         self.read_only_snapshots: list[tuple[str, int]] = []
+        self.raw_read_only: list[tuple[str, int]] = []
         self._psycopg_connect = {
             alias.asname or alias.name
             for node in ast.walk(tree)
@@ -145,17 +165,33 @@ class _Sites(ast.NodeVisitor):
         ):
             self.connections.append(where)
         if any(
-            keyword.arg == "repeatable_read_read_only"
-            and not (isinstance(keyword.value, ast.Constant) and keyword.value.value is False)
+            keyword.arg in SNAPSHOT_KEYWORDS and not _is_false(keyword.value)
             for keyword in node.keywords
         ):
             self.read_only_snapshots.append(where)
+        if (
+            parts
+            and parts[-1] in RAW_READ_ONLY_CALLS
+            and any(
+                keyword.arg == "read_only" and not _is_false(keyword.value)
+                for keyword in node.keywords
+            )
+        ):
+            self.raw_read_only.append(where)
         self.generic_visit(node)
 
 
-def _scan() -> tuple[dict[tuple[str, str], list[int]], dict[tuple[str, str], list[int]]]:
-    connections: dict[tuple[str, str], list[int]] = {}
-    snapshots: dict[tuple[str, str], list[int]] = {}
+def _is_false(value: ast.expr) -> bool:
+    return isinstance(value, ast.Constant) and value.value is False
+
+
+Sites = dict[tuple[str, str], list[int]]
+
+
+def _scan() -> tuple[Sites, Sites, Sites]:
+    connections: Sites = {}
+    snapshots: Sites = {}
+    raw_read_only: Sites = {}
     for path in sorted(SOURCE_ROOT.rglob("*.py")):
         relative = path.relative_to(SOURCE_ROOT).as_posix()
         sites = _Sites(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
@@ -163,11 +199,13 @@ def _scan() -> tuple[dict[tuple[str, str], list[int]], dict[tuple[str, str], lis
             connections.setdefault((relative, scope), []).append(line)
         for scope, line in sites.read_only_snapshots:
             snapshots.setdefault((relative, scope), []).append(line)
-    return connections, snapshots
+        for scope, line in sites.raw_read_only:
+            raw_read_only.setdefault((relative, scope), []).append(line)
+    return connections, snapshots, raw_read_only
 
 
 def test_every_connection_constructor_has_a_fence_route() -> None:
-    connections, _ = _scan()
+    connections, _, _ = _scan()
 
     unlisted = {site: lines for site, lines in connections.items() if site not in ROUTES}
     stale = sorted(site for site in ROUTES if site not in connections)
@@ -179,12 +217,8 @@ def test_every_connection_constructor_has_a_fence_route() -> None:
 
 
 def test_only_the_audited_readers_skip_the_prelude() -> None:
-    _, snapshots = _scan()
+    _, snapshots, raw_read_only = _scan()
 
-    # bounded_transaction itself forwards the flag; every other caller must be audited.
-    callers = {
-        site
-        for site in snapshots
-        if site != ("storage/hub/postgres.py", "PostgresHubDatabase.bounded_transaction")
-    }
-    assert callers == READ_ONLY_SNAPSHOT_SITES
+    # The pool's own frames forward the flag; every other caller must be audited.
+    assert set(snapshots) - SNAPSHOT_FORWARDERS == READ_ONLY_SNAPSHOT_SITES
+    assert set(raw_read_only) == RAW_READ_ONLY_SITES
