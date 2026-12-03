@@ -301,7 +301,7 @@ fn spawn_error(
 }
 
 /// asyncio `Process.terminate`: SIGTERM on POSIX, `TerminateProcess` on Windows.
-fn terminate(child: &mut Child) {
+pub(super) fn terminate(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
         // SAFETY: `pid` is this unreaped child, so the signal reaches only it.
