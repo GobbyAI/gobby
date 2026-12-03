@@ -19,6 +19,7 @@ use axum::routing::get;
 use gobby_core::admission::{self, Admission, Caller, Refusal, py_strip, query_pairs, scoped_get};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::{find_project_root, read_project_id};
+use gobby_core::session_ref::py_isdigit;
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -394,8 +395,7 @@ async fn find_task(
     if reference.is_empty() {
         return Ok(Err("task_id must be non-empty".to_owned()));
     }
-    let numbered =
-        reference.starts_with('#') || reference.bytes().all(|byte| byte.is_ascii_digit());
+    let numbered = reference.starts_with('#') || py_isdigit(reference);
     let resolved = if numbered {
         match project(client, parts, confined, None).await? {
             Ok(project) => scoped_reference(client, reference, &project).await,

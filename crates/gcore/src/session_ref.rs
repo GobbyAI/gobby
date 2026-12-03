@@ -344,13 +344,13 @@ fn py_digit(c: char) -> Option<PyDigit> {
 }
 
 /// Python's `str.isdigit`.
-fn py_isdigit(text: &str) -> bool {
+pub fn py_isdigit(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| py_digit(c).is_some())
 }
 
 /// The decimal text of Python's `int(text)` for a `text` [`py_isdigit`] accepts. `int()`
 /// refuses a digit that is not decimal before it checks the length.
-fn py_int(text: &str) -> Result<String, SessionRefError> {
+pub fn py_int(text: &str) -> Result<String, SessionRefError> {
     let decimal: Option<String> = text
         .chars()
         .map(|c| match py_digit(c) {

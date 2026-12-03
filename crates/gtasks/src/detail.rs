@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use gobby_core::session_ref::{py_int, py_isdigit};
 use serde_json::{Map, Value, json};
 use tokio_postgres::{Client, Error, Row};
 use uuid::Uuid;
@@ -56,42 +57,30 @@ impl From<Error> for ReadError {
     }
 }
 
-/// Python `int(text)` for the decimal forms a task reference can carry: surrounding
-/// whitespace, an optional sign and single underscores between digits. Values beyond
-/// `i64` saturate, which no stored sequence number reaches.
+/// Python `int(text)` for the text after a reference's `#`: surrounding whitespace, an
+/// optional sign and single underscores between digits of any script.
 fn python_int(text: &str) -> Option<i64> {
     let text = text.trim();
-    let (negative, digits) = match text.as_bytes().first() {
-        Some(b'-') => (true, &text[1..]),
-        Some(b'+') => (false, &text[1..]),
-        _ => (false, text),
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    if digits.is_empty()
-        || digits.starts_with('_')
-        || digits.ends_with('_')
-        || digits.contains("__")
-        || !digits.chars().all(|c| c.is_ascii_digit() || c == '_')
-    {
+    if !digits.split('_').all(py_isdigit) {
         return None;
     }
-    let magnitude = digits
-        .bytes()
-        .filter(u8::is_ascii_digit)
-        .fold(0i64, |value, digit| {
-            value
-                .saturating_mul(10)
-                .saturating_add(i64::from(digit - b'0'))
-        });
+    let magnitude = saturated(&py_int(&digits.replace('_', "")).ok()?);
     Some(if negative { -magnitude } else { magnitude })
 }
 
-fn ascii_digits(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+/// The value of [`py_int`]'s decimal text. One beyond `i64` saturates, which no stored
+/// sequence number reaches.
+fn saturated(decimal: &str) -> i64 {
+    decimal.parse().unwrap_or(i64::MAX)
 }
 
 /// `_is_path_format` (`mcp_proxy/tools/tasks/_helpers.py:19-24`).
 fn is_path_format(reference: &str) -> bool {
-    reference.contains('.') && reference.split('.').all(ascii_digits)
+    reference.contains('.') && reference.split('.').all(py_isdigit)
 }
 
 /// `resolve_task_id_for_mcp` (`mcp_proxy/tools/tasks/_resolution.py:12-55`).
@@ -108,13 +97,13 @@ pub async fn resolve_mcp_task_reference(
         if reference.starts_with('#') || is_path_format(reference) {
             return scoped_reference(client, reference, project).await;
         }
-        if ascii_digits(reference) {
+        if py_isdigit(reference) {
             return scoped_reference(client, &format!("#{reference}"), project).await;
         }
     }
     // Storage `get_task` without a project (storage/tasks/_read.py:19-51). Its
     // ValueError answers before the resolver's own "Task with UUID" text.
-    if reference.starts_with('#') || ascii_digits(reference) {
+    if reference.starts_with('#') || py_isdigit(reference) {
         return Ok(Err(format!(
             "Task {reference} requires project_id for seq_num lookup"
         )));
@@ -145,7 +134,11 @@ pub(crate) async fn scoped_reference(
             Some(sequence) => Some(sequence),
             None => return Ok(Err(format!("Invalid seq_num format: {reference}"))),
         },
-        None if ascii_digits(reference) => python_int(reference),
+        // Python does not catch `int()`'s own `ValueError` for a bare number.
+        None if py_isdigit(reference) => match py_int(reference) {
+            Ok(decimal) => Some(saturated(&decimal)),
+            Err(error) => return Ok(Err(error.to_string())),
+        },
         None => None,
     };
     if let Some(sequence) = sequence {
