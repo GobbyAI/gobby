@@ -49,13 +49,22 @@ fn carrier_matches_registry() -> Result<()> {
         exact += 1;
         let key = spec.key();
         if spec.visibility() == "restricted" {
-            ensure!(activation_of(key).is_none(), "restricted {key} reached the contract");
+            ensure!(
+                activation_of(key).is_none(),
+                "restricted {key} reached the contract"
+            );
             continue;
         }
         let expected: Activation = serde_json::from_value(Value::String(spec.activation().into()))
             .with_context(|| format!("activation of {key}"))?;
-        ensure!(is_registered_runtime_key(key), "{key} missing from the contract");
-        ensure!(activation_of(key) == Some(expected), "activation of {key} differs");
+        ensure!(
+            is_registered_runtime_key(key),
+            "{key} missing from the contract"
+        );
+        ensure!(
+            activation_of(key) == Some(expected),
+            "activation of {key} differs"
+        );
     }
     ensure!(exact > 0 && carrier.specs().iter().any(|spec| spec.is_pattern()));
     Ok(())
@@ -66,14 +75,20 @@ fn reachable_census_is_validators_md() -> Result<()> {
     let carrier = validation::carrier();
     let listed: BTreeSet<String> = carrier.functions().iter().cloned().collect();
     let reachable = carrier.reachable_functions();
-    assert_eq!(reachable, listed, "candidate walk differs from the carrier's function list");
+    assert_eq!(
+        reachable, listed,
+        "candidate walk differs from the carrier's function list"
+    );
     ensure!(
         !listed.iter().any(|name| name.ends_with(".validate_roots")),
         "validate_roots is reachable from DaemonConfig"
     );
     let per_key = carrier.per_key_functions();
     ensure!(!per_key.is_empty() && per_key.is_subset(&listed));
-    ensure!(per_key.len() < listed.len(), "every validator is reachable per key");
+    ensure!(
+        per_key.len() < listed.len(),
+        "every validator is reachable per key"
+    );
     Ok(())
 }
 
@@ -94,7 +109,12 @@ fn per_key_core_cases_match_python() -> Result<()> {
             failures.push(format!("{case} -> {answer:?}"));
         }
     }
-    ensure!(failures.is_empty(), "{} cases differ:\n{}", failures.len(), failures.join("\n"));
+    ensure!(
+        failures.is_empty(),
+        "{} cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
     Ok(())
 }
 
@@ -104,22 +124,40 @@ fn json_py_eq_and_float_repr() -> Result<()> {
     let vectors = corpus.get("json").context("json vectors")?;
     for vector in array(vectors, "roundTrip")? {
         let source = text(vector, "text")?;
-        ensure!(json::dumps(&parse(source)?) == text(vector, "dumps")?, "dumps of {source}");
+        ensure!(
+            json::dumps(&parse(source)?) == text(vector, "dumps")?,
+            "dumps of {source}"
+        );
     }
     for source in array(vectors, "nativeRejects")? {
         let source = source.as_str().context("nativeRejects entry")?;
-        ensure!(json::parse(source.as_bytes()).is_err(), "{source} was accepted");
+        ensure!(
+            json::parse(source.as_bytes()).is_err(),
+            "{source} was accepted"
+        );
     }
     for vector in array(vectors, "floatRepr")? {
         let source = text(vector, "text")?;
         let value: f64 = source.parse().with_context(|| format!("float {source}"))?;
-        ensure!(json::float_repr(value) == text(vector, "repr")?, "repr of {source}");
+        ensure!(
+            json::float_repr(value) == text(vector, "repr")?,
+            "repr of {source}"
+        );
     }
     for vector in array(vectors, "pyEq")? {
-        let (left, right) = (parse(text(vector, "left")?)?, parse(text(vector, "right")?)?);
-        let equal = vector.get("equal").and_then(Value::as_bool).context("equal")?;
+        let (left, right) = (
+            parse(text(vector, "left")?)?,
+            parse(text(vector, "right")?)?,
+        );
+        let equal = vector
+            .get("equal")
+            .and_then(Value::as_bool)
+            .context("equal")?;
         ensure!(json::py_eq(&left, &right) == equal, "py_eq {vector}");
-        ensure!(json::py_eq(&right, &left) == equal, "py_eq is not symmetric for {vector}");
+        ensure!(
+            json::py_eq(&right, &left) == equal,
+            "py_eq is not symmetric for {vector}"
+        );
     }
     Ok(())
 }
@@ -127,7 +165,10 @@ fn json_py_eq_and_float_repr() -> Result<()> {
 #[test]
 fn pystr_casefold_matches_python_on_every_code_point() -> Result<()> {
     let fixture: Value = serde_json::from_str(CASEFOLD).context("parse casefold_python.json")?;
-    let folds = fixture.get("folds").and_then(Value::as_object).context("folds")?;
+    let folds = fixture
+        .get("folds")
+        .and_then(Value::as_object)
+        .context("folds")?;
     let recorded: BTreeSet<String> = array(&fixture, "d18")?
         .iter()
         .filter_map(|row| row.as_str().map(str::to_owned))
@@ -143,6 +184,9 @@ fn pystr_casefold_matches_python_on_every_code_point() -> Result<()> {
             mismatches.insert(format!("{code:04X}"));
         }
     }
-    ensure!(mismatches == recorded, "casefold mismatches not recorded as D18 rows: {mismatches:?}");
+    ensure!(
+        mismatches == recorded,
+        "casefold mismatches not recorded as D18 rows: {mismatches:?}"
+    );
     Ok(())
 }

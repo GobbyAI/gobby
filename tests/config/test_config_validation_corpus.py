@@ -72,6 +72,12 @@ GENERIC_PROBES = (
 )
 REPEAT_PROBES = ("null",)
 NON_FINITE_PROBE = "1e400"
+# D18 known-bad rows: code points ICU4X 2.1's Unicode 17.0 data folds and Python's
+# Unicode 16.0 tables leave unassigned, measured by gruntime's casefold test.
+CASEFOLD_D18 = (
+    *(f"{code:X}" for code in range(0x16EA0, 0x16EB9)),
+    *("A7CE", "A7D2", "A7D4"),
+)
 JSON_TEXTS = (
     '{"b": 1, "a": 2}',
     '{"a": 1, "b": 2, "a": 3}',
@@ -331,7 +337,7 @@ def build_casefold() -> dict[str, object]:
         "python": platform.python_version(),
         "unidata": unicodedata.unidata_version,
         "folds": folds,
-        "d18": [],
+        "d18": list(CASEFOLD_D18),
     }
 
 
@@ -354,6 +360,12 @@ def test_checked_in_corpus_matches_python() -> None:
 
 def test_checked_in_casefold_matches_python() -> None:
     assert CASEFOLD_PATH.read_bytes() == render(build_casefold())
+
+
+def test_casefold_d18_rows_are_unassigned_in_python() -> None:
+    categories = {unicodedata.category(chr(int(code, 16))) for code in CASEFOLD_D18}
+    assert categories == {"Cn"}
+    assert not set(CASEFOLD_D18) & set(cast(dict[str, str], build_casefold()["folds"]))
 
 
 def test_corpus_covers_every_function_free_key() -> None:

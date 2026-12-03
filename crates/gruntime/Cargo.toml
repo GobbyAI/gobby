@@ -19,9 +19,12 @@ workspace = true
 [dependencies]
 base64 = "0.22"
 fernet = { version = "0.2.2", features = ["fernet_danger_timestamps"] }
+icu_casemap = "~2.1.1"
+icu_properties = "~2.1.2"
 log = "0.4"
 openssl = { version = "0.10", features = ["vendored"] }
 rand = "0.8"
+regex = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
 tokio-postgres = "0.7.18"
