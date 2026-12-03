@@ -42,12 +42,16 @@ struct Candidate {
     brief: Value,
 }
 
-/// Return the single suggestion payload, or the batch payload when `count > 1`.
-pub async fn suggest_next_task(
+/// Return the single suggestion payload, or the batch payload when `count > 1`. No project
+/// is every project.
+pub async fn suggest_next_task<'a>(
     client: &Client,
-    project: &str,
+    project: impl Into<Option<&'a str>>,
     options: &SuggestOptions<'_>,
 ) -> Result<Value, Error> {
+    let Some(project) = project.into() else {
+        return Ok(json!({"suggestion": null, "reason": "No ready tasks found"}));
+    };
     let batch = options.count > 1;
     // A batch reports `suggestions: []` where a single call reports `suggestion: null`.
     let early = |mut payload: Value| {

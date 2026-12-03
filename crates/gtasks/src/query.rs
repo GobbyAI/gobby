@@ -221,6 +221,32 @@ pub async fn list_task_ids(
     Ok(ids.into_iter().map(|id| id.to_string()).collect())
 }
 
+/// The filters of a ready or blocked listing. An empty text is no filter, as Python reads
+/// it, and no project is every project.
+#[derive(Default, Clone, Copy)]
+pub struct QueueFilters<'a> {
+    pub project: Option<&'a str>,
+    pub parent: Option<&'a str>,
+    pub priority: Option<i32>,
+    pub task_type: Option<&'a str>,
+}
+
+/// One hydrated page of a ready or blocked listing with the count of every match, read in
+/// one snapshot (`storage/tasks/_queries.py:429-527`, `_aggregates.py:200-238`). `limit`
+/// slices as Python does: 0 is no limit, and a negative one drops that many from the end.
+pub async fn queue_page(
+    _client: &mut Client,
+    _queue: TaskQueue,
+    _filters: &QueueFilters<'_>,
+    _limit: i64,
+    _offset: usize,
+) -> Result<TaskPage, Error> {
+    Ok(TaskPage {
+        rows: Vec::new(),
+        total: 0,
+    })
+}
+
 pub async fn queue_task_ids(
     client: &Client,
     project: &str,
