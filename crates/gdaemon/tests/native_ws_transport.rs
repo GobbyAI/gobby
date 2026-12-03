@@ -788,7 +788,7 @@ async fn native_leg_relays_frames_and_consumes_controls() {
     );
 }
 
-async fn assert_raw_welcome_precedes_subscription_reply(path: &str) {
+async fn raw_welcome_frames(path: &str) -> [Message; 3] {
     let mut h = Harness::start().await;
     let generation = h.bind().await;
     let ready = Message::text(ready_frame(&generation));
@@ -802,24 +802,31 @@ async fn assert_raw_welcome_precedes_subscription_reply(path: &str) {
         .await
         .expect("public frame")
         .expect("read public frame");
-    assert_eq!(frame, Message::Pong("before welcome".into()));
+    leg.send(Message::text(r#"{"type": "connection_established"}"#))
+        .await;
+    [
+        frame,
+        public.next("first frame after private welcome").await,
+        public.next("second frame after private welcome").await,
+    ]
+}
 
-    leg.welcome(&mut public).await;
-    assert_reply(
-        &public.text("subscription reply after welcome").await,
-        &json!({"ack": {"type": "subscribe_success", "events": ["session_event"]}}),
-        "bridge subscription",
-    );
+fn expected_welcome_frames() -> [Message; 3] {
+    [
+        Message::Pong("before welcome".into()),
+        Message::text(r#"{"type": "connection_established"}"#),
+        Message::text(r#"{"type": "subscribe_success", "events": ["session_event"]}"#),
+    ]
 }
 
 #[tokio::test]
 async fn raw_browser_bridge_writes_welcome_before_subscription_reply() {
-    assert_raw_welcome_precedes_subscription_reply(BROWSER).await;
+    assert_eq!(raw_welcome_frames(BROWSER).await, expected_welcome_frames());
 }
 
 #[tokio::test]
 async fn raw_direct_bridge_writes_welcome_before_subscription_reply() {
-    assert_raw_welcome_precedes_subscription_reply(DIRECT).await;
+    assert_eq!(raw_welcome_frames(DIRECT).await, expected_welcome_frames());
 }
 
 #[tokio::test]
