@@ -52,6 +52,7 @@ use super::credential::{
 };
 use super::fromisoformat::fromisoformat_instant;
 use super::launch::{GrantRewrite, rewrite_managed_grant_file};
+use super::maintenance::MAINTENANCE;
 use crate::conninfo::Conninfo;
 use crate::handshake::random_password;
 
@@ -174,33 +175,51 @@ pub struct ReuseRequest {
     pub project_id: Uuid,
 }
 
+/// The owner columns a reused binding must carry.
+pub(super) struct Owner {
+    pub(super) kind: &'static str,
+    pub(super) agent_run_id: Option<Uuid>,
+    pub(super) session_id: Uuid,
+    pub(super) project_id: Uuid,
+}
+
 /// One row of `managed_binding_states(machine)` (migration 466), every column, so two reads
 /// compare as Python compares its row lists.
 #[derive(Debug, PartialEq)]
-struct BindingState {
-    managed_execution_id: Uuid,
+pub(super) struct BindingState {
+    pub(super) managed_execution_id: Uuid,
     role_name: String,
-    credential_generation: i32,
-    owner_kind: String,
-    agent_run_id: Option<Uuid>,
-    session_id: Option<Uuid>,
-    project_id: Option<Uuid>,
-    issuing_machine_id: Option<Uuid>,
-    expires_at: Option<SystemTime>,
+    pub(super) credential_generation: i32,
+    pub(super) owner_kind: String,
+    pub(super) agent_run_id: Option<Uuid>,
+    pub(super) session_id: Option<Uuid>,
+    pub(super) project_id: Option<Uuid>,
+    pub(super) issuing_machine_id: Option<Uuid>,
+    pub(super) expires_at: Option<SystemTime>,
     revocation_requested_at: Option<SystemTime>,
     predecessor_drain_deadline: Option<SystemTime>,
-    login_capable: Option<bool>,
-    code_overlay_project_id: Option<Uuid>,
+    pub(super) login_capable: Option<bool>,
+    pub(super) code_overlay_project_id: Option<Uuid>,
 }
 
 impl BindingState {
     /// Neither a revocation request nor a drain deadline: current authority.
-    fn is_current(&self) -> bool {
+    pub(super) fn is_current(&self) -> bool {
         self.revocation_requested_at.is_none() && self.predecessor_drain_deadline.is_none()
     }
 
+    /// The same owner, project, machine and overlay: what a rotation must copy.
+    pub(super) fn same_authority(&self, other: &Self) -> bool {
+        self.owner_kind == other.owner_kind
+            && self.agent_run_id == other.agent_run_id
+            && self.session_id == other.session_id
+            && self.project_id == other.project_id
+            && self.issuing_machine_id == other.issuing_machine_id
+            && self.code_overlay_project_id == other.code_overlay_project_id
+    }
+
     /// `_rotation_owner_is_live`'s predecessor check (:719-742) against `current`.
-    fn drains_into(&self, current: &Self) -> bool {
+    pub(super) fn drains_into(&self, current: &Self) -> bool {
         let window = match (
             self.revocation_requested_at,
             self.predecessor_drain_deadline,
@@ -215,12 +234,7 @@ impl BindingState {
         };
         window
             && current.credential_generation.checked_sub(1) == Some(self.credential_generation)
-            && self.owner_kind == current.owner_kind
-            && self.agent_run_id == current.agent_run_id
-            && self.session_id == current.session_id
-            && self.project_id == current.project_id
-            && self.issuing_machine_id == current.issuing_machine_id
-            && self.code_overlay_project_id == current.code_overlay_project_id
+            && self.same_authority(current)
     }
 }
 
@@ -273,6 +287,27 @@ impl ManagedCredentials {
         expires_at: SystemTime,
         context: &RotationContext<'_>,
     ) -> Result<Option<ManagedCredential>, RotationError> {
+        self.rotate_generation(
+            managed_execution_id,
+            predecessor_generation,
+            (issued_at, expires_at),
+            None,
+            context,
+        )
+        .await
+    }
+
+    /// [`Self::rotate_if_generation`]. With `confirm`, the predecessor a maintenance renewal
+    /// matched, the rotation is also confirmed against it before anything uses the successor
+    /// (R35.3), and a failed check is a failure after the successor exists.
+    pub(super) async fn rotate_generation(
+        &self,
+        managed_execution_id: Uuid,
+        predecessor_generation: i32,
+        (issued_at, expires_at): (SystemTime, SystemTime),
+        confirm: Option<&BindingState>,
+        context: &RotationContext<'_>,
+    ) -> Result<Option<ManagedCredential>, RotationError> {
         if !self.rotation_owner_is_live(managed_execution_id).await? {
             return Ok(None);
         }
@@ -290,6 +325,7 @@ impl ManagedCredentials {
                     expires_at,
                     password: &password,
                     bootstrap_path: &bootstrap_path,
+                    confirm,
                     context,
                 },
                 &mut successor,
@@ -373,6 +409,11 @@ impl ManagedCredentials {
             (role_name, generation)
         };
         *successor = Some(generation);
+        if let Some(matched) = minting.confirm
+            && !self.maintenance_rotation_holds(matched, generation).await?
+        {
+            return Err(Failure::Issuance);
+        }
         let scoped = scoped_dsn(&self.hub_conninfo, &role_name, minting.password, execution)
             .map_err(|_| Failure::Issuance)?;
         minting
@@ -437,8 +478,28 @@ impl ManagedCredentials {
         request: &ReuseRequest,
         probe: &dyn RotationProbe,
     ) -> Result<Option<ManagedCredential>, RotationError> {
-        let now = SystemTime::now();
         let execution = request.managed_execution_id;
+        let owner = Owner {
+            kind: owner_kind_text(request.owner_kind),
+            agent_run_id: match request.owner_kind {
+                OwnerKind::AgentRun => Some(execution),
+                OwnerKind::ToolChat => None,
+            },
+            session_id: request.session_id,
+            project_id: request.project_id,
+        };
+        self.reuse_owned_during_drain(execution, &owner, probe)
+            .await
+    }
+
+    /// [`Self::reuse_current_during_drain`] for any owner, a maintenance execution included.
+    pub(super) async fn reuse_owned_during_drain(
+        &self,
+        execution: Uuid,
+        owner: &Owner,
+        probe: &dyn RotationProbe,
+    ) -> Result<Option<ManagedCredential>, RotationError> {
+        let now = SystemTime::now();
         let bindings = self.binding_states(execution).await?;
         let draining = bindings.iter().any(|binding| {
             binding
@@ -455,17 +516,13 @@ impl ManagedCredentials {
         let (Some(binding), None) = (current.next(), current.next()) else {
             return Err(RotationError::Authorization(AMBIGUOUS));
         };
-        let expected_run = match request.owner_kind {
-            OwnerKind::AgentRun => Some(execution),
-            OwnerKind::ToolChat => None,
-        };
         let Some(expiry) = binding.expires_at.filter(|expiry| *expiry > now) else {
             return Err(RotationError::Authorization(DOES_NOT_MATCH));
         };
-        if binding.owner_kind != owner_kind_text(request.owner_kind)
-            || binding.session_id != Some(request.session_id)
-            || binding.project_id != Some(request.project_id)
-            || binding.agent_run_id != expected_run
+        if binding.owner_kind != owner.kind
+            || binding.session_id != Some(owner.session_id)
+            || binding.project_id != Some(owner.project_id)
+            || binding.agent_run_id != owner.agent_run_id
             || binding.login_capable != Some(true)
         {
             return Err(RotationError::Authorization(DOES_NOT_MATCH));
@@ -566,7 +623,7 @@ impl ManagedCredentials {
     }
 
     /// This machine's `managed_binding_states` rows for the execution, in the function's order.
-    async fn binding_states(
+    pub(super) async fn binding_states(
         &self,
         managed_execution_id: Uuid,
     ) -> Result<Vec<BindingState>, RotationError> {
@@ -630,7 +687,7 @@ impl ManagedCredentials {
         {
             return Ok(false);
         }
-        if binding.owner_kind == "maintenance" {
+        if binding.owner_kind == MAINTENANCE {
             return Ok(binding.login_capable == Some(true));
         }
         let client = self.pool.get().await.map_err(hub_failure)?;
@@ -672,6 +729,7 @@ struct Minting<'a> {
     expires_at: SystemTime,
     password: &'a str,
     bootstrap_path: &'a Path,
+    confirm: Option<&'a BindingState>,
     context: &'a RotationContext<'a>,
 }
 

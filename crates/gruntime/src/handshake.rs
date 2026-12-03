@@ -13,7 +13,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::CACHE_CONTROL;
-use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, HeaderValue, Response, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -44,8 +43,8 @@ use crate::config::{ActiveState, active_state, json_response};
 use crate::conninfo::Conninfo;
 use crate::grant::{Fence, grant_unavailable, internal, read_fence, unix_now};
 use crate::managed::{
-    CredentialError, ManagedCredentials, OwnedGrantSigning, OwnerKind, ReuseRequest, RotationError,
-    is_pool_unavailable, issue_managed_with_retry,
+    CredentialError, MaintenanceRenewal, ManagedCredentials, OwnedGrantSigning, OwnerKind,
+    ReuseRequest, RotationError, is_pool_unavailable, issue_managed_with_retry, renew_maintenance,
 };
 use crate::notice::{CapabilityExpiryNotice as _, HubNotice};
 use crate::secrets::{SecretError, SecretStore};
@@ -54,9 +53,6 @@ pub(crate) const GRANT_TTL_SECONDS: i64 = 3600;
 
 /// The managed credential's lifetime `issue_grant_postgres` asks for (runner_init/servers.py:503).
 const MANAGED_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(60 * 60);
-
-/// The capability kind Python's maintenance branch issues for (handshake.py:169).
-const MAINTENANCE_KIND: &str = "maintenance";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,18 +73,6 @@ pub(crate) async fn handshake(
         Ok(reply) => reply,
         Err(reply) => *reply,
     }
-}
-
-/// A maintenance capability's handshake, which the family does not serve natively yet: it is
-/// left unclaimed and reaches Python.
-pub(crate) fn is_maintenance_handshake(parts: &Parts) -> bool {
-    parts.method == axum::http::Method::POST
-        && parts.uri.path() == crate::HANDSHAKE_PATH
-        && matches!(
-            parts.extensions.get::<Admission>(),
-            Some(Admission::Admitted(Caller::Agent(claims)))
-                if managed_kind(claims) == MAINTENANCE_KIND
-        )
 }
 
 /// `claims.kind or ("agent_run" if claims.agent_run_id is not None else "tool_chat")`
@@ -317,6 +301,10 @@ fn signed_reply(
 /// principal is issued, reused or rotated by `_issue_managed_with_retry`. The grant lives at
 /// most an hour, the remaining lifetime of a token that expires at `token_exp` and the
 /// credential's (handshake.py:222-229). A renewal's token has expired and bounds nothing.
+///
+/// A maintenance capability renews its own live principal ([`renew_maintenance`]) and every
+/// refusal of it is `credential_issuance_failed` (R27). Its grant names no session, as Python's,
+/// and the overlay of the binding it speaks for.
 async fn issue_for_agent(
     state: &RuntimeState,
     pool: &Arc<Pool>,
@@ -332,14 +320,9 @@ async fn issue_for_agent(
         )));
     }
     let (kind, owner_kind) = match managed_kind(claims) {
-        "agent_run" => (PrincipalKind::AgentRun, OwnerKind::AgentRun),
-        "tool_chat" => (PrincipalKind::ToolChat, OwnerKind::ToolChat),
-        // The family leaves a maintenance capability's handshake unclaimed, for Python.
-        MAINTENANCE_KIND => {
-            return Err(Box::new(internal(
-                "a maintenance handshake reached the native handler",
-            )));
-        }
+        "agent_run" => (PrincipalKind::AgentRun, Some(OwnerKind::AgentRun)),
+        "tool_chat" => (PrincipalKind::ToolChat, Some(OwnerKind::ToolChat)),
+        "maintenance" => (PrincipalKind::Maintenance, None),
         _ => {
             return Err(Box::new(rejection(
                 "claims_mismatch",
@@ -383,19 +366,37 @@ async fn issue_for_agent(
             .ok()
             .map(|key| key.as_bytes().to_vec()),
     };
-    let credential = issue_managed_with_retry(
-        credentials,
-        ReuseRequest {
+    let expires_at = SystemTime::now() + MANAGED_CREDENTIAL_LIFETIME;
+    let (credential, overlay) = if let Some(owner_kind) = owner_kind {
+        let credential = issue_managed_with_retry(
+            credentials,
+            ReuseRequest {
+                managed_execution_id: execution_id,
+                owner_kind,
+                session_id,
+                project_id,
+            },
+            expires_at,
+            Some(launch_signing),
+        )
+        .await
+        .map_err(|error| Box::new(managed_refusal(&error)))?;
+        (credential, None)
+    } else {
+        let renewal = MaintenanceRenewal {
             managed_execution_id: execution_id,
-            owner_kind,
-            session_id,
             project_id,
-        },
-        SystemTime::now() + MANAGED_CREDENTIAL_LIFETIME,
-        Some(launch_signing),
-    )
-    .await
-    .map_err(|error| Box::new(managed_refusal(&error)))?;
+            machine_id: Uuid::parse_str(&claims.machine_id).map_err(|_| credential_failed())?,
+        };
+        renew_maintenance(credentials, renewal, expires_at, launch_signing)
+            .await
+            .map_err(|error| {
+                eprintln!(
+                    "gdaemon runtime: maintenance renewal failed for {execution_id}: {error}"
+                );
+                Box::new(credential_failed())
+            })?
+    };
     let dsn = bootstrap_dsn(&credential.bootstrap_path).ok_or_else(credential_failed)?;
     let valid_until = credential
         .expires_at
@@ -420,8 +421,8 @@ async fn issue_for_agent(
         machine_id: claims.machine_id.clone(),
         project_id: claims.project_id.clone(),
         execution_id: Some(execution.to_owned()),
-        session_id: Some(claims.session_id.clone()),
-        code_overlay_project_id: None,
+        session_id: owner_kind.map(|_| claims.session_id.clone()),
+        code_overlay_project_id: overlay.map(|overlay| overlay.to_string()),
     };
     signed_reply(
         signing,

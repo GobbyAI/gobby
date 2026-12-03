@@ -174,9 +174,6 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         let Some(caller) = admission::of(parts).class() else {
             return false;
         };
-        if handshake::is_maintenance_handshake(parts) {
-            return false;
-        }
         NATIVE_ROUTES.iter().any(|row| {
             row.method == parts.method
                 && path_matches(row.path, parts.uri.path())

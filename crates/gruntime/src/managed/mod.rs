@@ -6,6 +6,7 @@ mod capability;
 mod credential;
 mod fromisoformat;
 mod launch;
+mod maintenance;
 mod retry;
 mod rotation;
 
@@ -19,6 +20,7 @@ pub use launch::{
     GrantRewrite, LaunchError, LaunchRequest, ManagedLaunch, materialize_managed_launch,
     rewrite_managed_grant_file, write_grant_file,
 };
+pub use maintenance::{MaintenanceRenewal, renew_maintenance};
 pub use retry::{OwnedGrantSigning, ROTATION_RETRY_DELAYS, issue_managed_with_retry};
 pub use rotation::{
     GrantSigning, NoProbe, ProbeFuture, ReuseRequest, RotationContext, RotationError,

@@ -52,14 +52,21 @@ pub async fn issue_managed_with_retry(
     expires_at: SystemTime,
     signing: Option<OwnedGrantSigning>,
 ) -> Result<ManagedCredential, RotationError> {
-    let issuance = tokio::spawn(async move {
+    detached(async move {
         let context = RotationContext {
             signing: signing.as_ref().map(OwnedGrantSigning::borrowed),
             probe: &NoProbe,
         };
         retried(&credentials, &request, expires_at, &context).await
-    });
-    match issuance.await {
+    })
+    .await
+}
+
+/// Runs an issuance on its own task, which the returned future only awaits.
+pub(super) async fn detached<T: Send + 'static>(
+    issuance: impl Future<Output = Result<T, RotationError>> + Send + 'static,
+) -> Result<T, RotationError> {
+    match tokio::spawn(issuance).await {
         Ok(outcome) => outcome,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         // Only a runtime shutting down cancels the task; nothing is left to answer.
