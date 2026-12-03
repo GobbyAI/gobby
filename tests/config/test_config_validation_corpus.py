@@ -1382,6 +1382,20 @@ def _misc_model_cases() -> list[PortCase]:
         }
 
     opus = {"candidate": "claude/opus", "reasoning_effort": None}
+    selector = "removed local: selector"
+    previews: tuple[tuple[Expectation, dict[str, object]], ...] = (
+        ("type", {"candidate": "a/b", "extra": f"{'b' * 12}{selector}{'b' * 13}"}),
+        ("reject", {"candidate": "a/b", "extra": f"{'b' * 12}{selector}{'b' * 14}"}),
+        ("type", {"candidate": "a/b", "extra": f"a{selector}{'b' * 40}"}),
+        ("reject", {"candidate": "a/b", "extra": f"ab{selector}{'b' * 40}"}),
+        ("reject", {"candidate": "a/b", "extra": f"é{selector}{'b' * 40}"}),
+        ("type", {"candidate": "a/b", "extra": f"{'b' * 40}{selector}"}),
+        ("reject", {"candidate": "a/b", "extra": f"{'b' * 40}{selector}a"}),
+        ("type", {"candidate": "a/b", selector: 1}),
+        ("type", {"candidate": [selector]}),
+        ("type", {"reasoning_effort": selector}),
+        ("reject", {"candidate": "a/b", "reasoning_effort": [selector]}),
+    )
     return [
         PortCase("misc", funnel, "accept", {"mode": "funnel", "port": 8443}, McpExposureConfig),
         PortCase("misc", funnel, "accept", {"mode": "tailnet", "port": 1}, McpExposureConfig),
@@ -1449,6 +1463,12 @@ def _misc_model_cases() -> list[PortCase]:
             "reject",
             {"candidates": [{"candidate": "local:x/m", "extra": 1}]},
             MemoryDreamConfig,
+        ),
+        # The search covers `str(exc)`, which quotes each error's input: whole up to 50
+        # bytes of repr, else its first 25 and last 24 bytes.
+        *(
+            PortCase("misc", populate, expect, {"candidates": ["codex", entry]}, MemoryDreamConfig)
+            for expect, entry in previews
         ),
         PortCase("misc", offload, "accept", {}, ToolResultOffloadConfig),
         PortCase("misc", offload, "reject", {"threshold_chars": 8000}, ToolResultOffloadConfig),
