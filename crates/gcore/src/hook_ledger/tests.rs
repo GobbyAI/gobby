@@ -190,6 +190,16 @@ fn session_start_admission_and_epoch_write() {
             "PreToolUse",
             Some(None),
         ),
+        ("joined hook", local, None, hub, "sessionstart", Some(None)),
+        ("upper hook", local, None, hub, "SESSION_START", Some(None)),
+        (
+            "doubled hook",
+            local,
+            None,
+            hub,
+            "session--start",
+            Some(None),
+        ),
         ("missing envelope machine", None, None, hub, start, None),
         ("empty envelope machine", Some(""), None, hub, start, None),
         ("empty identities", Some(""), Some(""), hub, start, None),
@@ -231,7 +241,7 @@ fn session_start_admission_and_epoch_write() {
             })
             .collect();
         let expected_epochs: Vec<_> = scope
-            .filter(|_| hook != "PreToolUse")
+            .filter(|_| ["SessionStart", "session-start", "session_start"].contains(&hook))
             .map(|scope| fixture.epoch_path(scope))
             .into_iter()
             .collect();

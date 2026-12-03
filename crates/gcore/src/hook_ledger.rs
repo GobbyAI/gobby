@@ -501,10 +501,7 @@ impl Ledger {
         scope: EpochScope,
         now: Option<OffsetDateTime>,
     ) {
-        if !hook_type
-            .replace(['-', '_'], "")
-            .eq_ignore_ascii_case("sessionstart")
-        {
+        if !is_session_start(hook_type) {
             return;
         }
         if let Err(error) = self.bump_stop_epoch_for_machine(scope.machine(), now).await {
@@ -571,10 +568,24 @@ pub fn envelope_timestamp_ms_from_inbox_path(path: &Path) -> Option<i128> {
     timestamp.parse().ok()
 }
 
+/// Whether an outer `hook_type` is one of the session start names the CLIs send.
+pub fn is_session_start(hook_type: &str) -> bool {
+    matches!(
+        hook_type,
+        "session-start" | "SessionStart" | "session_start"
+    )
+}
+
 fn marker_path(directory: &Path, id: &str) -> PathBuf {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const SUFFIX: &str = ".json";
     let digest = Sha256::digest(id.as_bytes());
-    let mut name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    name.push_str(".json");
+    let mut name = String::with_capacity(digest.len() * 2 + SUFFIX.len());
+    for byte in digest {
+        name.push(char::from(HEX[usize::from(byte >> 4)]));
+        name.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    name.push_str(SUFFIX);
     directory.join(name)
 }
 
