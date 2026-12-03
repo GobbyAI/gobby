@@ -82,7 +82,8 @@ pub fn read_capability_signing_key(
 /// Anything already at the key path is left as it is, so an unsafe or damaged key is
 /// refused instead of silently rotating live credentials. Concurrent creators all
 /// return the one published key. `gobby_home` itself is never created, and no key is
-/// created in a home that another user owns or that group or other can write to.
+/// created in a home that another user owns, that group or other can write to, or that
+/// another user could move.
 pub fn ensure_capability_signing_key(
     gobby_home: &Path,
 ) -> Result<CapabilitySigningKey, SigningKeyUnavailable> {
@@ -137,7 +138,8 @@ fn publish_new_key(gobby_home: &Path, after_check: impl FnOnce()) -> std::io::Re
     sys::sync_directory(&home)
 }
 
-/// Open Gobby home; refuse another owner or a mode that lets others replace its entries.
+/// Open Gobby home; refuse another owner, a mode that lets others replace its entries, or a
+/// place from which others could move it.
 #[cfg(unix)]
 fn open_home(gobby_home: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -157,8 +159,31 @@ fn open_home(gobby_home: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 }
 
 /// Refuse a path that a user other than root and `uid` could make name something else.
+///
+/// Every step from `/` down is checked before the next is resolved through it, and a
+/// symlink's target is checked the same way, so a checked step stays what it was.
 #[cfg(unix)]
-fn refuse_movable(_path: &Path, _uid: libc::uid_t) -> std::io::Result<()> {
+fn refuse_movable(path: &Path, uid: libc::uid_t) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use crate::files_home::{check_ancestor, sys};
+
+    let path = std::path::absolute(path)?;
+    let steps: Vec<&Path> = path.ancestors().collect();
+    for step in steps.into_iter().rev() {
+        let name = sys::c_name(step.as_os_str().as_bytes())?;
+        let mut status = sys::stat_at(libc::AT_FDCWD, &name)?;
+        let is_symlink = status.st_mode & libc::S_IFMT == libc::S_IFLNK;
+        if is_symlink {
+            // A symlink's own mode lets nobody change it; its owner and its directory do.
+            status.st_mode &= !0o022;
+        }
+        check_ancestor(&status, uid).map_err(|_| std::io::ErrorKind::PermissionDenied)?;
+        if is_symlink {
+            let directory = step.parent().unwrap_or(step);
+            refuse_movable(&directory.join(std::fs::read_link(step)?), uid)?;
+        }
+    }
     Ok(())
 }
 
