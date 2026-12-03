@@ -241,6 +241,32 @@ async fn confined_broker_refuses_frames_without_a_string_type() {
             "{frame}: unconfined"
         );
     }
+    // A control is never allow-listed, so a malformed one is refused too.
+    let malformed = r#"{"type":"subscribe","events":[1]}"#;
+    assert_eq!(broker.receive(&browser.registration, malformed), None);
+    assert_eq!(
+        texts(&browser.drain().await),
+        vec![super::seam_ws::confined_refusal_frame()],
+        "malformed control: confined"
+    );
+    // Python answers invalid JSON and a non-object before confinement.
+    for (frame, message) in [
+        ("{", "Invalid JSON format"),
+        ("[]", "Message must be a JSON object"),
+    ] {
+        assert_eq!(
+            broker.receive(&browser.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&browser.drain().await),
+            vec![format!(
+                r#"{{"type": "error", "code": "ERROR", "message": "{message}"}}"#
+            )],
+            "{frame}: confined"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
