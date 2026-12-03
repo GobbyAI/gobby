@@ -58,14 +58,7 @@
           "token": "@redacted:deployment_token@",
           "fencing_epoch": 1
         },
-        "schema_identity": {
-          "runner_protocol": 1,
-          "baseline_version": 420,
-          "baseline_checksum": "e5b08e67d3f5df97cfac96b9b12aac1f4f936a9465220f27b95d6e067e207e3a",
-          "latest_version": 503,
-          "latest_checksum": "f35a846e2726027cbc55aef908a5269ceee49d6feab12a12eb09884799728bd3",
-          "assets_root_hash": "bc0e3f4573e862926ad80660bd5507f7a524f1f397d601a7245ec9db0cced7a8"
-        },
+        "schema_identity": "@mask@",
         "principal": {
           "kind": "agent_run",
           "machine_id": "21000000-0000-4000-8000-000000000002",
@@ -182,6 +175,7 @@
   "mask": [
     "/response/body/grant/capabilities/postgres/valid_until",
     "/response/body/grant/issued_at",
-    "/response/body/grant/expires_at"
+    "/response/body/grant/expires_at",
+    "/response/body/grant/schema_identity"
   ]
 }

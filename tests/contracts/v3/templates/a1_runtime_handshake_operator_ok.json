@@ -44,7 +44,8 @@
   "mask": [
     "/response/body/grant/capabilities/postgres/valid_until",
     "/response/body/grant/issued_at",
-    "/response/body/grant/expires_at"
+    "/response/body/grant/expires_at",
+    "/response/body/grant/schema_identity"
   ],
   "normalizers": {
     "/response/body/grant/capabilities/postgres/role_name": "alias",
