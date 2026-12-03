@@ -26,8 +26,7 @@ fn root_session(project_id: Uuid) -> Registration<'static> {
 }
 
 #[test]
-fn registration_reuses_identity_within_project_and_allocates_a_new_id_in_another_project()
--> Result<()> {
+fn registration_reuses_identity_and_moves_the_row_across_projects() -> Result<()> {
     with_session("active", async |pool| {
         let client = pool.get().await?;
         client
@@ -60,14 +59,14 @@ fn registration_reuses_identity_within_project_and_allocates_a_new_id_in_another
         assert_eq!(same.seq_num, first.seq_num);
         assert_eq!(same.git_branch.as_deref(), Some("synthetic-branch"));
         let other = root_session(OTHER_PROJECT);
-        let separate = pool
+        let moved = pool
             .transaction(None, async |tx| -> Result<_> {
                 Ok(register_session_in(tx, &other).await?)
             })
             .await?;
-        assert_ne!(separate.id, first.id);
-        assert_eq!(separate.project_id, OTHER_PROJECT);
-        assert_eq!(separate.seq_num, Some(1));
+        assert_eq!(moved.id, first.id);
+        assert_eq!(moved.project_id, OTHER_PROJECT);
+        assert_eq!(moved.seq_num, Some(1));
         let row_count: i64 = client
             .query_one(
                 "SELECT count(*) FROM sessions WHERE external_id = 'new-external'",
@@ -75,7 +74,7 @@ fn registration_reuses_identity_within_project_and_allocates_a_new_id_in_another
             )
             .await?
             .get(0);
-        assert_eq!(row_count, 2);
+        assert_eq!(row_count, 1);
         Ok(())
     })
 }
