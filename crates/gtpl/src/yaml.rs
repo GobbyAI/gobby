@@ -20,14 +20,14 @@ pub(crate) fn is_duplicate_key_error(reason: &str) -> bool {
     reason.starts_with("duplicate entry ") || reason.contains(": duplicate entry ")
 }
 
-/// Native reader limits that are accepted by the Python prompt parser.
-pub(crate) fn python_accepted_refusal(reason: &str) -> Option<&str> {
+/// Native YAML errors that must prevent prompt publication and orphan cleanup.
+pub(crate) fn frontmatter_refusal(reason: &str) -> Option<&str> {
     // yaml_serde displays the non-specific ! tag as !!. Named local tags
     // remain parse failures in PyYAML and keep the normal body fallback.
     if matches!(reason, "non-finite YAML number" | "unsupported YAML tag !!") {
         return Some(reason);
     }
-    // yaml_serde only exposes the wide-integer and null-scalar errors as text.
+    // yaml_serde only exposes these range and explicit scalar errors as text.
     // Remove the location suffix before matching the parser's expected type.
     let (message, _) = reason.rsplit_once(" at line ")?;
     if message.contains("invalid type: integer `")
@@ -40,10 +40,17 @@ pub(crate) fn python_accepted_refusal(reason: &str) -> Option<&str> {
     {
         return Some("YAML integer outside native range");
     }
-    if message.contains("invalid value: string ") && message.ends_with(", expected null") {
-        return Some("unsupported YAML null scalar");
+    let (invalid, expected) = message.rsplit_once(", expected ")?;
+    if !invalid.contains("invalid value: string ") {
+        return None;
     }
-    None
+    match expected {
+        "null" => Some("unsupported YAML null scalar"),
+        "an integer" => Some("invalid YAML integer scalar"),
+        "a float" => Some("invalid YAML float scalar"),
+        "a boolean" => Some("invalid YAML boolean scalar"),
+        _ => None,
+    }
 }
 
 pub(crate) fn decode(text: &str) -> Result<Value, String> {

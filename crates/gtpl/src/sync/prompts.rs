@@ -186,7 +186,7 @@ fn split_frontmatter(contents: &str) -> Result<(Map<String, Value>, &str), Strin
                         return Err("prompt frontmatter mapping keys must be strings".to_owned());
                     }
                     Err(error) => {
-                        if let Some(reason) = yaml::python_accepted_refusal(&error) {
+                        if let Some(reason) = yaml::frontmatter_refusal(&error) {
                             return Err(format!("{reason} in prompt frontmatter"));
                         }
                         break;

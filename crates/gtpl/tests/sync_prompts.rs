@@ -468,7 +468,7 @@ fn prompt_frontmatter_refuses_native_only_yaml_limits() {
 }
 
 #[test]
-fn malformed_explicit_prompt_scalars_preserve_previous_inventory() {
+fn explicit_prompt_scalar_errors_preserve_previous_inventory() {
     let Some(db) = isolated_database() else {
         return;
     };
@@ -481,18 +481,52 @@ fn malformed_explicit_prompt_scalars_preserve_previous_inventory() {
     let before = fixture.rows();
     let mut malformed = Tree::new();
     let mut errors = Vec::new();
-    for (tag, kind) in [("bool", "boolean"), ("float", "float"), ("int", "integer")] {
-        let path = format!("shared/prompts/synth/{tag}.md");
+    for (name, metadata, kind) in [
+        ("bool", "version: !!bool abc", "boolean"),
+        ("bool_legacy", "version: !!bool yes", "boolean"),
+        ("float", "version: !!float abc", "float"),
+        ("float_legacy", "version: !!float 1:20", "float"),
+        ("int", "version: !!int abc", "integer"),
+        ("int_empty", "version: !!int ''", "integer"),
+        ("int_fraction", "version: !!int 1.5", "integer"),
+        ("int_legacy", "version: !!int 1:20", "integer"),
+        ("mixed", "version: !!int abc\nb: [", "integer"),
+    ] {
+        let path = format!("shared/prompts/synth/{name}.md");
         errors.push(format!(
             "Failed to sync prompt '<tree>/{path}': invalid YAML {kind} scalar in prompt frontmatter"
         ));
-        malformed.insert(path, format!("---\nversion: !!{tag} abc\n---\nbody"));
+        malformed.insert(path, format!("---\n{metadata}\n---\nbody"));
     }
     assert_eq!(
         fixture.sync(&malformed),
         json!({"success": true, "synced": 0, "updated": 0, "skipped": 0, "orphaned": 0, "errors": errors})
     );
     assert_eq!(fixture.rows(), before);
+}
+
+#[test]
+fn explicit_prompt_scalars_keep_supported_conversion() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    for (frontmatter, version) in [
+        ("version: !!bool 'TRUE'", "True"),
+        ("version: !!int '12'", "12"),
+        ("version: !!float '1.5'", "1.5"),
+        ("version: !!float 1", "1.0"),
+    ] {
+        let report = fixture.sync(&Tree::from([(
+            "shared/prompts/synth/scalar.md".to_owned(),
+            format!("---\n{frontmatter}\n---\nbody"),
+        )]));
+        assert_eq!(report["errors"], json!([]), "{frontmatter}");
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["version"], version, "{frontmatter}");
+        assert_eq!(rows[0]["content"], "body", "{frontmatter}");
+    }
 }
 
 #[test]
