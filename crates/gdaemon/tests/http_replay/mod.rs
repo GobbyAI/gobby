@@ -87,6 +87,7 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::common::gw2_harness::GmcpStdio;
 use crate::common::{TIMEOUT, frame, read_exact_into, start_front_door, ws_backend, ws_client};
 
 /// A final, unmasked text frame: the frame header of one text payload.
@@ -184,6 +185,9 @@ pub struct Transports {
     pub ws_after_reply_delay: Duration,
     /// The backend an HTTP or MCP case is proxied to in place of the recording's stub, when set.
     pub http_backend: Option<std::net::SocketAddr>,
+    /// The gmcp driver a stdio MCP case replays through, against its harness daemon. With none,
+    /// a stdio case cannot be observed.
+    pub gmcp: Option<GmcpStdio>,
 }
 
 impl Transports {
@@ -198,6 +202,7 @@ impl Transports {
             ws_after_reply: Vec::new(),
             ws_after_reply_delay: Duration::ZERO,
             http_backend: None,
+            gmcp: None,
         }
     }
 }

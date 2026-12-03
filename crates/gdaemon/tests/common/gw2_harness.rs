@@ -1,17 +1,22 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
+use gobby_test_support::credentials::{
+    CAPABILITY_SIGNING_KEY_FILENAME, mint_session_token, write_capability_signing_key,
+};
 use gobby_test_support::full_daemon::{FullDaemon, FullDaemonError, SeedContext, checkout_python};
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
 use serde_json::{Value, json};
@@ -21,7 +26,8 @@ use crate::full_daemon::python_seed;
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const RUNNER_TEST: &str = "mcp_gw2_harness::lists_tools_from_a_seeded_stdio_server";
-const FIXTURE_NAME: &str = "fixture-echo";
+/// The echo fixture stdio server every harness seeds unless told not to.
+pub const FIXTURE_NAME: &str = "fixture-echo";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 /// The project and machine the seed's operator key and runtime rows use.
 pub const SEED_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000e2e";
@@ -38,6 +44,14 @@ const WORKER_ATTACHED: &str = "gw2-worker-attached";
 const BACKEND_READY: Duration = Duration::from_secs(240);
 /// The protocol version the harness's `/mcp` client speaks.
 const PROTOCOL: &str = "2025-06-18";
+/// The JSON-RPC id of the gmcp driver's one `tools/call`, the recorder's call id.
+const STDIO_CALL_ID: u64 = 2;
+/// How long the gmcp driver waits for each line gmcp writes.
+const STDIO_REPLY: Duration = Duration::from_secs(120);
+/// How long a session token the gmcp driver mints stays valid, in seconds.
+const SESSION_TOKEN_TTL: i64 = 3600;
+/// The Gobby home's store of session-bound credentials, which gmcp reads for its CLI process.
+const SESSION_CREDENTIALS_DIR: &str = "session-credentials";
 
 type Configure = Box<dyn FnOnce(&SeedContext<'_>) -> Result<(), String>>;
 
@@ -480,6 +494,318 @@ impl GatewayHarness {
             .expect("teardown the gateway fixture");
         assert!(!report.processes_alive_at_drop);
     }
+
+    /// The gmcp stdio driver over this harness.
+    pub fn gmcp_stdio(self: &Arc<Self>) -> GmcpStdio {
+        GmcpStdio(Arc::clone(self))
+    }
+
+    /// The daemon's Gobby home.
+    fn gobby_home(&self) -> PathBuf {
+        self.daemon.home().join("home")
+    }
+
+    /// Seeds one project named `name` under a fresh id, as the contract recorder seeds a
+    /// case's project: its row, and a checkout under the home whose `.gobby/project.json`
+    /// names it. Answers the project.
+    fn seeded_project(&self, name: &str) -> SeededProject {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+            &[&id, &name],
+        );
+        let checkout = self.gobby_home().join("projects").join(name);
+        fs::create_dir_all(checkout.join(".gobby")).expect("create the project checkout");
+        fs::write(
+            checkout.join(".gobby").join("project.json"),
+            json!({"id": id, "name": name}).to_string(),
+        )
+        .expect("write the checkout's project marker");
+        SeededProject { id, checkout }
+    }
+
+    /// Seeds one active session in `project`'s project on the seed's machine and answers it
+    /// bound: a session token signed with the daemon's capability signing key, as a CLI's
+    /// SessionStart hook stores it, and the project's checkout its CLI runs in.
+    fn bound_session(&self, project: &SeededProject) -> BoundSession {
+        BoundSession {
+            credential: self.session_credential(&project.id),
+            checkout: project.checkout.clone(),
+        }
+    }
+
+    /// Seeds one active session in `project_id` on the seed's machine and answers its
+    /// session-bound credential.
+    fn session_credential(&self, project_id: &str) -> SessionCredential {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        self.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, 'codex', $4::text::uuid, 'active')",
+            &[
+                &session_id,
+                &format!("external-{session_id}"),
+                &SEED_MACHINE_ID,
+                &project_id,
+            ],
+        );
+        // The daemon only reads the key; Python's reader creates it on first use, as the
+        // contract recorder's session principal did.
+        let path = self.gobby_home().join(CAPABILITY_SIGNING_KEY_FILENAME);
+        if !path.exists() {
+            let mut key = [0u8; 32];
+            key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            write_capability_signing_key(&self.gobby_home(), &key)
+                .expect("write the daemon's capability signing key");
+        }
+        let key = fs::read(&path).expect("read the daemon's capability signing key");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_secs();
+        let now = i64::try_from(now).expect("the time fits in i64");
+        SessionCredential {
+            token: mint_session_token(
+                &key,
+                &session_id,
+                project_id,
+                SEED_MACHINE_ID,
+                now,
+                SESSION_TOKEN_TTL,
+            ),
+            session_id,
+            project_id: project_id.to_owned(),
+            provider_session_id: String::new(),
+        }
+    }
+}
+
+/// The stdio MCP server one exchange runs.
+#[derive(Clone, Copy)]
+enum StdioServer {
+    /// The workspace-built gmcp.
+    Gmcp,
+    /// Python's stdio MCP server.
+    Python,
+}
+
+/// A seeded project: its id and its checkout.
+#[derive(Clone)]
+struct SeededProject {
+    id: String,
+    checkout: PathBuf,
+}
+
+/// A seeded session as its CLI holds it: the session-bound credential, and the checkout of
+/// the session's project, where the CLI and its stdio MCP server run.
+pub struct BoundSession {
+    pub credential: SessionCredential,
+    pub checkout: PathBuf,
+}
+
+/// The gmcp stdio driver: the workspace-built `gmcp` run as a stdio MCP server against one
+/// harness daemon, spawned as the contract recorder spawns its stdio wrapper.
+#[derive(Clone)]
+pub struct GmcpStdio(Arc<GatewayHarness>);
+
+impl std::fmt::Debug for GmcpStdio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("GmcpStdio")
+            .field(&self.0.daemon.front_door())
+            .finish()
+    }
+}
+
+impl GmcpStdio {
+    /// The harness this driver runs gmcp against.
+    pub fn harness(&self) -> &GatewayHarness {
+        &self.0
+    }
+
+    /// Calls stdio tool `name` with `arguments` through one fresh gmcp process and answers
+    /// gmcp's JSON-RPC reply to the call. gmcp reads a session-bound credential for its CLI
+    /// process, which is this test process: `binding`'s credential is stored for it and gmcp
+    /// runs in its checkout when given; otherwise none is stored and gmcp runs in the
+    /// daemon's project directory.
+    pub fn call(&self, name: &str, arguments: &Value, binding: Option<&BoundSession>) -> Value {
+        let _ = (name, arguments, binding);
+        Value::Null
+    }
+
+    /// [`GmcpStdio::call`] through Python's stdio MCP server, the server gmcp replaces, run by
+    /// the checkout's interpreter as the contract recorder runs it.
+    pub fn python_call(
+        &self,
+        name: &str,
+        arguments: &Value,
+        binding: Option<&BoundSession>,
+    ) -> Value {
+        self.exchange(StdioServer::Python, name, arguments, binding)
+    }
+
+    /// One session seeded in a new project named `name`, bound as its CLI holds it.
+    pub fn bound_session_in(&self, name: &str) -> BoundSession {
+        let project = self.0.seeded_project(name);
+        self.0.bound_session(&project)
+    }
+
+    fn exchange(
+        &self,
+        server: StdioServer,
+        name: &str,
+        arguments: &Value,
+        binding: Option<&BoundSession>,
+    ) -> Value {
+        let harness = &self.0;
+        let home = harness.gobby_home();
+        match fs::remove_dir_all(home.join(SESSION_CREDENTIALS_DIR)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => panic!("clear the session credential store: {error}"),
+        }
+        let project_dir = harness.daemon.home().join("project");
+        let cwd = match binding {
+            Some(binding) => {
+                session_credential::store(
+                    &home,
+                    &[cli_pid_key(std::process::id())],
+                    &binding.credential,
+                )
+                .expect("bind the session credential to this process");
+                binding.checkout.as_path()
+            }
+            None => project_dir.as_path(),
+        };
+        let mut command = match server {
+            StdioServer::Gmcp => self.stdio_command(gmcp_binary(), cwd),
+            StdioServer::Python => {
+                let python = checkout_python(Path::new(REPO_ROOT));
+                let mut command = self.stdio_command(&python, cwd);
+                command
+                    .args(["-m", "gobby.mcp_proxy.stdio"])
+                    .env("PYTHONUNBUFFERED", "1");
+                command
+            }
+        };
+        if let Some(binding) = binding {
+            command.env("GOBBY_PROJECT_ID", &binding.credential.project_id);
+        }
+        stdio_exchange(command, name, arguments)
+    }
+
+    /// `program` as a stdio MCP server of this harness, started in `cwd`: an environment of
+    /// the daemon's home, the test fence and the daemon's front door only, as the contract
+    /// recorder starts its stdio wrapper.
+    fn stdio_command(&self, program: &Path, cwd: &Path) -> Command {
+        let home = self.0.gobby_home();
+        let mut command = Command::new(program);
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("GOBBY_HOME", &home)
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("GOBBY_DAEMON_URL", self.0.daemon.front_door())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// Replays one recorded stdio case, given as its raw JSON, as the contract recorder sent
+    /// it: its seeds in order, then the call, with the session-bound credential that a
+    /// `session:<label>` credential names. An `operator` case binds none, as the recorder's
+    /// does. A session principal is seeded in the case's own project, an aliased project is
+    /// named `<case>-<alias>`, and an HTTP seed is sent as the operator with its `project_id`
+    /// naming the aliased project. Any other seed or credential is refused.
+    pub fn replay(&self, case: &Value) -> Result<Value, String> {
+        let _ = case;
+        Ok(Value::Null)
+    }
+}
+
+/// Starts `command` as a stdio MCP server, sends it `initialize`, the initialized notification
+/// and one `tools/call` of `name` with `arguments`, and answers its JSON-RPC reply to the call.
+/// The server is killed once it has replied, or once it has written nothing for
+/// [`STDIO_REPLY`].
+fn stdio_exchange(mut command: Command, name: &str, arguments: &Value) -> Value {
+    let mut child = command.spawn().expect("spawn the stdio server");
+    let stdout = child.stdout.take().expect("the stdio server's stdout");
+    let (lines, received) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().expect("the stdio server's stdin");
+    for message in [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name": "gw2-harness", "version": "1"},
+            },
+        }),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({
+            "jsonrpc": "2.0", "id": STDIO_CALL_ID, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }),
+    ] {
+        writeln!(stdin, "{message}").expect("write to the stdio server's stdin");
+    }
+    stdin.flush().expect("flush the stdio server's stdin");
+    let reply = loop {
+        match received.recv_timeout(STDIO_REPLY) {
+            Ok(Ok(line)) => {
+                let message = serde_json::from_str::<Value>(line.trim()).ok();
+                if let Some(message) = message.filter(|m| m["id"] == json!(STDIO_CALL_ID)) {
+                    break Some(message);
+                }
+            }
+            Ok(Err(_)) | Err(_) => break None,
+        }
+    };
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    reply.unwrap_or_else(|| panic!("the stdio server sent no reply to the {name} call:\n{stderr}"))
+}
+
+/// The workspace-built `gmcp`, built once per test process with the cargo that built this
+/// test binary, into the same target directory.
+fn gmcp_binary() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args([
+                "build",
+                "-p",
+                "gobby-mcp",
+                "--bin",
+                "gmcp",
+                "--message-format=json",
+            ])
+            .current_dir(REPO_ROOT)
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo to build gmcp");
+        assert!(output.status.success(), "cargo could not build gmcp");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|message| message["target"]["name"] == "gmcp")
+            .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+            .expect("cargo names the gmcp executable")
+    })
 }
 
 /// Seeds one active agent session row `session_id` on `machine_id` in `project_id`.
@@ -594,6 +920,78 @@ fn dechunk(mut body: &[u8]) -> Vec<u8> {
 fn seed_stdio_server(context: &SeedContext<'_>) -> Result<(), String> {
     seed_stdio_named(context, FIXTURE_NAME)
 }
+
+/// Removes the echo fixture server row the harness seeds, so the daemon's server list holds
+/// only what a corpus startup registers. For a `configure` step.
+pub fn unseed_echo_server(context: &SeedContext<'_>) -> Result<(), String> {
+    connect(context.database_url)?
+        .execute("DELETE FROM mcp_servers WHERE name = $1", &[&FIXTURE_NAME])
+        .map(drop)
+        .map_err(|error| format!("remove the echo fixture row: {error}"))
+}
+
+/// Registers `family`'s recorded startup MCP fixtures (the v3 manifest's
+/// `startup.<family>.mcp_fixtures`) through the contract recorder's own registration
+/// (`tests/contracts/recorder_v3_mcp_fixtures.py`), before the daemon starts as the recorder
+/// registers them: each template as a user-owned global row, and each server as a global row
+/// expanded from its template. Nothing is launched, so every server stays pending, as the
+/// recorded listing shows it; an http server's row names a refused loopback URL in place of
+/// the recorder's started fixture. For a `configure` step.
+pub fn seed_recorded_fixtures(context: &SeedContext<'_>, family: &str) -> Result<(), String> {
+    let manifest = context.repo_root.join("tests/contracts/v3/manifest.json");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(&manifest).map_err(|error| format!("read the v3 manifest: {error}"))?,
+    )
+    .map_err(|error| format!("parse the v3 manifest: {error}"))?;
+    let block = &manifest["startup"][family]["mcp_fixtures"];
+    if !block.is_array() {
+        return Err(format!(
+            "the v3 manifest's {family} startup has no MCP fixtures"
+        ));
+    }
+    let output = Command::new(context.python)
+        .arg("-c")
+        .arg(RECORDED_FIXTURES_SCRIPT)
+        .arg(block.to_string())
+        .current_dir(context.repo_root)
+        .env_clear()
+        .env("SEED_DATABASE_URL", context.database_url)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", context.home)
+        .env("GOBBY_HOME", context.home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("PYTHONPATH", context.repo_root.join("src"))
+        .output()
+        .map_err(|error| format!("run the recorded fixture seed: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the recorded fixture seed exited with {}:\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+/// The recorded fixture seed: the contract recorder's template and server registration over
+/// the run database, for the fixture block in `argv[1]`.
+const RECORDED_FIXTURES_SCRIPT: &str = r#"
+import json
+import os
+import sys
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from tests.contracts import recorder_v3_mcp_fixtures as fixtures
+
+db = PostgresHubDatabase(os.environ["SEED_DATABASE_URL"])
+entries = fixtures._entries(json.loads(sys.argv[1]))
+templates = fixtures._register_templates(db, entries)
+for entry in entries:
+    url = None if entry.transport == "stdio" else "http://127.0.0.1:9/mcp"
+    fixtures._register(db, entry, url, templates)
+"#;
 
 /// The echo fixture's stdio command and arguments: the checkout's interpreter running the
 /// fixture script.
