@@ -264,7 +264,7 @@ fn proof(key: &[u8], payload: &Json, nonce: &[u8]) -> Result<String, &'static st
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, ErrorStack> {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, ErrorStack> {
     let key = PKey::hmac(key)?;
     let mut signer = Signer::new(MessageDigest::sha256(), &key)?;
     signer.update(message)?;

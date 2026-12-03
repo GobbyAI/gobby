@@ -2,6 +2,7 @@
 //! managed launch grant.
 
 mod bootstrap;
+mod capability;
 mod credential;
 mod launch;
 

@@ -64,19 +64,8 @@ pub fn materialize_bootstrap(
     payload.push_str(&json_string(bootstrap.role_name));
     payload.push('}');
 
-    let temporary = execution_root.join(format!(".bootstrap-{}.json", Uuid::new_v4().simple()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
+    replace_private_file(&bootstrap_path, ".bootstrap-", payload.as_bytes())
         .map_err(|_| issuance())?;
-    let replaced = write_synced(file, payload.as_bytes())
-        .and_then(|()| fs::rename(&temporary, &bootstrap_path));
-    if replaced.is_err() {
-        let _ = remove_missing_ok(&temporary);
-        return Err(issuance());
-    }
     if let Err(error) = File::open(&execution_root).and_then(|directory| directory.sync_all()) {
         log::warn!(
             "managed bootstrap directory sync failed after the rename: {}",
@@ -188,6 +177,13 @@ fn ensure_private_directory(runtime_root: &Path, execution_root: &Path) -> io::R
 /// pathlib, missing parents are made with the default mode, and an existing directory (a symlink
 /// to one included) is accepted.
 fn private_directory(directory: &Path, parents: bool) -> io::Result<()> {
+    make_directory(directory, parents)?;
+    fs::set_permissions(directory, Permissions::from_mode(0o700))
+}
+
+/// `Path.mkdir(mode=0o700, parents=parents, exist_ok=True)` alone: the mode applies (under the
+/// umask) only to a directory this call makes, and an existing one keeps its mode.
+pub(super) fn make_directory(directory: &Path, parents: bool) -> io::Result<()> {
     let mut builder = DirBuilder::new();
     builder.mode(0o700);
     let made = match builder.create(directory) {
@@ -205,7 +201,29 @@ fn private_directory(directory: &Path, parents: bool) -> io::Result<()> {
     {
         return Err(error);
     }
-    fs::set_permissions(directory, Permissions::from_mode(0o700))
+    Ok(())
+}
+
+/// The atomic private replace both Python writers spell out: `tempfile.mkstemp(prefix=prefix,
+/// suffix=".json", dir=<target's directory>)` (created 0600 with `O_CREAT | O_EXCL`, which
+/// refuses a symlink there as mkstemp's `O_NOFOLLOW` does), `fchmod(0o600)`, the bytes, `fsync`,
+/// close and `os.replace` over `target`; any failure before the rename removes the temp file.
+/// No directory sync: a caller that adds one does so after this returns.
+pub(super) fn replace_private_file(target: &Path, prefix: &str, bytes: &[u8]) -> io::Result<()> {
+    let directory = target
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let temporary = directory.join(format!("{prefix}{}.json", Uuid::new_v4().simple()));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let replaced = write_synced(file, bytes).and_then(|()| fs::rename(&temporary, target));
+    if replaced.is_err() {
+        let _ = remove_missing_ok(&temporary);
+    }
+    replaced
 }
 
 /// `fchmod(0o600)`, the bytes, `fsync`, and close.
