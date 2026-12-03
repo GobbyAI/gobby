@@ -60,17 +60,17 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// One seeded deployment: the machine, project and managed owner, the daemon home and the
 /// family over a pool wide enough for concurrent handshakes.
-struct Seat {
+pub(super) struct Seat {
     machine: Uuid,
     project: Uuid,
-    session: Uuid,
-    run: Uuid,
+    pub(super) session: Uuid,
+    pub(super) run: Uuid,
     home: tempfile::TempDir,
     token: String,
-    family: RuntimeFamily,
+    pub(super) family: RuntimeFamily,
 }
 
-async fn seat(db: &TestDb) -> Result<Seat> {
+pub(super) async fn seat(db: &TestDb) -> Result<Seat> {
     let (machine, project, session, run) = (
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -153,7 +153,7 @@ fn expiry(minutes: u64) -> SystemTime {
 }
 
 /// Generation 1 for the seat's run, through the native `issue`.
-async fn issue_first(db: &TestDb, seat: &Seat) -> Result<()> {
+pub(super) async fn issue_first(db: &TestDb, seat: &Seat) -> Result<()> {
     manager(db, seat)?
         .issue(IssueRequest {
             managed_execution_id: seat.run,
@@ -170,7 +170,7 @@ async fn issue_first(db: &TestDb, seat: &Seat) -> Result<()> {
 
 /// The verified claims of a seat's agent_run capability. The kind is empty, as for a token whose
 /// payload names none: Python derives `agent_run` from the run id (handshake.py:168).
-fn run_claims(seat: &Seat, lifetime: i64) -> AgentClaims {
+pub(super) fn run_claims(seat: &Seat, lifetime: i64) -> AgentClaims {
     let now = unix_now();
     AgentClaims {
         kind: String::new(),
@@ -209,11 +209,15 @@ fn claimed_body(claims: &AgentClaims) -> Value {
 }
 
 fn agent_request(claims: &AgentClaims, body: &Value) -> Request<Body> {
+    caller_request(Caller::Agent(claims.clone()), body)
+}
+
+fn caller_request(caller: Caller, body: &Value) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
         .uri(HANDSHAKE_PATH)
         .header("content-type", "application/json")
-        .extension(Admission::Admitted(Caller::Agent(claims.clone())))
+        .extension(Admission::Admitted(caller))
         .body(Body::from(body.to_string()))
         .expect("a static handshake request is valid")
 }
@@ -222,7 +226,28 @@ async fn handshake(
     family: &RuntimeFamily,
     claims: &AgentClaims,
 ) -> (StatusCode, Option<String>, Value) {
-    let response = call(family, agent_request(claims, &claimed_body(claims))).await;
+    answered(family, agent_request(claims, &claimed_body(claims))).await
+}
+
+/// The answer to an admitted renewal of `claims` that sends `body`, or the seat's own body.
+pub(super) async fn renewal_handshake(
+    family: &RuntimeFamily,
+    claims: &AgentClaims,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let body = body.unwrap_or_else(|| claimed_body(claims));
+    answered(
+        family,
+        caller_request(Caller::AgentRenewal(claims.clone()), &body),
+    )
+    .await
+}
+
+async fn answered(
+    family: &RuntimeFamily,
+    request: Request<Body>,
+) -> (StatusCode, Option<String>, Value) {
+    let response = call(family, request).await;
     let status = response.status();
     let cache = response
         .headers()
@@ -234,7 +259,7 @@ async fn handshake(
 
 /// A body fit to print in a failed assertion: an issued grant carries a role password, so a
 /// grant answer prints as a placeholder.
-fn redacted(body: &Value) -> Value {
+pub(super) fn redacted(body: &Value) -> Value {
     if body.get("grant").is_some() {
         json!({"grant": "<issued grant redacted>"})
     } else {
@@ -269,7 +294,10 @@ fn direct(grant: &GrantBundle) -> Result<Direct> {
 }
 
 /// The grant of a 200 answer, verified under the seat's signing context.
-fn granted(seat: &Seat, answer: &(StatusCode, Option<String>, Value)) -> Result<GrantBundle> {
+pub(super) fn granted(
+    seat: &Seat,
+    answer: &(StatusCode, Option<String>, Value),
+) -> Result<GrantBundle> {
     let (status, cache, body) = answer;
     ensure!(
         *status == StatusCode::OK,

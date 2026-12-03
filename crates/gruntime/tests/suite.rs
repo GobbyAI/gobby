@@ -43,6 +43,10 @@ mod managed_launch;
 #[cfg(unix)]
 mod managed_rotation;
 
+#[path = "renewal.rs"]
+#[cfg(unix)]
+mod renewal;
+
 #[path = "secrets.rs"]
 mod secrets;
 

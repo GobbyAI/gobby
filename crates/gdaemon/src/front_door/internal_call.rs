@@ -107,7 +107,10 @@ impl VerifiedCredential {
                     .map(|ResolvedKey(identity)| Self::ApiKey(identity.clone())),
                 GrantBearer::Operator { key_id: None, .. } | GrantBearer::BreakGlass => None,
             },
-            Caller::BreakGlass | Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
+            Caller::AgentRenewal(_)
+            | Caller::BreakGlass
+            | Caller::Internal { .. }
+            | Caller::DaemonOwned { .. } => None,
         }
     }
 
@@ -335,5 +338,27 @@ mod tests {
                 "x-gobby-session-id",
             ]
         );
+    }
+
+    #[test]
+    fn renewal_caller_forwards_bearer() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("authorization", "Bearer gobby-agent-v1.e30.c2ln"),
+            ("x-gobby-session-id", "sess-1"),
+            ("x-gobby-project-id", "proj-a"),
+        ] {
+            headers.append(header_name(name), HeaderValue::from_static(value));
+        }
+        let Caller::Agent(claims) = session_caller() else {
+            panic!("the session caller is an agent");
+        };
+
+        let credential =
+            |caller: &Caller| VerifiedCredential::of(caller, &headers, &Extensions::new());
+
+        let forwarded = credential(&Caller::AgentRenewal(claims));
+        assert!(forwarded.is_some(), "a renewal carries its bearer");
+        assert_eq!(forwarded, credential(&session_caller()));
     }
 }

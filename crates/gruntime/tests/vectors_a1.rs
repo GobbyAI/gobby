@@ -13,16 +13,24 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
+use gobby_core::admission::AgentClaims;
 use gobby_core::grant::GrantBundle;
 use gobby_core::grant::presentation::signature_matches;
 use gobby_runtime::managed::{
     Bootstrap, GrantRewrite, LaunchRequest, materialize_bootstrap, materialize_managed_launch,
     rewrite_managed_grant_file, scoped_dsn, write_grant_file,
 };
+use gobby_runtime::notice::{CapabilityExpiryNotice, HubNotice};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::common::parse_iso_utc;
+use super::common::{database_case, parse_iso_utc, pool};
+use super::renewal::notices;
+
+const NOTICE_VECTOR: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/runtime_grants/vectors/capability_expiry_notice.json"
+));
 
 const BOOTSTRAP_VECTOR: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -397,4 +405,49 @@ fn grant_rewrite_bytes_equal() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Every message row after each of Python's `_report_capability_expiry` calls, in the vector's
+/// order: no run claimed, a run that does not exist, the first report, and the same report again.
+#[tokio::test]
+async fn capability_expiry_notice_row_byte_equal() -> Result<()> {
+    database_case(async |db| {
+        let vector: Value = serde_json::from_str(NOTICE_VECTOR)?;
+        let [child, parent, run] = ["child_session_id", "parent_session_id", "agent_run_id"]
+            .map(|field| text(&vector, field).and_then(|id| Ok(Uuid::parse_str(id)?)));
+        let (child, parent, run) = (child?, parent?, run?);
+        let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
+        db.seed_machine(machine).await?;
+        db.seed_project(project).await?;
+        db.seed_managed_owner(machine, project, parent, run).await?;
+        db.seed_managed_owner(machine, project, child, Uuid::new_v4())
+            .await?;
+        let notice = HubNotice::new(pool(&db.url)?);
+
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for case in vector["calls"]
+            .as_array()
+            .ok_or_else(|| anyhow!("the notice vector has no calls"))?
+        {
+            let exp = integer(&vector, "claims_exp")?;
+            notice
+                .report(&AgentClaims {
+                    kind: "agent_run".into(),
+                    session_id: child.to_string(),
+                    project_id: project.to_string(),
+                    machine_id: machine.to_string(),
+                    agent_run_id: case["agent_run_id"].as_str().map(str::to_owned),
+                    managed_execution_id: None,
+                    iat: exp - 3600,
+                    exp,
+                })
+                .await;
+            actual.push((&case["name"], Value::Array(notices(db).await?)));
+            expected.push((&case["name"], case["rows"].clone()));
+        }
+        assert_eq!(actual, expected);
+        Ok(())
+    })
+    .await
 }

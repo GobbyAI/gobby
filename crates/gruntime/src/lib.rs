@@ -9,6 +9,7 @@ mod conninfo;
 mod grant;
 mod handshake;
 pub mod managed;
+pub mod notice;
 pub mod secrets;
 mod verify;
 

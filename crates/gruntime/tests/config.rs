@@ -476,6 +476,16 @@ fn admitted_callers() -> Vec<admission::Caller> {
         machine_id: "machine-1".into(),
         key_id: "key-1".into(),
     };
+    let claims = admission::AgentClaims {
+        kind: "session".into(),
+        session_id: "session-1".into(),
+        project_id: "project-a".into(),
+        machine_id: "machine-1".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 1_700_000_000,
+        exp: 1_700_003_600,
+    };
     vec![
         api_key.clone(),
         admission::Caller::BreakGlass,
@@ -489,16 +499,8 @@ fn admitted_callers() -> Vec<admission::Caller> {
             run_id: None,
             expires_at: 1_800_000_000,
         }),
-        admission::Caller::Agent(admission::AgentClaims {
-            kind: "session".into(),
-            session_id: "session-1".into(),
-            project_id: "project-a".into(),
-            machine_id: "machine-1".into(),
-            agent_run_id: None,
-            managed_execution_id: None,
-            iat: 1_700_000_000,
-            exp: 1_700_003_600,
-        }),
+        admission::Caller::Agent(claims.clone()),
+        admission::Caller::AgentRenewal(claims),
         admission::Caller::Internal {
             family: "probe",
             on_behalf: Some(Box::new(api_key)),
@@ -548,7 +550,11 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
         // Written out here, so a widened manifest row fails this test.
         let callers: &[CallerClass] = match row.path {
             "/api/config/effective" | "/api/runtime/config" => &[CallerClass::ApiKey],
-            "/api/runtime/handshake" => &[CallerClass::ApiKey, CallerClass::Agent],
+            "/api/runtime/handshake" => &[
+                CallerClass::ApiKey,
+                CallerClass::Agent,
+                CallerClass::AgentRenewal,
+            ],
             path => panic!("no caller classes pinned for {path}"),
         };
         for caller in admitted_callers() {
@@ -572,6 +578,15 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
                 Some(Admission::Rejected(admission::Refusal::new(
                     StatusCode::UNAUTHORIZED,
                     Some("missing_auth"),
+                ))),
+                handshake,
+            ),
+            (
+                "expired capability",
+                false,
+                Some(Admission::Rejected(admission::Refusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    Some("capability_expired"),
                 ))),
                 handshake,
             ),
