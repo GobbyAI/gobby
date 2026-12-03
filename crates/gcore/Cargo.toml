@@ -20,6 +20,8 @@ falkor = ["dep:redis"]
 qdrant = ["dep:reqwest", "dep:urlencoding"]
 indexing = ["dep:ignore"]
 search = ["dep:icu_casemap"]
+# The shared daemon Git runner (`daemon_git`).
+daemon-git = ["dep:tokio", "dep:tempfile"]
 # Enables the in-memory graph analytics module; no optional dependency is needed.
 graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
@@ -50,6 +52,8 @@ postgres-openssl = { version = "0.5", optional = true }
 tokio-postgres = { version = "0.7.18", optional = true, features = ["with-uuid-1"] }
 deadpool-postgres = { version = "0.14.2", optional = true, features = ["rt_tokio_1"] }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
+# Spools `daemon_git` stream output to anonymous files, as Python's TemporaryFile does.
+tempfile = { version = "3", optional = true }
 # Non-optional + vendored on purpose: `fernet` (always-compiled, used by
 # `secrets`) pulls `openssl`/`openssl-sys` into *every* dependency graph,
 # including graphs that omit the `postgres` feature (ghook's whole graph,
@@ -97,6 +101,11 @@ path = "tests/suite.rs"
 name = "keyword_backend"
 path = "tests/keyword_backend.rs"
 required-features = ["search"]
+
+[[test]]
+name = "daemon_git"
+path = "tests/daemon_git.rs"
+required-features = ["daemon-git"]
 
 [[test]]
 name = "catalog_manifest_freshness"

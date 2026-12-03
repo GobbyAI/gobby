@@ -242,6 +242,9 @@ mod startup_readiness_config;
 #[cfg(unix)]
 mod startup_sequence;
 
+#[path = "tasks_read.rs"]
+mod tasks_read;
+
 #[path = "waivers.rs"]
 mod waivers;
 

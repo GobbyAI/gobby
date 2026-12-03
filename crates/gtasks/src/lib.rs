@@ -1,12 +1,18 @@
 //! Read-side contracts for the daemon's Tasks family.
 
+pub mod detail;
+pub mod diff;
+pub mod files;
+pub mod git;
 pub mod graph;
 pub mod hub;
+pub mod mcp;
 pub mod model;
 mod ordering;
 pub mod query;
 pub mod refs;
 pub mod search;
+pub mod suggest;
 
 pub use graph::{DependencyDirection, dependency_cycles, dependency_tree};
 pub use hub::list_cross_project_tasks;

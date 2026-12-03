@@ -16,10 +16,12 @@ name = "gobby_tasks"
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-gobby-core = { path = "../gcore", features = ["postgres-pool", "search"] }
+gobby-core = { path = "../gcore", features = ["daemon-git", "postgres-pool", "search"] }
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 uuid = "1"
 
@@ -35,3 +37,11 @@ path = "tests/refs.rs"
 [[test]]
 name = "reads"
 path = "tests/reads.rs"
+
+[[test]]
+name = "detail"
+path = "tests/detail.rs"
+
+[[test]]
+name = "mcp"
+path = "tests/mcp.rs"
