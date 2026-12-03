@@ -10,10 +10,8 @@
 //! query that fails reads as not live, as Python reads it; a hub that cannot be reached at
 //! all is a 503, never an admission.
 
-use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::http::{HeaderMap, Method, StatusCode};
 use deadpool_postgres::tokio_postgres::Client;
@@ -53,10 +51,6 @@ pub(crate) const LIVE_SESSION_STATUSES: [&str; 8] = [
 
 /// Python's `ACTIVE_AGENT_RUN_STATUSES`.
 pub(crate) const ACTIVE_AGENT_RUN_STATUSES: [&str; 3] = ["queued", "pending", "running"];
-
-/// The deadline on each hub read, as the front door's API key resolver uses. A read that
-/// passes it reads as a failing query.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// No hub connection could be made, so the authority could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +197,9 @@ async fn identity_matches(
     })
 }
 
-/// The agent authority read from the hub through its pool.
+/// The agent authority read from the hub through its pool. Its reads have no time bound:
+/// Python's hub bounds a statement only under an active operation deadline
+/// (`src/gobby/storage/hub/postgres_pool.py:405-425`), and request authentication opens none.
 pub struct HubAgentAuthority {
     pool: Arc<Pool>,
 }
@@ -237,24 +233,24 @@ impl AgentAuthority for HubAgentAuthority {
             }
             let client = self.client().await?;
             let live = if claims.kind == SESSION_TOKEN_KIND {
-                bounded(status_in(
+                status_in(
                     &client,
                     "SELECT status FROM sessions WHERE id = $1::text::uuid",
                     &claims.session_id,
                     &LIVE_SESSION_STATUSES,
-                ))
+                )
                 .await
             } else if let Some(run_id) = claims.agent_run_id.as_deref() {
-                bounded(status_in(
+                status_in(
                     &client,
                     "SELECT status FROM agent_runs WHERE id = $1::text::uuid",
                     run_id,
                     &ACTIVE_AGENT_RUN_STATUSES,
-                ))
+                )
                 .await
             } else {
                 let execution_id = claims.managed_execution_id.as_deref().unwrap_or_default();
-                bounded(login_capable(&client, execution_id)).await
+                login_capable(&client, execution_id).await
             };
             Ok(live.unwrap_or_else(|error| {
                 tracing::warn!(error = %error, "agent liveness query failed; read as not live");
@@ -270,23 +266,13 @@ impl AgentAuthority for HubAgentAuthority {
     ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
         Box::pin(async move {
             let client = self.client().await?;
-            let resolved = bounded(async {
-                session_ref::resolve(&client, reference, Some(project_id))
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-            .await;
+            let resolved = session_ref::resolve(&client, reference, Some(project_id)).await;
             Ok(resolved.unwrap_or_else(|error| {
                 tracing::warn!(error = %error, "session reference lookup failed; unresolved");
                 None
             }))
         })
     }
-}
-
-/// `read` under the statement deadline, a passed deadline reading as an error.
-async fn bounded<T>(read: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
-    tokio::time::timeout(STATEMENT_TIMEOUT, read).await?
 }
 
 /// Whether the one-row `status` that `sql` reads for `id` is one of `statuses`. A missing

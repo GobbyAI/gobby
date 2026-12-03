@@ -6,7 +6,7 @@
 //! its managed execution's principal can log in. It is read again on every request. Any failure,
 //! a malformed id or an unreachable hub included, reads as not live.
 //!
-//! The reads are the agent bearer's own, but without its time bound: Python's hub bounds a
+//! The reads are the agent bearer's own. They have no time bound: Python's hub bounds a
 //! statement only under an active operation deadline
 //! (`src/gobby/storage/hub/postgres_pool.py:405-425`), and this check opens none.
 

@@ -6,7 +6,6 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -26,9 +25,6 @@ pub const BROWSER_COOKIE_PREFIX: &str = "browser-testing.";
 /// front door's existing form for an unavailable hub pool.
 const LOOKUP_UNAVAILABLE_CODE: &str = "key_resolver_unavailable";
 const LOOKUP_UNAVAILABLE_MESSAGE: &str = "API key resolver unavailable";
-
-/// The deadline on each statement, as the front door's API key resolver uses.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `gobby_session` value as Starlette's `request.cookies` reads it: every `Cookie`
 /// header is parsed in order, and the last value for the name wins.
@@ -98,7 +94,9 @@ pub async fn verify_cookie(verifier: Option<&SessionCookieVerifier>, token: &str
     }
 }
 
-/// Verifies class A tokens against `auth_sessions` through the hub pool.
+/// Verifies class A tokens against `auth_sessions` through the hub pool. Its statements have
+/// no time bound: Python's hub bounds a statement only under an active operation deadline
+/// (`src/gobby/storage/hub/postgres_pool.py:405-425`), and request authentication opens none.
 pub struct SessionCookieVerifier {
     pool: Arc<Pool>,
 }
@@ -138,26 +136,22 @@ impl SessionCookieVerifier {
         let client = self.pool.get().await?;
         // Python compares `utc_now() > expires_at`; here the comparison runs on the hub's
         // clock, and the user is read in the same statement.
-        let row = tokio::time::timeout(
-            STATEMENT_TIMEOUT,
-            client.query_opt(
+        let row = client
+            .query_opt(
                 "SELECT user_id::text, clock_timestamp() > expires_at \
                  FROM auth_sessions WHERE token_hash = $1",
                 &[&hash],
-            ),
-        )
-        .await??;
+            )
+            .await?;
         let Some(row) = row else {
             return Ok(session_invalid());
         };
         let expired: bool = row.try_get(1)?;
         if expired {
             // `AuthStore.delete_session`: the row named by the hash is removed on read.
-            tokio::time::timeout(
-                STATEMENT_TIMEOUT,
-                client.execute("DELETE FROM auth_sessions WHERE token_hash = $1", &[&hash]),
-            )
-            .await??;
+            client
+                .execute("DELETE FROM auth_sessions WHERE token_hash = $1", &[&hash])
+                .await?;
             return Ok(session_invalid());
         }
         Ok(Admission::Admitted(Caller::Browser {
