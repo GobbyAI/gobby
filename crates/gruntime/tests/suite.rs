@@ -28,6 +28,10 @@ mod handshake;
 #[cfg(unix)]
 mod managed_credential;
 
+#[path = "managed_launch.rs"]
+#[cfg(unix)]
+mod managed_launch;
+
 #[path = "secrets.rs"]
 mod secrets;
 
