@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,12 +16,15 @@ use gobby_core::family::{
 };
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::control::Snapshot;
-use gobby_terminals::frames::{FrameError, RenderEncoding, ServerMessage, TerminalFrame};
+use gobby_terminals::frames::{
+    ClientMessage, FrameError, RenderEncoding, RgbColor, ServerMessage, TerminalFrame,
+    ThemeDeclaration,
+};
 use gobby_terminals::repository::{State, Terminal};
 use gobby_terminals::turn_observer::TerminalTurnObserver;
 use gobby_terminals::write::BoxFuture;
 use gobby_terminals::ws::{
-    AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream,
+    AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameControl, FrameStream,
     HOST_UPGRADE_BUDGET, HostFrame, Locator, TerminalEffects, TerminalHandle, TerminalLease,
     TerminalWs,
 };
@@ -53,12 +57,34 @@ fn locator(epoch: &str, generation: u64) -> Locator {
 }
 
 /// Ends with a closed stream once its sender is dropped.
-struct Stream(mpsc::UnboundedReceiver<HostFrame>);
+struct Stream(
+    mpsc::UnboundedReceiver<HostFrame>,
+    Option<Arc<dyn FrameControl>>,
+);
 
 impl FrameStream for Stream {
     fn recv(&mut self) -> BoxFuture<'_, Result<HostFrame, FrameError>> {
         Box::pin(async { self.0.recv().await.ok_or(FrameError::Closed) })
     }
+
+    fn control(&self) -> Option<Arc<dyn FrameControl>> {
+        self.1.clone()
+    }
+}
+
+struct FrameCommands(mpsc::UnboundedSender<ClientMessage>);
+
+impl FrameControl for FrameCommands {
+    fn send<'a>(&'a self, message: &'a ClientMessage) -> BoxFuture<'a, Result<(), FrameError>> {
+        Box::pin(async { self.0.send(message.clone()).map_err(|_| FrameError::Closed) })
+    }
+}
+
+#[derive(Default)]
+struct SizingProbe {
+    commands: Mutex<Vec<(u16, u16)>>,
+    dimensions: Mutex<Option<(u16, u16)>>,
+    refuse_next_resize: AtomicBool,
 }
 
 struct Effects {
@@ -66,6 +92,7 @@ struct Effects {
     locators: Mutex<VecDeque<Result<Locator, AttachFailure>>>,
     streams: Mutex<VecDeque<Stream>>,
     window: Duration,
+    sizing: Option<Arc<SizingProbe>>,
 }
 
 impl Effects {
@@ -77,21 +104,81 @@ impl Effects {
         let (senders, receivers): (VecDeque<_>, VecDeque<_>) = (0..streams)
             .map(|_| {
                 let (sender, receiver) = mpsc::unbounded_channel();
-                (sender, Stream(receiver))
+                (sender, Stream(receiver, None))
             })
             .unzip();
         let effects = Self {
             locators: Mutex::new(locators.into_iter().collect()),
             streams: Mutex::new(receivers),
             window: HOST_UPGRADE_BUDGET,
+            sizing: None,
         };
         (effects, senders)
+    }
+
+    fn frame_commands(&mut self) -> Vec<mpsc::UnboundedReceiver<ClientMessage>> {
+        self.streams
+            .get_mut()
+            .expect("streams")
+            .iter_mut()
+            .map(|stream| {
+                let (commands, receipts) = mpsc::unbounded_channel();
+                stream.1 = Some(Arc::new(FrameCommands(commands)));
+                receipts
+            })
+            .collect()
     }
 }
 
 impl TerminalEffects for Effects {
     fn terminal(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
-        Box::pin(async move { Ok((id == TERMINAL).then(row)) })
+        Box::pin(async move {
+            Ok((id == TERMINAL).then(|| {
+                let mut terminal = row();
+                if let Some(probe) = &self.sizing
+                    && let Some((rows, cols)) = *probe.dimensions.lock().expect("dimensions")
+                {
+                    terminal.rows = Some(rows.into());
+                    terminal.cols = Some(cols.into());
+                }
+                terminal
+            }))
+        })
+    }
+
+    fn resize<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        rows: u16,
+        cols: u16,
+    ) -> BoxFuture<'a, Result<(), EffectUnavailable>> {
+        Box::pin(async move {
+            assert_eq!(terminal.id, TERMINAL);
+            let probe = self.sizing.as_ref().expect("sizing probe");
+            probe
+                .commands
+                .lock()
+                .expect("host commands")
+                .push((rows, cols));
+            if probe.refuse_next_resize.swap(false, Ordering::Relaxed) {
+                return Err(EffectUnavailable);
+            }
+            Ok(())
+        })
+    }
+
+    fn record_dimensions(
+        &self,
+        terminal: Uuid,
+        rows: u16,
+        cols: u16,
+    ) -> BoxFuture<'_, Result<(), EffectUnavailable>> {
+        Box::pin(async move {
+            assert_eq!(terminal, TERMINAL);
+            let probe = self.sizing.as_ref().expect("sizing probe");
+            *probe.dimensions.lock().expect("dimensions") = Some((rows, cols));
+            Ok(())
+        })
     }
 
     fn machine_owner(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {
@@ -223,7 +310,7 @@ impl Fixture {
         self.port
             .handle(&client.connection, kind, payload)
             .await
-            .expect("the claim is handled");
+            .unwrap_or_else(|error| panic!("native handler for {kind} failed: {error:?}"));
     }
 
     /// Attach and return the accepted result.
@@ -300,6 +387,213 @@ async fn focus_is_recorded_for_the_creating_connection_only() {
     assert!(!registry.focus_held(TERMINAL).await);
     assert!(client.frames.try_recv().is_err(), "focus has no reply");
     assert!(other.frames.try_recv().is_err(), "focus has no reply");
+}
+
+#[tokio::test]
+async fn terminal_viewport_does_not_resize_without_sizing_ownership() {
+    let (mut effects, _frames) = Effects::new([Ok(locator(EPOCH, 1))], 2);
+    let probe = Arc::new(SizingProbe::default());
+    effects.sizing = Some(Arc::clone(&probe));
+    let mut commands = effects.frame_commands().into_iter();
+    let mut holder_commands = commands.next().expect("holder frame commands");
+    let mut viewer_commands = commands.next().expect("viewer frame commands");
+    let fixture = Fixture::new(effects);
+    let mut holder = Client::new(1);
+    let mut viewer = Client::new(2);
+    let holder_id = fixture.attach(&mut holder, "proxy").await["attachment_id"].clone();
+    let viewer_id = fixture.attach(&mut viewer, "proxy").await["attachment_id"].clone();
+
+    fixture
+        .send(
+            &holder,
+            "terminal_take_control",
+            json!({"attachment_id": holder_id}),
+        )
+        .await;
+    assert_eq!(
+        holder.next("terminal_control_result").await["granted"],
+        true
+    );
+
+    let viewport = json!({"attachment_id": viewer_id, "rows": 20, "cols": 66});
+    fixture
+        .send(&viewer, "terminal_set_viewport", viewport.clone())
+        .await;
+    assert!(matches!(
+        viewer_commands.try_recv(),
+        Ok(ClientMessage::SetViewport { rows: 20, cols: 66 })
+    ));
+    assert!(holder_commands.try_recv().is_err());
+    assert!(probe.commands.lock().expect("host commands").is_empty());
+
+    fixture
+        .send(&holder, "terminal_set_viewport", viewport.clone())
+        .await;
+    assert_eq!(
+        holder.next("terminal_error").await["code"],
+        "stale_attachment"
+    );
+    fixture
+        .send(
+            &viewer,
+            "terminal_set_viewport",
+            json!({"attachment_id": viewer_id, "rows": 0, "cols": 66}),
+        )
+        .await;
+    assert_eq!(
+        viewer.next("terminal_error").await["code"],
+        "invalid_dimensions"
+    );
+    assert!(viewer_commands.try_recv().is_err());
+    assert!(holder_commands.try_recv().is_err());
+
+    fixture.send(&viewer, "terminal_resize", viewport).await;
+    assert_eq!(
+        viewer.next("terminal_resize_result").await["applied"],
+        false
+    );
+    assert!(matches!(
+        viewer_commands.try_recv(),
+        Ok(ClientMessage::SetViewport { rows: 20, cols: 66 })
+    ));
+    assert!(probe.commands.lock().expect("host commands").is_empty());
+}
+
+#[tokio::test]
+async fn terminal_resize_retries_identical_geometry_after_host_refusal() {
+    let (mut effects, _frames) = Effects::new([Ok(locator(EPOCH, 1))], 1);
+    let probe = Arc::new(SizingProbe::default());
+    *probe.dimensions.lock().expect("dimensions") = Some((24, 80));
+    probe.refuse_next_resize.store(true, Ordering::Relaxed);
+    effects.sizing = Some(Arc::clone(&probe));
+    let mut commands = effects.frame_commands().pop().expect("frame commands");
+    let fixture = Fixture::new(effects);
+    let mut holder = Client::new(1);
+    let id = fixture.attach(&mut holder, "proxy").await["attachment_id"].clone();
+    fixture
+        .send(
+            &holder,
+            "terminal_take_control",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(
+        holder.next("terminal_control_result").await["granted"],
+        true
+    );
+
+    let resize = json!({"attachment_id": id, "rows": 30, "cols": 96});
+    fixture
+        .send(&holder, "terminal_resize", resize.clone())
+        .await;
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(ClientMessage::SetViewport { rows: 30, cols: 96 })
+    ));
+    assert_eq!(*probe.commands.lock().expect("host commands"), [(30, 96)]);
+    assert_eq!(
+        *probe.dimensions.lock().expect("dimensions"),
+        Some((24, 80))
+    );
+    fixture.send(&holder, "terminal_resize", resize).await;
+    assert_eq!(
+        *probe.commands.lock().expect("host commands"),
+        [(30, 96), (30, 96)]
+    );
+    assert_eq!(
+        *probe.dimensions.lock().expect("dimensions"),
+        Some((30, 96))
+    );
+}
+
+#[tokio::test]
+async fn terminal_scroll_clamps_and_theme_follows_the_holder() {
+    let (mut effects, _frames) = Effects::new([Ok(locator(EPOCH, 1))], 2);
+    let mut commands = effects.frame_commands().into_iter();
+    let mut holder_commands = commands.next().expect("holder frame commands");
+    let mut viewer_commands = commands.next().expect("viewer frame commands");
+    let fixture = Fixture::new(effects);
+    let mut holder = Client::new(1);
+    let mut viewer = Client::new(2);
+    let holder_id = fixture.attach(&mut holder, "proxy").await["attachment_id"].clone();
+    let viewer_id = fixture.attach(&mut viewer, "proxy").await["attachment_id"].clone();
+    fixture
+        .send(
+            &holder,
+            "terminal_take_control",
+            json!({"attachment_id": holder_id}),
+        )
+        .await;
+    assert_eq!(
+        holder.next("terminal_control_result").await["granted"],
+        true
+    );
+
+    fixture
+        .send(
+            &viewer,
+            "terminal_set_scroll_offset",
+            json!({"attachment_id": viewer_id, "rows_from_live_edge": 12, "max_rows": 7}),
+        )
+        .await;
+    let applied = viewer.next("terminal_scroll_offset_applied").await;
+    assert_eq!(applied["attachment_id"], viewer_id);
+    assert_eq!(applied["applied_rows"], 7);
+    assert_eq!(applied["max_rows"], 7);
+    assert_eq!(
+        viewer_commands
+            .try_recv()
+            .expect("clamped host scroll command"),
+        ClientMessage::SetScrollOffset {
+            rows_from_live_edge: 7
+        }
+    );
+
+    fixture
+        .send(&viewer, "terminal_set_theme", json!({"attachment_id": viewer_id, "theme": {"foreground": {"r": 300, "g": 2, "b": 3}}}))
+        .await;
+    assert_eq!(
+        viewer.next("terminal_error").await["code"],
+        "invalid_terminal_theme"
+    );
+    let theme = ThemeDeclaration {
+        foreground: Some(RgbColor { r: 1, g: 2, b: 3 }),
+        ..Default::default()
+    };
+    fixture
+        .send(
+            &viewer,
+            "terminal_set_theme",
+            json!({"attachment_id": viewer_id, "theme": theme}),
+        )
+        .await;
+    assert_eq!(
+        viewer.next("terminal_error").await["code"],
+        "theme_not_relayed"
+    );
+    assert!(viewer_commands.try_recv().is_err());
+    assert!(holder_commands.try_recv().is_err());
+
+    fixture
+        .send(
+            &viewer,
+            "terminal_take_control",
+            json!({"attachment_id": viewer_id, "takeover": true}),
+        )
+        .await;
+    assert_eq!(
+        viewer.next("terminal_lease_lost").await["attachment_id"],
+        holder_id
+    );
+    assert_eq!(
+        viewer.next("terminal_control_result").await["granted"],
+        true
+    );
+    assert_eq!(
+        viewer_commands.try_recv().expect("deferred holder theme"),
+        ClientMessage::SetTerminalTheme { theme }
+    );
+    assert!(holder_commands.try_recv().is_err());
 }
 
 #[tokio::test]
