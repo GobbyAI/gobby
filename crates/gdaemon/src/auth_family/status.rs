@@ -5,14 +5,44 @@
 //! front door answers nothing on these public paths, so status resolves the request's
 //! credentials itself in Python's order (`AuthService.authenticate` and `_legacy_rejection`,
 //! `src/gobby/servers/auth_service.py:296-331`, `:461-480`). Logout reads the cookie alone.
+//!
+//! Neither route catches a database error: Python's global handler answers it
+//! (`src/gobby/servers/exception_handlers.py:74-145`), 503 for a hub pool outage and 500 for
+//! anything else, with no cookie set.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, Response, StatusCode};
-use gobby_core::postgres_pool::Pool;
+use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use deadpool_postgres::tokio_postgres;
+use gobby_core::postgres_pool::{Pool, PoolError};
+use time::OffsetDateTime;
+
+use super::sessions::AuthSessions;
+use crate::front_door::admission::cookie::{
+    BROWSER_COOKIE_PREFIX, SESSION_COOKIE, bearer_token, session_cookie,
+};
+use crate::front_door::admission::local::{
+    BreakGlassRequest, break_glass_admits, presents_machine_bearer, presents_session_selector,
+};
+
+/// Status's answers (`src/gobby/servers/routes/auth.py:194-198`).
+const AUTHENTICATED_BODY: &str = r#"{"authenticated":true}"#;
+const UNAUTHENTICATED_BODY: &str = r#"{"authenticated":false}"#;
+/// Logout's answer (`src/gobby/servers/routes/auth.py:190`).
+const LOGGED_OUT_BODY: &str = r#"{"ok":true}"#;
+/// The global handler's pool-outage 503 (`src/gobby/servers/exception_handlers.py:107-119`).
+const HUB_UNAVAILABLE_BODY: &str = r#"{"status":"error","message":"Hub temporarily unavailable"}"#;
+/// The global handler's 500 for any other error (`src/gobby/servers/exception_handlers.py:121-145`).
+const INTERNAL_ERROR_BODY: &str =
+    r#"{"status":"error","message":"Internal server error","error_logged":true}"#;
+
+/// `email.utils.format_datetime(..., usegmt=True)`, the IMF-fixdate Starlette writes.
+const IMF_FIXDATE: &str =
+    "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT";
 
 /// What status reads from one request besides its headers.
 pub struct StatusRequest<'a> {
@@ -27,7 +57,7 @@ pub struct StatusRequest<'a> {
 /// Status and logout over the hub's `auth_sessions`, with the break-glass credential home and
 /// the bootstrap file that holds the machine key.
 pub struct StatusRoutes {
-    pool: Arc<Pool>,
+    sessions: AuthSessions,
     credential_home: Option<PathBuf>,
     bootstrap_path: PathBuf,
 }
@@ -37,26 +67,156 @@ impl StatusRoutes {
     /// machine key from the bootstrap file at `bootstrap_path`.
     pub fn new(pool: Arc<Pool>, credential_home: Option<PathBuf>, bootstrap_path: PathBuf) -> Self {
         Self {
-            pool,
+            sessions: AuthSessions::new(pool),
             credential_home,
             bootstrap_path,
         }
     }
 
-    /// Answer one `GET /api/auth/status`.
-    pub async fn status(&self, _request: StatusRequest<'_>) -> Response<Body> {
-        let _ = (&self.pool, &self.credential_home, &self.bootstrap_path);
-        not_implemented()
+    /// Answer one `GET /api/auth/status`: 200 `{"authenticated": <bool>}`, or the global
+    /// handler's answer when the cookie lookup fails.
+    pub async fn status(&self, request: StatusRequest<'_>) -> Response<Body> {
+        match self.authenticated(&request).await {
+            Ok(true) => json_response(StatusCode::OK, AUTHENTICATED_BODY),
+            Ok(false) => json_response(StatusCode::OK, UNAUTHENTICATED_BODY),
+            Err(error) => global_handler_answer("GET", "/api/auth/status", &error),
+        }
     }
 
-    /// Answer one `POST /api/auth/logout`.
-    pub async fn logout(&self, _headers: &HeaderMap) -> Response<Body> {
-        not_implemented()
+    /// Answer one `POST /api/auth/logout`: delete the row a truthy `gobby_session` cookie
+    /// names, whatever its expiry, then 200 `{"ok": true}` clearing the cookie. Every other
+    /// credential is ignored (`src/gobby/servers/routes/auth.py:181-192`).
+    pub async fn logout(&self, headers: &HeaderMap) -> Response<Body> {
+        if let Some(token) = session_cookie(headers).filter(|token| !token.is_empty())
+            && let Err(error) = self.sessions.delete(&token).await
+        {
+            return global_handler_answer("POST", "/api/auth/logout", &error);
+        }
+        let mut response = json_response(StatusCode::OK, LOGGED_OUT_BODY);
+        if let Ok(value) = HeaderValue::from_str(&cleared_cookie(OffsetDateTime::now_utc())) {
+            response.headers_mut().insert(SET_COOKIE, value);
+        }
+        response
+    }
+
+    /// `AuthService.is_request_authenticated` in `authenticate`'s order
+    /// (`src/gobby/servers/auth_service.py:296-331`, `:461-480`).
+    async fn authenticated(&self, request: &StatusRequest<'_>) -> anyhow::Result<bool> {
+        let headers = request.headers;
+        let cookie = session_cookie(headers);
+        // A class B cookie is decided before anything else (`:297-300`). The front door
+        // declines every class B request to Python, so one that reaches this handler is one
+        // no registry here admitted: `session_invalid`, without a query.
+        if cookie
+            .as_deref()
+            .is_some_and(|token| token.starts_with(BROWSER_COOKIE_PREFIX))
+        {
+            return Ok(false);
+        }
+        let break_glass = self.credential_home.as_deref().is_some_and(|home| {
+            break_glass_admits(
+                home,
+                &BreakGlassRequest {
+                    peer: request.peer,
+                    websocket: false,
+                    headers,
+                },
+            )
+        });
+        // `_machine_bearer_selects_session` (`:324-331`, `:537-552`): a session selector
+        // beside a credential that names no session is refused.
+        if presents_session_selector(headers)
+            && (break_glass
+                || request.stamped
+                || presents_machine_bearer(&self.bootstrap_path, headers).await)
+        {
+            return Ok(false);
+        }
+        // `_legacy_rejection` (`:461-480`).
+        if break_glass || request.stamped {
+            return Ok(true);
+        }
+        // A bearer-scheme `Authorization` decides before the cookie. A bare `Bearer` is
+        // `missing_auth`; any other token is refused, because no capability may read status
+        // (`_classify_agent_token`, `:652-672`), and an unstamped key is no key.
+        if bearer_token(headers).is_some() {
+            return Ok(false);
+        }
+        match cookie {
+            Some(token) => self.sessions.validate(&token).await,
+            None => Ok(false),
+        }
     }
 }
 
-fn not_implemented() -> Response<Body> {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+/// Starlette's `delete_cookie(key=COOKIE_NAME, path="/")` line at `now`: an empty quoted
+/// value, `expires` now as an IMF-fixdate, `Max-Age=0`, `Path=/`, `SameSite=lax`, in
+/// `Morsel`'s sorted attribute order.
+fn cleared_cookie(now: OffsetDateTime) -> String {
+    let date = time::format_description::parse(IMF_FIXDATE)
+        .ok()
+        .and_then(|format| now.format(&format).ok())
+        .unwrap_or_default();
+    format!("{SESSION_COOKIE}=\"\"; expires={date}; Max-Age=0; Path=/; SameSite=lax")
+}
+
+/// Python's global handler answer for an uncaught error on `method path`.
+fn global_handler_answer(method: &str, path: &str, error: &anyhow::Error) -> Response<Body> {
+    if pool_unavailable(error) {
+        tracing::warn!(
+            method,
+            path,
+            error = %error,
+            "Hub temporarily unavailable for HTTP request"
+        );
+        json_response(StatusCode::SERVICE_UNAVAILABLE, HUB_UNAVAILABLE_BODY)
+    } else {
+        tracing::error!(method, path, error = ?error, "Unhandled exception in HTTP server");
+        json_response(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
+    }
+}
+
+/// `is_pool_unavailable` (`src/gobby/storage/hub/postgres_pool.py:114-142`) over the error
+/// chain: a pool that could not hand out a connection, or a driver error whose SQLSTATE is a
+/// connection, transaction-rollback, resource or shutdown class. A driver error with no
+/// SQLSTATE counts when the connection closed or its I/O failed, the failures Python's message
+/// markers name. Everything else, a missing table included, is not an outage.
+pub(crate) fn pool_unavailable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(pool) = cause.downcast_ref::<PoolError>() {
+            return matches!(
+                pool,
+                PoolError::Unavailable { .. } | PoolError::AcquireTimeout | PoolError::Closed
+            );
+        }
+        cause
+            .downcast_ref::<tokio_postgres::Error>()
+            .is_some_and(driver_outage)
+    })
+}
+
+fn driver_outage(error: &tokio_postgres::Error) -> bool {
+    match error.code() {
+        Some(state) => {
+            let code = state.code();
+            ["08", "40", "53"]
+                .iter()
+                .any(|class| code.starts_with(class))
+                || matches!(code, "57P01" | "57P02" | "57P03" | "57P05")
+        }
+        None => {
+            error.is_closed()
+                || std::error::Error::source(error)
+                    .is_some_and(|source| source.is::<std::io::Error>())
+        }
+    }
+}
+
+fn json_response(status: StatusCode, body: &'static str) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
 }
