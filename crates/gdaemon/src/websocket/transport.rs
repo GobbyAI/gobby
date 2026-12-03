@@ -836,7 +836,7 @@ impl NativeWs {
                     .await;
             }
             (registry, _) => {
-                self.serve_raw(&mut relay, entry, registry).await;
+                self.serve_raw(&mut relay, registry).await;
             }
         }
         self.release(&captured.generation, id);
