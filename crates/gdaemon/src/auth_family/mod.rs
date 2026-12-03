@@ -9,6 +9,7 @@ pub mod liveness;
 pub mod login;
 pub mod password;
 pub mod sessions;
+pub mod sign_in;
 pub mod status;
 
 #[cfg(test)]

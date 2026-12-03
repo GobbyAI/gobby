@@ -184,9 +184,9 @@ fn execution_claims(execution: &str) -> AgentClaims {
 
 /// Revokes the managed execution's principal when dropped, so its login role never outlives
 /// the test, whether it passes or fails.
-struct PrincipalGuard {
-    client: postgres::Client,
-    execution_id: String,
+pub(super) struct PrincipalGuard {
+    pub(super) client: postgres::Client,
+    pub(super) execution_id: String,
 }
 
 impl Drop for PrincipalGuard {

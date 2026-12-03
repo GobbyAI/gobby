@@ -20,6 +20,8 @@ mod auth_keys;
 #[cfg(test)]
 mod auth_login;
 #[cfg(test)]
+mod auth_sign_in;
+#[cfg(test)]
 mod auth_status;
 mod b64_json;
 mod backend;
