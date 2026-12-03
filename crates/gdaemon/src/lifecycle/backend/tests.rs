@@ -457,20 +457,47 @@ async fn assert_admission_resets_on_exit(
         assert!(admission.snapshot().opened_worker_live);
         // A lifecycle claim entering now, while admission reads Open.
         let admitted = control.admitted_under();
+        let mut late_commit = None;
         if let Some(loss) = loss {
             loss.publish();
+            // Review finding 3, round 2: a claim admitted under the lifetime commits after its
+            // loss is published, before the supervisor sees the loss or takes the generation.
+            let reservation = control.begin_admitted(Instant::now(), admitted);
+            late_commit = Some(reservation.is_ok_and(|reservation| {
+                reservation
+                    .hand_off(crate::lifecycle::stop::control::StopRequest {
+                        intent: crate::lifecycle::stop::control::StopIntent::Restart,
+                        drain_terminals: false,
+                        source: "http_restart",
+                        marker: None,
+                    })
+                    .is_ok()
+            }));
         } else {
             stop.send_replace(true);
         }
-        Ok::<_, anyhow::Error>((generation, admitted))
+        Ok::<_, anyhow::Error>((generation, admitted, late_commit))
     };
     let (exit, entered) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), interrupt)
     })
     .await?;
+    let (generation, admitted, late_commit) = entered?;
+    assert_ne!(
+        late_commit,
+        Some(true),
+        "a claim committed its stop after its lease lifetime's loss was published"
+    );
     assert_eq!(exit?, expected_exit);
-    let (generation, admitted) = entered?;
     if expected_exit == SupervisorExit::LeaseLost {
+        let mut requests = supervisor
+            .stop_requests
+            .try_lock()
+            .expect("the lifetime released the stop requests");
+        assert!(
+            requests.try_recv().is_none(),
+            "a stop of the lost lifetime is still queued for the next one"
+        );
         // Review finding 3: a preflight delayed across the lease loss commits nothing.
         assert!(
             matches!(

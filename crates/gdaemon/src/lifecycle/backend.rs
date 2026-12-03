@@ -368,11 +368,15 @@ impl BackendSupervisor {
     /// error; a stop during the gate is a stop.
     ///
     /// The lifetime's start and end each retire the stop control's admission, so a lifecycle
-    /// claim admitted under another lifetime commits nothing in this one.
+    /// claim admitted under another lifetime commits nothing in this one, and its end drops
+    /// an admitted stop it left queued.
     pub async fn run(&mut self, shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
         self.stop.retire_admission();
         let exit = self.run_lifetime(shutdown).await;
-        self.stop.retire_admission();
+        match self.stop_requests.try_lock() {
+            Ok(mut requests) => requests.end_lifetime(),
+            Err(_) => self.stop.retire_admission(),
+        }
         exit
     }
 
@@ -404,6 +408,7 @@ impl BackendSupervisor {
                 return standby;
             }
             let loss = guard.loss();
+            self.stop.bind_lease(loss.watch());
             if let Some(gate) = self.gate.clone() {
                 let mut requests = self
                     .stop_requests

@@ -154,6 +154,7 @@ impl BackendSupervisor {
             stop_id,
             ticket,
             handoff_guard,
+            ..
         } = stop;
         // W0: `begin` fenced the generation; its exchange driver drains through W2 and W3.
         let exchange = self.take_for_stop();

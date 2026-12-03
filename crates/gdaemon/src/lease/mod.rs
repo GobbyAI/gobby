@@ -73,6 +73,11 @@ impl LeaseLoss {
             held
         });
     }
+
+    /// A receiver of the lease watch with its current value marked seen.
+    pub fn watch(&self) -> watch::Receiver<LeaseState> {
+        self.0.subscribe()
+    }
 }
 
 /// One lifetime of the services that run under this lease. While it is open, nothing else
