@@ -1,12 +1,14 @@
 //! The predecessor write fence both daemons run before a lease-scoped write.
 //!
-//! The contract lives in `assets/write_fence.json`, which the Python worker reads as it is.
-//! A guarded transaction runs its SET TRANSACTION characteristics, then the contract's two
+//! The contract lives in `assets/write_fence.json`. The Python worker keeps its own copy of
+//! the texts, and a Python test holds the copy equal to the file. A guarded transaction opens
+//! in READ COMMITTED, whatever the connection defaults to, then runs the contract's two
 //! commands in order: the shared transaction lock on the deployment's terminal fence, then the
-//! epoch read. The read is its own statement, so under READ COMMITTED it takes a snapshot after
-//! the lock was granted. Both results are checked before any business SQL, and the shared lock
-//! is held until COMMIT or ROLLBACK, so a successor's exclusive gate waits for the transaction
-//! or terminates it, and a transaction that starts after the rotation reads the new epoch and
+//! epoch read. The read is its own statement, so it takes a snapshot after the lock was
+//! granted. Both results are checked before any business SQL, and the shared lock is held until
+//! COMMIT or ROLLBACK. A successor with the same deployment token rotates the epoch when it
+//! takes the lease, before its gate. The gate's exclusive lock then waits for the transaction or
+//! terminates it, and a transaction that starts after the rotation reads the new epoch and
 //! refuses.
 
 use std::sync::OnceLock;
@@ -155,14 +157,17 @@ pub mod sync {
         Server(#[from] postgres::Error),
     }
 
-    /// Opens a transaction, runs the prelude, then `f`; commits on `Ok`. Any error rolls the
-    /// transaction back when it drops, which releases the shared lock.
+    /// Opens a READ COMMITTED transaction, runs the prelude, then `f`; commits on `Ok`. Any
+    /// error rolls the transaction back when it drops, which releases the shared lock.
     pub fn transaction<T>(
         client: &mut postgres::Client,
         fence: &WriteFence,
         f: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T, postgres::Error>,
     ) -> Result<T, GuardedError> {
-        let mut transaction = client.transaction()?;
+        let mut transaction = client
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::ReadCommitted)
+            .start()?;
         let prelude = prelude();
         transaction.query_one(prelude.lock.as_str(), &[&fence.key()])?;
         let found = transaction

@@ -2,16 +2,17 @@
 
 gdaemon spawns its Python worker while it holds the deployment lease and hands the worker
 that lease's epoch. The worker arms the fence with it once, before any runner pool exists.
-Every mutating transaction of an armed worker then opens with two commands: a shared
-transaction lock on the deployment terminal fence, then a fresh READ COMMITTED read of the
-deployment's epoch. A successor's gate takes that key exclusively and bumps the epoch, so a
-predecessor transaction either holds the shared lock and keeps the gate waiting until it
-ends, or reaches its epoch read after the bump and refuses with
-``StaleDeploymentAuthority``.
+Every mutating transaction of an armed worker then opens with three commands: READ
+COMMITTED, whatever the connection defaults to, then a shared transaction lock on the
+deployment terminal fence, then a fresh read of the deployment's epoch. A successor with
+the same deployment token bumps the epoch when it takes the lease. Its gate then takes the
+fence key exclusively and ends the predecessor sessions that keep it waiting. A predecessor
+transaction therefore finishes or is ended before the gate passes, or reads the bumped epoch
+and refuses with ``StaleDeploymentAuthority``.
 
-The lock text, the epoch text and the key purpose are the shared contract in
-``crates/gcore/assets/write_fence.json``. Nothing here runs until a worker arms it: an
-unarmed process sends no extra statement.
+The lock text, the epoch text and the key purpose are copies of the shared contract in
+``crates/gcore/assets/write_fence.json``, and a test holds them equal. Nothing here runs
+until a worker arms it: an unarmed process sends no extra statement.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ from psycopg.rows import tuple_row
 from gobby.deployment import deployment_advisory_key
 
 FENCE_PURPOSE = "agent-terminal-transition"
+# Under REPEATABLE READ the epoch read would reuse the snapshot the lock wait began with.
+ISOLATION_SQL = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
 LOCK_SQL = "SELECT pg_advisory_xact_lock_shared(%s)"
 EPOCH_SQL = "SELECT fencing_epoch FROM deployment_runtime WHERE deployment_token = %s"
 EPOCH_ENV = "GOBBY_WORKER_FENCING_EPOCH"
@@ -100,13 +103,14 @@ def runner_fence(deployment_token: str) -> WriteFence | None:
 
 
 def check(conn: psycopg.Connection[Any], fence: WriteFence) -> None:
-    """Run the two prelude commands inside the caller's open transaction.
+    """Run the prelude inside the caller's open transaction, ahead of its first query.
 
-    Both are pipelined into one round trip, and both results are drained and checked
-    before the caller sends anything else. The server runs them in order, so the epoch
-    read takes its snapshot after the lock is granted.
+    The commands are pipelined into one round trip, and their results are drained and
+    checked before the caller sends anything else. The server runs them in order, so the
+    epoch read takes its snapshot after the lock is granted.
     """
     with conn.pipeline():
+        conn.execute(ISOLATION_SQL)
         lock = conn.cursor(row_factory=tuple_row)
         epoch = conn.cursor(row_factory=tuple_row)
         lock.execute(LOCK_SQL, (fence.key,))
@@ -117,6 +121,7 @@ def check(conn: psycopg.Connection[Any], fence: WriteFence) -> None:
 async def check_async(conn: psycopg.AsyncConnection[Any], fence: WriteFence) -> None:
     """The async form of ``check``, for the worker's dedicated async connections."""
     async with conn.pipeline():
+        await conn.execute(ISOLATION_SQL)
         lock = conn.cursor(row_factory=tuple_row)
         epoch = conn.cursor(row_factory=tuple_row)
         await lock.execute(LOCK_SQL, (fence.key,))

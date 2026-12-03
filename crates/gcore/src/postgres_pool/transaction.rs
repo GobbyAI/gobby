@@ -11,9 +11,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use tokio_postgres::Row;
 use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::types::ToSql;
+use tokio_postgres::{IsolationLevel, Row};
 
 use super::fence::Binding;
 use super::row::RowError;
@@ -198,8 +198,9 @@ impl Pool {
     /// The two lifetimes in `f`'s argument are independent: tying them
     /// (`&'t Transaction<'t>`) fails the `Send` check of a spawned call.
     ///
-    /// On an armed pool the write fence's prelude runs first (see [`crate::write_fence`]); a
-    /// revoked pool refuses before its checkout, and a dormant pool sends nothing extra.
+    /// On an armed pool the transaction is READ COMMITTED and the write fence's prelude runs
+    /// first (see [`crate::write_fence`]); a revoked pool refuses before its checkout, and a
+    /// dormant pool sends nothing extra.
     pub async fn transaction<T, E, F>(&self, lock: Option<&dyn LockTarget>, f: F) -> Result<T, E>
     where
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
@@ -238,8 +239,14 @@ impl Pool {
             let object = checkout
                 .object
                 .insert(self.get().await.map_err(TransactionError::from)?);
+            // The fence's epoch read is fresh only under READ COMMITTED, so a guarded
+            // transaction opens in it whatever the connection defaults to.
+            let mut opening = object.build_transaction();
+            if fence.is_some() {
+                opening = opening.isolation_level(IsolationLevel::ReadCommitted);
+            }
             let transaction = Transaction {
-                inner: object.transaction().await.map_err(TransactionError::from)?,
+                inner: opening.start().await.map_err(TransactionError::from)?,
                 failed: AtomicBool::default(),
                 locks: Mutex::default(),
                 callbacks: Mutex::default(),

@@ -276,10 +276,10 @@ class PostgresHubDatabase:
         """Open a transaction with server-enforced local operation bounds."""
         if statement_timeout_ms <= 0 or lock_timeout_ms <= 0:
             raise ValueError("Transaction bounds must be positive milliseconds")
+        if repeatable_read_read_only:
+            self._refuse_nested_snapshot()
         if ambient_transaction(self) is not None:
             with self.transaction() as txn:
-                if repeatable_read_read_only:
-                    txn.execute(_postgres_pool.READ_ONLY_SNAPSHOT_SQL)
                 native = cast(_postgres_pool._PostgresTransaction, txn)
                 with native._deadline.bounds(statement_timeout_ms, lock_timeout_ms):
                     yield txn
@@ -287,18 +287,24 @@ class PostgresHubDatabase:
 
         # A new transaction sets its characteristics and bounds before the fence prelude,
         # so the prelude's lock wait is bounded too.
-        @contextmanager
-        def opener(*, immediate: bool, lock: LockTarget | None) -> Iterator[Transaction]:
-            with self._native_transaction(
-                immediate=immediate,
-                lock=lock,
-                read_only_snapshot=repeatable_read_read_only,
-                bounds=(statement_timeout_ms, lock_timeout_ms),
-            ) as txn:
-                yield txn
-
+        opener = partial(
+            self._native_transaction,
+            read_only_snapshot=repeatable_read_read_only,
+            bounds=(statement_timeout_ms, lock_timeout_ms),
+        )
         with _postgres_pool.transaction(self, opener, immediate=True) as txn:
             yield txn
+
+    @contextmanager
+    def read_only_snapshot(self) -> Iterator[Transaction]:
+        self._refuse_nested_snapshot()
+        opener = partial(self._native_transaction, read_only_snapshot=True)
+        with _postgres_pool.transaction(self, opener, immediate=True) as txn:
+            yield txn
+
+    def _refuse_nested_snapshot(self) -> None:
+        if ambient_transaction(self) is not None:
+            raise RuntimeError("a read-only snapshot cannot join an open transaction")
 
     @contextmanager
     def transaction_immediate(self, lock: LockTarget) -> Iterator[Transaction]:

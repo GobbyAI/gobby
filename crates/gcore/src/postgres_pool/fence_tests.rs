@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio_postgres::NoTls;
 
 use super::*;
@@ -344,28 +344,47 @@ async fn carried_spawn_keeps_the_request_binding() -> Result<()> {
 /// committed: the read is a separate statement, with a snapshot taken after the grant.
 #[tokio::test]
 async fn epoch_read_follows_the_lock_grant() -> Result<()> {
-    queued_write_refuses("gobby-gdaemon-fence-queued", "").await
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let outcome = queued_write(&url, "gobby-gdaemon-fence-queued", "").await?;
+    assert_eq!(outcome, (Some(ROTATED), Vec::new()));
+    Ok(())
 }
 
 /// The fence sets READ COMMITTED itself: under a connection default of REPEATABLE READ the
 /// epoch read would reuse the snapshot the lock wait began with, and the write would commit.
 #[tokio::test]
 async fn epoch_read_follows_the_lock_grant_under_a_repeatable_read_default() -> Result<()> {
-    queued_write_refuses(
-        "gobby-gdaemon-fence-queued-rr",
-        "%20-cdefault_transaction_isolation%3Drepeatable%5C%20read",
-    )
-    .await
-}
-
-/// Queues one armed write behind an exclusive holder that rotates the epoch, on a pool whose
-/// connections add `options` to their startup options.
-async fn queued_write_refuses(name: &'static str, options: &str) -> Result<()> {
     let Some(url) = database_url() else {
         return Ok(());
     };
-    let scratch = Scratch::open(&url, true).await?;
-    let (barrier, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let outcome = queued_write(
+        &url,
+        "gobby-gdaemon-fence-queued-rr",
+        "%20-cdefault_transaction_isolation%3Drepeatable%5C%20read",
+    )
+    .await?;
+    assert_eq!(outcome, (Some(ROTATED), Vec::new()));
+    Ok(())
+}
+
+/// The refusal of a write bound to epoch 1 that saw the rotation to epoch 2.
+const ROTATED: StaleAuthority = StaleAuthority {
+    expected: Some(1),
+    found: Some(2),
+};
+
+/// Queues one armed write behind an exclusive holder that rotates the epoch, on a pool whose
+/// connections add `options` to their startup options. Returns the write's refusal and the
+/// rows written.
+async fn queued_write(
+    url: &str,
+    name: &'static str,
+    options: &str,
+) -> Result<(Option<StaleAuthority>, Vec<String>)> {
+    let scratch = Scratch::open(url, true).await?;
+    let (barrier, connection) = tokio_postgres::connect(url, NoTls).await?;
     tokio::spawn(connection);
     let key = scratch.fence(0).key();
     barrier.batch_execute("BEGIN").await?;
@@ -401,18 +420,9 @@ async fn queued_write_refuses(name: &'static str, options: &str) -> Result<()> {
         )
         .await?;
     barrier.batch_execute("COMMIT").await?;
-    let refused = queued.await?;
-
-    assert_eq!(
-        stale(refused),
-        Some(StaleAuthority {
-            expected: Some(1),
-            found: Some(2)
-        }),
-        "the queued transaction saw the rotation committed before its grant"
-    );
-    assert!(scratch.written().await?.is_empty());
-    scratch.close().await
+    let outcome = (stale(queued.await?), scratch.written().await?);
+    scratch.close().await?;
+    Ok(outcome)
 }
 
 /// Waits until the backend named `name` is blocked on an advisory lock.
@@ -443,41 +453,4 @@ fn stale_authority_is_not_a_pool_outage() {
         !matches!(error, TransactionError::Pool(_)),
         "stale authority never reads as an unavailable pool"
     );
-}
-
-/// The prelude's cost per transaction, armed against dormant, on one warm connection.
-/// Run explicitly: `-E 'test(prelude_latency)' --run-ignored only`.
-#[tokio::test]
-#[ignore = "a measurement, not a check"]
-async fn prelude_latency() -> Result<()> {
-    let url = database_url().context("DATABASE_URL")?;
-    let scratch = Scratch::open(&url, true).await?;
-    let dormant = scratch.pool()?;
-    let armed = scratch.pool()?.with_fence(scratch.fence(1));
-    let mut report = Vec::new();
-    for (name, pool) in [("dormant", &dormant), ("armed", &armed)] {
-        let mut samples = Vec::with_capacity(600);
-        for round in 0..600 {
-            let started = Instant::now();
-            pool.transaction(None, async |txn| {
-                txn.query_one("SELECT 1", &[]).await.map(drop)
-            })
-            .await?;
-            if round >= 100 {
-                samples.push(started.elapsed());
-            }
-        }
-        samples.sort();
-        let at = |quantile: f64| {
-            samples[((samples.len() as f64 * quantile) as usize).min(samples.len() - 1)]
-        };
-        report.push(format!(
-            "{name}: n={} p50={:?} p95={:?}",
-            samples.len(),
-            at(0.50),
-            at(0.95)
-        ));
-    }
-    eprintln!("write fence prelude latency: {}", report.join("; "));
-    scratch.close().await
 }
