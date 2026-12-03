@@ -10,6 +10,8 @@ mod liveness;
 mod login;
 #[path = "auth_family/sessions.rs"]
 mod sessions;
+#[path = "auth_family/sign_in_consume.rs"]
+mod sign_in_consume;
 #[path = "auth_family/sign_in_mint.rs"]
 mod sign_in_mint;
 #[path = "auth_family/status.rs"]

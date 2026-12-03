@@ -20,8 +20,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::Body;
 use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, HOST, ORIGIN, USER_AGENT};
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::auth_family::limiter::MonotonicClock;
@@ -43,60 +44,61 @@ use super::sessions::waiting_an_hour;
 use crate::fixture_database::ready_database;
 
 /// The user of the stamped key, with no row anywhere.
-const STAMP_USER: &str = "58000000-0000-4000-8000-000000000001";
-const STAMP_KEY: &str = "58000000-0000-4000-8000-0000000000f1";
+pub(super) const STAMP_USER: &str = "58000000-0000-4000-8000-000000000001";
+pub(super) const STAMP_KEY: &str = "58000000-0000-4000-8000-0000000000f1";
 /// The owner of this daemon's machine.
-const LOCAL_USER: &str = "58000000-0000-4000-8000-000000000002";
+pub(super) const LOCAL_USER: &str = "58000000-0000-4000-8000-000000000002";
 /// The owner of the machine the managed capabilities name.
-const MANAGED_USER: &str = "58000000-0000-4000-8000-000000000003";
+pub(super) const MANAGED_USER: &str = "58000000-0000-4000-8000-000000000003";
 /// The user signed in by cookie, who owns no machine.
-const COOKIE_USER: &str = "58000000-0000-4000-8000-000000000004";
-const LOCAL_MACHINE: &str = "58100000-0000-4000-8000-000000000001";
-const MANAGED_MACHINE: &str = "58100000-0000-4000-8000-000000000002";
+pub(super) const COOKIE_USER: &str = "58000000-0000-4000-8000-000000000004";
+pub(super) const LOCAL_MACHINE: &str = "58100000-0000-4000-8000-000000000001";
+pub(super) const MANAGED_MACHINE: &str = "58100000-0000-4000-8000-000000000002";
 /// A machine with no row, so with no owner.
-const UNREGISTERED_MACHINE: &str = "58100000-0000-4000-8000-0000000000aa";
-const PROJECT: &str = "58200000-0000-4000-8000-000000000001";
-const OTHER_PROJECT: &str = "58200000-0000-4000-8000-0000000000aa";
+pub(super) const UNREGISTERED_MACHINE: &str = "58100000-0000-4000-8000-0000000000aa";
+pub(super) const PROJECT: &str = "58200000-0000-4000-8000-000000000001";
+pub(super) const OTHER_PROJECT: &str = "58200000-0000-4000-8000-0000000000aa";
 /// A live session, number 1 of its project, and an expired one.
-const SESSION: &str = "58300000-0000-4000-8000-000000000001";
-const ENDED_SESSION: &str = "58300000-0000-4000-8000-000000000002";
-const RUN: &str = "58400000-0000-4000-8000-000000000001";
-const DONE_RUN: &str = "58400000-0000-4000-8000-000000000002";
+pub(super) const SESSION: &str = "58300000-0000-4000-8000-000000000001";
+pub(super) const ENDED_SESSION: &str = "58300000-0000-4000-8000-000000000002";
+pub(super) const RUN: &str = "58400000-0000-4000-8000-000000000001";
+pub(super) const DONE_RUN: &str = "58400000-0000-4000-8000-000000000002";
 
-const SIGNING_KEY: [u8; 32] = [0x58; 32];
-const BREAK_GLASS: &str = "sign-in-test-break-glass";
-const COOKIE_TOKEN: &str = "sign-in-test-cookie";
-const EXPIRED_COOKIE_TOKEN: &str = "sign-in-test-expired-cookie";
+pub(super) const SIGNING_KEY: [u8; 32] = [0x58; 32];
+pub(super) const BREAK_GLASS: &str = "sign-in-test-break-glass";
+pub(super) const COOKIE_TOKEN: &str = "sign-in-test-cookie";
+pub(super) const EXPIRED_COOKIE_TOKEN: &str = "sign-in-test-expired-cookie";
 
-const LISTENER: &str = "127.0.0.1:60887";
-const LOOPBACK_ORIGIN: &str = "http://127.0.0.1:60887";
+pub(super) const LISTENER: &str = "127.0.0.1:60887";
+pub(super) const LOOPBACK_ORIGIN: &str = "http://127.0.0.1:60887";
 /// `_LINK_TTL` (`src/gobby/servers/routes/browser_sign_in.py:34`).
-const LINK_TTL: Duration = Duration::from_secs(120);
+pub(super) const LINK_TTL: Duration = Duration::from_secs(120);
 /// The live links that refuse another (`src/gobby/servers/routes/browser_sign_in.py:156`).
-const MAX_PENDING: usize = 1024;
+pub(super) const MAX_PENDING: usize = 1024;
 
-const NO_ORIGIN: &str = "Loopback origin required";
-const NO_PRINCIPAL: &str = "Verified operator or managed credential required";
-const TOO_MANY: &str = "Too many pending links";
+pub(super) const NO_ORIGIN: &str = "Loopback origin required";
+pub(super) const NO_PRINCIPAL: &str = "Verified operator or managed credential required";
+pub(super) const TOO_MANY: &str = "Too many pending links";
 
 /// `require_hub_database`'s 503 (`src/gobby/servers/routes/_database.py:22-25`).
-const NO_DATABASE_BODY: &str = r#"{"detail":"Database not available"}"#;
+pub(super) const NO_DATABASE_BODY: &str = r#"{"detail":"Database not available"}"#;
 /// The global handler's pool-outage 503 (`src/gobby/servers/exception_handlers.py:107-119`).
-const HUB_UNAVAILABLE_BODY: &str = r#"{"status":"error","message":"Hub temporarily unavailable"}"#;
+pub(super) const HUB_UNAVAILABLE_BODY: &str =
+    r#"{"status":"error","message":"Hub temporarily unavailable"}"#;
 /// The global handler's 500 (`src/gobby/servers/exception_handlers.py:133-145`).
-const INTERNAL_ERROR_BODY: &str =
+pub(super) const INTERNAL_ERROR_BODY: &str =
     r#"{"status":"error","message":"Internal server error","error_logged":true}"#;
 
 /// A monotonic clock that moves only when a test advances it.
 #[derive(Clone)]
-struct TestClock(Arc<Mutex<Instant>>);
+pub(super) struct TestClock(Arc<Mutex<Instant>>);
 
 impl TestClock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Arc::new(Mutex::new(Instant::now())))
     }
 
-    fn advance(&self, by: Duration) {
+    pub(super) fn advance(&self, by: Duration) {
         *self.0.lock().expect("clock") += by;
     }
 }
@@ -107,7 +109,7 @@ impl MonotonicClock for TestClock {
     }
 }
 
-fn runtime() -> Runtime {
+pub(super) fn runtime() -> Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -128,10 +130,10 @@ fn pool_for(url: &str) -> Pool {
 
 /// Sign-in with its links, its clock and a Gobby home that holds the signing key and the
 /// break-glass credential.
-struct Door {
-    sign_in: SignIn<TestClock>,
-    links: Arc<SignInLinks<TestClock>>,
-    clock: TestClock,
+pub(super) struct Door {
+    pub(super) sign_in: SignIn<TestClock>,
+    pub(super) links: Arc<SignInLinks<TestClock>>,
+    pub(super) clock: TestClock,
     runtime: Runtime,
     _home: TempDir,
 }
@@ -139,7 +141,7 @@ struct Door {
 impl Door {
     /// Sign-in over the hub at `url`, or with no hub database, with `machine` as this daemon's
     /// machine. The pool lives on this door's runtime, which drives its connections.
-    fn new(url: Option<&str>, machine: &str) -> Self {
+    pub(super) fn new(url: Option<&str>, machine: &str) -> Self {
         let runtime = runtime();
         let pool = url.map(|url| Arc::new(runtime.block_on(async { pool_for(url) })));
         let home = tempfile::tempdir().expect("a Gobby home");
@@ -162,20 +164,20 @@ impl Door {
     }
 
     /// Sign-in with no hub database at all.
-    fn without_hub() -> Self {
+    pub(super) fn without_hub() -> Self {
         Self::new(None, LOCAL_MACHINE)
     }
 
-    fn on<T>(&self, future: impl Future<Output = T>) -> T {
+    pub(super) fn on<T>(&self, future: impl Future<Output = T>) -> T {
         self.runtime.block_on(future)
     }
 
-    fn send(&self, call: &Call) -> Answer {
+    pub(super) fn send(&self, call: &Call) -> Answer {
         self.on(send(&self.sign_in, call))
     }
 
     /// The link a successful mint on [`LOOPBACK_ORIGIN`] stored.
-    fn link(&self, label: &str, answer: &Answer) -> PendingLink {
+    pub(super) fn link(&self, label: &str, answer: &Answer) -> PendingLink {
         let token = answer.token(label, LOOPBACK_ORIGIN);
         self.links
             .get(&sha256_hex(&token))
@@ -183,7 +185,7 @@ impl Door {
     }
 
     /// The principal a successful mint verified.
-    fn principal(&self, label: &str, call: &Call) -> Principal {
+    pub(super) fn principal(&self, label: &str, call: &Call) -> Principal {
         self.link(label, &self.send(call)).principal
     }
 }
@@ -200,14 +202,14 @@ fn write_break_glass(home: &Path) {
 
 /// A run database with three users, two owned machines, a live and an expired session, and a
 /// running and a finished agent run.
-struct Fixture {
-    client: postgres::Client,
-    run: RunDatabase,
+pub(super) struct Fixture {
+    pub(super) client: postgres::Client,
+    pub(super) run: RunDatabase,
 }
 
 impl Fixture {
     /// `None` after a skip line when `DATABASE_URL` is unset.
-    fn open() -> Option<Self> {
+    pub(super) fn open() -> Option<Self> {
         let run = ready_database()?;
         let mut client =
             connect_readwrite_without_grant(run.url()).expect("connect the run database");
@@ -238,21 +240,21 @@ impl Fixture {
         Some(Self { client, run })
     }
 
-    fn door(&self) -> Door {
+    pub(super) fn door(&self) -> Door {
         self.door_on(LOCAL_MACHINE)
     }
 
     /// Sign-in over this database on a daemon whose machine is `machine`.
-    fn door_on(&self, machine: &str) -> Door {
+    pub(super) fn door_on(&self, machine: &str) -> Door {
         Door::new(Some(self.run.url()), machine)
     }
 
-    fn execute(&mut self, statement: &str) {
+    pub(super) fn execute(&mut self, statement: &str) {
         self.client.batch_execute(statement).expect(statement);
     }
 
     /// Plant a session row of [`COOKIE_USER`] that expires `seconds` from now.
-    fn plant_cookie(&mut self, token: &str, seconds: f64) {
+    pub(super) fn plant_cookie(&mut self, token: &str, seconds: f64) {
         self.client
             .execute(
                 "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
@@ -264,7 +266,7 @@ impl Fixture {
     }
 
     /// The token hashes of every session row, sorted.
-    fn cookies(&mut self) -> Vec<String> {
+    pub(super) fn cookies(&mut self) -> Vec<String> {
         self.client
             .query(
                 "SELECT token_hash FROM auth_sessions ORDER BY token_hash",
@@ -279,9 +281,9 @@ impl Fixture {
 
 /// One mint request.
 #[derive(Clone)]
-struct Call {
+pub(super) struct Call {
     headers: HeaderMap,
-    stamp: Option<KeyIdentity>,
+    pub(super) stamp: Option<KeyIdentity>,
     peer: Option<IpAddr>,
     local: Option<SocketAddr>,
     https: bool,
@@ -289,7 +291,7 @@ struct Call {
 
 impl Call {
     /// A request with no credential from a loopback peer, its `Host` this listener's.
-    fn local() -> Self {
+    pub(super) fn local() -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static(LISTENER));
         Self {
@@ -302,7 +304,7 @@ impl Call {
     }
 
     /// [`Call::local`] with the front door's stamp, which signs in whatever the database says.
-    fn stamped() -> Self {
+    pub(super) fn stamped() -> Self {
         Self {
             stamp: Some(KeyIdentity {
                 user_id: STAMP_USER.to_owned(),
@@ -314,7 +316,7 @@ impl Call {
     }
 
     /// A managed caller presenting `token` with the identity headers it must bind.
-    fn managed(token: &str, owner: &[(&str, &str)]) -> Self {
+    pub(super) fn managed(token: &str, owner: &[(&str, &str)]) -> Self {
         Self::local()
             .with("authorization", &format!("Bearer {token}"))
             .with("x-gobby-session-id", SESSION)
@@ -323,7 +325,7 @@ impl Call {
     }
 
     /// The live agent run's caller.
-    fn run() -> Self {
+    pub(super) fn run() -> Self {
         Self::managed(
             &run_token(RUN, MANAGED_MACHINE),
             &[("x-gobby-agent-run-id", RUN)],
@@ -331,24 +333,24 @@ impl Call {
     }
 
     /// The live session's caller.
-    fn session() -> Self {
+    pub(super) fn session() -> Self {
         Self::managed(&session_token(SESSION, 3600), &[])
     }
 
-    fn break_glass() -> Self {
+    pub(super) fn break_glass() -> Self {
         Self::local().with_break_glass()
     }
 
-    fn with_break_glass(self) -> Self {
+    pub(super) fn with_break_glass(self) -> Self {
         self.with("x-gobby-break-glass", BREAK_GLASS)
     }
 
-    fn with(self, name: &str, value: &str) -> Self {
+    pub(super) fn with(self, name: &str, value: &str) -> Self {
         self.with_bytes(name, value.as_bytes())
     }
 
     /// Append one header, after any of the same name.
-    fn with_bytes(mut self, name: &str, value: &[u8]) -> Self {
+    pub(super) fn with_bytes(mut self, name: &str, value: &[u8]) -> Self {
         self.headers.append(
             HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
             HeaderValue::from_bytes(value).expect("a header value"),
@@ -356,19 +358,19 @@ impl Call {
         self
     }
 
-    fn with_all(self, pairs: &[(&str, &str)]) -> Self {
+    pub(super) fn with_all(self, pairs: &[(&str, &str)]) -> Self {
         pairs
             .iter()
             .fold(self, |call, (name, value)| call.with(name, value))
     }
 
-    fn without(mut self, name: &str) -> Self {
+    pub(super) fn without(mut self, name: &str) -> Self {
         self.headers.remove(name);
         self
     }
 
     /// Replace the `Host` header, or remove it with `None`.
-    fn host(self, value: Option<&[u8]>) -> Self {
+    pub(super) fn host(self, value: Option<&[u8]>) -> Self {
         let bare = self.without("host");
         match value {
             Some(value) => bare.with_bytes("host", value),
@@ -376,24 +378,35 @@ impl Call {
         }
     }
 
-    fn with_peer(self, peer: Option<&str>) -> Self {
+    pub(super) fn with_peer(self, peer: Option<&str>) -> Self {
         Self {
             peer: peer.map(|peer| peer.parse().expect("a peer address")),
             ..self
         }
     }
 
-    fn on_listener(self, local: Option<&str>) -> Self {
+    pub(super) fn on_listener(self, local: Option<&str>) -> Self {
         Self {
             local: local.map(address),
             ..self
         }
     }
 
-    fn over_tls(self) -> Self {
+    pub(super) fn over_tls(self) -> Self {
         Self {
             https: true,
             ..self
+        }
+    }
+
+    /// What the sign-in routes read from this request.
+    pub(super) fn request(&self) -> SignInRequest<'_> {
+        SignInRequest {
+            headers: &self.headers,
+            stamp: self.stamp.as_ref(),
+            peer: self.peer,
+            local: self.local,
+            https: self.https,
         }
     }
 }
@@ -433,7 +446,7 @@ fn owned_token(
     )
 }
 
-fn run_token(run: &str, machine: &str) -> String {
+pub(super) fn run_token(run: &str, machine: &str) -> String {
     owned_token(&SIGNING_KEY, "agent_run", Some(run), None, machine)
 }
 
@@ -448,7 +461,7 @@ fn session_token(session: &str, ttl_seconds: i64) -> String {
     )
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(super) fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -457,10 +470,10 @@ fn sha256_hex(text: &str) -> String {
 
 /// A whole answer: its status, every header but `Content-Length` in name order, and its body.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Outcome {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: String,
+pub(super) struct Outcome {
+    pub(super) status: u16,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: String,
 }
 
 /// An answer the route builds itself, which no cache may store.
@@ -478,12 +491,12 @@ fn route_answer(status: u16, body: String) -> Outcome {
     }
 }
 
-fn refused(status: u16, error: &str) -> Outcome {
+pub(super) fn refused(status: u16, error: &str) -> Outcome {
     route_answer(status, format!(r#"{{"error":"{error}"}}"#))
 }
 
 /// An answer built outside the route, with its content type alone.
-fn plain_answer(status: u16, body: &str) -> Outcome {
+pub(super) fn plain_answer(status: u16, body: &str) -> Outcome {
     Outcome {
         status,
         headers: vec![("content-type".to_owned(), "application/json".to_owned())],
@@ -491,12 +504,12 @@ fn plain_answer(status: u16, body: &str) -> Outcome {
     }
 }
 
-struct Answer(Outcome);
+pub(super) struct Answer(pub(super) Outcome);
 
 impl Answer {
     /// The token of a successful mint on `origin`, once the whole answer is the 200 Python
     /// renders around a `token_urlsafe(32)` token (`:135`, `:162-165`).
-    fn token(&self, label: &str, origin: &str) -> String {
+    pub(super) fn token(&self, label: &str, origin: &str) -> String {
         assert_eq!(self.0.status, 200, "{label}: {:?}", self.0);
         let token: String = self
             .0
@@ -525,7 +538,7 @@ impl Answer {
     }
 
     /// The origin of a minted link, or the whole refusal.
-    fn origin(&self) -> Result<String, Outcome> {
+    pub(super) fn origin(&self) -> Result<String, Outcome> {
         let link = self
             .0
             .body
@@ -539,15 +552,11 @@ impl Answer {
 }
 
 async fn send(sign_in: &SignIn<TestClock>, call: &Call) -> Answer {
-    let response = sign_in
-        .mint(SignInRequest {
-            headers: &call.headers,
-            stamp: call.stamp.as_ref(),
-            peer: call.peer,
-            local: call.local,
-            https: call.https,
-        })
-        .await;
+    Answer(outcome(sign_in.mint(call.request()).await).await)
+}
+
+/// Read a whole answer.
+pub(super) async fn outcome(response: Response<Body>) -> Outcome {
     let (parts, body) = response.into_parts();
     let bytes = body.collect().await.expect("read the body").to_bytes();
     let mut headers: Vec<(String, String)> = parts
@@ -560,11 +569,11 @@ async fn send(sign_in: &SignIn<TestClock>, call: &Call) -> Answer {
         })
         .collect();
     headers.sort();
-    Answer(Outcome {
+    Outcome {
         status: parts.status.as_u16(),
         headers,
         body: String::from_utf8(bytes.to_vec()).expect("a UTF-8 body"),
-    })
+    }
 }
 
 /// A labelled call's minted origin, or its refusal.
@@ -1413,7 +1422,7 @@ fn statements_wait_for_locks_without_a_bound() {
 
 /// Collects formatted log output.
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1427,8 +1436,21 @@ impl std::io::Write for Logs {
 }
 
 impl Logs {
+    /// Collect what this thread logs, from `INFO` up, while the guard lives.
+    pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
     /// Everything logged since the last call.
-    fn take(&self) -> String {
+    pub(super) fn take(&self) -> String {
         let bytes = std::mem::take(&mut *self.0.lock().expect("logs"));
         String::from_utf8(bytes).expect("UTF-8 logs")
     }
@@ -1442,15 +1464,7 @@ fn audit_line_names_the_principal_and_no_secret() {
     let Some(fx) = Fixture::open() else {
         return;
     };
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let (logs, _subscriber) = Logs::capture();
 
     let door = fx.door();
     for (label, call, principal) in [
@@ -1533,7 +1547,7 @@ fn operator_local() -> Principal {
 
 /// Issue a managed execution's principal under a fresh id, so its login role never collides with
 /// a leftover. The guard revokes it.
-fn issue_execution(fx: &mut Fixture) -> (String, PrincipalGuard) {
+pub(super) fn issue_execution(fx: &mut Fixture) -> (String, PrincipalGuard) {
     let execution_id = uuid::Uuid::new_v4().to_string();
     let password = format!("gobby-sign-in-test-{}", uuid::Uuid::new_v4().simple());
     fx.client
@@ -1552,7 +1566,7 @@ fn issue_execution(fx: &mut Fixture) -> (String, PrincipalGuard) {
 }
 
 /// The caller of a live managed execution.
-fn execution_call(execution: &str) -> Call {
+pub(super) fn execution_call(execution: &str) -> Call {
     Call::managed(
         &owned_token(
             &SIGNING_KEY,

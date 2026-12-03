@@ -30,7 +30,9 @@ use crate::front_door::admission::agent::{
     self, AGENT_RUN_HEADER, AgentRequest, CALLER_PROJECT_HEADER, MANAGED_EXECUTION_HEADER,
     SESSION_HEADER, TARGET_PROJECT_HEADER,
 };
-use crate::front_door::admission::browser::{hostname, is_loopback_host, netloc};
+use crate::front_door::admission::browser::{
+    BrowserTestingRegistry, hostname, is_loopback_host, netloc,
+};
 use crate::front_door::admission::cookie::{bearer_token, latin1, token_hash};
 use crate::front_door::admission::local::{BreakGlassRequest, break_glass_admits};
 use crate::front_door::admission::unix_now;
@@ -227,6 +229,19 @@ impl<C: MonotonicClock> SignIn<C> {
                 LINK_TTL.as_secs()
             ),
         )
+    }
+
+    /// Answer one `GET /api/auth/sign-in` whose raw query string is `query`. A managed caller's
+    /// session is minted in `registry`.
+    pub async fn consume(
+        &self,
+        _request: SignInRequest<'_>,
+        _query: Option<&str>,
+        _registry: &BrowserTestingRegistry,
+    ) -> Response<Body> {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+        response
     }
 
     /// `_principal` (`src/gobby/servers/routes/browser_sign_in.py:74-99`). A refused capability,
