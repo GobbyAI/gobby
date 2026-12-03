@@ -1,3 +1,4 @@
+mod actions;
 mod binding;
 
 use std::future::Future;

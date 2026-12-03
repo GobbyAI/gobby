@@ -1,7 +1,3 @@
-#[allow(dead_code)]
-#[path = "../../gcron/tests/support/mod.rs"]
-mod cron_fixture;
-
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::recovery_step::RecoverySlot;
@@ -14,7 +10,7 @@ use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::periodic::{AdmissionDeps, SegmentSpec};
 use uuid::Uuid;
 
-use cron_fixture::{TestDb, fixed_now, seed_job};
+use crate::cron_fixture::{TestDb, fixed_now, seed_job};
 
 fn prepare(
     runner: RunnerMode,

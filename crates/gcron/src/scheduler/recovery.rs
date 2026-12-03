@@ -39,11 +39,15 @@ pub(super) async fn reconcile(
          SET status = 'dispatched', completed_at = COALESCE(r.completed_at, $2), error = NULL
          FROM cron_jobs j
          WHERE j.id = r.cron_job_id AND r.machine_id = $1 AND r.status IN ('pending', 'running')
-           AND ((j.action_type = 'pipeline' AND EXISTS (
+           AND ((j.action_type = 'pipeline' AND r.agent_run_id IS NULL AND EXISTS (
                      SELECT 1 FROM pipeline_executions p WHERE p.id = r.pipeline_execution_id
+                       AND p.project_id = j.project_id
                        AND p.status IN ('pending', 'running', 'waiting_approval', 'interrupted')
-                 )) OR (j.action_type = 'agent_spawn' AND EXISTS (
-                     SELECT 1 FROM agent_runs a WHERE a.id = r.agent_run_id
+                 )) OR (j.action_type = 'agent_spawn' AND r.pipeline_execution_id IS NULL AND EXISTS (
+                     SELECT 1 FROM agent_runs a JOIN sessions s ON s.id = a.parent_session_id
+                     WHERE a.id = r.agent_run_id AND s.project_id = j.project_id
+                       AND s.machine_id = r.machine_id AND s.source = 'cron'
+                       AND s.external_id = 'cron-' || j.id::text || '-' || r.id::text || '-agent-spawn'
                        AND a.status IN ('queued', 'pending', 'running')
                  )))",
             &[&machine_id, &now],
@@ -159,7 +163,8 @@ async fn reconcile_spawn_identities(
                 AND a.status IN ('queued', 'pending', 'running')
                LEFT JOIN terminals t ON t.id = a.terminal_id
               WHERE r.machine_id = $1 AND r.status IN ('pending', 'running')
-                AND r.agent_run_id IS NULL AND j.action_type = 'agent_spawn'
+                AND r.agent_run_id IS NULL AND r.pipeline_execution_id IS NULL
+                AND j.action_type = 'agent_spawn'
          ) SELECT run_id, array_agg(agent_id ORDER BY agent_id),
                   CASE WHEN count(*) > 1 THEN 'ambiguous' ELSE min(reason) END
              FROM candidates GROUP BY run_id ORDER BY run_id",

@@ -1,17 +1,13 @@
-#[allow(dead_code)]
-#[path = "../../gcron/tests/support/mod.rs"]
-mod cron_fixture;
-
 use anyhow::Result;
 use gobby_cron::jobs::{Jobs, NewJob};
 use gobby_cron::model::{ActionType, RunStatus};
 use gobby_cron::schedule::ScheduleType;
-use gobby_cron::system_jobs::{SystemJobAction, recover_feedback_outcome};
+use gobby_cron::system_jobs::{FeedbackOutcome, SystemJobAction, recover_feedback_outcome};
 use gobby_daemon::cron_runtime::CronRuntime;
 use serde_json::json;
 use uuid::Uuid;
 
-use cron_fixture::{TestDb, fixed_now};
+use crate::cron_fixture::{TestDb, fixed_now};
 
 fn definition(project_id: Uuid, handler: &str) -> NewJob {
     NewJob {
@@ -127,48 +123,69 @@ async fn feedback_reply_loss_reconciles_without_repeat() -> Result<()> {
     let completed = Uuid::new_v4();
     let failed = Uuid::new_v4();
     let running = Uuid::new_v4();
+    let partial = Uuid::new_v4();
+    let interrupted_with_error = Uuid::new_v4();
     fixture
         .client
         .execute(
             "INSERT INTO feedback_review_runs (id, status, error, created_at)
-         VALUES ($1, 'interrupted', NULL, $5),
-                ($2, 'completed', NULL, $5 + INTERVAL '1 second'),
-                ($3, 'failed', 'original review failure', $5),
-                ($4, 'running', NULL, $5)",
-            &[&interrupted, &completed, &failed, &running, &fixed_now()],
+         VALUES ($1, 'interrupted', NULL, $7),
+                ($2, 'completed', NULL, $7 + INTERVAL '1 second'),
+                ($3, 'failed', 'original review failure', $7),
+                ($4, 'running', NULL, $7),
+                ($5, 'partial', NULL, $7),
+                ($6, 'interrupted', 'worker lost the reviewer', $7)",
+            &[
+                &interrupted,
+                &completed,
+                &failed,
+                &running,
+                &partial,
+                &interrupted_with_error,
+                &fixed_now(),
+            ],
         )
         .await?;
-    for (id, status) in [
-        (interrupted, RunStatus::Failed),
-        (interrupted, RunStatus::Failed),
-        (completed, RunStatus::Completed),
-        (failed, RunStatus::Failed),
+    for (id, status, error) in [
+        (
+            interrupted,
+            RunStatus::Failed,
+            Some("Feedback review interrupted"),
+        ),
+        (
+            interrupted,
+            RunStatus::Failed,
+            Some("Feedback review interrupted"),
+        ),
+        (completed, RunStatus::Completed, None),
+        (partial, RunStatus::Completed, None),
+        (failed, RunStatus::Failed, Some("original review failure")),
+        (
+            interrupted_with_error,
+            RunStatus::Failed,
+            Some("worker lost the reviewer"),
+        ),
     ] {
-        let result = recover_feedback_outcome(&fixture.client, id).await?;
-        assert_eq!(
-            result.map(|value| value.status),
-            Some(status),
-            "feedback outcome for {id}"
-        );
+        let FeedbackOutcome::Finished(result) =
+            recover_feedback_outcome(&fixture.client, id).await?
+        else {
+            anyhow::bail!("missing terminal feedback outcome for {id}");
+        };
+        assert_eq!(result.status, status, "feedback outcome for {id}");
+        assert_eq!(result.error.as_deref(), error, "feedback error for {id}");
     }
-    assert_eq!(
-        recover_feedback_outcome(&fixture.client, failed)
-            .await?
-            .and_then(|value| value.error)
-            .as_deref(),
-        Some("original review failure")
-    );
-    for id in [running, Uuid::new_v4()] {
-        assert!(
-            recover_feedback_outcome(&fixture.client, id)
-                .await?
-                .is_none()
-        );
-    }
+    assert!(matches!(
+        recover_feedback_outcome(&fixture.client, running).await?,
+        FeedbackOutcome::Running
+    ));
+    assert!(matches!(
+        recover_feedback_outcome(&fixture.client, Uuid::new_v4()).await?,
+        FeedbackOutcome::Missing
+    ));
     let row = fixture
         .client
         .query_one("SELECT count(*) FROM feedback_review_runs", &[])
         .await?;
-    assert_eq!(row.get::<_, i64>(0), 4);
+    assert_eq!(row.get::<_, i64>(0), 6);
     Ok(())
 }

@@ -194,10 +194,11 @@ pub(super) async fn finish(
         RunStatus::Completed => "completed",
         RunStatus::Failed => "failed",
         RunStatus::Skipped => "skipped",
+        RunStatus::Dispatched if capture.is_none() => "dispatched",
         _ => {
             return Err(DomainError::new(
                 DomainErrorClass::Validation,
-                "cron action outcome must be completed, failed, or skipped",
+                "invalid cron action outcome status",
             ));
         }
     };
@@ -244,10 +245,24 @@ pub(super) async fn finish(
         .await
     } else {
         tx.execute(
-            "UPDATE cron_runs SET status = $4, completed_at = $5, error = $6,
-                 output = COALESCE($7, output)
-             WHERE id = $1 AND machine_id = $2 AND scheduler_owner = $3
-               AND status IN ('pending', 'running')",
+            "UPDATE cron_runs r SET status = $4, completed_at = $5, error = $6,
+                 output = COALESCE($7, r.output)
+             FROM cron_jobs j
+             WHERE r.id = $1 AND r.machine_id = $2 AND r.scheduler_owner = $3
+               AND r.status IN ('pending', 'running') AND j.id = r.cron_job_id
+               AND ($4 <> 'dispatched' OR (
+                    j.action_type = 'pipeline' AND r.agent_run_id IS NULL AND EXISTS (
+                        SELECT 1 FROM pipeline_executions p
+                        WHERE p.id = r.pipeline_execution_id AND p.project_id = j.project_id
+                    )
+               ) OR (
+                    j.action_type = 'agent_spawn' AND r.pipeline_execution_id IS NULL AND EXISTS (
+                        SELECT 1 FROM agent_runs a JOIN sessions s ON s.id = a.parent_session_id
+                        WHERE a.id = r.agent_run_id AND s.project_id = j.project_id
+                          AND s.machine_id = r.machine_id AND s.source = 'cron'
+                          AND s.external_id = 'cron-' || j.id::text || '-' || r.id::text || '-agent-spawn'
+                    )
+               ))",
             &[&run_id, &machine_id, &owner, &status, &now, &error, &output],
         )
         .await

@@ -7,13 +7,48 @@ use crate::model::{ChildType, CronRun, CronRunChild};
 
 const SCOPED_HISTORY: &str = "SELECT r.*, p.status AS pipeline_status, a.status AS agent_status
     FROM cron_runs AS r JOIN cron_jobs AS j ON j.id = r.cron_job_id
-    LEFT JOIN pipeline_executions AS p ON p.id = r.pipeline_execution_id
-    LEFT JOIN agent_runs AS a ON a.id = r.agent_run_id
+    LEFT JOIN pipeline_executions AS p ON p.id = r.pipeline_execution_id AND p.project_id = j.project_id
+    LEFT JOIN agent_runs AS a ON a.id = r.agent_run_id AND EXISTS (
+        SELECT 1 FROM sessions s WHERE s.id = a.parent_session_id AND s.project_id = j.project_id
+    )
     WHERE j.project_id = $1";
 
 pub struct Runs;
 
 impl Runs {
+    pub async fn fail_dispatched_pipeline(
+        db: &Client,
+        project_id: Uuid,
+        run_id: Uuid,
+        claim: &CronRun,
+        execution_id: Uuid,
+        error: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, DomainError> {
+        let machine_id = Uuid::parse_str(&claim.machine_id).map_err(DomainError::internal)?;
+        let changed = db
+            .execute(
+                "UPDATE cron_runs r SET status = 'failed', completed_at = $6, error = $5
+               FROM cron_jobs j, pipeline_executions p
+              WHERE r.id = $1 AND r.scheduler_owner = $2 AND r.pipeline_execution_id = $3
+                AND r.status = 'dispatched' AND j.id = r.cron_job_id AND j.project_id = $4
+                AND j.action_type = 'pipeline' AND r.agent_run_id IS NULL
+                AND p.id = $3 AND p.project_id = j.project_id AND r.machine_id = $7",
+                &[
+                    &run_id,
+                    &claim.scheduler_owner,
+                    &execution_id,
+                    &project_id,
+                    &error,
+                    &now,
+                    &machine_id,
+                ],
+            )
+            .await
+            .map_err(storage_error)?;
+        Ok(changed != 0)
+    }
+
     pub async fn count_running(
         db: &impl GenericClient,
         machine_id: Uuid,

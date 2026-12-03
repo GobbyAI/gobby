@@ -3,12 +3,12 @@
 Each served op has one ``DomainOp(...)`` entry in ``_REGISTRATIONS``, among them the
 recovery ops of ``gobby.worker.recovery`` and the periodic ops.
 
-Caller ownership. A worker op binds no caller and no daemon-owned
+Caller ownership. The worker op dispatcher binds neither a caller nor daemon-owned
 execution. ``require_machine_owned`` returns at once because no caller scope is bound
 (``gobby.hub.caller_scope``), and ``is_daemon_execution`` reads False
 (``gobby.utils.session_context``). A native route that exposes a worker op checks machine
-ownership itself before it calls the op. The ``daemon_execution`` recipient exemption
-cannot fire from a worker op.
+ownership itself before it calls the op. Cron action handlers validate their native
+claims and use the cron executor's daemon-owned effect scope.
 
 Resolution is lazy. Importing this module imports no module that an op names, so a
 registration names its function as a ``"module:qualname"`` string.
@@ -23,7 +23,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Optional, Spec, Str, StrArray
+from gobby.worker.decode import Bool, DataclassFields, Int, Optional, Spec, Str, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -47,6 +47,8 @@ def _build(ops: tuple[DomainOp, ...]) -> Mapping[str, DomainOp]:
         table[op.name] = op
     return types.MappingProxyType(table)
 
+
+_CRON_CLAIM = {"claim": DataclassFields("gobby.worker.cron_actions:NativeCronClaim")}
 
 _REGISTRATIONS: tuple[DomainOp, ...] = (
     # One DomainOp(name=..., func="module:qualname", params={...}) line per op.
@@ -234,6 +236,26 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         func="gobby.worker.periodic.cron:startup_reconcile",
         params={},
     ),
+    DomainOp(
+        name="cron.pipeline_failure",
+        func="gobby.worker.cron_actions:pipeline_failure",
+        params={"project_id": Str(), "execution_id": Str(), "error": Str()},
+    ),
+    DomainOp("cron.agent_spawn", "gobby.worker.cron_actions:agent_spawn", _CRON_CLAIM),
+    DomainOp("cron.pipeline_dispatch", "gobby.worker.cron_actions:pipeline_dispatch", _CRON_CLAIM),
+    DomainOp(
+        "cron.code_index_nightly_repair",
+        "gobby.worker.cron_actions:code_index_nightly_repair",
+        _CRON_CLAIM,
+    ),
+    DomainOp("cron.code_index_prune", "gobby.worker.cron_actions:code_index_prune", _CRON_CLAIM),
+    DomainOp("cron.memory_dream", "gobby.worker.cron_actions:memory_dream", _CRON_CLAIM),
+    DomainOp("cron.agent_workspaces", "gobby.worker.cron_actions:agent_workspaces", _CRON_CLAIM),
+    DomainOp("cron.feedback_review", "gobby.worker.cron_actions:feedback_review", _CRON_CLAIM),
+    DomainOp("cron.action_poll", "gobby.worker.cron_actions:action_poll", _CRON_CLAIM),
+    DomainOp("cron.pipeline_continue", "gobby.worker.cron_actions:pipeline_continue", _CRON_CLAIM),
+    DomainOp("cron.pipeline_poll", "gobby.worker.cron_actions:pipeline_poll", _CRON_CLAIM),
+    DomainOp("cron.action_release", "gobby.worker.cron_actions:action_release", _CRON_CLAIM),
     DomainOp(
         name="periodic.schedule",
         func="gobby.worker.periodic.runtime:periodic_schedule",

@@ -46,6 +46,10 @@ mod cli_contract;
 #[path = "compare.rs"]
 mod compare;
 
+#[allow(dead_code)]
+#[path = "../../gcron/tests/support/mod.rs"]
+mod cron_fixture;
+
 #[path = "cron_runtime.rs"]
 mod cron_runtime;
 

@@ -6,14 +6,21 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use deadpool_postgres::Pool;
+use gobby_cron::executor::ActionResult;
+use gobby_cron::model::{ActionType, RunStatus};
 use gobby_cron::output_files::OutputFiles;
+use gobby_cron::runs::Runs;
 use gobby_cron::scheduler::{ClaimedRun, RecoveryReport, RunOutcome, SchedulerConfig, StopSignal};
+use gobby_cron::system_jobs::{FeedbackOutcome, SystemJobAction, recover_feedback_outcome};
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, LEASE_LOSS_BOUND};
+use crate::periodic::driver::Backoff;
 use crate::periodic::registry::NativeIterationFuture;
 use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry, WorkerPort};
 
+use super::actions::DomainActions;
 use super::{CLEANUP_GROUP, CronRuntime, TICK_GROUP};
 
 pub struct CronSettings {
@@ -33,6 +40,7 @@ pub struct CronBinding {
     dispatch: Box<Dispatch>,
     emit: Box<dyn Fn(Uuid) -> Event + Send + Sync>,
     output_files: Option<OutputFiles>,
+    domain_actions: Option<DomainActions>,
 }
 
 impl CronBinding {
@@ -57,11 +65,17 @@ impl CronBinding {
             }),
             emit: Box::new(move |id| Box::pin(emit(id))),
             output_files: None,
+            domain_actions: None,
         }
     }
 
     pub fn with_output_files(mut self, files: OutputFiles) -> Self {
         self.output_files = Some(files);
+        self
+    }
+
+    pub fn with_domain_worker(mut self, exchange: watch::Receiver<Option<ExchangeClient>>) -> Self {
+        self.domain_actions = Some(DomainActions::new(exchange));
         self
     }
 }
@@ -166,36 +180,195 @@ impl CronLease {
         if *stop.borrow() {
             return;
         }
+        if let Some(actions) = &self.binding.domain_actions
+            && claim.job.action_type != ActionType::Shell
+        {
+            if let Err(error) = self
+                .dispatch_domain(actions, run_id, &claim, &settings, stop)
+                .await
+            {
+                tracing::warn!(%run_id, %error, "cron domain dispatch failed");
+            }
+            return;
+        }
         let Some(outcome) = (self.binding.dispatch)(claim, settings, stop.clone()).await else {
             return;
-        };
-        let complete = async {
-            let mut db = self
-                .binding
-                .pool
-                .get()
-                .await
-                .context("acquire cron completion connection")?;
-            let committed = self
-                .runtime
-                .lock()
-                .await
-                .scheduler
-                .finish(&mut db, run_id, outcome, Utc::now())
-                .await?;
-            drop(db);
-            if committed {
-                (self.binding.emit)(run_id).await;
-            }
-            anyhow::Ok(())
         };
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopping| *stopping) => {},
-            result = complete => if let Err(error) = result {
+            result = self.complete(run_id, outcome) => if let Err(error) = result {
                 tracing::warn!(%run_id, %error, "cron completion failed");
             },
         }
+    }
+
+    async fn complete(&self, run_id: Uuid, outcome: RunOutcome) -> Result<bool> {
+        let mut db = self
+            .binding
+            .pool
+            .get()
+            .await
+            .context("acquire cron completion connection")?;
+        let committed = self
+            .runtime
+            .lock()
+            .await
+            .scheduler
+            .finish(&mut db, run_id, outcome, Utc::now())
+            .await?;
+        drop(db);
+        if committed {
+            (self.binding.emit)(run_id).await;
+        }
+        Ok(committed)
+    }
+
+    async fn dispatch_domain(
+        &self,
+        actions: &DomainActions,
+        run_id: Uuid,
+        claim: &ClaimedRun,
+        settings: &CronSettings,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let worker = match actions.claim(claim) {
+            Ok(worker) => worker,
+            Err(error) => {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopping| *stopping) => {},
+                    result = self.complete(run_id, RunOutcome::Failed(error)) => { result?; },
+                }
+                return Ok(());
+            }
+        };
+        let dispatch = async {
+            let timeout =
+                Duration::from_secs(u64::try_from(settings.scheduler.stale_run_timeout_seconds)?);
+            let result = worker.initial(&claim.job, timeout).await;
+            let (outcome, reported_child) = match result {
+                Ok(result) if result.awaiting_feedback() => (
+                    self.domain_recovery(run_id, claim, &ExchangeError::Unknown)
+                        .await?,
+                    None,
+                ),
+                Ok(result) => {
+                    let child = result.pipeline_execution_id;
+                    let outcome = match result.action() {
+                        Ok(action) => Some(RunOutcome::Action(action)),
+                        Err(error) => self.domain_recovery(run_id, claim, &error).await?,
+                    };
+                    (outcome, child)
+                }
+                Err(error) => (self.domain_recovery(run_id, claim, &error).await?, None),
+            };
+            let Some(outcome) = outcome else {
+                return Ok(());
+            };
+            let follow = matches!(&outcome, RunOutcome::Action(action) if action.status == RunStatus::Dispatched)
+                && claim.job.action_type == ActionType::Pipeline;
+            if self.complete(run_id, outcome).await? && follow {
+                let owner = claim
+                    .run
+                    .scheduler_owner
+                    .as_deref()
+                    .context("cron claim omitted scheduler owner")?;
+                let project_id = Uuid::parse_str(&claim.job.project_id)?;
+                let db = self.binding.pool.get().await?;
+                let linked = Runs::get(&db, project_id, run_id).await?.filter(|run| {
+                    run.status == RunStatus::Dispatched
+                        && run.scheduler_owner.as_deref() == Some(owner)
+                        && run.machine_id == claim.run.machine_id
+                        && run.child.as_ref().is_some_and(|child| !child.missing)
+                });
+                let execution_id = linked
+                    .and_then(|run| run.pipeline_execution_id)
+                    .context("cron dispatch omitted the durable pipeline execution ID")?;
+                let execution_id = Uuid::parse_str(&execution_id)?;
+                anyhow::ensure!(
+                    reported_child.is_none_or(|id| id == execution_id),
+                    "cron worker returned a different pipeline execution"
+                );
+                drop(db);
+                if let Some(error) = worker
+                    .follow_pipeline(project_id, execution_id)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?
+                {
+                    let db = self.binding.pool.get().await?;
+                    Runs::fail_dispatched_pipeline(
+                        &db,
+                        project_id,
+                        run_id,
+                        &claim.run,
+                        execution_id,
+                        &error,
+                        Utc::now(),
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
+        };
+        let result = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => Ok(()),
+            result = dispatch => result,
+        };
+        let _ = tokio::time::timeout(LEASE_LOSS_BOUND, worker.release()).await;
+        result
+    }
+
+    async fn domain_recovery(
+        &self,
+        run_id: Uuid,
+        claim: &ClaimedRun,
+        error: &ExchangeError,
+    ) -> Result<Option<RunOutcome>> {
+        if !matches!(
+            error,
+            ExchangeError::Unknown | ExchangeError::OpFailed(_) | ExchangeError::Closed
+        ) {
+            return Ok(Some(RunOutcome::Failed(format!(
+                "cron worker call failed: {error:?}"
+            ))));
+        }
+        if SystemJobAction::for_job(&claim.job) == Some(SystemJobAction::FeedbackReview) {
+            let mut backoff = Backoff::new();
+            loop {
+                let db = self.binding.pool.get().await?;
+                let outcome = recover_feedback_outcome(&db, run_id).await?;
+                drop(db);
+                match outcome {
+                    FeedbackOutcome::Missing => {
+                        return Ok(Some(RunOutcome::Failed(format!(
+                            "Feedback review outcome unavailable for {run_id}"
+                        ))));
+                    }
+                    FeedbackOutcome::Running => tokio::time::sleep(backoff.next_wait()).await,
+                    FeedbackOutcome::Finished(outcome) => {
+                        return Ok(Some(RunOutcome::Action(outcome)));
+                    }
+                }
+            }
+        }
+        let db = self.binding.pool.get().await?;
+        if matches!(
+            claim.job.action_type,
+            ActionType::AgentSpawn | ActionType::Pipeline
+        ) && let Some(run) =
+            Runs::get(&db, Uuid::parse_str(&claim.job.project_id)?, run_id).await?
+            && run.child.as_ref().is_some_and(|child| !child.missing)
+        {
+            return Ok(Some(RunOutcome::Action(ActionResult {
+                status: RunStatus::Dispatched,
+                output: run.output,
+                error: None,
+            })));
+        }
+        // The lease's restart recovery owns unresolved child starts. Never send a second start.
+        Ok(None)
     }
 
     async fn cleanup(&self, settings: &CronSettings) -> Result<()> {
