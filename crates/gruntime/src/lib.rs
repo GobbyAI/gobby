@@ -1,6 +1,7 @@
 //! The `runtime` route family: `/api/runtime/*` and `/api/config/*`, served by
 //! gdaemon from Python's published state, with Python as the proxy target.
 
+pub mod active_credentials;
 pub mod capabilities;
 mod challenge;
 pub mod config;
