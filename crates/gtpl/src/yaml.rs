@@ -82,3 +82,7 @@ fn merge_sources(value: Yaml) -> Result<Vec<(String, Value)>, String> {
     }
     Ok(pairs)
 }
+
+#[cfg(test)]
+#[path = "yaml_tests.rs"]
+mod tests;
