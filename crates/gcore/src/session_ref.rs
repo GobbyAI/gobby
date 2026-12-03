@@ -8,9 +8,12 @@
 //! projects, then of the external id). With a project, the sequence-number and external-id
 //! lookups stay in it, as an agent token's session header resolves. With none, `#N` and `N`
 //! name nothing and the external id is looked up across projects, as `/mcp` resolves
-//! (`resolve_and_seed_contexts` in `utils/session_context.py`). A reference that names no
-//! session or more than one resolves to nothing, as Python's `ValueError` does at the auth
-//! boundary.
+//! (`resolve_and_seed_contexts` in `utils/session_context.py`). A sequence number is any run
+//! of digits `str.isdigit` accepts, read as `int()` reads it. A reference that names no session
+//! or more than one is a [`SessionRefError`] with Python's text; [`resolve`] reads it as
+//! nothing, as the auth boundary reads Python's `ValueError`.
+
+mod digits;
 
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Error, Row};
@@ -117,35 +120,31 @@ fn shown(ids: &[String]) -> String {
 }
 
 /// The session id `reference` names, with `project` scoping the sequence-number and
-/// external-id lookups, or why it names none or more than one.
+/// external-id lookups, or why it names none or more than one. An empty project is no
+/// project, as Python reads it.
 pub async fn resolve_reference(
     client: &Client,
     reference: &str,
     project: Option<&str>,
 ) -> Result<String, SessionRefError> {
-    resolve(client, reference, project)
-        .await?
-        .ok_or_else(|| SessionRefError::NotFound {
-            reference: reference.to_owned(),
-        })
-}
-
-/// The session id `reference` names, with `project` scoping the sequence-number and
-/// external-id lookups, or `None` when it names none or more than one. A failing query is
-/// an error, which the caller reads as unresolved.
-pub async fn resolve(
-    client: &Client,
-    reference: &str,
-    project: Option<&str>,
-) -> Result<Option<String>, Error> {
+    let project = project.filter(|project| !project.is_empty());
     if reference.is_empty() {
-        return Ok(None);
+        return Err(SessionRefError::Empty);
     }
     if let Some((project_ref, seq)) = qualified(reference) {
-        let Some(project) = resolve_project(client, project_ref).await? else {
-            return Ok(None);
+        let seq = py_int(seq)?;
+        let Some(project_id) = resolve_project(client, project_ref).await? else {
+            return Err(SessionRefError::ProjectNotFound {
+                reference: reference.to_owned(),
+                project: project_ref.to_owned(),
+            });
         };
-        return by_seq_num(client, &project, seq).await;
+        return by_seq_num(client, &project_id, &seq).await?.ok_or_else(|| {
+            SessionRefError::NotInNamedProject {
+                seq,
+                project: project_ref.to_owned(),
+            }
+        });
     }
     let (hashed, seq) = match reference.strip_prefix('#') {
         Some(rest) => (true, rest),
@@ -160,13 +159,16 @@ pub async fn resolve(
                 )
                 .await?;
             if let [row] = rows.as_slice() {
-                return Ok(Some(row.try_get(0)?));
+                return Ok(row.try_get(0)?);
             }
         }
-        let Some(project_id) = project.filter(|project_id| !project_id.is_empty()) else {
-            return Ok(None);
+        let seq = py_int(seq)?;
+        let Some(project_id) = project else {
+            return Err(SessionRefError::ProjectRequired { seq });
         };
-        return by_seq_num(client, project_id, seq).await;
+        return by_seq_num(client, project_id, &seq)
+            .await?
+            .ok_or(SessionRefError::NotInProject { seq });
     }
     if let Some(canonical) = python_uuid(reference) {
         let row = client
@@ -176,10 +178,16 @@ pub async fn resolve(
             )
             .await?;
         if let Some(row) = row {
-            return Ok(Some(row.try_get(0)?));
+            return Ok(row.try_get(0)?);
         }
         let rows = by_external_id(client, "external_id = $1", &canonical, project).await?;
-        return single(&rows);
+        return single(reference, &rows, |ids| {
+            SessionRefError::AmbiguousExternalId {
+                reference: reference.to_owned(),
+                project: project.map(str::to_owned),
+                ids,
+            }
+        });
     }
     let prefix = like_prefix(reference);
     let rows = client
@@ -189,10 +197,33 @@ pub async fn resolve(
         )
         .await?;
     if !rows.is_empty() {
-        return single(&rows);
+        return single(reference, &rows, |ids| SessionRefError::AmbiguousPrefix {
+            reference: reference.to_owned(),
+            ids,
+        });
     }
     let rows = by_external_id(client, "external_id LIKE $1 ESCAPE '\\'", &prefix, project).await?;
-    single(&rows)
+    single(reference, &rows, |ids| {
+        SessionRefError::AmbiguousExternalPrefix {
+            reference: reference.to_owned(),
+            project: project.map(str::to_owned),
+            ids,
+        }
+    })
+}
+
+/// [`resolve_reference`] with every refusal read as `None`. A failing query is an error,
+/// which the caller reads as unresolved.
+pub async fn resolve(
+    client: &Client,
+    reference: &str,
+    project: Option<&str>,
+) -> Result<Option<String>, Error> {
+    match resolve_reference(client, reference, project).await {
+        Ok(id) => Ok(Some(id)),
+        Err(SessionRefError::Query(error)) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Up to five sessions whose external id meets `condition` on `$1`, in `project` when one
@@ -218,26 +249,28 @@ async fn by_external_id(
     }
 }
 
-/// The one id in `rows`, or `None` for none or more than one.
-fn single(rows: &[Row]) -> Result<Option<String>, Error> {
+/// The one id in `rows`; none is `reference` not found, and more than one is `ambiguous`.
+fn single(
+    reference: &str,
+    rows: &[Row],
+    ambiguous: impl FnOnce(Vec<String>) -> SessionRefError,
+) -> Result<String, SessionRefError> {
     match rows {
-        [row] => Ok(Some(row.try_get(0)?)),
-        _ => Ok(None),
+        [] => Err(SessionRefError::NotFound {
+            reference: reference.to_owned(),
+        }),
+        [row] => Ok(row.try_get(0)?),
+        _ => {
+            let ids: Result<Vec<String>, Error> = rows.iter().map(|row| row.try_get(0)).collect();
+            Err(ambiguous(ids?))
+        }
     }
 }
 
-/// The session numbered `seq` (ASCII digits, or Python digits that `int` refuses) in
-/// `project_id`.
+/// The session numbered `seq` ([`py_int`]'s text) in `project_id`.
 async fn by_seq_num(client: &Client, project_id: &str, seq: &str) -> Result<Option<String>, Error> {
-    // `int()` refuses the superscript digits `isdigit` accepts. A number past the integer
-    // column's range names no row.
-    let Some(seq_num) = seq
-        .bytes()
-        .all(|byte| byte.is_ascii_digit())
-        .then(|| seq.parse::<i64>().ok())
-        .flatten()
-        .and_then(|value| i32::try_from(value).ok())
-    else {
+    // A number past the integer column's range names no row.
+    let Ok(seq_num) = seq.parse::<i32>() else {
         return Ok(None);
     };
     let row = client
@@ -285,13 +318,60 @@ fn qualified(reference: &str) -> Option<(&str, &str)> {
     (seq_ok && project_ok).then_some((project, seq))
 }
 
-/// Python's `str.isdigit` over the latin-1 range a decoded header can hold: ASCII digits
-/// and the superscripts one, two and three.
+/// How Python reads a digit: `int()` takes a decimal digit's value and refuses the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PyDigit {
+    Decimal(u32),
+    DigitOnly,
+}
+
+/// The digit `c` is, or `None` when `str.isdigit` refuses it.
+fn py_digit(c: char) -> Option<PyDigit> {
+    let point = u32::from(c);
+    let index = digits::DECIMAL.partition_point(|&(_, last, _)| last < point);
+    if let Some(&(first, _, value)) = digits::DECIMAL.get(index)
+        && first <= point
+    {
+        return Some(PyDigit::Decimal(value + (point - first)));
+    }
+    let index = digits::DIGIT_ONLY.partition_point(|&(_, last)| last < point);
+    digits::DIGIT_ONLY
+        .get(index)
+        .is_some_and(|&(first, _)| first <= point)
+        .then_some(PyDigit::DigitOnly)
+}
+
+/// Python's `str.isdigit`.
 fn py_isdigit(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '\u{b2}' | '\u{b3}' | '\u{b9}'))
+    !text.is_empty() && text.chars().all(|c| py_digit(c).is_some())
+}
+
+/// The decimal text of Python's `int(text)` for a `text` [`py_isdigit`] accepts. `int()`
+/// refuses a digit that is not decimal before it checks the length.
+fn py_int(text: &str) -> Result<String, SessionRefError> {
+    let decimal: Option<String> = text
+        .chars()
+        .map(|c| match py_digit(c) {
+            Some(PyDigit::Decimal(value)) => char::from_digit(value, 10),
+            _ => None,
+        })
+        .collect();
+    let Some(decimal) = decimal else {
+        return Err(SessionRefError::InvalidLiteral {
+            literal: text.to_owned(),
+        });
+    };
+    if decimal.len() > PY_INT_MAX_STR_DIGITS {
+        return Err(SessionRefError::TooManyDigits {
+            digits: decimal.len(),
+        });
+    }
+    let significant = decimal.trim_start_matches('0');
+    Ok(if significant.is_empty() {
+        "0".to_owned()
+    } else {
+        significant.to_owned()
+    })
 }
 
 /// A `LIKE` pattern matching values that start with `prefix`, its wildcards escaped.
@@ -409,6 +489,43 @@ mod tests {
         ] {
             assert_eq!(qualified(refused), None, "{refused}");
         }
+    }
+
+    /// The oracle fixture holds one row per code point Python's `str.isdigit` accepts, with
+    /// `int()`'s value or null for a refusal (`session_ref/gen_digits.py`).
+    #[test]
+    fn every_code_point_is_the_digit_python_reads() {
+        let oracle: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/session_ref_digits.json"))
+                .expect("the oracle fixture");
+        let expected: Vec<(u32, Option<u32>)> =
+            serde_json::from_value(oracle["digits"].clone()).expect("the oracle's digit rows");
+        let read: Vec<(u32, Option<u32>)> = ('\0'..=char::MAX)
+            .filter_map(|c| {
+                let value = match py_digit(c)? {
+                    PyDigit::Decimal(value) => Some(value),
+                    PyDigit::DigitOnly => None,
+                };
+                Some((u32::from(c), value))
+            })
+            .collect();
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn py_int_refuses_a_literal_before_its_length() {
+        assert_eq!(py_int("000").expect("zero"), "0");
+        assert_eq!(py_int(&"0".repeat(4300)).expect("zero"), "0");
+        assert_eq!(py_int("1\u{663}").expect("mixed scripts"), "13");
+        assert!(matches!(
+            py_int(&"0".repeat(4301)),
+            Err(SessionRefError::TooManyDigits { digits: 4301 })
+        ));
+        let long = format!("{}\u{b2}", "1".repeat(4301));
+        assert!(matches!(
+            py_int(&long),
+            Err(SessionRefError::InvalidLiteral { literal }) if literal == long
+        ));
     }
 
     #[test]
