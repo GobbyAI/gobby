@@ -14,7 +14,7 @@ use crate::websocket::broker::{Batch, MAX_QUEUED_BATCHES, MAX_QUEUED_BYTES};
 use crate::websocket::connection::Connection;
 use crate::websocket::dispatch::{Claims, Verified};
 use crate::websocket::registry::WsRegistry;
-use crate::websocket::subscriptions::EntryMode;
+use crate::websocket::subscriptions::{EntryMode, is_subscription_control};
 use crate::websocket::transport_support::{close_frame, close_leg, send_leg};
 
 use super::leg_free::json_text;
@@ -209,6 +209,9 @@ impl NativeWs {
                     }
                     Some(Ok(Message::Binary(bytes))) => {
                         let claimed = match json_text(&bytes) {
+                            Some(text) if is_subscription_control(&text) => {
+                                broker.receive(registration, &text).is_none()
+                            }
                             Some(text) => claims.take(broker, registration, text.as_bytes()).await,
                             None => false,
                         };
