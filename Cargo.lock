@@ -2700,6 +2700,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "toml_parser",
  "unicode-properties",
  "uuid",
  "yaml_serde",
