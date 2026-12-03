@@ -24,6 +24,7 @@ pub mod reconcile;
 pub mod repository;
 pub mod write;
 pub mod write_api;
+pub mod ws;
 pub mod ws_protocol;
 
 /// The family key in bootstrap `front_door.routes`.

@@ -11,7 +11,7 @@ use crate::write::{Coordinator, Runtime, Runtimes};
 use crate::write_api::{Route, TokenSlot};
 
 /// Lifecycle events buffered before publication faults.
-const LIFECYCLE_CAPACITY: usize = 256;
+pub(crate) const LIFECYCLE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisorMode {

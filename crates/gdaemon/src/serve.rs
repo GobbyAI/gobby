@@ -382,6 +382,7 @@ where
             ),
         );
         extensions.insert(supervisor.worker_ops());
+        extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {

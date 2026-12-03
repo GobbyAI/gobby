@@ -6729,6 +6729,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### TERM-1
 
 <!-- gport:kept found:TERM-1 -->
+- T6 inserts one terminal handle into `FamilyContext` before bind. Every listener route table receives that context and resolves the active lease's attachment registry through the handle, including when Python owns the terminal host. The Owner-only write route remains separate until the shared-registry change in execution 15/16.
 <!-- gport:end found:TERM-1 -->
 
 ### TERM-2

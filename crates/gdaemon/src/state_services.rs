@@ -8,21 +8,31 @@ use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::stop::budget::by_end;
 use anyhow::{Context, Result};
-use gobby_core::bootstrap::HubDatabaseBootstrap;
+use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{
     ActivationEntry, StopMode, activate_families, deactivate_families,
 };
 use gobby_core::postgres_pool::Pool;
+use gobby_terminals::control::Snapshot;
 use gobby_terminals::family::{RouteLatch, SupervisorMode};
+use gobby_terminals::frames::RenderEncoding;
+use gobby_terminals::repository::{self, Terminal};
+use gobby_terminals::write::BoxFuture;
 use gobby_terminals::write_api::{Route, TokenSlot};
+use gobby_terminals::ws::{
+    AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream, Locator,
+    TerminalEffects, TerminalHandle, TerminalLease,
+};
 use std::{path::Path, sync::Arc};
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
+use uuid::Uuid;
 
 pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
+    terminal_ws: Option<Arc<TerminalHandle>>,
     /// The families this lease activated, deactivated at stop.
     activated: Vec<ActivationEntry<FrontDoorState>>,
 }
@@ -52,6 +62,7 @@ impl ActiveServices {
             retention_stop,
             retention: None,
             terminals: None,
+            terminal_ws: None,
             activated: Vec::new(),
         };
         if let Some(url) = &bootstrap.database_url {
@@ -99,6 +110,7 @@ impl ActiveServices {
             }
         }
         services.activated = families.activation.clone();
+        services.terminal_ws = bind_terminal_ws(families, mode);
         Ok(services)
     }
 
@@ -107,13 +119,20 @@ impl ActiveServices {
     /// family that could not deactivate. `end`, a committed stop's T4, cuts each step still
     /// running: a cut drain is an error, and any other cut step is logged and aborted.
     pub(crate) async fn stop(self, drain: bool, end: Option<Instant>) -> Result<()> {
+        let deadline = Instant::now() + FAMILY_STOP_BUDGET;
+        let deadline = end.map_or(deadline, |end| deadline.min(end));
+        if let Some(lease) = self.terminal_ws.as_ref().and_then(|handle| handle.retire())
+            && by_end(Some(deadline), lease.registry().close_admission())
+                .await
+                .is_none()
+        {
+            left("the terminal WebSocket registry")?;
+        }
         let mode = if drain {
             StopMode::Drain
         } else {
             StopMode::Stop
         };
-        let deadline = Instant::now() + FAMILY_STOP_BUDGET;
-        let deadline = end.map_or(deadline, |end| deadline.min(end));
         let failures = deactivate_families(&self.activated, mode, deadline).await;
         for failure in &failures {
             tracing::warn!(
@@ -156,6 +175,97 @@ impl ActiveServices {
             );
         }
         Ok(())
+    }
+}
+
+fn bind_terminal_ws(
+    families: &ProcessFamilies,
+    mode: SupervisorMode,
+) -> Option<Arc<TerminalHandle>> {
+    if mode == SupervisorMode::Owner
+        || !families.activation.iter().any(|entry| {
+            entry.backend == RouteBackend::Native
+                && entry.family.name() == gobby_terminals::FAMILY_NAME
+        })
+    {
+        return None;
+    }
+    let handle = families.ctx.extension::<TerminalHandle>()?;
+    let pool = families.ctx.serve_pool()?;
+    handle.bind(TerminalLease::new(Arc::new(TerminalWsEffects { pool })));
+    Some(handle)
+}
+
+struct TerminalWsEffects {
+    pool: Arc<Pool>,
+}
+
+impl TerminalEffects for TerminalWsEffects {
+    fn terminal(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| repository::get(tx, id).await)
+                .await
+                .map_err(|_| EffectUnavailable)
+        })
+    }
+
+    fn machine_owner(
+        &self,
+        machine: Uuid,
+    ) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| {
+                    let row = tx
+                        .query_opt(
+                            "SELECT owner_user_id FROM machines WHERE id = $1",
+                            &[&machine],
+                        )
+                        .await?;
+                    anyhow::Ok(row.map(|owner| owner.try_get(0)).transpose()?)
+                })
+                .await
+                .map_err(|_| EffectUnavailable)
+        })
+    }
+
+    // Claims and the host and worker adapters land together after the effect tests.
+    fn locate<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+    ) -> BoxFuture<'a, Result<Locator, AttachFailure>> {
+        Box::pin(async { Err(AttachFailure::RuntimeUnavailable) })
+    }
+
+    fn open<'a>(
+        &'a self,
+        _locator: &'a Locator,
+        _encoding: RenderEncoding,
+    ) -> BoxFuture<'a, Result<Box<dyn FrameStream>, AttachFailure>> {
+        Box::pin(async { Err(AttachFailure::ProxyUnavailable) })
+    }
+
+    fn history<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+    ) -> BoxFuture<'a, Result<Snapshot, EffectUnavailable>> {
+        Box::pin(async { Err(EffectUnavailable) })
+    }
+
+    fn create(&self, _request: CreateTerminal) -> BoxFuture<'_, CreateOutcome> {
+        Box::pin(async {
+            CreateOutcome {
+                terminal_id: None,
+                success: false,
+                error: Some("terminal_manager_unavailable".to_owned()),
+                error_detail: Some("terminal manager unavailable".to_owned()),
+            }
+        })
+    }
+
+    fn kill<'a>(&'a self, _terminal: &'a Terminal) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Err("terminal manager unavailable".to_owned()) })
     }
 }
 
@@ -296,6 +406,7 @@ mod tests {
             retention_stop: watch::channel(false).0,
             retention,
             terminals,
+            terminal_ws: None,
             activated: Vec::new(),
         }
     }
