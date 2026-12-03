@@ -2685,11 +2685,18 @@ dependencies = [
 name = "gobby-sessions"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "axum",
  "chrono",
  "gobby-core",
+ "gobby-tasks",
+ "gobby-test-support",
+ "schemars",
  "serde",
  "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
  "uuid",
 ]
 

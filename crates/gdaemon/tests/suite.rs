@@ -75,6 +75,9 @@ mod heartbeat;
 #[path = "http_contracts.rs"]
 mod http_contracts;
 
+#[path = "sessions_lookup.rs"]
+mod sessions_lookup;
+
 #[path = "http_replay/mod.rs"]
 mod http_replay;
 
@@ -139,6 +142,9 @@ mod mcp_preflight;
 #[cfg(unix)]
 #[path = "mcp_proxy_compat.rs"]
 mod mcp_proxy_compat;
+
+#[path = "mcp_registry_hook.rs"]
+mod mcp_registry_hook;
 
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
