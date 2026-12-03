@@ -452,9 +452,13 @@ impl BackendSupervisor {
             self.fence = None;
         }
         if gated.is_none() {
-            match admit(self.fence.clone()).await {
-                Ok(()) => self.start_lease_work()?,
-                Err(error) => gated = Some(Err(error)),
+            // Either failure is the lifetime's error and still reaches the release below.
+            let admitted = match admit(self.fence.clone()).await {
+                Ok(()) => self.start_lease_work(),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = admitted {
+                gated = Some(Err(error));
             }
         }
         let result = if let Some(result) = gated {

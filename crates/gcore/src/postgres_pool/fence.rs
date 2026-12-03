@@ -70,6 +70,18 @@ impl FenceCapture {
     pub fn current() -> Option<Self> {
         CAPTURED.try_with(Clone::clone).ok()
     }
+
+    /// `work` carrying the capture in force on this task, if any, for `tokio::spawn`: a task
+    /// spawned from a request keeps the binding the request entered with.
+    pub fn carry<F: Future>(work: F) -> impl Future<Output = F::Output> {
+        let capture = Self::current();
+        async move {
+            match capture {
+                Some(capture) => capture.scope(work).await,
+                None => work.await,
+            }
+        }
+    }
 }
 
 impl Pool {

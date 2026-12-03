@@ -296,6 +296,50 @@ async fn captured_binding_survives_a_rebind() -> Result<()> {
     scratch.close().await
 }
 
+/// A task a request spawns through `carry` keeps the request's binding across a rebind; one
+/// spawned without it runs under the pool's current binding.
+#[tokio::test]
+async fn carried_spawn_keeps_the_request_binding() -> Result<()> {
+    let Some(url) = database_url() else {
+        return Ok(());
+    };
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = std::sync::Arc::new(scratch.pool()?.with_fence(scratch.fence(1)));
+    let admitted = pool.capture_fence();
+
+    scratch.rotate(2).await?;
+    pool.rebind_fence(scratch.fence(2));
+    let (carried, bare) = admitted
+        .scope(async {
+            let carried = tokio::spawn(FenceCapture::carry({
+                let pool = std::sync::Arc::clone(&pool);
+                async move { insert(&pool, "carried").await }
+            }));
+            let bare = tokio::spawn({
+                let pool = std::sync::Arc::clone(&pool);
+                async move { insert(&pool, "bare").await }
+            });
+            (carried.await, bare.await)
+        })
+        .await;
+
+    assert_eq!(
+        stale(carried?),
+        Some(StaleAuthority {
+            expected: Some(1),
+            found: Some(2)
+        }),
+        "the carried task keeps the request's epoch 1"
+    );
+    let bare = bare?;
+    assert!(
+        bare.is_ok(),
+        "an uncarried task runs under epoch 2: {bare:?}"
+    );
+    assert_eq!(scratch.written().await?, vec!["bare".to_owned()]);
+    scratch.close().await
+}
+
 /// A transaction whose lock waits behind an exclusive holder reads the epoch the holder
 /// committed: the read is a separate statement, with a snapshot taken after the grant.
 #[tokio::test]
