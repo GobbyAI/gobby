@@ -63,12 +63,20 @@ impl KeyResolver for PublicKeys {
     }
 }
 
-impl AgentAuthority for LiveFixture {
+struct EntryAuthority;
+
+impl CapabilityLiveness for EntryAuthority {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async move { claims.session_id == SESSION && claims.project_id == PROJECT })
+    }
+}
+
+impl AgentAuthority for EntryAuthority {
     fn is_live<'a>(
         &'a self,
         claims: &'a AgentClaims,
     ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
-        Box::pin(async move { Ok(claims.session_id == SESSION && claims.project_id == PROJECT) })
+        Box::pin(async move { Ok(CapabilityLiveness::is_live(self, claims).await) })
     }
 
     fn resolve_session<'a>(
@@ -179,13 +187,13 @@ impl EntryFixture {
         .with_browser_testing(
             BrowserTestingOwner::Native,
             Arc::clone(&self.browser_testing),
-            Arc::new(LiveFixture),
+            Arc::new(EntryAuthority),
         );
         state.ws_listener = entry == "direct";
         state.native_ws = self.native.clone();
         state.credential_home = Some(Arc::from(self.home.path()));
         state.session_cookies = self.cookies.clone();
-        state.agent_authority = Some(Arc::new(LiveFixture));
+        state.agent_authority = Some(Arc::new(EntryAuthority));
         let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [family];
         let routes = BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]);
         let table = RouteTable::new(&families, &routes, &state);
