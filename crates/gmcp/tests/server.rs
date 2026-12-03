@@ -519,16 +519,11 @@ fn session_ids_stay_one_path_segment() -> Result<()> {
             ("get_variable", ".."),
         ] {
             let arguments = json!({"session_id": session_id, "name": "x", "value": 1});
-            let id = gmcp.request("tools/call", json!({"name": tool, "arguments": arguments}))?;
-            let response = gmcp.messages.recv_timeout(RESPONSE_TIMEOUT)?;
-            assert_eq!(response["id"], id, "invalid input response identity");
-            assert_eq!(response["error"]["code"], -32602, "invalid params code");
-            let error = response["error"]["message"]
-                .as_str()
-                .context("invalid input error message")?;
-            assert!(
-                error.contains("session_id must name one session"),
-                "{error}"
+            let answer = gmcp.call_tool(tool, arguments)?;
+            assert_eq!(
+                canonical(answer),
+                local_refusal("session_id must name one session"),
+                "{tool} {session_id:?}"
             );
         }
         assert!(request_targets(&daemon).is_empty());
@@ -774,6 +769,265 @@ fn variable_shortcuts_send_caller_identity_never_the_target() -> Result<()> {
     Ok(())
 }
 
+/// The ordinary answer, in `canonical` form, for a call refused before any request.
+fn local_refusal(error: &str) -> Value {
+    let answer = json!({"success": false, "error": error});
+    json!({
+        "content": [{"type": "text", "text": answer}],
+        "structuredContent": answer,
+        "isError": false,
+    })
+}
+
+#[test]
+fn unknown_tools_and_missing_arguments_answer_pythons_exact_text() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut gmcp = Gmcp::spawn(&closed_url()?, home.path())?;
+    gmcp.initialize()?;
+    let missing_name = "Error executing tool init_project: 1 validation error for init_projectArguments\nname\n  Field required [type=missing, input_value={}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.12/v/missing";
+    for (params, text) in [
+        (
+            json!({"name": "no_such_tool", "arguments": {}}),
+            "Unknown tool: no_such_tool",
+        ),
+        (
+            json!({"name": "no_such_tool", "arguments": {"session_id": 5}}),
+            "Unknown tool: no_such_tool",
+        ),
+        (json!({"name": ""}), "Unknown tool: "),
+        (json!({"name": "init_project"}), missing_name),
+        (
+            json!({"name": "init_project", "arguments": {}}),
+            missing_name,
+        ),
+    ] {
+        // No `structuredContent`: Python sends none for an error result.
+        assert_eq!(
+            gmcp.call("tools/call", params.clone())?,
+            json!({"content": [{"type": "text", "text": text}], "isError": true}),
+            "{params}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_arguments_are_error_results_and_send_nothing() -> Result<()> {
+    let daemon = start_daemon(
+        (0..64)
+            .map(|_| Response::json(200, json!({"success": true})))
+            .collect(),
+    )?;
+    let home = tempfile::tempdir()?;
+    let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
+    daemon.wait_for_requests(1);
+    gmcp.initialize()?;
+    let set = |key: &str, value: Value| {
+        let mut arguments = json!({"session_id": "s", "name": "x", "value": 1});
+        arguments[key] = value;
+        arguments
+    };
+    // Each case names the argument Python's validation refuses.
+    for (tool, arguments, refused) in [
+        ("list_mcp_servers", json!({"session_id": 5}), "session_id"),
+        ("list_tools", json!({}), "server_name"),
+        ("list_tools", json!({"server_name": null}), "server_name"),
+        ("get_tool_schema", json!({"server_name": "a"}), "tool_name"),
+        ("init_project", json!({"name": 5}), "name"),
+        (
+            "init_project",
+            json!({"name": "d", "project_path": 5}),
+            "project_path",
+        ),
+        (
+            "search_tools",
+            json!({"query": "q", "top_k": null}),
+            "top_k",
+        ),
+        ("search_tools", json!({"query": "q", "top_k": 1.5}), "top_k"),
+        ("search_tools", json!({"query": "q", "top_k": "x"}), "top_k"),
+        (
+            "search_tools",
+            json!({"query": "q", "min_similarity": "x"}),
+            "min_similarity",
+        ),
+        (
+            "recommend_tools",
+            json!({"task_description": "t", "search_mode": null}),
+            "search_mode",
+        ),
+        (
+            "add_mcp_server",
+            json!({"name": "a", "headers": {"a": 1}}),
+            "headers",
+        ),
+        ("add_mcp_server", json!({"name": "a", "args": [1]}), "args"),
+        (
+            "add_mcp_server",
+            json!({"name": "a", "enabled": 5}),
+            "enabled",
+        ),
+        (
+            "remove_mcp_server",
+            json!({"name": "a", "scope": null}),
+            "scope",
+        ),
+        ("import_mcp_server", json!({"servers": "a"}), "servers"),
+        ("set_variable", set("scope", json!("demo")), "scope"),
+        (
+            "set_variable",
+            json!({"session_id": "s", "name": "x"}),
+            "value",
+        ),
+        (
+            "get_variable",
+            json!({"session_id": "s", "brief": ""}),
+            "brief",
+        ),
+        ("call_tool", json!({"intent": 5}), "intent"),
+        ("call_tool", json!({"arguments": [1]}), "arguments"),
+        (
+            "call_tool",
+            json!({"server_name": "a", "tool_name": "b", "preflight_enabled": null}),
+            "preflight_enabled",
+        ),
+        // JSON text in an optional string is read as JSON first, as in Python.
+        ("call_tool", json!({"intent": "{\"a\": 1}"}), "intent"),
+        // Every argument is checked before a dot segment is refused.
+        (
+            "set_variable",
+            json!({"session_id": "..", "name": "x"}),
+            "value",
+        ),
+        (
+            "remove_mcp_server",
+            json!({"name": "..", "scope": 5}),
+            "scope",
+        ),
+    ] {
+        let result = gmcp.call_tool(tool, arguments.clone())?;
+        let text = result["content"][0]["text"]
+            .as_str()
+            .context("refusal text")?;
+        assert_eq!(
+            result,
+            json!({"content": [{"type": "text", "text": text}], "isError": true}),
+            "{tool} {arguments}"
+        );
+        assert!(
+            text.starts_with(&format!("Error executing tool {tool}: ")) && text.contains(refused),
+            "{tool} {arguments}: {text}"
+        );
+    }
+    assert!(request_targets(&daemon).is_empty());
+    Ok(())
+}
+
+#[test]
+fn arguments_are_converted_like_python_before_they_are_sent() -> Result<()> {
+    for (tool, arguments, key, sent) in [
+        (
+            "search_tools",
+            json!({"query": "q", "top_k": "5"}),
+            "top_k",
+            json!(5),
+        ),
+        (
+            "search_tools",
+            json!({"query": "q", "top_k": 5.0}),
+            "top_k",
+            json!(5),
+        ),
+        (
+            "search_tools",
+            json!({"query": "q", "top_k": true}),
+            "top_k",
+            json!(1),
+        ),
+        (
+            "search_tools",
+            json!({"query": "q", "min_similarity": 1}),
+            "min_similarity",
+            json!(1.0),
+        ),
+        (
+            "search_tools",
+            json!({"query": "q", "min_similarity": " 0.5 "}),
+            "min_similarity",
+            json!(0.5),
+        ),
+        // A plain string argument is never read as JSON.
+        (
+            "search_tools",
+            json!({"query": "[1]"}),
+            "query",
+            json!("[1]"),
+        ),
+        // An argument the tool does not declare is ignored.
+        (
+            "search_tools",
+            json!({"query": "q", "session_id": 5}),
+            "query",
+            json!("q"),
+        ),
+        (
+            "add_mcp_server",
+            json!({"name": "a", "headers": "{\"a\": \"b\"}"}),
+            "headers",
+            json!({"a": "b"}),
+        ),
+        (
+            "add_mcp_server",
+            json!({"name": "a", "enabled": "off"}),
+            "enabled",
+            json!(false),
+        ),
+        (
+            "import_mcp_server",
+            json!({"servers": "[\"a\"]"}),
+            "servers",
+            json!(["a"]),
+        ),
+        (
+            "set_variable",
+            json!({"session_id": "s", "name": "x", "value": "[\"a\"]"}),
+            "value",
+            json!(["a"]),
+        ),
+        // Text that reads as a number, and each plain JSON type, keeps its type.
+        (
+            "set_variable",
+            json!({"session_id": "s", "name": "x", "value": "5"}),
+            "value",
+            json!("5"),
+        ),
+        (
+            "set_variable",
+            json!({"session_id": "s", "name": "x", "value": 5.0}),
+            "value",
+            json!(5.0),
+        ),
+        (
+            "set_variable",
+            json!({"session_id": "s", "name": "x", "value": true}),
+            "value",
+            json!(true),
+        ),
+    ] {
+        let daemon = start_daemon(vec![Response::json(200, json!({"success": true}))])?;
+        let home = tempfile::tempdir()?;
+        let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
+        daemon.wait_for_requests(1);
+        gmcp.initialize()?;
+        let result = gmcp.call_tool(tool, arguments.clone())?;
+        assert_eq!(result["isError"], false, "{tool} {arguments}: {result}");
+        let requests = daemon.requests();
+        let request = requests.last().context("a sent request")?;
+        assert_eq!(request.body[key], sent, "{tool} {arguments}");
+    }
+    Ok(())
+}
+
 /// The method and raw request-target of each daemon request, without its query string.
 fn request_targets(daemon: &StubDaemon) -> Vec<String> {
     daemon
@@ -820,19 +1074,18 @@ fn server_names_stay_one_path_segment() -> Result<()> {
         let mut gmcp = Gmcp::spawn(&daemon.url(), home.path())?;
         daemon.wait_for_requests(1);
         gmcp.initialize()?;
-        for (tool, arguments) in [
-            ("remove_mcp_server", json!({"name": ".."})),
-            ("remove_mcp_server", json!({"name": "."})),
-            ("remove_mcp_server", json!({"name": ""})),
-            ("list_tools", json!({"server_name": ".."})),
-            ("list_tools", json!({"server_name": "."})),
+        for (tool, key, name) in [
+            ("remove_mcp_server", "name", ".."),
+            ("remove_mcp_server", "name", "."),
+            ("remove_mcp_server", "name", ""),
+            ("list_tools", "server_name", ".."),
+            ("list_tools", "server_name", "."),
         ] {
-            let error = gmcp
-                .call_tool(tool, arguments)
-                .expect_err("a dot-only or empty name must be refused");
-            assert!(
-                error.to_string().contains("must name one server"),
-                "{error}"
+            let answer = gmcp.call_tool(tool, json!({key: name}))?;
+            assert_eq!(
+                canonical(answer),
+                local_refusal(&format!("{key} must name one server")),
+                "{tool} {name:?}"
             );
         }
         assert!(request_targets(&daemon).is_empty());
