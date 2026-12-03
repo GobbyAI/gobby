@@ -1,0 +1,324 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_templates::sync::variables::{VariableFile, sync_bundled_variables};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use postgres::Client;
+use postgres::fallible_iterator::FallibleIterator;
+use serde_json::{Value, json};
+use tokio::runtime::{Builder, Runtime};
+
+const PROJECT_ID: &str = "7f3c0b6e-1d2a-4c55-9e10-00000000c7a1";
+const ORACLE: &str = include_str!("fixtures/variable_sync_oracle.json");
+const CATALOG: &str = include_str!("../../../tests/contracts/catalog/catalog_tpl/sync.json");
+
+fn isolated_database() -> Option<RunDatabase> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let identity = schema_identity();
+    Some(
+        start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )
+        .expect("start an isolated migrated variable database"),
+    )
+}
+
+struct Fixture {
+    client: Client,
+    pool: Pool,
+    runtime: Runtime,
+}
+
+impl Fixture {
+    fn new(db: &RunDatabase) -> Self {
+        let mut client = connect_readwrite_without_grant(db.url()).unwrap();
+        client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'variable fixture project')",
+                &[&PROJECT_ID],
+            )
+            .unwrap();
+        client
+            .batch_execute("LISTEN gobby_definition_revisions")
+            .unwrap();
+        let pool = Pool::build(
+            db.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-variable-test".to_owned(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        Self {
+            client,
+            pool,
+            runtime,
+        }
+    }
+
+    fn revision(&mut self) -> i64 {
+        self.client
+            .query_opt(
+                "SELECT revision FROM definition_revisions WHERE domain = 'variables'",
+                &[],
+            )
+            .unwrap()
+            .map_or(0, |row| row.get(0))
+    }
+
+    fn notifications(&mut self) -> Vec<String> {
+        self.client
+            .notifications()
+            .iter()
+            .map(|notice| Ok(notice.payload().to_owned()))
+            .collect()
+            .unwrap()
+    }
+
+    fn seed(&mut self, call: &Value) {
+        let mut txn = self.client.transaction().unwrap();
+        match text(&call["method"]) {
+            "create" => {
+                let args = &call["kwargs"];
+                let project = args["project_id"].as_str().map(|label| {
+                    assert_eq!(label, "<project>");
+                    PROJECT_ID
+                });
+                txn.execute(
+                    "INSERT INTO session_variable_defaults (id, project_id, name, default_value, source, tags)
+                     VALUES (gen_random_uuid(), $1::text::uuid, $2, $3::text::jsonb, $4, $5::text::jsonb)",
+                    &[&project, &text(&args["name"]), &args["default_value"].to_string(),
+                      &text(&args["source"]), &args["tags"].to_string()],
+                ).unwrap();
+            }
+            "toggle_enabled" => {
+                assert_eq!(txn.execute(
+                    "UPDATE session_variable_defaults SET enabled = NOT enabled, enabled_pinned = true,
+                         updated_at = clock_timestamp() WHERE name = $1 AND project_id IS NULL",
+                    &[&text(&call["row"])],
+                ).unwrap(), 1);
+            }
+            method => panic!("unhandled variable fixture seed {method}"),
+        }
+        txn.execute(
+            "INSERT INTO definition_revisions (domain, revision) VALUES ('variables', 1)
+             ON CONFLICT (domain) DO UPDATE SET revision = definition_revisions.revision + 1",
+            &[],
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn sync(&self, files: &BTreeMap<String, String>) -> Value {
+        let inputs: Vec<_> = files
+            .iter()
+            .map(|(path, contents)| VariableFile {
+                relative_path: Path::new(path.strip_prefix("shared/").unwrap()),
+                contents: Ok(contents),
+            })
+            .collect();
+        let report = self
+            .runtime
+            .block_on(sync_bundled_variables(&self.pool, &inputs));
+        json!({
+            "success": report.errors.is_empty(), "synced": report.synced,
+            "updated": report.updated, "skipped": report.skipped,
+            "orphaned": report.orphaned, "errors": report.errors,
+        })
+    }
+
+    fn rows(&mut self) -> Vec<Value> {
+        self.client.query(
+            "SELECT to_jsonb(row)::text FROM session_variable_defaults row ORDER BY name, project_id",
+            &[],
+        ).unwrap().into_iter().map(|row| serde_json::from_str(row.get(0)).unwrap()).collect()
+    }
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap()
+}
+
+fn write_tree(tree: &mut BTreeMap<String, String>, entries: &Value) {
+    for (path, contents) in entries.as_object().unwrap() {
+        if let Some(contents) = contents.as_str() {
+            tree.insert(path.clone(), contents.to_owned());
+        } else {
+            assert!(contents.is_null());
+            tree.remove(path);
+        }
+    }
+}
+
+fn normalize_row(mut row: Value) -> Value {
+    let fields = row.as_object_mut().unwrap();
+    fields.remove("id");
+    fields.remove("created_at");
+    fields.remove("updated_at");
+    if fields["project_id"] == PROJECT_ID {
+        fields.insert("project_id".to_owned(), "<project>".into());
+    }
+    for key in ["default_value", "tags"] {
+        if fields[key].is_object() || fields[key].is_array() {
+            *fields.get_mut(key).unwrap() = fields[key].to_string().into();
+        }
+    }
+    row
+}
+
+fn replay(fixture: &mut Fixture, case: &Value, oracle: &Value) {
+    fixture
+        .client
+        .batch_execute("DELETE FROM session_variable_defaults")
+        .unwrap();
+    let id = text(&case["id"]);
+    let baseline = fixture.revision();
+    let mut previous_revision = baseline;
+    let mut previous_rows = fixture.rows();
+    let mut tree = BTreeMap::new();
+    write_tree(&mut tree, &case["kwargs"]["tree"]);
+    let expected = &case["expect"]["result"];
+    for (index, step) in case["kwargs"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let ran = step.get("run").is_some();
+        if ran {
+            assert_eq!(
+                fixture.sync(&tree),
+                expected["steps"][index]["result"],
+                "{id} report at step {index}"
+            );
+        } else if let Some(files) = step.get("files") {
+            write_tree(&mut tree, files);
+        } else if let Some(call) = step.get("call") {
+            fixture.seed(call);
+        } else {
+            panic!("unhandled variable fixture step {step}");
+        }
+
+        let revision = fixture.revision();
+        assert_eq!(
+            revision - baseline,
+            oracle["revisions"][id][index].as_i64().unwrap(),
+            "{id} revision at step {index}"
+        );
+        let notifications: Vec<_> = if ran {
+            ((previous_revision + 1)..=revision)
+                .map(|number| format!("variables:{number}"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            fixture.notifications(),
+            notifications,
+            "{id} notifications at step {index}"
+        );
+
+        let rows = fixture.rows();
+        if revision == previous_revision {
+            assert_eq!(rows, previous_rows, "{id} unexpected write at step {index}");
+        }
+        for before in &previous_rows {
+            let after = rows
+                .iter()
+                .find(|row| {
+                    row["name"] == before["name"] && row["project_id"] == before["project_id"]
+                })
+                .unwrap();
+            assert_eq!(
+                before["id"], after["id"],
+                "{id} row identity at step {index}"
+            );
+        }
+        previous_rows = rows;
+        previous_revision = revision;
+    }
+    let actual: Vec<_> = previous_rows.into_iter().map(normalize_row).collect();
+    let expected: Vec<_> = expected["rows"]["session_variable_defaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .map(normalize_row)
+        .collect();
+    assert_eq!(actual, expected, "{id} final rows");
+}
+
+#[test]
+fn variable_sync_preserves_types_and_scoped_overrides() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let oracle: Value = serde_json::from_str(ORACLE).unwrap();
+    let mut fixture = Fixture::new(&db);
+    replay(&mut fixture, &oracle["cases"][0], &oracle);
+
+    let stored_types: Vec<(String, Option<String>)> = fixture
+        .client
+        .query(
+            "SELECT name, jsonb_typeof(default_value) FROM session_variable_defaults
+             WHERE project_id IS NULL AND deleted_at IS NULL ORDER BY name",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        stored_types,
+        [
+            ("synth_custom".to_owned(), Some("string".to_owned())),
+            ("synth_null".to_owned(), None),
+            ("synth_restore".to_owned(), Some("array".to_owned())),
+            ("synth_shared".to_owned(), Some("object".to_owned())),
+            ("synth_text".to_owned(), Some("string".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn variable_sync_matches_python_catalog() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let oracle: Value = serde_json::from_str(ORACLE).unwrap();
+    let catalog: Value = serde_json::from_str(CATALOG).unwrap();
+    let mut fixture = Fixture::new(&db);
+    let cases: Vec<_> = catalog["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| text(&case["id"]).starts_with("sync_variables_"))
+        .collect();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        replay(&mut fixture, case, &oracle);
+    }
+}

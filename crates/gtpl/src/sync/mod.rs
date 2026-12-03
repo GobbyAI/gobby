@@ -6,5 +6,6 @@ mod revisions;
 mod rule_store;
 mod rule_sweep;
 pub mod rules;
+pub mod variables;
 
 const BUNDLED_TAG: &str = "gobby";
