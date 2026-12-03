@@ -893,6 +893,25 @@ async fn bridged_binary_claim_and_unclaimed_opcode() {
 }
 
 #[tokio::test]
+async fn bridged_broadcast_starts_after_welcome() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (mut public, mut leg) = fixture.keyed_before_welcome().await;
+    let early = json!({"type": "fixture_event", "event": "before welcome"});
+    fixture.bridge.publish(&early).await;
+    leg.send(Message::text(BRIDGED_WELCOME)).await;
+    assert_eq!(
+        public.text("first application frame").await,
+        BRIDGED_WELCOME
+    );
+
+    let later = json!({"type": "fixture_event", "event": "after welcome"});
+    fixture.bridge.publish(&later).await;
+    let observed: Value =
+        serde_json::from_str(&public.text("eligible broadcast").await).expect("event JSON");
+    assert_eq!(observed, later);
+}
+
+#[tokio::test]
 async fn bridged_lifecycle_follows_welcome_and_cleans_up_once() {
     let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
     let (mut public, leg) = fixture.keyed(false).await;

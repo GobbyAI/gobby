@@ -1932,6 +1932,11 @@ pub(super) struct SeamBridge {
 }
 
 impl SeamBridge {
+    pub(super) async fn publish(&self, filter: &Value) {
+        wait_connections(&self.h.broker, 1).await;
+        self.h.publish(json!([publish_op(filter)])).await;
+    }
+
     pub(super) async fn shutdown(&self, connections: usize) {
         wait_connections(&self.h.broker, connections).await;
         within("WebSocket runtime stops", self.h.native.shutdown()).await;

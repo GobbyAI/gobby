@@ -400,11 +400,17 @@ async fn welcome_write_controls_connect_and_disconnect() {
         ),
     ];
     let Socket {
+        broker,
         connection,
         mut writes,
         writer_done,
         ..
     } = socket(runtime.clone(), ports);
+    let early = json!({"type": "fixture_event"});
+    broker.publish(
+        &early,
+        &super::broker::Batch::new(vec![early.to_string()]).expect("bounded fixture batch"),
+    );
     let (peer_end, peer_closed) = oneshot::channel();
     let sender = Arc::clone(&connection.context().sender);
     let run = tokio::spawn(
