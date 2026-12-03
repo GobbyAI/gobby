@@ -906,6 +906,53 @@ async fn bridged_registered_claim_fails_closed_on_contradictory_scope() {
     );
 }
 
+/// The broker holds a socket confined when either the front door or Python confines its
+/// caller, so a principal disagreement never widens subscription authority. Every Cookie
+/// header reaches Python as one, so both read the same last `gobby_session`.
+#[tokio::test]
+async fn bridged_subscription_authority_never_exceeds_either_principal() {
+    let subscribe = Message::text(json!({"type": "subscribe", "events": ["*"]}).to_string());
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+
+    let (mut public, _leg) = fixture.keyed(false).await;
+    public.send(subscribe.clone()).await;
+    let ack: Value = serde_json::from_str(&public.text("agreed unconfined subscribe").await)
+        .expect("subscribe reply is JSON");
+    assert_eq!(ack["type"], "subscribe_success", "{ack}");
+
+    let (mut public, _leg) = fixture.confined().await;
+    public.send(subscribe.clone()).await;
+    assert_eq!(
+        public.text("agreed confined subscribe").await,
+        confined_refusal_frame()
+    );
+
+    let (mut public, _leg) = fixture.keyed(true).await;
+    public.send(subscribe.clone()).await;
+    assert_eq!(
+        public.text("Python-only confined subscribe").await,
+        confined_refusal_frame()
+    );
+
+    // The front door reads the last `gobby_session`, the class B cookie.
+    let cookie = fixture.cookie.clone();
+    let (mut public, leg) = fixture
+        .open(
+            &[("cookie", "gobby_session=stale"), ("cookie", &cookie)],
+            false,
+        )
+        .await;
+    public.send(subscribe).await;
+    assert_eq!(
+        public.text("front-door-only confined subscribe").await,
+        confined_refusal_frame()
+    );
+    assert_eq!(
+        leg.single("cookie"),
+        format!("gobby_session=stale; {cookie}")
+    );
+}
+
 #[tokio::test]
 async fn bridged_registered_claim_fails_closed_without_typed_identity() {
     let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;

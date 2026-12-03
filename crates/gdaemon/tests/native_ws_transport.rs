@@ -92,7 +92,7 @@ impl Leg {
             .collect()
     }
 
-    fn single(&self, name: &str) -> String {
+    pub(super) fn single(&self, name: &str) -> String {
         let values = self.header(name);
         assert_eq!(
             values.len(),
@@ -683,7 +683,8 @@ async fn native_leg_relays_frames_and_consumes_controls() {
 
     // The private upgrade carries only allowlisted headers. Synthesized ones
     // appear exactly once whatever the public request repeated; allowlisted
-    // public ones keep their first value.
+    // public ones keep their first value, except every Cookie header, which
+    // joins into one so the leg reads the cookies the front door read.
     assert_eq!(leg.path, "/_gobby/ws/bridge");
     let expected = [
         ("x-gobby-front-door", SECRET.to_owned()),
@@ -696,7 +697,7 @@ async fn native_leg_relays_frames_and_consumes_controls() {
         ("x-gobby-machine-id", "machine-1".to_owned()),
         ("x-gobby-key-id", "key-1".to_owned()),
         ("authorization", "Bearer key-1".to_owned()),
-        ("cookie", "session=first".to_owned()),
+        ("cookie", "session=first; session=second".to_owned()),
         ("x-gobby-break-glass", "glass".to_owned()),
         ("origin", "http://gobby.test".to_owned()),
         ("user-agent", "native-test".to_owned()),
