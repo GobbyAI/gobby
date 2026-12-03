@@ -551,16 +551,16 @@ impl NativeWs {
         else {
             return Err(Refusal::Stale);
         };
-        if ops
-            .iter()
-            .any(|op| matches!(op, Op::Subscribe { leg, .. } if !binding.legs.contains_key(leg)))
-        {
-            return Err(Refusal::Proof);
-        }
         for op in ops {
             match op {
                 Op::Publish { filter, batch } => self.inner.broker.publish(&filter, &batch),
-                Op::Subscribe { leg, events } => self.inner.broker.add_subscriptions(leg, events),
+                Op::Subscribe { leg, events } => {
+                    if let Some(leg) = binding.legs.get(&leg) {
+                        self.inner
+                            .broker
+                            .add_bound_subscriptions(&leg.registration, events);
+                    }
+                }
             }
         }
         Ok(())

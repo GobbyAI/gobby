@@ -528,6 +528,12 @@ impl BroadcastBroker {
         let _ = self.subscribe(id, events);
     }
 
+    pub(super) fn add_bound_subscriptions(&self, registration: &Registration, events: Vec<String>) {
+        if let Some(entry) = owned(&mut self.entries(), registration) {
+            entry.state.add_server_subscriptions(events);
+        }
+    }
+
     fn subscribe(&self, id: ConnectionId, events: Vec<String>) -> Result<(), PublishRefused> {
         let mut entries = self.entries();
         let entry = entries.get_mut(&id).ok_or(PublishRefused)?;
