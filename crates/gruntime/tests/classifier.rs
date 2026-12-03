@@ -1,6 +1,7 @@
 //! `gruntime::classifier` matches Python's validation classifier for every vector
 //! `tests/config/generate_classifier_vectors.py` recorded, except that a redirection
-//! right before a newline keeps the next command where Python loses it.
+//! right before a newline keeps the next command where Python loses it. A configuration
+//! on which Python raises has no vector and is tested here.
 
 use anyhow::{Context, Result, ensure};
 use gobby_runtime::classifier::shlex::{
@@ -12,7 +13,7 @@ use gobby_runtime::classifier::{
     classify_validation_segments, unwrap_env_tokens, unwrap_validation_launcher_tokens,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const VECTORS: &str = include_str!("fixtures/classifier_vectors.json");
 
@@ -362,6 +363,72 @@ fn quoted_operators_separate_and_redirect_as_python() -> Result<()> {
     Ok(())
 }
 
+/// The evidence flag of the only match of `command` for a `./scripts/ci` matcher with
+/// these `evidence_weakening_bare_args_after` entries.
+fn requires_confirmation(entries: &[&str], command: &str) -> Result<bool> {
+    let config: ValidationDetectionConfig = serde_json::from_value(json!({
+        "builtin_matchers_enabled": false,
+        "custom_matchers": [{
+            "id": "project-ci",
+            "label": "Project CI",
+            "prefixes": ["./scripts/ci"],
+            "evidence_weakening_bare_args_after": entries,
+        }],
+    }))?;
+    let matches = classify_validation_segments(command, Some(&config));
+    ensure!(
+        matches.len() == 1 && matches[0].matcher_id == "project-ci",
+        "{command:?} has one match of the configured matcher"
+    );
+    ensure!(
+        classify_validation_command(command, Some(&config)).as_ref() == matches.first(),
+        "{command:?} has the same first match"
+    );
+    Ok(matches[0].evidence_requires_confirmation)
+}
+
+/// Python raises `IndexError` when it reaches an entry without words for a command the
+/// matcher matches. The native answer has no error, so it takes the stricter outcome.
+#[test]
+fn bare_args_entry_without_words_requires_confirmation() -> Result<()> {
+    let mut credited = Vec::new();
+    for entries in [
+        &[""][..],
+        &[" \t\r\n"],
+        &["./scripts/other", ""],
+        &["./scripts/other", " \t\r\n"],
+    ] {
+        for command in ["./scripts/ci target", "./scripts/ci", "./scripts/ci --fast"] {
+            if !requires_confirmation(entries, command)? {
+                credited.push(format!("{command:?} with {entries:?}"));
+            }
+        }
+    }
+    assert!(
+        credited.is_empty(),
+        "credited without confirmation:\n{}",
+        credited.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn bare_args_entry_with_words_weakens_only_its_bare_arguments() -> Result<()> {
+    for (entry, command, expected) in [
+        ("./scripts/ci", "./scripts/ci target", true),
+        ("./scripts/ci", "./scripts/ci", false),
+        ("./scripts/ci", "./scripts/ci --fast", false),
+        ("./scripts/other", "./scripts/ci target", false),
+    ] {
+        assert_eq!(
+            requires_confirmation(&[entry], command)?,
+            expected,
+            "{command:?} with {entry:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn config_refuses_what_python_refuses() -> Result<()> {
     let cases = vectors()?.python_config.refused;
@@ -404,14 +471,25 @@ fn config_reads_the_values_python_accepts() -> Result<()> {
 #[test]
 fn config_refuses_the_types_python_refuses() -> Result<()> {
     let cases = vectors()?.python_config.mistyped;
-    ensure!(!cases.is_empty(), "no mistyped configuration vectors");
+    ensure!(
+        cases.iter().any(|case| case.field.is_empty())
+            && cases.iter().any(|case| !case.field.is_empty()),
+        "the vectors must mistype the configuration itself and its fields"
+    );
     let differences: Vec<String> = cases
         .into_iter()
         .filter_map(|MistypedConfig { config, field }| {
-            match serde_json::from_str::<ValidationDetectionConfig>(&config) {
-                Ok(_) => Some(format!("native accepts {config}")),
-                Err(error) if error.to_string().contains(&field) => None,
-                Err(error) => Some(format!("{config}: {error} does not name {field:?}")),
+            let error = match serde_json::from_str::<ValidationDetectionConfig>(&config) {
+                Ok(_) => return Some(format!("native accepts {config}")),
+                Err(error) => error.to_string(),
+            };
+            if field.is_empty() {
+                // A row that is no object is refused with the same words after its field.
+                (!error.starts_with("input should be an object"))
+                    .then(|| format!("{config}: {error} does not refuse the configuration's type"))
+            } else {
+                (!error.contains(&field))
+                    .then(|| format!("{config}: {error} does not name {field:?}"))
             }
         })
         .collect();

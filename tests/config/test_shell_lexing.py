@@ -64,6 +64,8 @@ def test_every_known_bad_row_records_live_python_answer() -> None:
         "pytest >\n > out.log",
         "pytest > \n > out.log rm -rf x",
         ">\nrm pytest",
+        "pytest '>'\nrm -rf x",
+        "pytest \\>\nrm -rf x",
     ]
     assert [case["input"] for case in parse_rows] == redirections_before_newline
     assert [case["input"] for case in classify_rows] == redirections_before_newline

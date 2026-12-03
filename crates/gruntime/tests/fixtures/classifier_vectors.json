@@ -6044,6 +6044,116 @@
       ]
     },
     {
+      "input": "pytest '>'\nrm -rf x",
+      "matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest '>'\nrm -rf x",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest"
+          ],
+          "normalized_command": "pytest",
+          "segment_count": 2,
+          "segment_index": 0,
+          "shell_operators": [
+            "\n"
+          ],
+          "wrapper_chain": []
+        }
+      ],
+      "python_known_bad": true,
+      "python_matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest '>'\nrm -rf x",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest",
+            "rm",
+            "-rf",
+            "x"
+          ],
+          "normalized_command": "pytest rm -rf x",
+          "segment_count": 1,
+          "segment_index": 0,
+          "shell_operators": [],
+          "wrapper_chain": []
+        }
+      ]
+    },
+    {
+      "input": "pytest \\>\nrm -rf x",
+      "matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest \\>\nrm -rf x",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest"
+          ],
+          "normalized_command": "pytest",
+          "segment_count": 2,
+          "segment_index": 0,
+          "shell_operators": [
+            "\n"
+          ],
+          "wrapper_chain": []
+        }
+      ],
+      "python_known_bad": true,
+      "python_matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest \\>\nrm -rf x",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest",
+            "rm",
+            "-rf",
+            "x"
+          ],
+          "normalized_command": "pytest rm -rf x",
+          "segment_count": 1,
+          "segment_index": 0,
+          "shell_operators": [],
+          "wrapper_chain": []
+        }
+      ]
+    },
+    {
       "config": {},
       "input": "rust-token-killer -- 'cargo check'",
       "matches": [
@@ -11842,6 +11952,78 @@
         "segments": [
           [
             "pytest"
+          ]
+        ]
+      }
+    },
+    {
+      "input": "pytest '>'\nrm -rf x",
+      "parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [
+          "\n"
+        ],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest"
+          ],
+          [
+            "rm",
+            "-rf",
+            "x"
+          ]
+        ]
+      },
+      "python_known_bad": true,
+      "python_parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest",
+            "rm",
+            "-rf",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "input": "pytest \\>\nrm -rf x",
+      "parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [
+          "\n"
+        ],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest"
+          ],
+          [
+            "rm",
+            "-rf",
+            "x"
+          ]
+        ]
+      },
+      "python_known_bad": true,
+      "python_parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest",
+            "rm",
+            "-rf",
+            "x"
           ]
         ]
       }

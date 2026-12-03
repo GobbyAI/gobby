@@ -7,7 +7,8 @@ Every expectation comes from calling ``gobby.config.validation_detection`` and
 newline token is skipped as the redirection's target, so Python folds the next command into
 the segment, or drops its first word. Python keeps those answers, recorded known-bad, while
 native keeps the next command. Where Python folds and drops no word, as with only newlines
-after the redirection, native answers as Python does.
+after the redirection, native answers as Python does. A quoted or escaped redirection
+character is the same token as an unquoted one, so it has the same rows.
 
 For those rows the vector carries Python's live answer under ``python_parsed`` and
 ``python_matches`` and the native expectation under ``parsed`` and ``matches``, marked
@@ -350,6 +351,8 @@ KNOWN_BAD: dict[str, str] = {
     "pytest >\n > out.log": "pytest\n > out.log",
     "pytest > \n > out.log rm -rf x": "pytest \n > out.log rm -rf x",
     ">\nrm pytest": "\nrm pytest",
+    "pytest '>'\nrm -rf x": "pytest\nrm -rf x",
+    "pytest \\>\nrm -rf x": "pytest\nrm -rf x",
 }
 
 PYTHON_LEXING: dict[str, tuple[str, ...]] = {

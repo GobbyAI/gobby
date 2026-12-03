@@ -1232,6 +1232,34 @@ async fn explicit_save_takes_deeply_nested_variables() -> Result<()> {
     .await
 }
 
+/// Python answers 500 one level past its recursion limit: on Python 3.14 its YAML reader
+/// refuses a saved default nested 491 levels, and its detail render one nested 965. Both
+/// routes answer 200 here, with every level stored and rendered.
+#[tokio::test]
+async fn variables_nested_past_pythons_recursion_limit_save_and_render() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let variables = |levels| format!(r#"{{"v": {{"default": {}}}}}"#, nested_arrays(levels));
+        let saved = "area/past-save";
+        let seeded = "area/past-detail";
+        seed_variables(&client, seeded, &variables(965)).await?;
+        let body = format!(r#"{{"content":"Body","variables":{}}}"#, variables(491));
+
+        let put = answer(send_raw(&family, Method::PUT, &prompt_uri(saved), &body).await?);
+        assert_eq!(put, r#"200 {"ok":true}"#);
+        assert_eq!(stored_variables(&client, saved).await?, variables(491));
+        let detail = answer(send_text(&family, Method::GET, &prompt_uri(seeded), None).await?);
+        let rendered = format!(
+            r#"{{"v":{{"type":"str","required":false,"default":{}}}}}"#,
+            nested_arrays(965)
+        );
+        assert_eq!(detail, format!("200 {}", detail_text(seeded, &rendered)));
+        Ok(())
+    })
+    .await
+}
+
 /// Python keeps an integer of any width: a save with explicit variables stores
 /// `json.dumps` of the integer frontmatter read, and a body-only save stores
 /// `json.dumps` of what `json.loads` read from the row, both with every digit, and
