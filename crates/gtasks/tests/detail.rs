@@ -96,15 +96,17 @@ fn task_detail_matches_python() -> Result<()> {
             get_task(&client, "#1", "33cc44b3-da14-5cc0-ba5e-658f8fdf132d", true).await?,
             recorded(get_ok.1)["result"],
         );
-        assert_eq!(
-            get_task(&client, "#9090", PROJECT, true).await?,
-            recorded(include_str!(
-                "../../../tests/contracts/v3/tasks_mcp_get_task_not_found.json"
-            )),
-        );
+        // The REST wrapper adds "success"; the tool payload carries only error and found.
+        let mut not_found = recorded(include_str!(
+            "../../../tests/contracts/v3/tasks_mcp_get_task_not_found.json"
+        ));
+        not_found.as_object_mut().map(|map| map.remove("success"));
+        assert_eq!(get_task(&client, "#9090", PROJECT, true).await?, not_found);
 
         // Reference errors keep each TaskNotFoundError text (storage/tasks/_id.py:57-104,
-        // mcp_proxy/tools/tasks/_resolution.py:40-55).
+        // mcp_proxy/tools/tasks/_resolution.py:40-55). An unknown UUID fails in storage
+        // `get_task` first (storage/tasks/_read.py:43-46), so the resolver's
+        // "Task with UUID" branch never answers.
         let unknown = "20000000-0000-0000-0000-0000000000ff";
         for (reference, error) in [
             ("9090", "Task #9090 not found in project".to_owned()),
@@ -114,7 +116,7 @@ fn task_detail_matches_python() -> Result<()> {
             ),
             ("#0", "Invalid seq_num: #0 (must be positive)".to_owned()),
             ("#x", "Invalid seq_num format: #x".to_owned()),
-            (unknown, format!("Task with UUID '{unknown}' not found")),
+            (unknown, format!("Task {unknown} not found")),
         ] {
             assert_eq!(
                 get_task(&client, reference, PROJECT, true).await?,
