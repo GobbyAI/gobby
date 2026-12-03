@@ -29,10 +29,12 @@ use axum::extract::State;
 use axum::http::{Method, Request};
 use axum::response::Response;
 use axum::routing::post;
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope};
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::matrix::capability_allows;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::compare::CompareLog;
 use gobby_daemon::front_door::health::BackendState;
@@ -800,4 +802,83 @@ async fn c_h_a_call_with_no_namespace_or_no_id_registers_nothing() {
             assert_eq!(fixture.registry.held(&scope), 0, "{column:?}");
         }
     }
+}
+
+/// One caller of each class, with every optional binding set, so a class that could carry a
+/// session carries one here.
+fn every_caller_class() -> Vec<Caller> {
+    let agent = AgentClaims {
+        kind: "session".into(),
+        session_id: AGENT_SESSION.into(),
+        project_id: CALLER_PROJECT.into(),
+        machine_id: "machine".into(),
+        agent_run_id: Some("run".into()),
+        managed_execution_id: Some("execution".into()),
+        iat: 0,
+        exp: i64::MAX,
+    };
+    vec![
+        Caller::ApiKey {
+            user_id: "user".into(),
+            machine_id: "machine".into(),
+            key_id: "key".into(),
+        },
+        Caller::BreakGlass,
+        Caller::Browser {
+            user_id: "user".into(),
+        },
+        Caller::BrowserConfined(Confinement {
+            user_id: "user".into(),
+            project_id: CALLER_PROJECT.into(),
+            session_id: Some(AGENT_SESSION.into()),
+            run_id: Some("run".into()),
+            expires_at: i64::MAX,
+        }),
+        Caller::Agent(agent.clone()),
+        Caller::Internal {
+            family: "fixture",
+            on_behalf: Some(Box::new(Caller::Agent(agent))),
+        },
+        Caller::DaemonOwned {
+            pipeline_execution_id: Some("execution".into()),
+            launcher: LauncherScope::Bound {
+                user_id: Some("user".into()),
+            },
+        },
+    ]
+}
+
+/// Whether the front door can admit `caller` on `/mcp`. The match names every class, so a
+/// new class does not compile until it is placed here. An agent bearer reaches only the
+/// routes the agent capability matrix holds; every other class is taken as admitted.
+fn admitted_on_mcp(caller: &Caller) -> bool {
+    match caller {
+        Caller::Agent(_) => [Method::GET, Method::POST, Method::DELETE]
+            .iter()
+            .any(|method| capability_allows(method, "/mcp").is_some()),
+        Caller::ApiKey { .. }
+        | Caller::BreakGlass
+        | Caller::Browser { .. }
+        | Caller::BrowserConfined(_)
+        | Caller::Internal { .. }
+        | Caller::DaemonOwned { .. } => true,
+    }
+}
+
+/// `/mcp`'s call entry reads no tombstone before its pass because no caller class it
+/// admits has a cancel namespace, so its admit registers every call unscoped. An agent
+/// bearer has one, and the front door refuses it on `/mcp` before any call entry runs.
+#[test]
+fn no_caller_class_admitted_on_mcp_has_a_cancel_namespace() {
+    let mut namespaced = 0;
+    for caller in every_caller_class() {
+        if Scope::of(Some(&Admission::Admitted(caller.clone()))).is_some() {
+            namespaced += 1;
+            assert!(
+                !admitted_on_mcp(&caller),
+                "a caller with a cancel namespace is admitted on /mcp: {caller:?}"
+            );
+        }
+    }
+    assert_eq!(namespaced, 1, "only an agent bearer has a cancel namespace");
 }

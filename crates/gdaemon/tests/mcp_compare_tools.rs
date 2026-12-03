@@ -291,6 +291,8 @@ struct Fixture {
     door: FrontDoor,
     home: tempfile::TempDir,
     trace: Arc<Trace>,
+    /// Every schema request the stand-in served, Python's route and the endpoint's, in order.
+    schemas: Arc<Trace>,
     tools: Arc<NativeTools>,
     state: FrontDoorState,
     _worker: ExchangeDriver,
@@ -318,6 +320,8 @@ impl Fixture {
         let registry =
             ToolRegistry::new(vec![Box::new(Family(Arc::clone(&trace), principal))]).unwrap();
         let read_schema = registry.tool(SERVER, READ).unwrap().input_schema().clone();
+        let schemas = Arc::new(Trace(Mutex::default(), false));
+        let (python_schemas, endpoint_schemas) = (Arc::clone(&schemas), Arc::clone(&schemas));
         // One stand-in serves the endpoint and Python's own routes; the door relays to it.
         let router = Router::new()
             .route(COMPAT_CALL_PATH, post(endpoint_call))
@@ -327,7 +331,10 @@ impl Fixture {
             )
             .route(
                 "/api/internal/mcp-compat/tools/schema",
-                post(endpoint_schema),
+                post(move |bytes: Bytes| async move {
+                    endpoint_schemas.push("endpoint", serde_json::from_slice(&bytes).unwrap());
+                    endpoint_schema(bytes).await
+                }),
             )
             .route(
                 "/api/internal/mcp-compat/tools/list",
@@ -345,6 +352,7 @@ impl Fixture {
                 "/api/mcp/tools/schema",
                 post(move |bytes: Bytes| async move {
                     let request: Value = serde_json::from_slice(&bytes).unwrap();
+                    python_schemas.push("python", request.clone());
                     json_response(200, &python_schema(&request, &read_schema))
                 }),
             )
@@ -427,6 +435,7 @@ impl Fixture {
             door: FrontDoor::new(state.clone(), routes),
             home,
             trace,
+            schemas,
             tools,
             state,
             _worker: worker,
@@ -842,6 +851,13 @@ async fn rest_schema_serves_python_and_compares_the_registered_definition() {
             .rest(Method::POST, "/api/mcp/tools/schema", Some(request.clone()))
             .await;
         assert_eq!(answer, (200, python_schema(&request, &read_schema)));
+        // Python's route, which writes the call's one schema lease, is the only schema
+        // request: the comparison reads its answer and sends no endpoint request of its own.
+        assert_eq!(
+            fixture.schemas.take(),
+            [("python", request)],
+            "one Python schema request per call"
+        );
     }
     assert!(fixture.trace.take().is_empty());
     let records = fixture.records();
