@@ -2,7 +2,9 @@
 //!
 //! Duplicate keys refuse the file. A merge key (`<<`) applies PyYAML's precedence: explicit
 //! keys win, then earlier merge sources, and merged keys come first in the result.
-//! Local `!` tags refuse the file. Non-string or null keys and non-finite floats refuse it too,
+//! Local `!` tags refuse the file; other tags are dropped and integers outside
+//! `i64::MIN..=u64::MAX` are refused or read as `f64` (`debt:TPL` in `docs/port/record.md`).
+//! Non-string or null keys and non-finite floats refuse it too,
 //! since a stored body is JSON; Python accepts some of them (approved fail-closed D18 rows).
 //!
 //! D18 known-bad row (map-v2.md:2780): files are read as YAML 1.2, where PyYAML reads 1.1, so
