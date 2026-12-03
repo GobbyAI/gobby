@@ -549,10 +549,12 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
             let class = caller.class();
             let presented = admitted_parts(row, false, Some(Admission::Admitted(caller)));
             actual.push((format!("{route} {class:?}"), claims(&family, &presented)));
-            expected.push((format!("{route} {class:?}"), class == CallerClass::ApiKey));
+            expected.push((format!("{route} {class:?}"), row.callers.contains(&class)));
         }
+        // The handshake claims a refused admission, so the door answers it (R25).
+        let handshake = row.path == "/api/runtime/handshake";
         let unadmitted = [
-            ("unauthenticated", false, Some(Admission::Unauthenticated)),
+            ("unauthenticated", false, Some(Admission::Unauthenticated), false),
             (
                 "rejected",
                 false,
@@ -560,18 +562,20 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
                     StatusCode::UNAUTHORIZED,
                     Some("missing_auth"),
                 ))),
+                handshake,
             ),
-            ("key header, no admission", true, None),
+            ("key header, no admission", true, None, false),
             (
                 "key header, an agent admitted",
                 true,
                 Some(Admission::Admitted(agent.clone())),
+                row.callers.contains(&CallerClass::Agent),
             ),
         ];
-        for (label, key_header, admitted) in unadmitted {
+        for (label, key_header, admitted, claimed) in unadmitted {
             let presented = admitted_parts(row, key_header, admitted);
             actual.push((format!("{route} {label}"), claims(&family, &presented)));
-            expected.push((format!("{route} {label}"), false));
+            expected.push((format!("{route} {label}"), claimed));
         }
     }
 
