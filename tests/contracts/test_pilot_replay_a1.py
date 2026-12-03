@@ -18,6 +18,8 @@ CASES = {str(case["name"]): case for case in pilot_family.family_cases(*FAMILIES
 POLICY = pilot_policy.load_policy()
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
+# The schema identity members that every new migration moves; the others compare as recorded.
+MIGRATED_MEMBERS = ("latest_version", "latest_checksum", "assets_root_hash")
 
 
 def _recorded_identity(case: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -32,6 +34,13 @@ IDENTITY_CASES = [name for name, case in CASES.items() if _recorded_identity(cas
 
 def _with_checkout_identity(case: dict[str, Any]) -> dict[str, Any]:
     """``case``, expecting the migrated identity members of the checkout under test."""
+    if _recorded_identity(case) is None:
+        return case
+    case = copy.deepcopy(case)
+    checkout = expected_schema_identity()
+    case["response"]["body"]["grant"]["schema_identity"].update(
+        {member: checkout[member] for member in MIGRATED_MEMBERS}
+    )
     return case
 
 
