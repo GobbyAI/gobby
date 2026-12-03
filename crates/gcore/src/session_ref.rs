@@ -325,7 +325,9 @@ enum PyDigit {
     DigitOnly,
 }
 
-/// The digit `c` is, or `None` when `str.isdigit` refuses it.
+/// The digit `c` is, or `None` when `str.isdigit` refuses it. The table is Python 3.14.3's
+/// (Unicode 16.0) whichever Python runs: Python 3.13 (Unicode 15.1) refuses the digits
+/// Unicode 16.0 added, U+10D42 and U+10D44 among them.
 fn py_digit(c: char) -> Option<PyDigit> {
     let point = u32::from(c);
     let index = digits::DECIMAL.partition_point(|&(_, last, _)| last < point);
@@ -517,6 +519,10 @@ mod tests {
         assert_eq!(py_int("000").expect("zero"), "0");
         assert_eq!(py_int(&"0".repeat(4300)).expect("zero"), "0");
         assert_eq!(py_int("1\u{663}").expect("mixed scripts"), "13");
+        // Digits Unicode 16.0 added, which Python 3.13 does not read.
+        assert!(py_isdigit("\u{10d42}\u{10d44}"));
+        assert_eq!(py_int("\u{10d42}").expect("a Unicode 16.0 digit"), "2");
+        assert_eq!(py_int("\u{10d44}").expect("a Unicode 16.0 digit"), "4");
         assert!(matches!(
             py_int(&"0".repeat(4301)),
             Err(SessionRefError::TooManyDigits { digits: 4301 })
