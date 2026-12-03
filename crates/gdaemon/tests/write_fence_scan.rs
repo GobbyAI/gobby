@@ -18,6 +18,21 @@ const CRATES: [&str; 5] = ["gdaemon", "gruntime", "gterminals", "gprojects", "gc
 /// The guarded transaction itself, which owns the prelude.
 const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
 
+/// Schema functions that write, so a `SELECT` of one is DML.
+const WRITING_FUNCTIONS: [&str; 11] = [
+    "issue_principal",
+    "issue_tool_principal",
+    "issue_maintenance_principal",
+    "issue_or_reuse_interactive_principal",
+    "replace_interactive_credential_material",
+    "revoke_principal",
+    "force_revoke_principal",
+    "release_forced_revocation",
+    "heartbeat_daemon",
+    "rotate_principal_if_generation",
+    "cancel_principal_rotation",
+];
+
 /// Raw checkouts that write by design, each with why the fence does not apply.
 const ALLOWED: [(&str, &str); 0] = [];
 
@@ -96,9 +111,11 @@ impl Patterns {
                 r"\.get\(\)\s*\.await|dedicated_session\(|&DedicatedSession\b|ClientWrapper\b|deadpool_postgres::Object\b",
             )
             .expect("checkout"),
-            dml: Regex::new(
-                r"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(?:SCHEMA|TABLE)|TRUNCATE\s)",
-            )
+            // A schema function is always called through its schema, as `{auth}.name(`.
+            dml: Regex::new(&format!(
+                r"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(?:SCHEMA|TABLE)|TRUNCATE\s)|[\w}}]\.(?:{})\(",
+                WRITING_FUNCTIONS.join("|")
+            ))
             .expect("dml"),
             raw_transaction: Regex::new(r"\.transaction\(\)").expect("raw transaction"),
             constant: Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Z][A-Z0-9_]*)\s*:")
@@ -256,4 +273,22 @@ fn pooled_writes_run_inside_the_guarded_transaction() {
         stale.is_empty(),
         "allowed sites the scan no longer finds: {stale:?}"
     );
+}
+
+#[test]
+fn a_call_of_a_writing_schema_function_is_dml() {
+    let patterns = Patterns::new();
+    for function in WRITING_FUNCTIONS {
+        for call in [
+            format!("SELECT {{auth}}.{function}($1)"),
+            format!("SELECT role_name FROM gobby_agent_auth.{function}($1)"),
+        ] {
+            assert!(patterns.dml.is_match(&call).expect("a match"), "{call}");
+        }
+        let native = format!("{function}(&state.pool)");
+        assert!(
+            !patterns.dml.is_match(&native).expect("a match"),
+            "a Rust function of the same name is not the SQL call: {native}"
+        );
+    }
 }
