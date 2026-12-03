@@ -11,6 +11,9 @@ mod common;
 #[path = "capabilities.rs"]
 mod capabilities;
 
+#[path = "classifier.rs"]
+mod classifier;
+
 #[path = "config.rs"]
 mod config;
 

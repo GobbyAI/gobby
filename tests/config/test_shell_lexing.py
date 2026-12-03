@@ -2,14 +2,51 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import shlex
+from pathlib import Path
 
 import pytest
 
 from gobby.config import shell_lexing
-from gobby.config.shell_lexing import safe_split
+from gobby.config.shell_lexing import ParsedShellCommand, safe_split
+from gobby.config.validation_detection import classify_validation_segments
 
 pytestmark = pytest.mark.unit
+
+_CLASSIFIER_VECTORS = (
+    Path(__file__).resolve().parents[2]
+    / "crates"
+    / "gruntime"
+    / "tests"
+    / "fixtures"
+    / "classifier_vectors.json"
+)
+
+
+def test_redirection_before_newline_known_bad_pinned() -> None:
+    """Python folds the command after `>` and a newline into the redirected segment.
+
+    A1-SECRETS S18.4 keeps this behavior in Python, recorded known-bad, while the
+    native classifier keeps `rm -rf x` as its own segment. This pins today's Python
+    answer, and the native vector file's record of it.
+    """
+    command = "pytest >\nrm -rf x"
+
+    parsed = shell_lexing.parse_shell_command(command)
+    matches = classify_validation_segments(command)
+
+    assert parsed == ParsedShellCommand(
+        segments=(("pytest", "-rf", "x"),), operators=(), redirected=True
+    )
+    assert [match.normalized_argv for match in matches] == [("pytest", "-rf", "x")]
+    assert [(match.segment_count, match.shell_operators) for match in matches] == [(1, ())]
+    vectors = json.loads(_CLASSIFIER_VECTORS.read_text(encoding="utf-8"))
+    pinned = [case for case in vectors["parse"] if case["input"] == command]
+    assert [case["python_known_bad"] for case in pinned] == [True]
+    assert pinned[0]["python_parsed"] == json.loads(json.dumps(dataclasses.asdict(parsed)))
+    assert pinned[0]["parsed"]["segments"] == [["pytest"], ["rm", "-rf", "x"]]
 
 
 @pytest.mark.parametrize("quote", ['"', "'"])
