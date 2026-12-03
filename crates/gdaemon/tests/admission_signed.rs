@@ -374,10 +374,10 @@ async fn nonce_json_only_python_accepts_is_refused() {
     let malformed = (422, json!({"detail": "invalid nonce request"}));
     let not_a_capability = (400, json!({"error": "invalid capability payload"}));
     // Each payload is urlsafe base64 of an object that holds the same value as its body.
-    let cases: [(&str, &[u8], &str, &(u16, Value)); 5] = [
+    let cases = [
         (
             "a raw lone surrogate",
-            b"\"\xed\xa0\x80\"",
+            &b"\"\xed\xa0\x80\""[..],
             "eyJ4Ijoi7aCAIn0",
             &undecodable,
         ),
