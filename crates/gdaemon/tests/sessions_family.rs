@@ -43,6 +43,7 @@ const PROJECT: &str = "32000000-0000-4000-8000-000000000002";
 const FOREIGN_PROJECT: &str = "32000000-0000-4000-8000-000000000007";
 const RUN: &str = "32000000-0000-4000-8000-000000000008";
 const COOKIE: &str = "sessions-family-fixture-cookie";
+const CAPABILITY_KEY: [u8; 32] = [0x52; 32];
 
 struct FailingCommsWorker(mpsc::UnboundedSender<Value>);
 
@@ -761,8 +762,16 @@ fn expire_at_the_front_door_preserves_cross_project_admission_and_effects() -> a
 }
 
 fn fixture_agent(home: &Path) -> (AgentClaims, String) {
-    let sign_key = [0x52; 32];
-    write_capability_signing_key(home, &sign_key).expect("write synthetic signing key");
+    write_capability_signing_key(home, &CAPABILITY_KEY).expect("write synthetic signing key");
+    fixture_token(Some(RUN))
+}
+
+fn fixture_token(run_id: Option<&str>) -> (AgentClaims, String) {
+    let kind = if run_id.is_some() {
+        "agent_run"
+    } else {
+        "session"
+    };
     let now = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -771,11 +780,11 @@ fn fixture_agent(home: &Path) -> (AgentClaims, String) {
     )
     .unwrap();
     let agent_claims = AgentClaims {
-        kind: "agent_run".into(),
+        kind: kind.into(),
         session_id: SESSION.into(),
         project_id: PROJECT.into(),
         machine_id: MACHINE.into(),
-        agent_run_id: Some(RUN.into()),
+        agent_run_id: run_id.map(str::to_owned),
         managed_execution_id: None,
         iat: now,
         exp: now + 3600,
@@ -783,16 +792,16 @@ fn fixture_agent(home: &Path) -> (AgentClaims, String) {
     let agent = format!(
         "Bearer {}",
         mint_agent_token(
-            &sign_key,
+            &CAPABILITY_KEY,
             &AgentTokenClaims {
                 session_id: SESSION,
                 project_id: PROJECT,
                 machine_id: MACHINE,
                 iat: agent_claims.iat,
                 exp: agent_claims.exp,
-                agent_run_id: Some(RUN),
+                agent_run_id: run_id,
                 managed_execution_id: None,
-                kind: Some("agent_run"),
+                kind: Some(kind),
             }
         ),
     );
@@ -902,36 +911,7 @@ async fn routes_match_session_admission_for_unbound_credentials() {
                 });
             }
             if variant == "agent_token" && route.starts_with("post_sessions_variables_") {
-                // Python decides which session an agent's reference names, so its own ID,
-                // its own number, its `/clear` successor and a foreign session all reach it.
-                let recorded = case["request"]["path"].as_str().unwrap().to_owned();
-                let action = recorded.rsplit('/').next().unwrap();
-                for target in [
-                    SESSION,
-                    "%231",
-                    "32000000-0000-4000-8000-00000000000b",
-                    recorded.split('/').nth(3).unwrap(),
-                ] {
-                    let path = format!("/api/sessions/{target}/variables/{action}");
-                    case["request"]["path"] = json!(path);
-                    assert_eq!(
-                        elected_request(&door, &case, credential).await,
-                        (418, json!({"unexpected_proxy": true})),
-                        "{path}"
-                    );
-                    let relayed = std::mem::take(&mut *seen.lock().unwrap());
-                    assert_eq!(relayed.len(), 1, "{path}");
-                    assert_eq!(relayed[0].method, "POST");
-                    assert_eq!(relayed[0].target, path);
-                    assert_eq!(
-                        relayed[0].headers.get("authorization").unwrap(),
-                        agent.as_str()
-                    );
-                    assert_eq!(
-                        relayed[0].body,
-                        serde_json::to_vec(&case["request"]["body"]).unwrap()
-                    );
-                }
+                // The isolated run-binding fixture below checks admitted agent targets.
                 continue;
             }
             let (status, body) = elected_request(&door, &case, credential).await;
@@ -958,6 +938,1313 @@ async fn routes_match_session_admission_for_unbound_credentials() {
     assert_eq!((status, body), (404, json!({"detail": "Not Found"})));
     assert!(seen.lock().expect("fixture backend requests").is_empty());
 }
+
+#[test]
+fn agent_variable_routes_use_the_current_mutual_run_binding() -> anyhow::Result<()> {
+    const SUCCESSOR: &str = "32000000-0000-4000-8000-00000000000b";
+    const FOREIGN: &str = "32000000-0000-4000-8000-000000000009";
+    with_sessions_hub(async |door, pool, agent, _| {
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+                 VALUES ('{SESSION}', 'before-clear', '{MACHINE}', 'codex', '{PROJECT}', 1),
+                        ('{SUCCESSOR}', 'after-clear', '{MACHINE}', 'codex', '{PROJECT}', 2),
+                        ('{FOREIGN}', 'outside', '{MACHINE}', 'codex', '{FOREIGN_PROJECT}', 2);
+                 INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                         provider, prompt, status)
+                 VALUES ('{RUN}', '{MACHINE}', '{SESSION}', '{SUCCESSOR}', 'codex', 'fixture', 'running');
+                 UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SUCCESSOR}';
+                 INSERT INTO session_variables (session_id, variables) VALUES
+                    ('{SESSION}', '{{\"synthetic_flag\":\"before\"}}'),
+                    ('{SUCCESSOR}', '{{\"synthetic_flag\":\"after\"}}'),
+                    ('{FOREIGN}', '{{\"synthetic_flag\":\"outside\"}}');"
+            ))
+            .await?;
+
+        let mut mismatches = Vec::new();
+        for action in ["get", "set"] {
+            let mut case = recording(&format!(
+                "sessions_http_admission_post_sessions_variables_{action}_agent_token"
+            ));
+            case["request"]["headers"] = json!({
+                "x-gobby-caller-project-id": PROJECT,
+                "x-gobby-session-id": SESSION,
+                "x-gobby-agent-run-id": RUN,
+            });
+            case["request"]["path"] = json!(format!("/api/sessions/{FOREIGN}/variables/{action}"));
+            let actual = elected_request(door, &case, Some(("authorization", agent))).await;
+            let expected = (
+                case["response"]["status"].as_u64().unwrap() as u16,
+                case["response"]["body"].clone(),
+            );
+            if actual != expected {
+                mismatches.push(format!(
+                    "foreign variable {action}: observed {actual:?}, expected {expected:?}"
+                ));
+            }
+        }
+
+        let variables = client
+            .query(
+                "SELECT variables FROM session_variables ORDER BY session_id",
+                &[],
+            )
+            .await?;
+        let values: Vec<Value> = variables.iter().map(|row| row.get(0)).collect();
+        assert_eq!(
+            values,
+            [
+                json!({"synthetic_flag": "before"}),
+                json!({"synthetic_flag": "outside"}),
+                json!({"synthetic_flag": "after"}),
+            ]
+        );
+
+        for target in [SESSION, "%231", SUCCESSOR, "%232"] {
+            let case = json!({"request": {
+                "method": "POST",
+                "path": format!("/api/sessions/{target}/variables/get"),
+                "headers": {
+                    "x-gobby-caller-project-id": PROJECT,
+                    "x-gobby-session-id": SESSION,
+                    "x-gobby-agent-run-id": RUN,
+                },
+                "body": {"name": "synthetic_flag"},
+            }});
+            let actual = elected_request(door, &case, Some(("authorization", agent))).await;
+            let expected = (
+                200,
+                json!({
+                    "success": true,
+                    "session_id": SUCCESSOR,
+                    "variable": "synthetic_flag",
+                    "value": "after",
+                    "exists": true,
+                    "scope": "session",
+                }),
+            );
+            if actual != expected {
+                mismatches.push(format!(
+                    "reference {target}: observed {actual:?}, expected {expected:?}"
+                ));
+            }
+        }
+        // A mutually attached child in another project is outside the run's
+        // binding lookup. Python falls back to the exact signed session UUID,
+        // even if that row's project changed after the credential was issued.
+        client
+            .batch_execute(&format!(
+                "UPDATE agent_runs SET child_session_id = '{FOREIGN}' WHERE id = '{RUN}';
+             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{FOREIGN}';
+             UPDATE sessions SET project_id = '{FOREIGN_PROJECT}' WHERE id = '{SESSION}';"
+            ))
+            .await?;
+        for (target, credential, headers, value) in [
+            (
+                SESSION,
+                agent,
+                json!({
+                    "x-gobby-caller-project-id": PROJECT,
+                    "x-gobby-session-id": SESSION,
+                    "x-gobby-agent-run-id": RUN,
+                }),
+                "before",
+            ),
+            (FOREIGN, API_KEY, json!({}), "outside"),
+        ] {
+            let case = json!({"request": {
+                "method": "POST",
+                "path": format!("/api/sessions/{target}/variables/get"),
+                "headers": headers,
+                "body": {"name": "synthetic_flag"},
+            }});
+            let actual = elected_request(door, &case, Some(("authorization", credential))).await;
+            let expected = (
+                200,
+                json!({
+                    "success": true, "session_id": target, "variable": "synthetic_flag",
+                    "value": value, "exists": true, "scope": "session",
+                }),
+            );
+            if actual != expected {
+                mismatches.push(format!(
+                    "cross-project read {target}: observed {actual:?}, expected {expected:?}"
+                ));
+            }
+        }
+        anyhow::ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    })
+}
+#[test]
+fn variable_gate_refuses_each_python_branch() -> anyhow::Result<()> {
+    const ROLE: &str = "fixture-variable-writer";
+    const PREFIX: &str = "Rule enforced by Gobby: [native-variable-authority]\n";
+    const PHASE_ONLY: &str = "write_own_step_phase";
+    const FULL: &str = "write_session_variables";
+    const SNAPSHOT: &str = "SELECT (SELECT jsonb_agg(to_jsonb(v) ORDER BY session_id)
+                                   FROM session_variables v),
+                                  (SELECT jsonb_agg(to_jsonb(s) ORDER BY session_id)
+                                   FROM agent_step_instances s)";
+    with_sessions_hub(async |door, pool, agent, _| {
+        let client = pool.get().await?;
+        client.batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+             VALUES ('{SESSION}', 'variable-caller', '{MACHINE}', 'codex', '{PROJECT}', 1),
+                    ('{RUN}', 'variable-parent', '{MACHINE}', 'codex', '{PROJECT}', 2);
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     agent_name, provider, prompt, status)
+             VALUES ('{RUN}', '{MACHINE}', '{RUN}', '{SESSION}', '{ROLE}', 'codex', 'fixture', 'running');
+             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
+             INSERT INTO session_variables (session_id, variables) VALUES ('{SESSION}', '{{}}');
+             INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                               variables, snapshot_json)
+             VALUES (gen_random_uuid(), '{SESSION}', '{ROLE}', 'wait',
+                     '{{\"phase\":\"wait\"}}', '{{\"steps\":[{{\"name\":\"wait\"}}]}}');
+             INSERT INTO agent_definitions (id, project_id, name, definition_json)
+             VALUES (gen_random_uuid(), '{PROJECT}', '{ROLE}',
+                     '{{\"name\":\"{ROLE}\",\"prompts\":{{\"agent\":\"Fixture\"}},
+                        \"workflows\":{{\"rule_selectors\":{{\"include\":[]}}}},
+                        \"capabilities\":[]}}');"
+        )).await?;
+
+        let no_caller = recording("sessions_http_admission_post_sessions_variables_set_api_key");
+        let no_grant = recording("callers_post_sessions_x_variables_set_agent_run_live");
+        let no_grant_path = no_grant["request"]["path"].as_str().unwrap();
+        let no_grant_message = no_grant["response"]["body"]["error"]
+            .as_str()
+            .unwrap()
+            .replace(no_grant_path.split('/').nth(3).unwrap(), SESSION);
+        let phase_only_message = format!(
+            "{PREFIX}The calling definition for session {SESSION} may write only its own step variable 'phase', at scope 'step'."
+        );
+        let missing_role =
+            format!("{PREFIX}The calling seat has no protected active agent definition.");
+        let mut refusals = vec![
+            (
+                "unbound API key",
+                json!({"_agent_type": ROLE}),
+                "",
+                "synthetic_flag",
+                "session",
+                no_caller["response"]["body"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            (
+                "empty role",
+                json!({"_agent_type": ""}),
+                "",
+                "_agent_workspace_dir",
+                "session",
+                format!("{PREFIX}Native set_variable is blocked for agent definition ''."),
+            ),
+            (
+                "non-string role",
+                json!({"_agent_type": true}),
+                "",
+                "synthetic_flag",
+                "session",
+                format!("{PREFIX}Native set_variable is blocked for agent definition True."),
+            ),
+            (
+                "active run without a role",
+                json!({}),
+                "",
+                "synthetic_flag",
+                "session",
+                missing_role.clone(),
+            ),
+            (
+                "enabled step without a role",
+                json!({}),
+                "",
+                "synthetic_flag",
+                "session",
+                missing_role,
+            ),
+            (
+                "no capability",
+                json!({"_agent_type": ROLE}),
+                "",
+                "synthetic_flag",
+                "session",
+                no_grant_message,
+            ),
+            (
+                "phase grant wrong key",
+                json!({"_agent_type": ROLE}),
+                PHASE_ONLY,
+                "synthetic_flag",
+                "step",
+                phase_only_message.clone(),
+            ),
+            (
+                "phase grant wrong scope",
+                json!({"_agent_type": ROLE}),
+                PHASE_ONLY,
+                "phase",
+                "session",
+                phase_only_message,
+            ),
+        ];
+        for name in [
+            "_agent_workspace_dir",
+            "_agent_workspace_epic_dir",
+            "_agent_workspace_persistent",
+            "_agent_workspace_definition",
+        ] {
+            refusals.push((
+                name,
+                json!({"_agent_type": ROLE}),
+                FULL,
+                name,
+                "session",
+                format!("{PREFIX}Native set_variable may not rebind the agent workspace '{name}'."),
+            ));
+        }
+        for name in [
+            "project_policy",
+            "_agent_srt_socket_root",
+            "_agent_workspace_synthetic",
+            "_last_blocked_synthetic",
+            "edit_write_synthetic",
+            "enforce_synthetic",
+        ] {
+            refusals.push((
+                name, json!({"_agent_type": ROLE}), FULL, name, "session",
+                format!("{PREFIX}Native set_variable may not change the reserved variable '{name}'. set_variable remains available for other permitted variables."),
+            ));
+        }
+
+        let headers = json!({
+            "x-gobby-caller-project-id": PROJECT,
+            "x-gobby-session-id": SESSION,
+            "x-gobby-agent-run-id": RUN,
+        });
+        let (_, session_token) = fixture_token(None);
+        let session_headers = json!({
+            "x-gobby-caller-project-id": PROJECT,
+            "x-gobby-session-id": SESSION,
+        });
+        let path = format!("/api/sessions/{SESSION}/variables/set");
+        let mut mismatches = Vec::new();
+        for (label, authority, capability, name, scope, error) in refusals {
+            let capabilities = if capability.is_empty() {
+                json!([])
+            } else {
+                json!([capability])
+            };
+            client
+                .execute("UPDATE session_variables SET variables = $1", &[&authority])
+                .await?;
+            client
+                .execute(
+                    "UPDATE agent_definitions SET definition_json =
+                 jsonb_set(definition_json, '{capabilities}', $1)",
+                    &[&capabilities],
+                )
+                .await?;
+            client.execute(
+                "UPDATE agent_step_instances SET variables = '{\"phase\":\"wait\"}', enabled = $1",
+                &[&(label != "active run without a role")],
+            ).await?;
+            let step_only = label == "enabled step without a role";
+            let child = (!step_only).then_some(SESSION);
+            client
+                .execute(
+                    "UPDATE agent_runs SET child_session_id = $1::text::uuid",
+                    &[&child],
+                )
+                .await?;
+            let run_id = (!step_only).then_some(RUN);
+            client
+                .execute(
+                    "UPDATE sessions SET agent_run_id = $1::text::uuid WHERE id = $2::text::uuid",
+                    &[&run_id, &SESSION],
+                )
+                .await?;
+            let before = client.query_one(SNAPSHOT, &[]).await?;
+            let (request_headers, credential) = match label {
+                "unbound API key" => (json!({}), API_KEY),
+                "enabled step without a role" => (session_headers.clone(), session_token.as_str()),
+                _ => (headers.clone(), agent),
+            };
+            let request = json!({"request": {
+                "method": "POST", "path": path,
+                "headers": request_headers,
+                "body": {"name": name, "value": "next", "scope": scope},
+            }});
+            let result = elected_request(door, &request, Some(("authorization", credential))).await;
+            let expected = (200, json!({"success": false, "error": error}));
+            if result != expected {
+                mismatches.push(format!(
+                    "{label}: observed {result:?}, expected {expected:?}"
+                ));
+            }
+            let after = client.query_one(SNAPSHOT, &[]).await?;
+            for (column, layer) in [(0, "session"), (1, "step")] {
+                if before.get::<_, Option<Value>>(column) != after.get::<_, Option<Value>>(column) {
+                    mismatches.push(format!("{label}: changed {layer} rows"));
+                }
+            }
+        }
+
+        for (capability, name, scope) in [
+            (PHASE_ONLY, "phase", "step"),
+            (FULL, "synthetic_flag", "session"),
+        ] {
+            client
+                .execute(
+                    "UPDATE agent_definitions SET definition_json =
+                 jsonb_set(definition_json, '{capabilities}', $1)",
+                    &[&json!([capability])],
+                )
+                .await?;
+            let request = json!({"request": {
+                "method": "POST", "path": path, "headers": headers,
+                "body": {"name": name, "value": "next", "scope": scope},
+            }});
+            let result = elected_request(door, &request, Some(("authorization", agent))).await;
+            let expected = (
+                200,
+                json!({"success": true, "value": "next", "scope": scope}),
+            );
+            if result != expected {
+                mismatches.push(format!(
+                    "{capability}: observed {result:?}, expected {expected:?}"
+                ));
+            }
+        }
+        let stored = client
+            .query_one(
+                "SELECT (SELECT variables->'synthetic_flag' FROM session_variables),
+                    (SELECT variables->'phase' FROM agent_step_instances)",
+                &[],
+            )
+            .await?;
+        for (column, layer) in [(0, "session"), (1, "step")] {
+            if stored.get::<_, Option<Value>>(column) != Some(json!("next")) {
+                mismatches.push(format!("permitted {layer} write did not persist"));
+            }
+        }
+        anyhow::ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    })
+}
+
+#[test]
+fn variables_match_coercion_defaults_and_task_refs() -> anyhow::Result<()> {
+    const ROLE: &str = "fixture-variable-defaults";
+    const TASK: &str = "32000000-0000-4000-8000-000000000020";
+    const MISSING: &str = "32000000-0000-4000-8000-000000000021";
+    with_sessions_hub(async |door, pool, agent, _| {
+        let mut client = pool.get().await?;
+        client.batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+             VALUES ('{SESSION}', 'variable-layers', '{MACHINE}', 'codex', '{PROJECT}', 1),
+                    ('{RUN}', 'variable-parent', '{MACHINE}', 'codex', '{PROJECT}', 2);
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     agent_name, provider, prompt, status)
+             VALUES ('{RUN}', '{MACHINE}', '{RUN}', '{SESSION}', '{ROLE}', 'codex', 'fixture', 'running');
+             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{SESSION}';
+             INSERT INTO session_variables (session_id, variables)
+             VALUES ('{SESSION}', '{{\"_agent_type\":\"{ROLE}\",\"layered\":\"session\"}}');
+             INSERT INTO agent_definitions (id, project_id, name, definition_json)
+             VALUES (gen_random_uuid(), '{PROJECT}', '{ROLE}',
+                     '{{\"name\":\"{ROLE}\",\"prompts\":{{\"agent\":\"Fixture\"}},
+                        \"workflows\":{{\"rule_selectors\":{{\"include\":[]}}}},
+                        \"capabilities\":[\"write_session_variables\"]}}');
+             INSERT INTO agent_step_instances (id, session_id, agent_name, current_step,
+                                               variables, snapshot_json)
+             VALUES (gen_random_uuid(), '{SESSION}', '{ROLE}', 'wait',
+                     '{{\"layered\":\"step\"}}', '{{\"steps\":[{{\"name\":\"wait\"}}]}}');
+             INSERT INTO session_variable_defaults (id, project_id, name, default_value)
+             VALUES (gen_random_uuid(), NULL, 'layered', '\"global\"'),
+                    (gen_random_uuid(), '{PROJECT}', 'layered', '\"project\"'),
+                    (gen_random_uuid(), NULL, 'only_global', 'true'),
+                    (gen_random_uuid(), NULL, 'project_wins', '\"global\"'),
+                    (gen_random_uuid(), '{PROJECT}', 'project_wins', '{{\"setting\":\"project\"}}'),
+                    (gen_random_uuid(), '{FOREIGN_PROJECT}', 'only_foreign', 'true');
+             INSERT INTO tasks (id, project_id, title, seq_num)
+             VALUES ('{TASK}', '{PROJECT}', 'Variable reference fixture', 1);"
+        )).await?;
+        let request = async |action: &str, body: Value| {
+            elected_request(
+                door,
+                &json!({"request": {
+                    "method": "POST",
+                    "path": format!("/api/sessions/{SESSION}/variables/{action}"),
+                    "headers": {
+                        "x-gobby-caller-project-id": PROJECT,
+                        "x-gobby-session-id": SESSION,
+                        "x-gobby-agent-run-id": RUN,
+                    },
+                    "body": body,
+                }}),
+                Some(("authorization", agent)),
+            )
+            .await
+        };
+        let mut mismatches = Vec::new();
+        for (name, scope, found, value) in [
+            ("only_global", "session", true, json!(true)),
+            ("project_wins.setting", "session", true, json!("project")),
+            ("only_foreign", "session", false, Value::Null),
+            ("layered", "session", true, json!("session")),
+            ("layered", "step", true, json!("step")),
+            ("project_wins", "step", false, Value::Null),
+        ] {
+            let actual = request("get", json!({"name": name, "scope": scope})).await;
+            let expected = (
+                200,
+                json!({
+                    "success": true, "session_id": SESSION, "variable": name, "value": value,
+                    "exists": found, "scope": scope,
+                }),
+            );
+            if actual != expected {
+                mismatches.push(format!(
+                    "get {scope}.{name}: observed {actual:?}, expected {expected:?}"
+                ));
+            }
+        }
+        let rejected = request("set", json!({"name": "required_skills", "value": [" "]})).await;
+        let expected = (
+            200,
+            json!({
+                "success": false, "error": "Variable 'required_skills' requires a JSON array of non-empty skill names.",
+            }),
+        );
+        if rejected != expected {
+            mismatches.push(format!(
+                "invalid skill list: observed {rejected:?}, expected {expected:?}"
+            ));
+        }
+        let invalid_present: bool = client
+            .query_one(
+                "SELECT variables ? 'required_skills' FROM session_variables",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(!invalid_present);
+        for (name, scope, sent, value) in [
+            ("bool_value", "session", json!(" FaLsE "), json!(false)),
+            ("null_value", "session", json!(" None "), Value::Null),
+            ("int_value", "session", json!("1_024"), json!(1024)),
+            ("float_value", "session", json!("1.25e2"), json!(125.0)),
+            (
+                "array_value",
+                "session",
+                json!(["false", {"numeric": "12"}]),
+                json!(["false", {"numeric": "12"}]),
+            ),
+            (
+                "layered",
+                "step",
+                json!("updated step"),
+                json!("updated step"),
+            ),
+            ("session_task", "session", json!("#1"), json!(TASK)),
+            ("session_task", "session", json!("#99"), json!("#99")),
+        ] {
+            let actual = request("set", json!({"name": name, "scope": scope, "value": sent})).await;
+            let expected = (
+                200,
+                json!({"success": true, "scope": scope, "value": value}),
+            );
+            if actual != expected {
+                mismatches.push(format!(
+                    "set {scope}.{name}: observed {actual:?}, expected {expected:?}"
+                ));
+            }
+            let row = client
+                .query_one(
+                    "SELECT (SELECT variables FROM session_variables),
+                        (SELECT variables FROM agent_step_instances)",
+                    &[],
+                )
+                .await?;
+            let stored = row.get::<_, Value>(usize::from(scope == "step"));
+            if stored.get(name) != Some(&value) {
+                mismatches.push(format!(
+                    "stored {scope}.{name}: observed {:?}, expected {value}",
+                    stored.get(name)
+                ));
+            }
+        }
+        let stored: Value = client
+            .query_one("SELECT variables FROM session_variables", &[])
+            .await?
+            .get(0);
+        assert_eq!(stored["layered"], "session");
+
+        // Take Python's advisory lock and write an unrelated key while the native route waits.
+        let lock_key = format!("session_variable:{SESSION}");
+        let txn = client.transaction().await?;
+        txn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock_key])
+            .await?;
+        txn.execute(
+            "UPDATE session_variables SET variables = variables || '{\"python_writer\":\"kept\"}'",
+            &[],
+        )
+        .await?;
+        let write = request("set", json!({"name": "native_writer", "value": "kept"}));
+        tokio::pin!(write);
+        let early = tokio::select! {
+            response = &mut write => Some(response),
+            observed = wait_for_variable_lock(&txn) => {
+                observed?;
+                None
+            }
+        };
+        txn.commit().await?;
+        let expected_write = (
+            200,
+            json!({"success": true, "value": "kept", "scope": "session"}),
+        );
+        if let Some(response) = early {
+            mismatches.push(format!(
+                "native write completed while Python held the advisory lock: {response:?}"
+            ));
+        } else {
+            let response = write.await;
+            assert_eq!(response, expected_write);
+        }
+        let stored: Value = client
+            .query_one("SELECT variables FROM session_variables", &[])
+            .await?
+            .get(0);
+        assert_eq!(stored["python_writer"], "kept");
+        if stored["native_writer"] != "kept" {
+            mismatches.push("native write missing from committed JSON".to_owned());
+        }
+
+        // The unbound key is admitted, so resolution must fail before write authority.
+        let no_target = (
+            200,
+            json!({
+                "success": false, "error": format!("Session '{MISSING}' not found"),
+            }),
+        );
+        for (action, body) in [
+            ("get", json!({"name": "layered"})),
+            ("set", json!({"name": "layered", "value": "changed"})),
+        ] {
+            let case = json!({"request": {
+                "method": "POST", "path": format!("/api/sessions/{MISSING}/variables/{action}"),
+                "headers": {}, "body": body,
+            }});
+            let actual = elected_request(door, &case, Some(("authorization", API_KEY))).await;
+            if actual != no_target {
+                mismatches.push(format!(
+                    "unknown {action} target: observed {actual:?}, expected {no_target:?}"
+                ));
+            }
+        }
+        let mut invalid_scope = recording("sessions_http_variables_get_invalid_scope");
+        invalid_scope["request"]["path"] = json!(format!("/api/sessions/{SESSION}/variables/get"));
+        let invalid_scope_result =
+            elected_request(door, &invalid_scope, Some(("authorization", API_KEY))).await;
+        let expected_scope = (
+            invalid_scope["response"]["status"].as_u64().unwrap() as u16,
+            invalid_scope["response"]["body"].clone(),
+        );
+        if invalid_scope_result != expected_scope {
+            mismatches.push(format!(
+                "invalid scope: observed {invalid_scope_result:?}, expected {expected_scope:?}"
+            ));
+        }
+
+        client
+            .execute("DELETE FROM agent_step_instances", &[])
+            .await?;
+        let no_step = (
+            200,
+            json!({
+                "success": false, "error": "No agent-step instance found for session",
+            }),
+        );
+        for (action, body) in [
+            ("get", json!({"name": "layered", "scope": "step"})),
+            (
+                "set",
+                json!({"name": "layered", "value": "changed", "scope": "step"}),
+            ),
+        ] {
+            let actual = request(action, body).await;
+            if actual != no_step {
+                mismatches.push(format!(
+                    "missing instance {action}: observed {actual:?}, expected {no_step:?}"
+                ));
+            }
+        }
+        let rows = client
+            .query_one(
+                "SELECT (SELECT jsonb_agg(variables) FROM session_variables),
+                    (SELECT count(*) FROM agent_step_instances)",
+                &[],
+            )
+            .await?;
+        assert_eq!(rows.get::<_, Value>(0), json!([stored]));
+        assert_eq!(rows.get::<_, i64>(1), 0);
+        anyhow::ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    })
+}
+
+async fn wait_for_variable_lock(txn: &deadpool_postgres::Transaction<'_>) -> anyhow::Result<i32> {
+    loop {
+        let waiter = txn
+            .query_opt(
+                "SELECT waiting.pid FROM pg_locks held JOIN pg_locks waiting
+               ON (held.database, held.classid, held.objid, held.objsubid) =
+                  (waiting.database, waiting.classid, waiting.objid, waiting.objsubid)
+            WHERE held.pid = pg_backend_pid() AND held.locktype = 'advisory'
+              AND held.granted AND waiting.locktype = 'advisory' AND NOT waiting.granted",
+                &[],
+            )
+            .await?;
+        if let Some(waiter) = waiter {
+            return Ok(waiter.get(0));
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[test]
+fn dirty_path_approval_requires_verified_operator() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, agent, confined| {
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+             VALUES ($1::text::uuid, 'dirty-approval', $2::text::uuid, 'codex', $3::text::uuid)",
+                &[&SESSION, &MACHINE, &PROJECT],
+            )
+            .await?;
+        let checkout = tempfile::tempdir()?;
+        let checkout = checkout.path().canonicalize()?;
+        std::fs::write(checkout.join("README.md"), b"synthetic approved content\n")?;
+        let cookie = format!("gobby_session={COOKIE}");
+        let mut mismatches = Vec::new();
+        for (variant, credential) in [
+            ("forged_identity", None),
+            ("none", None),
+            ("cookie", Some(("cookie", cookie.as_str()))),
+            ("managed_cookie", Some(("cookie", confined))),
+            ("agent_token", Some(("authorization", agent))),
+        ] {
+            let mut case = recording(&format!(
+                "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_{variant}"
+            ));
+            case["request"]["path"] =
+                json!(format!("/api/sessions/{SESSION}/dirty-path-approvals"));
+            case["request"]["body"]["checkout_root"] = json!(checkout);
+            if variant == "forged_identity" {
+                case["request"]["headers"] = json!({
+                    "x-gobby-front-door": "fixture-backend-proof",
+                    "x-gobby-user-id": USER,
+                    "x-gobby-key-id": "32000000-0000-4000-8000-000000000006",
+                    "x-gobby-machine-id": MACHINE,
+                });
+            }
+            let expected = (
+                case["response"]["status"].as_u64().unwrap() as u16,
+                case["response"]["body"].clone(),
+            );
+            let actual = elected_request(door, &case, credential).await;
+            if actual != expected {
+                mismatches.push(format!(
+                    "{variant}: observed {actual:?}, expected {expected:?}"
+                ));
+            }
+        }
+        let count: i64 = client
+            .query_one("SELECT count(*) FROM session_variables", &[])
+            .await?
+            .get(0);
+        assert_eq!(count, 0, "refused callers persisted an approval");
+        anyhow::ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    })
+}
+
+#[test]
+fn dirty_path_approval_applies_only_scoped_side_effects() -> anyhow::Result<()> {
+    const ENDED: &str = "32000000-0000-4000-8000-000000000011";
+    const ACTIVE: &str = "32000000-0000-4000-8000-000000000012";
+    const REMOTE: &str = "32000000-0000-4000-8000-000000000013";
+    const OTHER_MACHINE: &str = "32000000-0000-4000-8000-000000000014";
+    const DIGEST: &str = "6de27598a4a7b2ecbd1851ae87d4232997b7872e";
+    with_sessions_hub(async |door, pool, _, _| {
+        let temp = tempfile::tempdir()?;
+        let checkout = temp.path().canonicalize()?;
+        let root = checkout.to_str().unwrap();
+        std::fs::write(checkout.join("README.md"), b"synthetic approved content\n")?;
+        std::fs::create_dir(checkout.join("directory"))?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ('{OTHER_MACHINE}', 'remote-test', '{USER}');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ('{SESSION}', 'recipient', '{MACHINE}', 'codex', '{PROJECT}', 'active'),
+                    ('{ENDED}', 'ended', '{MACHINE}', 'codex', '{PROJECT}', 'completed'),
+                    ('{ACTIVE}', 'active', '{MACHINE}', 'codex', '{PROJECT}', 'active'),
+                    ('{REMOTE}', 'remote', '{OTHER_MACHINE}', 'codex', '{PROJECT}', 'completed');"
+            ))
+            .await?;
+        let overlaps = json!({"worktree_shell_overlaps": {root: ["README.md", "unmatched.md"]}});
+        let calls = json!({"worktree_shell_calls": {
+            "matched": {"root": root, "dirty": {"README.md": DIGEST}},
+            "unmatched": {"root": root, "dirty": {"unmatched.md": DIGEST}},
+            "another-checkout": {"root": "/synthetic/other-checkout", "dirty": {"README.md": DIGEST}},
+            "clean-start": {"root": root, "dirty": {}},
+        }});
+        for (id, seed) in [
+            (SESSION, &overlaps),
+            (ENDED, &calls),
+            (ACTIVE, &calls),
+            (REMOTE, &calls),
+        ] {
+            client.execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)",
+                &[&id, seed],
+            ).await?;
+        }
+        let mut case = recording("sessions_http_dirty_path_approve");
+        case["request"]["path"] = json!(format!("/api/sessions/{SESSION}/dirty-path-approvals"));
+        case["request"]["body"]["checkout_root"] = json!(root);
+        let valid = case["request"]["body"].clone();
+        let mut mismatches = Vec::new();
+        for (field, value, detail) in [
+            (
+                "reason",
+                json!("  "),
+                "Give the reason for releasing these paths.",
+            ),
+            (
+                "checkout_root",
+                json!("relative"),
+                "Checkout 'relative' is not an absolute path.",
+            ),
+            ("paths", json!([]), "Name at least one path to approve."),
+            ("paths", json!(["directory"]), "directory is not a file:"),
+        ] {
+            case["request"]["body"] = valid.clone();
+            case["request"]["body"][field] = value;
+            let (status, body) =
+                elected_request(door, &case, Some(("authorization", API_KEY))).await;
+            if status != 400
+                || !body["detail"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(detail))
+            {
+                mismatches.push(format!(
+                    "{field}: expected 400 {detail}, observed {status} {body}"
+                ));
+            }
+            let stored = client
+                .query(
+                    "SELECT variables FROM session_variables ORDER BY session_id",
+                    &[],
+                )
+                .await?;
+            let intact = stored
+                .iter()
+                .zip([&overlaps, &calls, &calls, &calls])
+                .all(|(row, expected)| &row.get::<_, Value>(0) == expected);
+            assert!(
+                stored.len() == 4 && intact,
+                "invalid approval mutated variables: {field}"
+            );
+        }
+        case["request"]["body"] = valid;
+        let (status, body) = elected_request(door, &case, Some(("authorization", API_KEY))).await;
+        let expected = json!({
+            "session_id": SESSION,
+            "approvals": {"README.md": DIGEST},
+            "cleared_overlaps": ["README.md"],
+            "released_calls": {ENDED: ["matched"]},
+        });
+        if status != 200 || body != expected {
+            mismatches.push(format!(
+                "approval: observed {status} {body}, expected 200 {expected}"
+            ));
+        }
+        let stored = client
+            .query(
+                "SELECT variables FROM session_variables ORDER BY session_id",
+                &[],
+            )
+            .await?;
+        assert_eq!(stored.len(), 4);
+        let recipient: Value = stored[0].get(0);
+        let record = &recipient["operator_dirty_path_approvals"][root];
+        let approved = json!({
+            "paths": expected["approvals"],
+            "approved_by": format!("{USER}/32000000-0000-4000-8000-000000000006"),
+            "reason": "Synthetic approval.",
+            "cleared_overlaps": expected["cleared_overlaps"],
+            "released_calls": expected["released_calls"],
+        });
+        for (key, value) in approved.as_object().unwrap() {
+            if &record[key] != value {
+                mismatches.push(format!(
+                    "approval row {key}: observed {}, expected {value}",
+                    record[key]
+                ));
+            }
+        }
+        if recipient["worktree_shell_overlaps"][root] != json!(["unmatched.md"]) {
+            mismatches.push("approval did not clear only the named overlap".to_owned());
+        }
+        let mut remaining = calls.clone();
+        remaining["worktree_shell_calls"]
+            .as_object_mut()
+            .unwrap()
+            .remove("matched");
+        for (row, expected) in stored[1..].iter().zip([&remaining, &calls, &calls]) {
+            let actual: Value = row.get(0);
+            if &actual != expected {
+                mismatches.push(format!(
+                    "call ledger: observed {actual}, expected {expected}"
+                ));
+            }
+        }
+        anyhow::ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    })
+}
+
+#[test]
+fn claim_hold_and_release_require_owner() -> anyhow::Result<()> {
+    use gobby_core::mcp::ToolContext;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+
+    const TARGET: &str = "32000000-0000-4000-8000-000000000015";
+    const OTHER: &str = "32000000-0000-4000-8000-000000000016";
+    const CHILD: &str = "32000000-0000-4000-8000-000000000017";
+    const NON_TERMINAL: &str = "32000000-0000-4000-8000-000000000018";
+    const RUN_BOUND: &str = "32000000-0000-4000-8000-000000000019";
+    const REMOTE: &str = "32000000-0000-4000-8000-00000000001a";
+    const REMOTE_MACHINE: &str = "32000000-0000-4000-8000-00000000001b";
+    const MISSING: &str = "32000000-0000-4000-8000-00000000001c";
+    with_sessions_hub(async |_, pool, _, _| {
+        let client = pool.get().await?;
+        client.batch_execute(&format!(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+             VALUES ('{REMOTE_MACHINE}', 'remote-hold-fixture', '{USER}');
+             INSERT INTO sessions
+                (id, external_id, machine_id, source, project_id, seq_num, session_type, agent_depth)
+             VALUES ('{SESSION}', 'holder', '{MACHINE}', 'codex', '{PROJECT}', 1, 'terminal', 0),
+                    ('{TARGET}', 'target', '{MACHINE}', 'codex', '{PROJECT}', 2, 'terminal', 0),
+                    ('{OTHER}', 'other-root', '{MACHINE}', 'codex', '{PROJECT}', 3, 'terminal', 0),
+                    ('{CHILD}', 'spawned', '{MACHINE}', 'codex', '{PROJECT}', 4, 'terminal', 1),
+                    ('{NON_TERMINAL}', 'non-terminal', '{MACHINE}', 'codex', '{PROJECT}', 5, 'autonomous', 0),
+                    ('{RUN_BOUND}', 'run-bound', '{MACHINE}', 'codex', '{PROJECT}', 6, 'terminal', 0),
+                    ('{REMOTE}', 'remote-target', '{REMOTE_MACHINE}', 'codex', '{PROJECT}', 7, 'terminal', 0);
+             INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     provider, prompt, status)
+             VALUES ('{RUN}', '{MACHINE}', '{OTHER}', '{RUN_BOUND}', 'codex', 'fixture', 'running');
+             UPDATE sessions SET agent_run_id = '{RUN}' WHERE id = '{RUN_BOUND}';"
+        )).await?;
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        let call = async |actor: Option<&str>, tool: &str, args: Value| {
+            registry
+                .call(
+                    "gobby-sessions",
+                    tool,
+                    ToolContext {
+                        session_id: actor.map(str::to_owned),
+                        project_id: Some(PROJECT.into()),
+                        machine_id: Some(MACHINE.into()),
+                        principal: Some(USER.into()),
+                        ..ToolContext::default()
+                    },
+                    args,
+                )
+                .await
+        };
+        let blank = recording("sessions_mcp_hold_claims_blank_reason");
+        let denied = json!({
+            "success": false, "error": "Claim holds require a root interactive terminal caller.",
+            "error_code": "claim_hold_caller_forbidden",
+        });
+        let mut failures = Vec::new();
+        for (actor, args, expected) in [
+            (
+                None,
+                blank["invocation"]["arguments"].clone(),
+                blank["response"].clone(),
+            ),
+            (
+                None,
+                json!({"session_id": TARGET, "reason": "fixture"}),
+                denied.clone(),
+            ),
+            (
+                Some(CHILD),
+                json!({"session_id": TARGET, "reason": "fixture"}),
+                denied.clone(),
+            ),
+            (
+                Some(NON_TERMINAL),
+                json!({"session_id": TARGET, "reason": "fixture"}),
+                denied.clone(),
+            ),
+            (
+                Some(RUN_BOUND),
+                json!({"session_id": TARGET, "reason": "fixture"}),
+                denied,
+            ),
+        ] {
+            let result = call(actor, "hold_session_claims", args).await;
+            if result.as_ref().ok() != Some(&expected) {
+                failures.push(format!(
+                    "invalid hold for {actor:?}: observed {result:?}, expected {expected}"
+                ));
+            }
+        }
+        for (target, expected) in [
+            (
+                REMOTE,
+                json!({
+                    "success": false,
+                    "error": "Claim holds are limited to sessions on the caller's machine.",
+                    "error_code": "claim_hold_target_forbidden",
+                    "target_session_id": REMOTE,
+                }),
+            ),
+            (
+                MISSING,
+                json!({
+                    "success": false,
+                    "error": format!("Session {MISSING} not found"),
+                    "error_code": "claim_hold_target_not_found",
+                }),
+            ),
+        ] {
+            for (tool, args) in [
+                (
+                    "hold_session_claims",
+                    json!({"session_id": target, "reason": "fixture"}),
+                ),
+                ("release_session_claims_hold", json!({"session_id": target})),
+            ] {
+                let result = call(Some(SESSION), tool, args).await;
+                if result.as_ref().ok() != Some(&expected) {
+                    failures.push(format!(
+                        "{tool} for target {target}: observed {result:?}, expected {expected}"
+                    ));
+                }
+            }
+        }
+        let markers: i64 = client
+            .query_one(
+                "SELECT count(*) FROM session_variables WHERE variables ? 'operator_claim_hold'",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert_eq!(markers, 0, "unauthorized operations left a hold marker");
+        let snapshot = "SELECT variables->'operator_claim_hold' FROM session_variables
+                        WHERE session_id = $1::text::uuid";
+        let marker = async || -> anyhow::Result<Option<Value>> {
+            Ok(client
+                .query_opt(snapshot, &[&TARGET])
+                .await?
+                .and_then(|row| row.get(0)))
+        };
+        assert_eq!(marker().await?, None);
+        let placed = call(
+            Some(SESSION),
+            "hold_session_claims",
+            json!({"session_id": "#2", "reason": "  synthetic operator hold  "}),
+        )
+        .await;
+        let expected = json!({"success": true, "session_id": TARGET, "actor_session_id": SESSION});
+        let hold = marker().await?;
+        if let (Ok(result), Some(marker)) = (&placed, &hold) {
+            for key in ["success", "session_id", "actor_session_id"] {
+                assert_eq!(result[key], expected[key], "placed hold identity");
+            }
+            assert_eq!(marker["reason"], "synthetic operator hold");
+            assert_eq!(marker["actor_session_id"], SESSION);
+            let held = result["held_at"].as_str().unwrap();
+            let expires = result["expires_at"].as_str().unwrap();
+            let stored_at = marker["created_at"].as_str().unwrap();
+            let seconds: f64 = client.query_one(
+                "SELECT extract(epoch FROM ($2::text::timestamptz - $1::text::timestamptz))::float8",
+                &[&held, &expires],
+            ).await?.get(0);
+            assert_eq!(seconds, 86_400.0);
+            let same_stamp: bool = client
+                .query_one(
+                    "SELECT $1::text::timestamptz = $2::text::timestamptz",
+                    &[&held, &stored_at],
+                )
+                .await?
+                .get(0);
+            assert!(
+                same_stamp,
+                "stored hold and response need the same timestamp"
+            );
+        } else {
+            failures.push(format!(
+                "placing hold: observed {placed:?}, stored {hold:?}"
+            ));
+        }
+        let held_by_other = json!({
+            "success": false,
+            "error": "Only the session that placed this live hold may renew or release it.",
+            "error_code": "claim_hold_held_by_other", "actor_session_id": SESSION,
+        });
+        for (tool, args) in [
+            (
+                "hold_session_claims",
+                json!({"session_id": TARGET, "reason": "another actor"}),
+            ),
+            ("release_session_claims_hold", json!({"session_id": TARGET})),
+        ] {
+            let result = call(Some(OTHER), tool, args).await;
+            if result.as_ref().ok() != Some(&held_by_other) {
+                failures.push(format!(
+                    "{tool} by another root: observed {result:?}, expected {held_by_other}"
+                ));
+            }
+            assert_eq!(
+                marker().await?,
+                hold,
+                "foreign operation changed hold ownership"
+            );
+        }
+        let result = call(
+            Some(SESSION),
+            "release_session_claims_hold",
+            json!({"session_id": TARGET}),
+        )
+        .await;
+        let expected = json!({"success": true, "session_id": TARGET, "released": true});
+        if result.as_ref().ok() != Some(&expected) {
+            failures.push(format!(
+                "owner release: observed {result:?}, expected {expected}"
+            ));
+        }
+        assert_eq!(marker().await?, None);
+
+        let lapsed = json!({"operator_claim_hold": {
+            "actor_session_id": SESSION,
+            "reason": "old hold",
+            "created_at": "2000-01-01T00:00:00.000000+00:00",
+        }});
+        let seed_lapsed = async || {
+            client.execute(
+                "INSERT INTO session_variables (session_id, variables) VALUES ($1::text::uuid, $2)
+                 ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+                &[&TARGET, &lapsed],
+            ).await
+        };
+        seed_lapsed().await?;
+        let renewed = call(
+            Some(OTHER),
+            "hold_session_claims",
+            json!({"session_id": TARGET, "reason": "renewed hold"}),
+        )
+        .await;
+        let renewed_marker = marker().await?;
+        if renewed.as_ref().ok().is_none_or(|body| {
+            body["success"] != true
+                || body["session_id"] != TARGET
+                || body["actor_session_id"] != OTHER
+        }) || renewed_marker.as_ref().is_none_or(|entry| {
+            entry["actor_session_id"] != OTHER || entry["reason"] != "renewed hold"
+        }) {
+            failures.push(format!("renewal of a lapsed hold by another root: observed {renewed:?}, stored {renewed_marker:?}"));
+        }
+
+        seed_lapsed().await?;
+        let released = call(
+            Some(OTHER),
+            "release_session_claims_hold",
+            json!({"session_id": TARGET}),
+        )
+        .await;
+        let expected = json!({"success": true, "session_id": TARGET, "released": true});
+        let remaining = marker().await?;
+        if released.as_ref().ok() != Some(&expected) || remaining.is_some() {
+            failures.push(format!("release of a lapsed hold by another root: observed {released:?}, stored {remaining:?}"));
+        }
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    })
+}
+
+#[test]
+fn feedback_batch_and_epoch_are_atomic() -> anyhow::Result<()> {
+    use gobby_core::mcp::ToolContext;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+
+    const FOREIGN: &str = "32000000-0000-4000-8000-000000000019";
+    const STATE: &str = "SELECT (SELECT count(*) FROM session_feedback),
+        (SELECT variables->'_gobby_feedback_epoch_submitted' FROM session_variables
+         WHERE session_id = $1::text::uuid)";
+    with_sessions_hub(async |_, pool, _, _| {
+        let mut client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+             VALUES ('{SESSION}', 'feedback-caller', '{MACHINE}', 'codex', '{PROJECT}', 1),
+                    ('{FOREIGN}', 'other-claimant', '{MACHINE}', 'codex', '{PROJECT}', 2);
+             INSERT INTO tasks (id, project_id, title, seq_num, claimed_by_session_id)
+             VALUES (gen_random_uuid(), '{PROJECT}', 'Feedback fixture', 1, '{FOREIGN}');"
+            ))
+            .await?;
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        let call = async |observations: Value| {
+            registry
+                .call(
+                    "gobby-sessions",
+                    "feedback",
+                    ToolContext {
+                        session_id: Some(SESSION.into()),
+                        project_id: Some(PROJECT.into()),
+                        machine_id: Some(MACHINE.into()),
+                        principal: Some(USER.into()),
+                        ..ToolContext::default()
+                    },
+                    json!({"observations": observations}),
+                )
+                .await
+        };
+        let state =
+            |row: tokio_postgres::Row| (row.get::<_, i64>(0), row.get::<_, Option<Value>>(1));
+        let recorded = recording("sessions_mcp_feedback");
+        let simple = &recorded["invocation"]["arguments"]["observations"][0];
+        let fixed = json!({
+            "source": " gobby-sessions:feedback ",
+            "kind": " useful ",
+            "evidence": " Verified the fix in #1. ",
+            "impact": " Fixed the fixture. ",
+            "frequency": " once ",
+            "disposition": " fixed ",
+        });
+        let batch = json!([simple, fixed]);
+        let mut mismatches = Vec::new();
+        let rejected = call(batch.clone()).await;
+        let error = rejected
+            .as_ref()
+            .ok()
+            .and_then(|body| body["error"].as_str());
+        if rejected
+            .as_ref()
+            .ok()
+            .is_none_or(|body| body["error_code"] != "invalid_feedback")
+            || error.is_none_or(|error| {
+                !error.contains("'fixed' requires a task claimed or closed by this session")
+            })
+        {
+            mismatches.push(format!(
+                "foreign claimant: expected invalid_feedback, observed {rejected:?}"
+            ));
+        }
+        assert_eq!(
+            state(client.query_one(STATE, &[&SESSION]).await?),
+            (0, None),
+            "the refused batch changed feedback or epoch"
+        );
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $1::text::uuid",
+                &[&SESSION],
+            )
+            .await?;
+        let lock_key = format!("session_variable:{SESSION}");
+        let txn = client.transaction().await?;
+        txn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock_key])
+            .await?;
+        let submission = call(batch.clone());
+        tokio::pin!(submission);
+        let failure = tokio::select! {
+            result = &mut submission => {
+                mismatches.push(format!("feedback completed before the epoch lock was released: {result:?}"));
+                result
+            }
+            waiter = wait_for_variable_lock(&txn) => {
+                let waiter = waiter?;
+                assert_eq!(state(txn.query_one(STATE, &[&SESSION]).await?), (0, None),
+                    "feedback rows were visible before the epoch write");
+                let cancelled: bool = txn.query_one("SELECT pg_cancel_backend($1)", &[&waiter]).await?.get(0);
+                assert!(cancelled, "cancel the isolated submission waiting to write its epoch");
+                submission.await
+            }
+        };
+        assert!(
+            failure
+                .as_ref()
+                .ok()
+                .is_none_or(|result| result["success"] == false),
+            "an epoch write rejected by PostgreSQL cannot succeed"
+        );
+        assert_eq!(
+            state(txn.query_one(STATE, &[&SESSION]).await?),
+            (0, None),
+            "epoch failure must roll back both feedback rows"
+        );
+        txn.commit().await?;
+        let success = call(batch).await;
+        if success.as_ref().ok().is_none_or(|result| {
+            result["success"] != true
+                || result["created"] != 2
+                || result["feedback_ids"]
+                    .as_array()
+                    .is_none_or(|ids| ids.len() != 2)
+        }) {
+            mismatches.push(format!(
+                "owned claimant: expected two feedback IDs, observed {success:?}"
+            ));
+        }
+        let expected_state = (2, Some(json!(true)));
+        let actual_state = state(client.query_one(STATE, &[&SESSION]).await?);
+        if actual_state != expected_state {
+            mismatches.push(format!(
+                "feedback and epoch: observed {actual_state:?}, expected {expected_state:?}"
+            ));
+        }
+        let fixed_record = client.query_opt(
+            "SELECT source, kind, evidence, impact, frequency, disposition FROM session_feedback
+             WHERE session_id = $1::text::uuid AND disposition = 'fixed'",
+            &[&SESSION],
+        ).await?;
+        if let Some(row) = fixed_record {
+            let values: Vec<String> = (0..6).map(|column| row.get(column)).collect();
+            assert_eq!(
+                values,
+                [
+                    "gobby-sessions:feedback",
+                    "useful",
+                    "Verified the fix in #1.",
+                    "Fixed the fixture.",
+                    "once",
+                    "fixed",
+                ]
+            );
+        } else {
+            mismatches.push("normalized feedback row was not stored".to_owned());
+        }
+        anyhow::ensure!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    })
+}
+
 #[test]
 fn mcp_registration_preserves_ambient_identity_and_revival() -> anyhow::Result<()> {
     use gobby_core::mcp::ToolContext;

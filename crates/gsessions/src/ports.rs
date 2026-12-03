@@ -15,6 +15,11 @@ use crate::terminal_kill::ExpiryTerminal;
 
 type Read<'a, T> = BoxFut<'a, Result<T, DomainError>>;
 
+pub trait DefinitionCapabilities: Send + Sync {
+    /// Whether the session's enabled installed definition grants the capability.
+    fn holds<'a>(&'a self, session_id: Uuid, capability: &'a str) -> Read<'a, bool>;
+}
+
 /// Binds a CLI session to the gobby terminal it runs in.
 pub trait TerminalBinding: Send + Sync {
     /// A refused binding leaves the terminal as it was and is not an error.
