@@ -76,6 +76,9 @@ pub(super) async fn serving_epoch(
             value.to_string().replace('\'', "''"),
         ));
     }
+    sql.push_str(
+        "UPDATE config_store SET is_secret = TRUE WHERE key = 'ai.embeddings.completed_switch';",
+    );
     execute(db, sql).await;
     ConfigEpoch {
         revision,
@@ -210,7 +213,11 @@ async fn hybrid_search_keeps_scores_and_backfills_active_distinct_rows() {
     let epoch = serving_epoch(
         &db,
         &format!("http://{address}/v1"),
-        json!({"databases.qdrant.url": format!("http://{address}")}),
+        json!({
+            "databases.qdrant.url": format!("http://{address}"),
+            "databases.falkordb.graph_search": false,
+            "databases.falkordb.rrf_k": 10
+        }),
     )
     .await;
     family
@@ -228,6 +235,14 @@ async fn hybrid_search_keeps_scores_and_backfills_active_distinct_rows() {
     assert_eq!(first["ranking_mode"], "rrf");
     assert_eq!(first["raw_semantic_score"], 1.0);
     assert_eq!(first["undecayed_similarity"], 1.2);
+    assert_eq!(
+        (
+            first["ranking_score"].as_f64().unwrap(),
+            &body["results"][1]["raw_semantic_score"],
+        ),
+        (2.0 / 61.0, &json!(0.73)),
+        "vector-plus-keyword RRF uses k=60 and keeps Qdrant's raw score precision"
+    );
     assert!((first["ranking_score"].as_f64().unwrap() - 2.0 / 61.0).abs() < 1e-9);
     assert!((first["temporal_decay_factor"].as_f64().unwrap() - 0.5).abs() < 0.001);
     assert_eq!(body["results"][1]["id"], SEMANTIC);

@@ -136,6 +136,46 @@ fn graph_traversal_timeouts_keep_direct_results_and_trigger_cooldown() {
 }
 
 #[test]
+fn non_timeout_graph_failure_resets_the_traversal_breaker() {
+    let request = GraphSearch {
+        expand_clusters: false,
+        ..project_search()
+    };
+    let mut reader = GraphReader::default();
+    let now = Instant::now();
+    let mut traversals = 0;
+    let outcomes = [
+        Err(GraphQueryError::Timeout),
+        Err(GraphQueryError::Timeout),
+        Err(GraphQueryError::Unavailable),
+        Err(GraphQueryError::Timeout),
+        Ok(Vec::new()),
+    ];
+    for (attempt, outcome) in outcomes.into_iter().enumerate() {
+        let mut outcome = Some(outcome);
+        let result = reader.search(&request, now, |cypher, params| {
+            if cypher.contains("vec.cosineDistance") {
+                assert_vector_query(cypher, params);
+                return Ok(vec![json!({
+                    "entity_key": "selected", "name": "Selected", "project_id": super::PROJECT,
+                    "score": 0.9,
+                })]);
+            }
+            if cypher.contains("AS related_entity_key") {
+                traversals += 1;
+                return outcome.take().expect("one traversal per search");
+            }
+            assert!(cypher.contains("$memory_link_limit"), "{cypher}");
+            Ok(vec![
+                json!({"entity_key": "selected", "memory_id": "direct"}),
+            ])
+        });
+        assert_eq!(result.scored, [(String::from("direct"), 0.9)]);
+        assert_eq!(traversals, attempt + 1, "expected traversal after a reset");
+    }
+}
+
+#[test]
 fn entity_vector_search_skips_other_dimensions() {
     let entities = [
         EntityVector {
