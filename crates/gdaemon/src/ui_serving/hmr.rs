@@ -7,7 +7,7 @@
 //! The handshake with Vite runs on hyper's client. tungstenite's refuses a server that
 //! chooses none of the subprotocols it was offered, which Python's client accepts.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -16,7 +16,7 @@ use axum::http::header::{
     CONNECTION, CONTENT_TYPE, HOST, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS,
     SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
 };
-use axum::http::{HeaderValue, Request, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -34,7 +34,6 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crate::front_door::request_path;
-use crate::front_door::ws::is_upgrade;
 use crate::websocket::transport_support::{close_frame, handshake, status_only};
 
 /// `open_timeout` of `websockets.connect` (`websockets/asyncio/client.py:315`).
@@ -57,6 +56,9 @@ type Socket = WebSocketStream<TokioIo<Upgraded>>;
 /// How a relay ended: the close frame owed to the client, and the one owed to Vite.
 type Ending = (CloseFrame, CloseFrame);
 
+/// The payload of the ping that Vite still owes a pong. There is at most one.
+type UnansweredPing = Mutex<Option<Bytes>>;
+
 /// Answers one `/__vite_hmr` upgrade request from the Vite dev server on `ui_port`.
 ///
 /// Vite is dialled before the client is accepted, so a dev server that is down, silent or
@@ -67,7 +69,10 @@ pub async fn proxy(mut request: Request<Body>, ui_port: u16) -> Response<Body> {
         Ok(response) => response,
         Err(refusal) => return *refusal,
     };
-    let protocols = requested_subprotocols(&request);
+    // uvicorn reads the offer before the route does (`websockets/server.py:393-415`).
+    let Ok(protocols) = tokens(request.headers(), SEC_WEBSOCKET_PROTOCOL) else {
+        return status_only(StatusCode::BAD_REQUEST);
+    };
     let upstream = upstream_request(&request, &protocols, ui_port);
     let upgrade = hyper::upgrade::on(&mut request);
     let dialled = async { dial(upstream?, &protocols, ui_port).await };
@@ -110,16 +115,31 @@ fn forbidden() -> Response<Body> {
     response
 }
 
-/// `_requested_websocket_subprotocols` (`src/gobby/servers/_app_ui.py:203-210`).
-fn requested_subprotocols(request: &Request<Body>) -> Vec<String> {
-    request
-        .headers()
-        .get_all(SEC_WEBSOCKET_PROTOCOL)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .map(|protocol| String::from_utf8_lossy(protocol).trim().to_owned())
-        .filter(|protocol| !protocol.is_empty())
-        .collect()
+/// The tokens that all headers called `name` list, as websockets parses them: each header
+/// has at least one, and blanks between the commas do not count
+/// (`websockets/headers.py:103-115`, `:165-228`). From a subprotocol offer that passes,
+/// `_requested_websocket_subprotocols` (`src/gobby/servers/_app_ui.py:203-210`) takes the
+/// same tokens.
+fn tokens(headers: &HeaderMap, name: HeaderName) -> anyhow::Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    for value in headers.get_all(&name) {
+        let mut listed = value
+            .to_str()?
+            .split(',')
+            .map(|item| item.trim_matches([' ', '\t']))
+            .filter(|item| !item.is_empty())
+            .peekable();
+        ensure!(listed.peek().is_some(), "{name} lists nothing");
+        for item in listed {
+            ensure!(
+                item.bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)),
+                "{name} lists what is not a token"
+            );
+            tokens.push(item.to_owned());
+        }
+    }
+    Ok(tokens)
 }
 
 /// The handshake Vite gets. It copies nothing from the client's headers but `protocols`.
@@ -227,27 +247,41 @@ fn accepted<B>(
     let headers = response.headers();
     let status = response.status();
     ensure!(
-        status == StatusCode::SWITCHING_PROTOCOLS && is_upgrade(headers),
+        status == StatusCode::SWITCHING_PROTOCOLS,
         "Vite answered {status}"
     );
     ensure!(
-        headers
-            .get(SEC_WEBSOCKET_ACCEPT)
-            .is_some_and(|accept| *accept == derive_accept_key(key.as_bytes())),
-        "Vite did not prove that it read the key"
+        tokens(headers, CONNECTION)?
+            .iter()
+            .any(|option| option.eq_ignore_ascii_case("upgrade")),
+        "Vite did not upgrade the connection"
+    );
+    // A protocol may have a version, `name/1`, which is no token. websockets parses it and
+    // then refuses it, as it does every protocol but this one.
+    let upgrades = tokens(headers, UPGRADE)?;
+    ensure!(
+        upgrades.len() == 1 && upgrades[0].eq_ignore_ascii_case("websocket"),
+        "Vite did not upgrade to a WebSocket alone"
+    );
+    let mut proofs = headers.get_all(SEC_WEBSOCKET_ACCEPT).iter();
+    ensure!(
+        proofs
+            .next()
+            .is_some_and(|proof| *proof == derive_accept_key(key.as_bytes()))
+            && proofs.next().is_none(),
+        "Vite did not prove once that it read the key"
     );
     ensure!(
         !headers.contains_key(SEC_WEBSOCKET_EXTENSIONS),
         "Vite chose an extension that was not offered"
     );
-    let mut chosen = headers.get_all(SEC_WEBSOCKET_PROTOCOL).iter();
-    let protocol = chosen.next();
+    let chosen = tokens(headers, SEC_WEBSOCKET_PROTOCOL)?;
     ensure!(
-        chosen.next().is_none()
-            && protocol.is_none_or(|protocol| protocols.iter().any(|offer| protocol == offer)),
+        chosen.len() <= 1 && chosen.iter().all(|protocol| protocols.contains(protocol)),
         "Vite chose a subprotocol that was not offered"
     );
-    Ok(protocol.cloned())
+    let protocol = chosen.first().map(|protocol| protocol.parse());
+    Ok(protocol.transpose()?)
 }
 
 async fn socket(upgraded: Upgraded, role: Role, message_limit: usize) -> Socket {
@@ -262,10 +296,10 @@ async fn socket(upgraded: Upgraded, role: Role, message_limit: usize) -> Socket 
 async fn relay(client: Socket, vite: Socket) {
     let (mut client_tx, mut client_rx) = client.split();
     let (mut vite_tx, mut vite_rx) = vite.split();
-    let answered = AtomicBool::new(true);
+    let unanswered = Mutex::new(None);
     let (to_client, to_vite) = tokio::select! {
-        ending = client_to_vite(&mut client_rx, &mut vite_tx, &answered) => ending,
-        ending = vite_to_client(&mut vite_rx, &mut client_tx, &answered) => ending,
+        ending = client_to_vite(&mut client_rx, &mut vite_tx, &unanswered) => ending,
+        ending = vite_to_client(&mut vite_rx, &mut client_tx, &unanswered) => ending,
     };
     tokio::join!(
         // uvicorn hangs up once its close frame is written, without waiting for the answer.
@@ -283,12 +317,12 @@ async fn relay(client: Socket, vite: Socket) {
     );
 }
 
-/// Carries the client's messages to Vite, and pings Vite as `Connection.keepalive` does.
-/// `answered` says whether Vite has answered the last ping.
+/// Carries the client's messages to Vite, and pings Vite as `Connection.keepalive` does, with
+/// four random bytes each time (`websockets/asyncio/connection.py:706-715`, `:808-832`).
 async fn client_to_vite(
     client: &mut SplitStream<Socket>,
     vite: &mut SplitSink<Socket, Message>,
-    answered: &AtomicBool,
+    unanswered: &UnansweredPing,
 ) -> Ending {
     let ping_due = sleep(PING_INTERVAL);
     tokio::pin!(ping_due);
@@ -301,12 +335,13 @@ async fn client_to_vite(
                 Some(Err(error)) => return (failure(&error), normal()),
             },
             () = &mut ping_due => {
-                if !answered.swap(false, Ordering::Relaxed) {
+                let payload = Bytes::copy_from_slice(&rand::random::<[u8; 4]>());
+                if lock(unanswered).replace(payload.clone()).is_some() {
                     let overdue = close_frame(CloseCode::Error, "keepalive ping timeout");
                     return (normal(), overdue);
                 }
                 ping_due.as_mut().reset(Instant::now() + PING_INTERVAL);
-                Message::Ping(Bytes::new())
+                Message::Ping(payload)
             }
         };
         if vite.send(message).await.is_err() {
@@ -316,11 +351,12 @@ async fn client_to_vite(
 }
 
 /// Carries Vite's messages to the client, empty ones included. Vite's close code stays here:
-/// the client's is 1000 (`src/gobby/servers/_app_ui.py:147-151`).
+/// the client's is 1000 (`src/gobby/servers/_app_ui.py:147-151`). A pong that does not carry
+/// the last ping's payload counts for nothing (`websockets/asyncio/connection.py:759-787`).
 async fn vite_to_client(
     vite: &mut SplitStream<Socket>,
     client: &mut SplitSink<Socket, Message>,
-    answered: &AtomicBool,
+    unanswered: &UnansweredPing,
 ) -> Ending {
     loop {
         match vite.next().await {
@@ -329,12 +365,21 @@ async fn vite_to_client(
                     return (normal(), normal());
                 }
             }
-            Some(Ok(Message::Pong(_))) => answered.store(true, Ordering::Relaxed),
+            Some(Ok(Message::Pong(payload))) => {
+                let mut ping = lock(unanswered);
+                if *ping == Some(payload) {
+                    *ping = None;
+                }
+            }
             Some(Ok(Message::Close(_))) | None => return (normal(), normal()),
             Some(Ok(_)) => {}
             Some(Err(error)) => return (normal(), failure(&error)),
         }
     }
+}
+
+fn lock(ping: &UnansweredPing) -> MutexGuard<'_, Option<Bytes>> {
+    ping.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn normal() -> CloseFrame {

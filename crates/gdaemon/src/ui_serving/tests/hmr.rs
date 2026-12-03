@@ -98,7 +98,7 @@ impl Head {
 enum Answer {
     /// Accepts, choosing this subprotocol.
     Accept(Option<&'static str>),
-    /// Writes these bytes and nothing else.
+    /// Writes this and nothing else, with the proof of the request's key for `{accept}`.
     Write(String),
     /// Keeps the connection open and never answers.
     Silent,
@@ -129,10 +129,10 @@ impl Vite {
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let request = Head::read(&mut stream).await;
+                let key = request.get("sec-websocket-key").unwrap_or_default();
+                let accept = derive_accept_key(key.as_bytes());
                 let reply = match &answer {
                     Answer::Accept(protocol) => {
-                        let key = request.get("sec-websocket-key").unwrap_or_default();
-                        let accept = derive_accept_key(key.as_bytes());
                         let chosen = protocol.map_or_else(String::new, |chosen| {
                             format!("Sec-WebSocket-Protocol: {chosen}\r\n")
                         });
@@ -141,7 +141,7 @@ impl Vite {
                              Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{chosen}\r\n"
                         )
                     }
-                    Answer::Write(bytes) => bytes.clone(),
+                    Answer::Write(text) => text.replace("{accept}", &accept),
                     Answer::Silent => String::new(),
                 };
                 stream
@@ -329,16 +329,82 @@ async fn malformed_client_handshake_400_without_a_dial() {
     );
 }
 
+/// uvicorn's `ServerProtocol` reads every `Sec-WebSocket-Protocol` header as a list of one or
+/// more tokens before the route runs, and answers 400 to anything else
+/// (`websockets/server.py:393-415`, `websockets/headers.py:103-115`, `:165-228`).
+#[tokio::test]
+async fn malformed_subprotocol_offer_400_without_a_dial() {
+    let cases: [&[&str]; 10] = [
+        &["a b"],
+        &["a\tb"],
+        &["a;b"],
+        &["a/b"],
+        &["\"a\""],
+        &["caf\u{e9}"],
+        &["\u{a0}vite-hmr"],
+        &["vite-hmr", "b@d"],
+        &[""],
+        &[","],
+    ];
+    let mut vite = Vite::start(v4(), Answer::Accept(None)).await;
+    let mut answers = Vec::new();
+    for offer in cases {
+        let headers: Vec<_> = offer
+            .iter()
+            .map(|value| ("Sec-WebSocket-Protocol", *value))
+            .collect();
+        let (head, _stream) = handshake(vite.port, "/__vite_hmr", &headers).await;
+        answers.push((offer, head.second().to_owned()));
+    }
+    assert_eq!(answers, cases.map(|offer| (offer, "400".to_owned())));
+    assert!(
+        vite.dials.try_recv().is_err(),
+        "a refused client reached Vite"
+    );
+}
+
+/// The daemon's own `/ws` answers 426 to a version it does not speak, and so does the proxy.
+/// Python answers 400 (`websockets/server.py:262-269`). Neither asks Vite.
+#[tokio::test]
+async fn client_version_other_than_13_426_without_a_dial() {
+    let mut vite = Vite::start(v4(), Answer::Accept(None)).await;
+    let address = daemon(vite.port).await;
+    for version in [None, Some("8"), Some("14")] {
+        let mut headers = vec![UPGRADE[0], UPGRADE[1], UPGRADE[3]];
+        headers.extend(version.map(|version| ("Sec-WebSocket-Version", version)));
+        let (head, _stream) = request(address, "/__vite_hmr", &headers).await;
+        assert_eq!(
+            (head.second(), head.get("sec-websocket-version")),
+            ("426", Some("13")),
+            "version {version:?}: {head:?}"
+        );
+    }
+    assert!(
+        vite.dials.try_recv().is_err(),
+        "a refused client reached Vite"
+    );
+}
+
 /// `_requested_websocket_subprotocols` (`_app_ui.py:203-210`) splits every header on commas
 /// and drops the blanks. The client gets the one Vite chose, or none (`:114`).
 #[tokio::test]
 async fn subprotocol_split_offered_echoed() {
-    let cases: [(&[&str], Option<&'static str>, &[&str]); 4] = [
+    let cases: [(&[&str], Option<&'static str>, &[&str]); 6] = [
         (&["vite-hmr"], Some("vite-hmr"), &["vite-hmr"]),
         (
             &[" vite-hmr ,, extra ", "third"],
             Some("extra"),
             &["vite-hmr", "extra", "third"],
+        ),
+        (
+            &[",vite-hmr,,other,"],
+            Some("other"),
+            &["vite-hmr", "other"],
+        ),
+        (
+            &["!#$%&'*+-.^_`|~09AZaz"],
+            Some("!#$%&'*+-.^_`|~09AZaz"),
+            &["!#$%&'*+-.^_`|~09AZaz"],
         ),
         (&["vite-hmr"], None, &["vite-hmr"]),
         (&[], None, &[]),
@@ -372,6 +438,89 @@ async fn unoffered_subprotocol_403() {
         let (head, _stream) = handshake(vite.port, "/__vite_hmr", headers).await;
         assert_eq!(refusal(&head), FORBIDDEN, "offered {headers:?}: {head:?}");
     }
+}
+
+/// `ClientProtocol.process_response` (`websockets/client.py:147-170`, `:248-283`) wants an
+/// `upgrade` option, one protocol over all the `Upgrade` headers, one proof of the key and at
+/// most one subprotocol. Each expected answer is what it made of the same headers.
+#[tokio::test]
+async fn vite_handshake_answer_checked_like_websockets() {
+    const PROOF: &str = "Sec-WebSocket-Accept: {accept}";
+    let cases: [(&[&str], &str); 13] = [
+        (&["Upgrade: WebSocket", "Connection: Upgrade", PROOF], "101"),
+        (
+            &[
+                "Upgrade: ,websocket,",
+                "Connection: keep-alive",
+                "Connection: UPGRADE",
+                PROOF,
+                "Sec-WebSocket-Protocol: ,vite-hmr,",
+            ],
+            "101 vite-hmr",
+        ),
+        (&["Connection: Upgrade", PROOF], "403"),
+        (&["Upgrade: h2c", "Connection: Upgrade", PROOF], "403"),
+        (
+            &["Upgrade: websocket/13", "Connection: Upgrade", PROOF],
+            "403",
+        ),
+        (
+            &["Upgrade: websocket, h2c", "Connection: Upgrade", PROOF],
+            "403",
+        ),
+        (
+            &[
+                "Upgrade: websocket, websocket",
+                "Connection: Upgrade",
+                PROOF,
+            ],
+            "403",
+        ),
+        (
+            &[
+                "Upgrade: websocket",
+                "Upgrade: h2c",
+                "Connection: Upgrade",
+                PROOF,
+            ],
+            "403",
+        ),
+        (
+            &[
+                "Upgrade: websocket",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                PROOF,
+            ],
+            "403",
+        ),
+        (&["Upgrade: websocket", PROOF], "403"),
+        (
+            &["Upgrade: websocket", "Connection: Upgrade, a b", PROOF],
+            "403",
+        ),
+        (&["Upgrade: websocket", "Connection: Upgrade"], "403"),
+        (
+            &["Upgrade: websocket", "Connection: Upgrade", PROOF, PROOF],
+            "403",
+        ),
+    ];
+    let offer = [("Sec-WebSocket-Protocol", "vite-hmr")];
+    let mut answers = Vec::new();
+    for (lines, _) in cases {
+        let answer = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n{}\r\n\r\n",
+            lines.join("\r\n")
+        );
+        let vite = Vite::start(v4(), Answer::Write(answer)).await;
+        let (head, _stream) = handshake(vite.port, "/__vite_hmr", &offer).await;
+        let status_and_protocols = [vec![head.second()], head.protocols()].concat();
+        answers.push((lines, status_and_protocols.join(" ")));
+    }
+    assert_eq!(
+        answers,
+        cases.map(|(lines, expected)| (lines, expected.to_owned()))
+    );
 }
 
 /// `_app_ui.py:116-151`. A ping is answered by the side that gets it and goes no further.
@@ -427,6 +576,16 @@ async fn empty_binary_vite_to_client_relayed() {
     let mut vite = dial.socket().await;
     send(&mut vite, empty_then_marker()).await;
     assert_eq!(receive(&mut client, 3).await, empty_then_marker());
+}
+
+/// The same for an empty text message alone, which Python's browser never sees either.
+#[tokio::test]
+async fn empty_text_vite_to_client_relayed() {
+    let (mut client, dial) = relay().await;
+    let mut vite = dial.socket().await;
+    let sent = [Message::text(""), Message::text("end")];
+    send(&mut vite, sent.clone()).await;
+    assert_eq!(receive(&mut client, 2).await, sent);
 }
 
 /// `websockets.connect` gets the target and the subprotocols alone (`_app_ui.py:107-111`).
@@ -565,6 +724,21 @@ async fn fragment_in_path_403_without_a_dial() {
     assert!(vite.dials.try_recv().is_err(), "the address was dialled");
 }
 
+/// Python sends Vite a target with any of these as it is. No HTTP request can carry one, so
+/// the native proxy refuses it. Tab, CR and LF are dropped from the address before that.
+#[tokio::test]
+async fn unsendable_character_in_path_403_without_a_dial() {
+    let mut vite = Vite::start(v4(), Answer::Accept(None)).await;
+    let address = daemon(vite.port).await;
+    let controls_and_space = (0..=b' ').filter(|byte| !b"\t\r\n".contains(byte));
+    for byte in controls_and_space.chain(*b"<>`") {
+        let target = format!("/__vite_hmr/a%{byte:02X}b");
+        let (head, _stream) = request(address, &target, &UPGRADE).await;
+        assert_eq!(refusal(&head), FORBIDDEN, "{target}: {head:?}");
+    }
+    assert!(vite.dials.try_recv().is_err(), "an address was dialled");
+}
+
 /// Each requested target with the one Vite saw for it, or with the answer that refused it.
 async fn upstream_targets<'a>(cases: &[(&'a str, &str)]) -> Vec<(&'a str, String)> {
     let mut vite = Vite::start(v4(), Answer::Accept(None)).await;
@@ -693,40 +867,111 @@ async fn open_timeout_10s() {
     assert_waited(before, 10..=10);
 }
 
+/// The first byte of an unfragmented frame of each kind.
+const TEXT: u8 = 0x81;
+const BINARY: u8 = 0x82;
+const PING: u8 = 0x89;
+const PONG: u8 = 0x8a;
+
+/// Reads one frame of the proxy off the wire, where no library answers a ping, and gives its
+/// payload. It must be of this kind and short.
+async fn read_frame(stream: &mut TcpStream, kind: u8) -> Vec<u8> {
+    within("a frame to Vite", async {
+        let mut head = [0; 2];
+        stream.read_exact(&mut head).await.expect("a frame's head");
+        assert_eq!(head[0], kind, "the kind of the frame to Vite");
+        let mut mask = [0; 4];
+        stream.read_exact(&mut mask).await.expect("a frame's mask");
+        let mut payload = vec![0; usize::from(head[1] & 0x7f)];
+        stream.read_exact(&mut payload).await.expect("a payload");
+        for (byte, key) in payload.iter_mut().zip(mask.iter().cycle()) {
+            *byte ^= key;
+        }
+        payload
+    })
+    .await
+}
+
+/// Sends the proxy pongs with these payloads, and returns once it has taken them all.
+async fn send_pongs(dial: &mut Dial, client: &mut Socket, payloads: &[&[u8]]) {
+    let pongs = payloads.iter().map(|payload| (PONG, *payload));
+    let mut bytes = Vec::new();
+    for (kind, payload) in pongs.chain([(TEXT, b"taken".as_slice())]) {
+        bytes.extend([kind, u8::try_from(payload.len()).expect("a short payload")]);
+        bytes.extend(payload);
+    }
+    dial.stream.write_all(&bytes).await.expect("send the pongs");
+    assert_eq!(receive(client, 1).await, [Message::text("taken")]);
+}
+
+/// A relay 20 s old: when it was asked for, both ends, and the payload of its first ping.
+async fn pinged_relay() -> (Instant, Socket, Dial, Vec<u8>) {
+    let before = Instant::now();
+    let (mut client, mut dial) = relay().await;
+    // Once the relay runs, its first ping is due.
+    send(&mut client, [Message::binary(Vec::new())]).await;
+    read_frame(&mut dial.stream, BINARY).await;
+
+    skip(19).await;
+    let payload = read_frame(&mut dial.stream, PING).await;
+    assert_waited(before, 20..=20);
+    (before, client, dial, payload)
+}
+
 /// websockets pings Vite every 20 s and gives up when no pong comes within 20 s more. The
 /// client's close may wait 10 s longer, for Vite to hang up.
 #[tokio::test]
 async fn vite_silent_to_pings_ends_the_relay() {
-    let before = Instant::now();
-    let (mut client, mut dial) = relay().await;
-    // The relay runs, so its first ping is due.
-    send(&mut client, [Message::binary(Vec::new())]).await;
-    let mut masked_empty = [0; 6];
-    within("the message", dial.stream.read_exact(&mut masked_empty))
-        .await
-        .expect("read the message");
-    assert_eq!(masked_empty[0], 0x82, "a whole binary message");
-
-    skip(19).await;
-    let ping = within("the ping", dial.stream.read_u8()).await;
-    assert_eq!(ping.expect("read the ping"), 0x89, "a whole ping");
-    assert_waited(before, 20..=20);
-
+    let (before, mut client, dial, _) = pinged_relay().await;
     skip(19).await;
     assert_eq!(receive(&mut client, 1).await, [closed(1000, "")]);
     assert_waited(before, 40..=50);
-
-    let mut length_and_mask = [0; 5];
-    within(
-        "the rest of the ping",
-        dial.stream.read_exact(&mut length_and_mask),
-    )
-    .await
-    .expect("read the ping");
     assert_eq!(
         drain(dial.socket().await).await,
         [closed(1011, "keepalive ping timeout")],
         "Vite is told why"
+    );
+}
+
+/// `acknowledge_pings` ignores a pong that carries no outstanding ping's payload
+/// (`websockets/asyncio/connection.py:764-766`), so such pongs are no sign of life.
+#[tokio::test]
+async fn unsolicited_pongs_do_not_keep_the_relay_open() {
+    let (before, mut client, mut dial, _) = pinged_relay().await;
+    send_pongs(&mut dial, &mut client, &[b"", b"unsolicited"]).await;
+    skip(19).await;
+    let mut vite = dial.socket().await;
+    assert_eq!(
+        receive(&mut vite, 1).await,
+        [closed(1011, "keepalive ping timeout")]
+    );
+    assert_eq!(receive(&mut client, 1).await, [closed(1000, "")]);
+    assert_waited(before, 40..=50);
+}
+
+/// The pong that carries a ping's payload answers it, and that ping only: each has a payload
+/// of its own (`websockets/asyncio/connection.py:706-715`).
+#[tokio::test]
+async fn answered_pings_keep_the_relay_open() {
+    let (before, mut client, mut dial, first) = pinged_relay().await;
+    send_pongs(&mut dial, &mut client, &[&first]).await;
+    skip(19).await;
+    let second = read_frame(&mut dial.stream, PING).await;
+    assert_waited(before, 40..=40);
+    assert_ne!(first, second, "two pings with one payload");
+
+    send_pongs(&mut dial, &mut client, &[&second]).await;
+    skip(19).await;
+    read_frame(&mut dial.stream, PING).await;
+    assert_waited(before, 60..=60);
+
+    send_pongs(&mut dial, &mut client, &[&second]).await;
+    skip(19).await;
+    let mut vite = dial.socket().await;
+    assert_eq!(
+        receive(&mut vite, 1).await,
+        [closed(1011, "keepalive ping timeout")],
+        "the pong of an earlier ping was taken for the last one's"
     );
 }
 
