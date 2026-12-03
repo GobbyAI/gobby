@@ -328,8 +328,11 @@ fn checkout_outcomes_preserve_each_surface() -> Result<()> {
             .expect_err("remote checkout is inaccessible");
         assert_eq!(remote.class(), DomainErrorClass::Conflict);
         assert_eq!(
-            remote.detail().expect("typed conflict")["error"],
-            json!("MachineOwnershipMismatchError")
+            remote.detail(),
+            Some(&json!({
+                "error": "MachineOwnershipMismatchError",
+                "message": format!("Project_checkout {AWAY_PROJECT} belongs to machine {AWAY_MACHINE}, not current machine {MACHINE}"),
+            }))
         );
         let unknown = resolve_changes_workspace(None, MACHINE, scope, &owner)
             .await
@@ -472,19 +475,97 @@ fn diff_path_matches_python_on_posix() -> Result<()> {
 #[cfg(windows)]
 #[test]
 fn diff_path_matches_python_on_windows() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let outside = tempfile::tempdir()?;
-    let inside_file = root.path().join("inside.txt");
-    let outside_file = outside.path().join("outside.txt");
+    use std::os::windows::fs::symlink_file;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("checkout");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&root)?;
+    fs::create_dir(&outside)?;
+    let inside_file = root.join("inside.txt");
+    let outside_file = outside.join("outside.txt");
+    fs::create_dir(root.join("nested"))?;
+    fs::write(root.join("nested/inside.txt"), "inside")?;
     fs::write(&inside_file, "inside")?;
     fs::write(&outside_file, "outside")?;
-    assert!(is_safe_relative_path(root.path(), Path::new("inside.txt")));
-    let canonical = fs::canonicalize(inside_file)?;
-    assert!(is_safe_relative_path(root.path(), &canonical));
-    assert!(!is_safe_relative_path(root.path(), &outside_file));
+    symlink_file(&outside_file, root.join("escape.txt"))?;
+
+    let canonical = fs::canonicalize(&inside_file)?;
+    let plain = canonical
+        .to_str()
+        .and_then(|value| value.strip_prefix(r"\\?\"))
+        .ok_or_else(|| anyhow::anyhow!("test requires a drive-letter TEMP directory"))?;
+    let (drive, rooted) = plain
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("test requires a drive-letter TEMP directory"))?;
+    let other_drive = if drive.eq_ignore_ascii_case("C") {
+        'D'
+    } else {
+        'C'
+    };
+    assert!(is_safe_relative_path(&root, Path::new("inside.txt")));
+    assert!(is_safe_relative_path(
+        &root,
+        Path::new(r"nested\inside.txt")
+    ));
+    assert!(is_safe_relative_path(&root, &canonical));
+    assert!(is_safe_relative_path(&root, Path::new(plain)));
+    assert!(is_safe_relative_path(&root, Path::new(rooted)));
+    let forward_rooted = rooted.replace('\\', "/");
+    assert!(!is_safe_relative_path(&root, Path::new(&forward_rooted)));
+    let other_drive_path = format!("{other_drive}:{rooted}");
+    assert!(!is_safe_relative_path(&root, Path::new(&other_drive_path)));
+    assert!(!is_safe_relative_path(&root, &outside_file));
+    let drive_relative = format!(r"{drive}:..\outside\outside.txt");
+    assert!(!is_safe_relative_path(&root, Path::new(&drive_relative)));
     assert!(!is_safe_relative_path(
-        root.path(),
-        Path::new("..\\outside.txt")
+        &root,
+        Path::new(r"..\outside\outside.txt")
+    ));
+    assert!(!is_safe_relative_path(&root, Path::new("escape.txt")));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn diff_path_matches_python_on_windows_unc() -> Result<()> {
+    use std::path::{Component, Prefix};
+
+    let root = std::env::var_os("GOBBY_TEST_UNC_ROOT");
+    let other = std::env::var_os("GOBBY_TEST_OTHER_UNC_ROOT");
+    if root.is_none() && other.is_none() {
+        eprintln!("UNC assertions require GOBBY_TEST_UNC_ROOT and GOBBY_TEST_OTHER_UNC_ROOT");
+        return Ok(());
+    }
+    let (Some(root), Some(other)) = (root, other) else {
+        anyhow::bail!("configure both UNC test shares");
+    };
+    let root = tempfile::tempdir_in(PathBuf::from(root))?;
+    let other = tempfile::tempdir_in(PathBuf::from(other))?;
+    let root_path = fs::canonicalize(root.path())?;
+    let other_path = fs::canonicalize(other.path())?;
+    let Some(Component::Prefix(root_prefix)) = root_path.components().next() else {
+        anyhow::bail!("expected a canonical UNC checkout path");
+    };
+    let Some(Component::Prefix(other_prefix)) = other_path.components().next() else {
+        anyhow::bail!("expected a canonical UNC path on the other share");
+    };
+    assert!(matches!(root_prefix.kind(), Prefix::VerbatimUNC(..)));
+    assert!(matches!(other_prefix.kind(), Prefix::VerbatimUNC(..)));
+    assert_ne!(root_prefix, other_prefix, "fixture requires two shares");
+
+    let inside_file = root.path().join("inside.txt");
+    let outside_file = other.path().join("outside.txt");
+    fs::write(&inside_file, "inside")?;
+    fs::write(&outside_file, "outside")?;
+    assert!(is_safe_relative_path(&root_path, &inside_file));
+    assert!(is_safe_relative_path(
+        &root_path,
+        &fs::canonicalize(&inside_file)?
+    ));
+    assert!(!is_safe_relative_path(
+        &root_path,
+        &fs::canonicalize(&outside_file)?
     ));
     Ok(())
 }
