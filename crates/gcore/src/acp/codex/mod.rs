@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::claude::terminate;
 use super::content::{py_str, truthy};
-use super::diagnostics::{credential_values, diagnostic_excerpt, redact};
+use super::diagnostics::{credential_values, diagnostic_excerpt, redact, redact_stderr};
 use super::launch::{AGENT_TOKEN, env_get, remove_key, resolve_executable, set_key};
 use super::transport::{StderrDrain, Writer};
 use super::{CallbackFuture, ChildEnvironment, ClientError, SessionId};
@@ -575,7 +575,7 @@ fn remember_cwd(
 /// tail is cut so that no partial credential survives.
 fn start_failure(error: &str, stderr: &[u8], credentials: &[String]) -> ClientError {
     let mut detail = redact(error, credentials);
-    let stderr = redact(&String::from_utf8_lossy(stderr), credentials);
+    let stderr = redact_stderr(stderr, credentials);
     let stderr = stderr.trim();
     if !stderr.is_empty() {
         let tail = diagnostic_excerpt(stderr, credentials, STDERR_TAIL, true);

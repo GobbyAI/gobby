@@ -3,6 +3,7 @@
 use serde_json::{Map, Value};
 
 use super::ChildEnvironment;
+use super::transport::STDERR_RING;
 
 pub(crate) const REDACTED: &str = "[REDACTED]";
 const COMPACT_STDERR_TAIL: usize = 300;
@@ -35,6 +36,29 @@ pub(crate) fn redact<S: AsRef<str>>(text: &str, credentials: &[S]) -> String {
         }
     }
     text
+}
+
+/// Redacted text of the stderr ring. A full ring may have dropped the start of a
+/// credential, and the rest no longer matches the whole value. So the longest leading
+/// end of any credential is removed, until none is left: removing one can cut into
+/// another credential that overlaps it.
+pub(crate) fn redact_stderr<S: AsRef<str>>(mut ring: &[u8], credentials: &[S]) -> String {
+    if ring.len() >= STDERR_RING {
+        while let Some(clipped) = credentials
+            .iter()
+            .filter_map(|credential| {
+                let credential = credential.as_ref().as_bytes();
+                (1..credential.len())
+                    .map(|start| &credential[start..])
+                    .find(|end| ring.starts_with(end))
+                    .map(<[u8]>::len)
+            })
+            .max()
+        {
+            ring = &ring[clipped..];
+        }
+    }
+    redact(&String::from_utf8_lossy(ring), credentials)
 }
 
 /// Diagnostic copy of a provider value with credentials redacted from every string,
@@ -87,7 +111,7 @@ pub(crate) fn diagnostic_excerpt<S: AsRef<str>>(
 /// Python `_compact_stderr`: stripped nonblank lines joined by spaces, keeping the
 /// last 300 characters behind `...`. Redaction happens before truncation.
 pub(crate) fn compact_stderr<S: AsRef<str>>(bytes: &[u8], credentials: &[S]) -> Option<String> {
-    let text = redact(&String::from_utf8_lossy(bytes), credentials);
+    let text = redact_stderr(bytes, credentials);
     let joined = super::content::py_splitlines(&text)
         .into_iter()
         .map(str::trim)

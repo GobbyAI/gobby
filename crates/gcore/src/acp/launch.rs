@@ -55,9 +55,14 @@ pub(crate) fn compose_env(options: &AcpLaunchOptions) -> ChildEnvironment {
     for (key, value) in options.env_overrides.iter().chain(&options.required_env) {
         set_key(&mut env, key.clone(), value.clone());
     }
-    set_key(&mut env, "GOBBY_HOOKS_DISABLED".into(), "1".into());
-    set_key(&mut env, "GOBBY_ACP_CHILD".into(), "1".into());
+    force_child_markers(&mut env);
     env
+}
+
+/// Mark the provider as a Gobby child, so that installed hooks stay off in it.
+fn force_child_markers(env: &mut ChildEnvironment) {
+    set_key(env, "GOBBY_HOOKS_DISABLED".into(), "1".into());
+    set_key(env, "GOBBY_ACP_CHILD".into(), "1".into());
 }
 
 /// Absolute stays; a relative name with a separator joins `cwd` lexically; a bare
@@ -219,7 +224,8 @@ pub(crate) struct LaunchPlan {
 }
 
 /// Compose argv and environment, wrapping both through the sandbox when enabled.
-/// The daemon token is stripped after every sandbox merge.
+/// The daemon token is stripped and the child markers are forced after every sandbox
+/// merge.
 pub(crate) async fn plan_launch(
     options: &AcpLaunchOptions,
     callbacks: &AcpCallbacks,
@@ -259,6 +265,7 @@ pub(crate) async fn plan_launch(
             set_key(&mut env, key, value);
         }
         remove_key(&mut env, AGENT_TOKEN);
+        force_child_markers(&mut env);
         sandbox_cleanup = SandboxCleanup(Some(launch.cleanup));
     }
     if argv.is_empty() {

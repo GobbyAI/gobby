@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
+use super::super::diagnostics::{credential_values, redact};
 use super::super::launch::{
     AGENT_TOKEN, IDENTITY_KEYS, env_get, remove_key, resolve_executable, set_key,
 };
@@ -305,10 +306,11 @@ pub(super) async fn check_version(
                 && let Ok(output) = std::str::from_utf8(&chunk[..length])
                 && let Some(version) = unsupported_version(output)
             {
-                log::warn!(
+                let warning = format!(
                     "Claude Code version {version} at {} is unsupported in the Agent SDK. Minimum required version is 2.0.0. Some features may not work correctly.",
                     Path::new(&cli[0]).display()
                 );
+                log::warn!("{}", redact(&warning, &credential_values(env)));
             }
         }
         super::terminate(&mut child);

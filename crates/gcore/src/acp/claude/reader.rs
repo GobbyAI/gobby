@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use super::super::ClientError;
-use super::super::diagnostics::redact;
+use super::super::diagnostics::{redact, redact_json};
 use super::super::transport::Writer;
 use super::{ClaudeControlCallback, ClaudeControlRequest, ClaudeEvent};
 
@@ -331,7 +331,8 @@ impl Shared {
         let result = if response.get("subtype").and_then(Value::as_str) == Some("error") {
             let error = match response.get("error") {
                 None => "Unknown error".to_owned(),
-                Some(error) => python_str(error),
+                // Redacted before formatting, which escapes quotes and backslashes.
+                Some(error) => python_str(&redact_json(error, &self.credentials)),
             };
             Err(ClientError::Refused(redact(&error, &self.credentials)))
         } else {
@@ -639,7 +640,7 @@ async fn exit_failure(
         Some(result) => redact(
             &format!(
                 "Claude Code returned an error result: {} (exit code: {code})",
-                error_result_text(result)
+                error_result_text(&redact_json(result, credentials))
             ),
             credentials,
         ),
@@ -791,6 +792,26 @@ mod tests {
         child.kill().await.unwrap();
         assert!(error.contains("[REDACTED]"));
         assert!(!error.contains("control-secret"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_exit_error_masks_credentials_before_json_escaping() {
+        let child = tokio::process::Command::new("false").spawn().unwrap();
+        let secret = "synthetic\"exit-secret".to_owned();
+        let failure = exit_failure(
+            &tokio::sync::Mutex::new(child),
+            Some(&json!({"api_error_status": [secret]})),
+            std::slice::from_ref(&secret),
+        )
+        .await;
+        let Some(Failure::Exit(text)) = failure else {
+            panic!("exit failure");
+        };
+        assert_eq!(
+            text,
+            "Claude Code returned an error result: API error (HTTP [\"[REDACTED]\"]) (exit code: 1)"
+        );
     }
 
     #[test]

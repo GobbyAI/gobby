@@ -262,6 +262,18 @@ mod tests {
     use super::super::CodexCallbacks;
     use super::*;
 
+    #[test]
+    fn start_failure_masks_a_credential_clipped_by_the_stderr_ring() {
+        let credential = "synthetic-prefix-sensitive-fragment".to_owned();
+        let mut stderr = b"sensitive-fragment".to_vec();
+        stderr.resize(super::super::super::transport::STDERR_RING, b'\n');
+        let error = super::super::start_failure("closed", &stderr, &[credential]);
+        assert_eq!(
+            error.to_string(),
+            "provider launch failed: Failed to start Codex app-server: closed"
+        );
+    }
+
     /// `cat` echoes every frame the client writes.
     fn echo() -> (Child, Lines<BufReader<ChildStdout>>, Arc<Shared>) {
         echo_with(Vec::new())
