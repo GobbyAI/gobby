@@ -43,9 +43,28 @@ const UNKNOWN_SESSION: &str = "4a000000-0000-4000-8000-0000000000f0";
 /// The payload whose decided allow the bootstrap holds until the test replaces the worker.
 const HOLD_PAYLOAD: &str = "hold the op until the worker is replaced";
 
+/// The fixture server is connected while the harness starts, so the listing measures the
+/// listing and not a cold child spawn. The lazy first-request spawn stays covered by
+/// `a_proxied_fixture_call_on_the_native_mount_runs_one_resolving_op_and_no_endpoint_pass`, whose
+/// first `/mcp` `list_tools` connects the seeded row.
 #[test]
 fn lists_tools_from_a_seeded_stdio_server() {
-    let harness = GatewayHarness::start(HarnessOptions::default());
+    let harness = GatewayHarness::start(HarnessOptions {
+        connect_fixture: true,
+        ..HarnessOptions::default()
+    });
+    let (status, servers) = harness.get("/api/mcp/servers");
+    assert_eq!(status, 200, "server listing returned {servers}");
+    let fixture = servers["servers"]
+        .as_array()
+        .expect("server list")
+        .iter()
+        .find(|server| server["name"] == "fixture-echo")
+        .unwrap_or_else(|| panic!("no fixture server in {servers}"));
+    assert_eq!(
+        fixture["connected"], true,
+        "the harness returned before the fixture server connected: {fixture}"
+    );
     let (status, body) = harness.get("/api/mcp/fixture-echo/tools");
 
     assert_eq!(status, 200, "fixture tools request returned {body}");
@@ -70,6 +89,7 @@ fn native_harness() -> GatewayHarness {
         })),
         backend_script: Some(POLICY_PROBE_BOOTSTRAP),
         native_mount: true,
+        connect_fixture: false,
     })
 }
 
@@ -431,6 +451,7 @@ fn the_endpoint_dispatches_in_the_ops_dispatch_project_on_every_proxy_case() {
         })),
         backend_script: Some(POLICY_PROBE_BOOTSTRAP),
         native_mount: true,
+        connect_fixture: false,
     });
     let mcp = harness.mcp_session();
     create_rule(
@@ -640,6 +661,7 @@ fn an_openapi_result_is_repaired_before_a_synthetic_after_rule_reads_it() {
         })),
         backend_script: Some(POLICY_PROBE_BOOTSTRAP),
         native_mount: true,
+        connect_fixture: false,
     });
     let mcp = harness.mcp_session();
     create_rule(
@@ -715,6 +737,7 @@ fn an_after_rule_reads_the_content_of_a_proxied_tool_result() {
         })),
         backend_script: Some(POLICY_PROBE_BOOTSTRAP),
         native_mount: true,
+        connect_fixture: false,
     });
     let mcp = harness.mcp_session();
     create_rule(

@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -12,7 +12,7 @@ use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
-use gobby_test_support::full_daemon::{FullDaemon, FullDaemonError, SeedContext};
+use gobby_test_support::full_daemon::{FullDaemon, FullDaemonError, SeedContext, checkout_python};
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
 use serde_json::{Value, json};
 
@@ -49,6 +49,9 @@ pub struct HarnessOptions {
     pub backend_script: Option<&'static str>,
     /// Serves `/mcp` through the native gateway mount instead of the compiled default.
     pub native_mount: bool,
+    /// Adds the fixture stdio server through the MCP add route while the harness starts, which
+    /// connects it, instead of seeding a row that the first request connects lazily.
+    pub connect_fixture: bool,
 }
 
 pub struct GatewayHarness {
@@ -83,6 +86,7 @@ impl GatewayHarness {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
             .expect("make the Rust runner launcher executable");
 
+        let connect_fixture = options.connect_fixture;
         let database_url = Arc::new(Mutex::new(String::new()));
         let seen_url = Arc::clone(&database_url);
         let mut builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
@@ -94,7 +98,9 @@ impl GatewayHarness {
             .seed(move |context| {
                 *seen_url.lock().expect("the run database URL") = context.database_url.to_owned();
                 let key = python_seed(context)?;
-                seed_stdio_server(context)?;
+                if !connect_fixture {
+                    seed_stdio_server(context)?;
+                }
                 if let Some(configure) = options.configure {
                     configure(context)?;
                 }
@@ -116,11 +122,15 @@ impl GatewayHarness {
             Err(error) => panic!("start the isolated Rust runner: {error}"),
         };
         let database_url = database_url.lock().expect("the run database URL").clone();
-        Self {
+        let harness = Self {
             daemon,
             database_url,
             _launcher: launcher,
+        };
+        if connect_fixture {
+            harness.connect_fixture();
         }
+        harness
     }
 
     pub fn get(&self, path: &str) -> (u16, Value) {
@@ -210,6 +220,34 @@ impl GatewayHarness {
         session: Option<&str>,
         body: &Value,
     ) -> (u16, Vec<(String, String)>, String) {
+        let mut headers = format!(
+            "accept: application/json, text/event-stream\r\nmcp-protocol-version: {PROTOCOL}\r\n"
+        );
+        if let Some(session) = session {
+            headers.push_str(&format!("mcp-session-id: {session}\r\n"));
+        }
+        self.post("/mcp", &headers, body, None)
+    }
+
+    /// One operator JSON POST of `body` to `path` through the front door, with the extra header
+    /// lines `headers`, each ending in CRLF. Each read waits at most 120 s. With a `deadline`,
+    /// the connect, the write and every read wait only for the time left before it, and a
+    /// response that is not complete by the deadline panics as a deadline failure.
+    fn post(
+        &self,
+        path: &str,
+        headers: &str,
+        body: &Value,
+        deadline: Option<Instant>,
+    ) -> (u16, Vec<(String, String)>, String) {
+        let read_wait = Duration::from_secs(120);
+        // The time left before `deadline`; a deadline already reached fails the request.
+        let left = |deadline: Instant, step: &str| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .unwrap_or_else(|| panic!("POST {path} reached its deadline before the {step}"))
+        };
         let front_door = self.daemon.front_door();
         let authority = front_door
             .strip_prefix("http://")
@@ -217,30 +255,101 @@ impl GatewayHarness {
             .trim_end_matches('/')
             .to_owned();
         let payload = body.to_string();
-        let mut request = format!(
-            "POST /mcp HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {}\r\n\
-             accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n\
-             mcp-protocol-version: {PROTOCOL}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {}\r\n\
+             content-type: application/json\r\n{headers}content-length: {}\r\n\
+             connection: close\r\n\r\n{payload}",
             self.daemon.operator_key(),
             payload.len()
         );
-        if let Some(session) = session {
-            request.push_str(&format!("mcp-session-id: {session}\r\n"));
+        let mut stream = match deadline {
+            Some(deadline) => {
+                let address: SocketAddr = authority.parse().expect("the front door is an address");
+                TcpStream::connect_timeout(&address, left(deadline, "connect"))
+            }
+            None => TcpStream::connect(&authority),
         }
-        request.push_str("\r\n");
-        request.push_str(&payload);
-        let mut stream = TcpStream::connect(&authority).expect("connect to the front door");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(120)))
-            .expect("a read timeout");
-        stream
-            .write_all(request.as_bytes())
-            .expect("write the /mcp request");
+        .expect("connect to the front door");
+        match deadline {
+            Some(deadline) => {
+                let mut unsent = request.as_bytes();
+                while !unsent.is_empty() {
+                    stream
+                        .set_write_timeout(Some(left(deadline, "write")))
+                        .expect("a write timeout");
+                    match stream.write(unsent) {
+                        Ok(0) => panic!("POST {path} request: the front door accepted no bytes"),
+                        Ok(sent) => unsent = &unsent[sent..],
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => panic!("write the POST {path} request: {error}"),
+                    }
+                }
+            }
+            None => stream
+                .write_all(request.as_bytes())
+                .expect("write the POST request"),
+        }
+        let mut reader = BufReader::new(stream);
         let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .expect("read the /mcp response");
+        loop {
+            let wait = deadline.map_or(read_wait, |deadline| read_wait.min(left(deadline, "read")));
+            reader
+                .get_ref()
+                .set_read_timeout(Some(wait))
+                .expect("a read timeout");
+            let chunk = match reader.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => panic!("read the POST {path} response: {error}"),
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            let read = chunk.len();
+            raw.extend_from_slice(chunk);
+            reader.consume(read);
+        }
+        if let Some(deadline) = deadline {
+            assert!(
+                Instant::now() < deadline,
+                "POST {path} completed after its deadline"
+            );
+        }
         parse_response(&raw)
+    }
+
+    /// Adds the fixture stdio server through the MCP add route, which connects it before it
+    /// answers. The front door is ready before the backend, so the add is retried while it
+    /// answers 503. Every attempt, retries and reads included, ends by [`BACKEND_READY`].
+    fn connect_fixture(&self) {
+        let repo_root = Path::new(REPO_ROOT);
+        let (command, args) = stdio_fixture(&checkout_python(repo_root), repo_root);
+        let add = json!({
+            "name": FIXTURE_NAME,
+            "transport": "stdio",
+            "command": command,
+            "args": args,
+            "project_id": GLOBAL_PROJECT_ID,
+        });
+        let deadline = Instant::now() + BACKEND_READY;
+        let (status, _, body) = loop {
+            let answered = self.post("/api/mcp/servers", "", &add, Some(deadline));
+            if answered.0 != 503 {
+                break answered;
+            }
+            std::thread::sleep(
+                Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())),
+            );
+            if Instant::now() >= deadline {
+                break answered;
+            }
+        };
+        assert_eq!(status, 200, "adding the fixture server answered {body}");
+        let added: Value = serde_json::from_str(&body).expect("a JSON add answer");
+        assert_eq!(
+            added["connected"], true,
+            "the fixture server did not connect: {added}"
+        );
     }
 
     /// Every record the policy probe bootstrap wrote, in order.
@@ -486,18 +595,22 @@ fn seed_stdio_server(context: &SeedContext<'_>) -> Result<(), String> {
     seed_stdio_named(context, FIXTURE_NAME)
 }
 
+/// The echo fixture's stdio command and arguments: the checkout's interpreter running the
+/// fixture script.
+fn stdio_fixture(python: &Path, repo_root: &Path) -> (String, Value) {
+    let script = repo_root.join("tests/fixtures/mcp_stdio_echo_server.py");
+    (python.to_string_lossy().into_owned(), json!([script]))
+}
+
 fn seed_stdio_named(context: &SeedContext<'_>, name: &str) -> Result<(), String> {
     let mut db = connect(context.database_url)?;
-    let script = context
-        .repo_root
-        .join("tests/fixtures/mcp_stdio_echo_server.py");
-    let args = json!([script]).to_string();
-    let command = context.python.to_string_lossy();
+    let (command, args) = stdio_fixture(context.python, context.repo_root);
+    let args = args.to_string();
     let id = uuid::Uuid::new_v4().to_string();
     db.execute(
         "INSERT INTO mcp_servers (id, name, project_id, transport, command, args)
          VALUES ($1::text::uuid, $2, $3::text::uuid, 'stdio', $4, $5::text::jsonb)",
-        &[&id, &name, &GLOBAL_PROJECT_ID, &command.as_ref(), &args],
+        &[&id, &name, &GLOBAL_PROJECT_ID, &command, &args],
     )
     .map_err(|error| format!("seed the stdio fixture: {error}"))?;
     Ok(())
