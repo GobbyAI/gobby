@@ -1,18 +1,19 @@
 //! Complete-candidate config validation: `ConfigRepository.runtime_candidate` and
 //! `ConfigMutations._validate_candidate`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use super::interpret::{self, Refusal};
 use super::messages::{self, LineError, Loc};
-use super::{Spec, ValueError, carrier, validate_value};
+use super::{Resolved, ValueError, carrier, validate_value};
 use crate::json::Json;
 use crate::pystr::{lower, repr, strip};
 
-const REFERENCE: &str = "$secret:";
+/// What a stored secret reference starts with; the secret's name follows.
+pub(crate) const REFERENCE: &str = "$secret:";
 
 /// The secret a stored reference resolved to. No `Debug`: it holds plaintext.
 #[derive(Clone)]
@@ -27,17 +28,42 @@ pub struct StoredConfig {
     pub bindings: BTreeMap<String, Binding>,
 }
 
+impl StoredConfig {
+    /// The stored override of `key`.
+    pub(crate) fn value(&self, key: &str) -> Option<&Json> {
+        self.overrides
+            .iter()
+            .find_map(|(name, value)| (name == key).then_some(value))
+    }
+}
+
 /// A new plaintext for a reference key, under `name` or the key's canonical name.
+#[derive(Clone)]
 pub struct SecretUpdate {
     pub plaintext: String,
     pub name: Option<String>,
+    pub category: String,
+    /// The stored secret's description; without one, a text that names the key.
+    pub description: Option<String>,
 }
 
 /// One config mutation's requested changes, in request order.
+#[derive(Clone)]
 pub struct ConfigPatch {
     pub values: Vec<(String, Json)>,
     pub unset: BTreeSet<String>,
     pub secrets: Vec<(String, SecretUpdate)>,
+}
+
+impl ConfigPatch {
+    /// Every key the patch names.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.values
+            .iter()
+            .map(|(key, _)| key)
+            .chain(self.secrets.iter().map(|(key, _)| key))
+            .chain(&self.unset)
+    }
 }
 
 /// What an accepted mutation stores.
@@ -318,12 +344,7 @@ fn invalid(key: &str, message: String) -> CandidateError {
 
 /// The patch's only changed key, when it changes exactly one.
 fn only_changed_key(patch: &ConfigPatch) -> Option<String> {
-    let mut keys = patch
-        .values
-        .iter()
-        .map(|(key, _)| key)
-        .chain(patch.secrets.iter().map(|(key, _)| key))
-        .chain(&patch.unset);
+    let mut keys = patch.keys();
     match (keys.next(), keys.next()) {
         (Some(key), None) => Some(key.clone()),
         _ => None,
@@ -336,8 +357,6 @@ fn ambiguous(patch: &ConfigPatch, message: &str) -> CandidateError {
         key: only_changed_key(patch),
     }
 }
-
-type Resolved = (&'static Spec, HashMap<&'static str, String>);
 
 /// `_resolve`, then `_authorize`.
 fn resolve(

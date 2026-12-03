@@ -175,6 +175,8 @@ fn mutate(case: &MutationCase) -> Result<Result<Accepted, CandidateError>> {
                     SecretUpdate {
                         plaintext: secret.plaintext.clone(),
                         name: secret.name.clone(),
+                        category: "general".to_string(),
+                        description: None,
                     },
                 )
             })

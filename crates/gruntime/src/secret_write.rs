@@ -46,6 +46,27 @@ pub fn normalize_and_validate_secret_name(name: &str) -> Result<String, SecretWr
     Ok(name)
 }
 
+/// The plaintext of the global secret `name`, as `tx` sees it. The [`set`] rule about
+/// [`SecretStore::ensure_ready`] applies.
+pub async fn get(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    name: &str,
+) -> Result<Option<String>, SecretWriteError> {
+    let row = tx
+        .query_opt(
+            "SELECT encrypted_value FROM secrets \
+             WHERE name = $1 AND project_id = '00000000-0000-0000-0000-000000000002'::uuid",
+            &[&normalize_secret_name(name)],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let encrypted: String = row.try_get(0).map_err(TransactionError::from)?;
+    Ok(Some(store.decrypt(&encrypted).await?))
+}
+
 /// Encrypts and upserts the global secret `name`.
 ///
 /// Call [`SecretStore::ensure_ready`] before opening `tx`: loading the key material

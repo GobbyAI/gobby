@@ -863,6 +863,29 @@ async fn unusable_stored_state_fails_closed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn only_a_write_that_meets_a_secret_needs_the_key() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 0).await?;
+        let other_home = TempDir::new()?;
+        let keyless = SecretStore::new(hub.pool.clone(), other_home.path().to_path_buf());
+        let plain = patch(&[("logging.level", r#""debug""#)], &[])?;
+        let written = commit(&hub.pool, &keyless, &user(&plain, 0)).await?;
+        assert_eq!(written.revision, 1);
+
+        let mut sealed = patch(&[], &[])?;
+        sealed.secrets = vec![secret(QDRANT, "plaintext", None)];
+        let outcome = commit(&hub.pool, &keyless, &user(&sealed, 1)).await;
+        assert!(
+            matches!(outcome, Err(ConfigWriteError::Secret(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(hub.revision().await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn composes_inside_a_callers_transaction() -> Result<()> {
     database_case(async |db| {
         let hub = Hub::at_revision(db, 0).await?;

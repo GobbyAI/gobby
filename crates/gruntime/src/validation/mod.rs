@@ -111,14 +111,27 @@ impl Spec {
         self.fields.iter().find(|field| field.name == *name)
     }
 
-    /// `config_key_secrecy(...) is ConfigSecrecy.REFERENCE`: a pattern with no secrecy
-    /// of its own takes its field's.
-    fn is_reference(&self, matched: &HashMap<&str, String>) -> bool {
-        let secrecy = match self.field(matched) {
+    /// `config_key_secrecy`: a pattern with no secrecy of its own takes its field's.
+    fn secrecy(&self, matched: &HashMap<&str, String>) -> &str {
+        match self.field(matched) {
             Some(field) if self.pattern && self.secrecy == "none" => &field.secrecy,
             _ => &self.secrecy,
-        };
-        secrecy == "reference"
+        }
+    }
+
+    /// Whether the key stores a reference to a secret.
+    pub(crate) fn is_reference(&self, matched: &HashMap<&str, String>) -> bool {
+        self.secrecy(matched) == "reference"
+    }
+
+    /// `registry_is_secret`: whether the stored row is marked secret.
+    pub(crate) fn is_secret(&self, matched: &HashMap<&str, String>) -> bool {
+        self.secrecy(matched) != "none"
+    }
+
+    /// Whether the key is part of `DaemonConfig`.
+    pub(crate) fn feeds_daemon(&self) -> bool {
+        self.source_path.is_some()
     }
 
     /// The schema `_validate_value` applies to `key`.
@@ -135,6 +148,9 @@ impl Spec {
             .ok_or_else(|| ValueError::UnsupportedField(key.to_string()))
     }
 }
+
+/// A key's spec and decoded placeholders.
+pub(crate) type Resolved = (&'static Spec, HashMap<&'static str, String>);
 
 impl Carrier {
     fn load(source: &str) -> Result<Self, SchemaError> {
@@ -225,7 +241,7 @@ impl Carrier {
     }
 
     /// `ConfigRegistry.resolve`: the exact spec, else the one pattern that matches.
-    fn resolve<'a>(
+    pub(crate) fn resolve<'a>(
         &'a self,
         key: &str,
     ) -> Result<(&'a Spec, HashMap<&'a str, String>), ValueError> {

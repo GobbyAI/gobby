@@ -110,14 +110,18 @@ impl SecretStore {
         let Some(encrypted) = self.encrypted_value(&name.trim().to_lowercase()).await? else {
             return Ok(None);
         };
-        let envelope = self.envelope().await?;
-        let value = envelope
+        self.decrypt(&encrypted).await.map(Some)
+    }
+
+    /// The plaintext of a stored `encrypted_value`.
+    pub(crate) async fn decrypt(&self, encrypted: &str) -> Result<String, SecretError> {
+        let value = self
+            .envelope()
+            .await?
             .cipher
-            .decrypt_at_time(&encrypted, None, UNCHECKED_TIME)
+            .decrypt_at_time(encrypted, None, UNCHECKED_TIME)
             .map_err(|_| SecretError::Undecryptable)?;
-        String::from_utf8(value)
-            .map(Some)
-            .map_err(|_| SecretError::Undecryptable)
+        String::from_utf8(value).map_err(|_| SecretError::Undecryptable)
     }
 
     /// The `encrypted_value` that [`Self::secret`] decrypts to `plaintext`.

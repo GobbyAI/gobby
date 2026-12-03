@@ -3,6 +3,7 @@
 
 pub mod capabilities;
 pub mod config;
+pub mod config_write;
 mod grant;
 mod handshake;
 pub mod json;
