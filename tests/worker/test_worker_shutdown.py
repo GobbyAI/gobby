@@ -179,7 +179,7 @@ async def _serve_in_process(
     parent, child = socket.socketpair()
     reader, writer = await asyncio.open_connection(sock=parent)
     serve = asyncio.create_task(
-        serve_worker(WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL))
+        serve_worker(WorkerBoot(channel_fd=child.detach(), fencing_epoch=1, credential=CREDENTIAL))
     )
     return serve, reader, writer
 

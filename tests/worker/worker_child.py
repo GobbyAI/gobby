@@ -541,7 +541,11 @@ def child_main(argv: Sequence[str]) -> None:
     record("serving")
 
     def serve() -> None:
-        asyncio.run(serve_worker(WorkerBoot(channel_fd=int(channel), credential=CREDENTIAL)))
+        asyncio.run(
+            serve_worker(
+                WorkerBoot(channel_fd=int(channel), fencing_epoch=1, credential=CREDENTIAL)
+            )
+        )
         record("served")
 
     # The worker gdaemon launches ends through the runner's standalone exit, which skips

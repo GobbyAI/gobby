@@ -418,12 +418,17 @@ async def run_gobby(
     from gobby.runner_init import StartRefusal
     from gobby.runner_pid_file import SupervisedPidOwnership, claim_pid_file, probe_daemon_lock
     from gobby.runtime_grants.lease_view import RuntimeLeaseView
+    from gobby.storage.hub import write_fence
     from gobby.storage.schema_contract import SchemaVerifyRefusal, verify_schema
     from gobby.utils.break_glass import ensure_break_glass_credential
     from gobby.utils.dependency_requirements import unsupported_platform_error
     from gobby.utils.local_token import bind_daemon_bootstrap, daemon_bootstrap_path
     from gobby.utils.machine_id import require_machine_id
 
+    if worker is not None:
+        # Armed first, before any runner pool exists, with the epoch of the lease gdaemon
+        # held at spawn: every runner pool then fences its writes against it.
+        write_fence.arm(worker.fencing_epoch)
     try:
         bootstrap = load_bootstrap(
             str(config_path) if config_path else None, resolve_database_url=True
@@ -452,6 +457,7 @@ async def run_gobby(
             bootstrap.database_url,
             machine_id=require_machine_id(),
             deployment_token=deployment_token(),
+            expected_epoch=worker.fencing_epoch,
         )
         from gobby.worker.channel import serve_worker
         from gobby.worker.services import listener_lost
