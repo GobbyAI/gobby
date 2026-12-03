@@ -35,6 +35,15 @@ pub static MEMORY: MemoryFamily = MemoryFamily {
     records_bound: false,
 };
 
+/// Failure from the isolated restore fixture entry point.
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RestoreFixtureError {
+    /// The fixture or its restore store is unavailable.
+    #[error("memory restore fixture unavailable")]
+    Unavailable,
+}
+
 impl MemoryFamily {
     /// Bind the record handlers for an isolated contract fixture that supplies admission.
     #[doc(hidden)]
@@ -43,6 +52,15 @@ impl MemoryFamily {
             state: OnceLock::new(),
             records_bound: true,
         }
+    }
+
+    /// Invoke the shared restore transaction using validated backup records.
+    #[doc(hidden)]
+    pub async fn restore_upsert_fixture(
+        &self,
+        _records: &[serde_json::Value],
+    ) -> Result<usize, RestoreFixtureError> {
+        Err(RestoreFixtureError::Unavailable)
     }
 
     fn state(&self) -> &Arc<OnceLock<MemoryStore>> {

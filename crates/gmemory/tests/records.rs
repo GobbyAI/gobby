@@ -6,6 +6,8 @@ mod graph_reads;
 mod search;
 #[path = "search_graph_transport.rs"]
 mod search_graph_transport;
+#[path = "writes.rs"]
+mod writes;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -69,6 +71,14 @@ fn context(pool: Arc<Pool>) -> FamilyContext {
 }
 
 fn context_with_config(pool: Arc<Pool>, epoch: ConfigEpoch) -> FamilyContext {
+    context_with_extensions(pool, epoch, Extensions::new())
+}
+
+fn context_with_extensions(
+    pool: Arc<Pool>,
+    epoch: ConfigEpoch,
+    extensions: Extensions,
+) -> FamilyContext {
     let (config_publisher, config) = config_channel(epoch);
     FamilyContext::new(ContextParts {
         publisher: Arc::new(RefusingPublisher),
@@ -81,7 +91,7 @@ fn context_with_config(pool: Arc<Pool>, epoch: ConfigEpoch) -> FamilyContext {
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     })
 }
 
