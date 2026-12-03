@@ -2,10 +2,12 @@
 //! `gobby.config.validation_detection`.
 //!
 //! The public API of this module and of [`shlex`] is frozen for the rule chunks that
-//! consume it. Answers equal Python's, except that a redirection before a newline keeps
-//! the next command (see [`shlex`]).
+//! consume it. Answers equal Python's, except where [`shlex`] lexes a command as a POSIX
+//! shell would and Python does not (see its module documentation), and for characters
+//! whose Unicode category differs between the two Unicode databases.
 
 mod matchers;
+mod pystr;
 pub mod shlex;
 
 use std::cmp::Reverse;
@@ -358,7 +360,7 @@ fn validation_matches(
                 .wrapper_rules
                 .iter()
                 .chain(&recognized)
-                .map(|wrapper| (wrapper, CommandGrammar::Declared)),
+                .map(|wrapper| (wrapper, inherited_command_grammar(wrapper))),
         )
         .collect();
     let candidates = enabled_matchers(config);
@@ -421,8 +423,24 @@ fn enabled_matchers(
         .custom_matchers
         .iter()
         .filter(|matcher| matcher.enabled)
-        .map(|matcher| (matcher, ArgumentGrammar::Declared));
+        .map(|matcher| (matcher, inherited_argument_grammar(matcher)));
     builtins.chain(custom).collect()
+}
+
+/// A configured matcher that reuses a built-in id follows that built-in's grammar.
+fn inherited_argument_grammar(matcher: &ValidationCommandMatcher) -> ArgumentGrammar {
+    matchers::builtin_matchers()
+        .iter()
+        .find(|row| row.matcher.id == matcher.id)
+        .map_or(ArgumentGrammar::Declared, |row| row.argument_grammar)
+}
+
+/// A configured wrapper that reuses a default rule's id follows that rule's grammar.
+fn inherited_command_grammar(wrapper: &ValidationCommandWrapper) -> CommandGrammar {
+    matchers::default_wrapper_rules()
+        .iter()
+        .find(|rule| rule.wrapper.id == wrapper.id)
+        .map_or(CommandGrammar::Declared, |rule| rule.grammar)
 }
 
 fn recognized_wrapper_rules(config: &ValidationDetectionConfig) -> Vec<ValidationCommandWrapper> {
@@ -618,7 +636,7 @@ fn unwrap_nice_tokens(tokens: &[String]) -> Option<Vec<String>> {
 
 /// Python's `\d+` over a whole string.
 fn digits(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(char::is_numeric)
+    !text.is_empty() && text.chars().all(pystr::is_decimal)
 }
 
 /// `[+-]?\d+`.
@@ -800,8 +818,8 @@ fn looks_like_env_assignment(token: &str) -> bool {
     };
     let mut letters = name.chars().filter(|c| *c != '_').peekable();
     letters.peek().is_some()
-        && letters.all(char::is_alphanumeric)
-        && !name.chars().next().is_some_and(char::is_numeric)
+        && letters.all(pystr::is_alnum)
+        && !name.chars().next().is_some_and(pystr::is_digit)
 }
 
 fn starts_with_command_prefix(tokens: &[String], prefix: &[String]) -> bool {
@@ -821,11 +839,7 @@ fn matches_command_token(token: &str, expected: &str) -> bool {
 
 /// `pathlib.Path(token).name.lower()`.
 fn command_name(token: &str) -> String {
-    token
-        .split('/')
-        .rfind(|part| !part.is_empty() && *part != ".")
-        .unwrap_or_default()
-        .to_lowercase()
+    pystr::path_name(token).to_lowercase()
 }
 
 fn wrapper_id_suffix(wrapper: &str) -> String {
@@ -837,7 +851,7 @@ fn wrapper_id_suffix(wrapper: &str) -> String {
     };
     let suffix: String = joined
         .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .map(|c| if pystr::is_alnum(c) { c } else { '-' })
         .collect();
     let suffix = suffix.trim_matches('-');
     if suffix.is_empty() {

@@ -1,12 +1,26 @@
 //! CPython `shlex` in POSIX mode: `split` (with `comments=False`), `join` and `quote`,
 //! plus the shell-command lexing of `gobby.config.shell_lexing` built on it.
 //!
-//! Every function follows Python's answer, with one recorded exception (A1-SECRETS
-//! S18.4): Python's redirection pattern ends in `$`, which also matches before a
-//! trailing newline, so `pytest >\nrm -rf x` folds `rm` into the pytest segment. Here a
-//! redirection token matches only to the end of the token (`\z`), a newline is never a
-//! redirection target, and a redirection directly followed by its newline still ends the
-//! segment, so the next command survives as its own segment.
+//! `split`, `join`, `quote` and `safe_split` follow CPython exactly. Shell-command lexing
+//! differs from Python's where Python's tokens lose shell structure, so that each segment
+//! holds the words one command runs:
+//!
+//! - Python's redirection pattern ends in `$`, which also matches before a trailing
+//!   newline, so `pytest >\nrm -rf x` folds `rm` into the pytest segment. Here a
+//!   redirection token matches only to the end of the token, and an operator, a newline
+//!   included, is never a redirection's target.
+//! - Python's lexer joins adjacent operator characters, so `&\n`, `>\n\n` and a blank
+//!   line (`\n\n`) become single tokens that are neither separators nor redirections, and
+//!   the next command is folded into the current segment. Here every newline is an
+//!   operator token of its own.
+//! - Python keeps an unquoted backslash-newline as a newline word, which ends a segment
+//!   (`echo ok \<newline> pytest` runs pytest in Python's reading). Here it is a line
+//!   continuation and is removed, as a shell removes it.
+//! - Python cannot tell a quoted word from an operator, so `echo '&&' pytest` reads as two
+//!   commands and `pytest '>' x` as a redirection. Here only unquoted operator characters
+//!   separate segments or redirect.
+
+use super::pystr;
 
 /// The `ValueError` messages CPython's `shlex.split` raises.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,12 +53,22 @@ enum State {
     End,
 }
 
+/// One lexed token: its text, and whether it is a run of unquoted operator characters.
+struct Token {
+    text: String,
+    operator: bool,
+}
+
 /// CPython's `shlex.shlex(posix=True)` with `whitespace_split = True` and no comment
 /// characters, reading one token per call as `get_token` does.
+///
+/// With `shell` set, the lexer reads a command as a shell does instead: an unquoted
+/// backslash-newline is removed, and a newline is always an operator token of its own.
 struct Lexer<'a> {
     chars: std::str::Chars<'a>,
     whitespace: &'static str,
     punctuation: &'static str,
+    shell: bool,
     state: State,
     pushback: Option<char>,
 }
@@ -55,8 +79,16 @@ impl<'a> Lexer<'a> {
             chars: text.chars(),
             whitespace,
             punctuation,
+            shell: false,
             state: State::Space,
             pushback: None,
+        }
+    }
+
+    fn shell(text: &'a str) -> Self {
+        Self {
+            shell: true,
+            ..Self::new(text, SHELL_WHITESPACE, SHELL_PUNCTUATION)
         }
     }
 
@@ -69,9 +101,10 @@ impl<'a> Lexer<'a> {
     }
 
     /// `read_token`: the next token, `None` at the end of input.
-    fn next_token(&mut self) -> Result<Option<String>, ShlexError> {
+    fn next_token(&mut self) -> Result<Option<Token>, ShlexError> {
         let mut token = String::new();
         let mut quoted = false;
+        let mut operator = false;
         loop {
             let next = self.pushback.take().or_else(|| self.chars.next());
             match self.state {
@@ -89,6 +122,7 @@ impl<'a> Lexer<'a> {
                     Some('\\') => self.state = State::Escape(None),
                     Some(c) if self.is_punctuation(c) => {
                         token.push(c);
+                        operator = true;
                         self.state = State::Punctuation;
                     }
                     Some(c @ ('\'' | '"')) => self.state = State::Quote(c),
@@ -110,6 +144,11 @@ impl<'a> Lexer<'a> {
                     let Some(c) = next else {
                         return Err(ShlexError::NoEscapedCharacter);
                     };
+                    if self.shell && resume.is_none() && c == '\n' {
+                        // A line continuation: the shell removes both characters.
+                        self.state = State::Word;
+                        continue;
+                    }
                     // Inside quotes only the quote itself or the escape may be escaped.
                     if let Some(quote) = resume
                         && c != '\\'
@@ -131,7 +170,8 @@ impl<'a> Lexer<'a> {
                             break;
                         }
                     } else if matches!(self.state, State::Punctuation) {
-                        if self.is_punctuation(c) {
+                        let newline_bound = self.shell && (c == '\n' || token.ends_with('\n'));
+                        if self.is_punctuation(c) && !newline_bound {
                             token.push(c);
                         } else {
                             self.pushback = Some(c);
@@ -154,10 +194,13 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        Ok((quoted || !token.is_empty()).then_some(token))
+        Ok((quoted || !token.is_empty()).then_some(Token {
+            text: token,
+            operator,
+        }))
     }
 
-    fn collect(mut self) -> Result<Vec<String>, ShlexError> {
+    fn tokens(mut self) -> Result<Vec<Token>, ShlexError> {
         let mut tokens = Vec::new();
         while let Some(token) = self.next_token()? {
             tokens.push(token);
@@ -171,14 +214,10 @@ pub(crate) fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
 }
 
-/// Python's `str.isdigit` for a whole word (false when empty).
-fn is_py_digits(word: &str) -> bool {
-    !word.is_empty() && word.chars().all(char::is_numeric)
-}
-
 /// Split `text` into words as `shlex.split(text)` does.
 pub fn split(text: &str) -> Result<Vec<String>, ShlexError> {
-    Lexer::new(text, SPLIT_WHITESPACE, "").collect()
+    let tokens = Lexer::new(text, SPLIT_WHITESPACE, "").tokens()?;
+    Ok(tokens.into_iter().map(|token| token.text).collect())
 }
 
 /// Join `args` into one shell-escaped string as `shlex.join(args)` does.
@@ -234,7 +273,7 @@ fn is_redirection(token: &str) -> bool {
 /// no operators and no flags, as in Python.
 pub fn parse_shell_command(command: &str) -> ParsedShellCommand {
     let stripped = strip_heredoc_bodies(command);
-    let Ok(tokens) = Lexer::new(&stripped, SHELL_WHITESPACE, SHELL_PUNCTUATION).collect() else {
+    let Ok(tokens) = Lexer::shell(&stripped).tokens() else {
         return ParsedShellCommand::default();
     };
     let mut segments = Vec::new();
@@ -242,39 +281,26 @@ pub fn parse_shell_command(command: &str) -> ParsedShellCommand {
     let mut current: Vec<String> = Vec::new();
     let mut skip_redirection_target = false;
     let mut redirected = false;
-    for token in tokens {
-        if skip_redirection_target {
-            skip_redirection_target = false;
-            // A newline ends the command; it is never a redirection's target.
-            if token != "\n" {
-                continue;
-            }
+    for Token { text, operator } in tokens {
+        if std::mem::take(&mut skip_redirection_target) && !operator {
+            continue;
         }
-        if SEGMENT_SEPARATORS.contains(&token.as_str()) {
+        if operator && SEGMENT_SEPARATORS.contains(&text.as_str()) {
             if !current.is_empty() {
                 segments.push(std::mem::take(&mut current));
             }
-            operators.push(token);
+            operators.push(text);
             continue;
         }
-        // The lexer joins a redirection and the newline right after it into one token.
-        let ends_line = token.strip_suffix('\n').is_some_and(is_redirection);
-        if ends_line || is_redirection(&token) {
-            if current.last().is_some_and(|word| is_py_digits(word)) {
+        if operator && is_redirection(&text) {
+            if current.last().is_some_and(|word| pystr::is_digits(word)) {
                 current.pop();
             }
             redirected = true;
-            if ends_line {
-                if !current.is_empty() {
-                    segments.push(std::mem::take(&mut current));
-                }
-                operators.push("\n".to_owned());
-            } else {
-                skip_redirection_target = true;
-            }
+            skip_redirection_target = true;
             continue;
         }
-        current.push(token);
+        current.push(text);
     }
     if !current.is_empty() {
         segments.push(current);
@@ -440,6 +466,7 @@ fn parse_heredoc_delimiter(value: &str) -> Option<String> {
         .next_token()
         .ok()
         .flatten()
+        .map(|token| token.text)
 }
 
 /// Split `value` as [`split`] does, falling back to whitespace words when it refuses.

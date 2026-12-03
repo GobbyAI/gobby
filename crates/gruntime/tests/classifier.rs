@@ -1,11 +1,12 @@
 //! `gruntime::classifier` matches Python's validation classifier for every vector
-//! `tests/config/generate_classifier_vectors.py` recorded, and lexes a redirection
-//! before a newline without absorbing the next command (A1-SECRETS S18.4).
+//! `tests/config/generate_classifier_vectors.py` recorded, and lexes the commands
+//! Python's lexer misreads as a shell reads them: a redirection or operator before a
+//! newline, a blank line, a backslash-newline continuation and a quoted operator.
 
 use anyhow::{Context, Result, ensure};
 use gobby_runtime::classifier::shlex::{
     ParsedShellCommand, has_shell_expansion, parse_shell_command, safe_split,
-    shell_command_segments,
+    shell_command_segments, split,
 };
 use gobby_runtime::classifier::{
     ValidationCommandMatch, ValidationDetectionConfig, classify_validation_command,
@@ -208,5 +209,77 @@ fn newline_after_redirection_keeps_next_command() {
         shell_command_segments("pytest 2>\nrm x"),
         vec![strings(&["pytest"]), strings(&["rm", "x"])],
         "a numbered redirection before a newline keeps the next command"
+    );
+}
+
+#[test]
+fn continuation_lines_and_quoted_operators_read_as_a_shell_reads_them() {
+    let pytest_then_rm = || vec![strings(&["pytest"]), strings(&["rm", "-rf", "x"])];
+    // (command, its segments, the argv of each validation command it runs)
+    for (command, segments, validated) in [
+        // A backslash-newline joins lines, so the word after it is the redirection
+        // target or an argument of the same command, never a command of its own.
+        (
+            "echo ok > \\\n pytest",
+            vec![strings(&["echo", "ok"])],
+            vec![],
+        ),
+        (
+            "echo ok >\\\n pytest",
+            vec![strings(&["echo", "ok"])],
+            vec![],
+        ),
+        (
+            "echo ok < \\\n pytest",
+            vec![strings(&["echo", "ok"])],
+            vec![],
+        ),
+        (
+            "echo ok \\\n pytest",
+            vec![strings(&["echo", "ok", "pytest"])],
+            vec![],
+        ),
+        ("a\\\nb", vec![strings(&["ab"])], vec![]),
+        ("echo ok \\\n", vec![strings(&["echo", "ok"])], vec![]),
+        // Each newline is its own operator, after `&` and on a blank line alike, so
+        // `rm` is never folded into the pytest segment.
+        (
+            "pytest &\nrm -rf x",
+            pytest_then_rm(),
+            vec![strings(&["pytest"])],
+        ),
+        (
+            "pytest >\n\nrm -rf x",
+            pytest_then_rm(),
+            vec![strings(&["pytest"])],
+        ),
+        // A quoted operator is an ordinary word.
+        (
+            "echo '&&' pytest",
+            vec![strings(&["echo", "&&", "pytest"])],
+            vec![],
+        ),
+        (
+            "echo \"\n\" pytest",
+            vec![strings(&["echo", "\n", "pytest"])],
+            vec![],
+        ),
+    ] {
+        assert_eq!(shell_command_segments(command), segments, "{command:?}");
+        let argvs: Vec<Vec<String>> = classify_validation_segments(command, None)
+            .into_iter()
+            .map(|found| found.normalized_argv)
+            .collect();
+        assert_eq!(argvs, validated, "{command:?} validation commands");
+    }
+    assert_eq!(
+        parse_shell_command("pytest \\"),
+        ParsedShellCommand::default(),
+        "a trailing escape is still refused"
+    );
+    assert_eq!(
+        split("a\\\nb"),
+        Ok(strings(&["a\nb"])),
+        "shlex.split keeps CPython's escaped newline"
     );
 }

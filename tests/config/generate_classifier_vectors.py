@@ -2,16 +2,22 @@
 
 Every expectation comes from calling ``gobby.config.validation_detection`` and
 ``gobby.config.shell_lexing`` under the repository's Python, except the rows in
-``KNOWN_BAD``. Those inputs put a redirection operator right before a newline. Python's
-``_SHELL_REDIRECTION_RE`` ends in ``$``, which matches before a trailing newline, so it
-reads the newline (or the word after it) as the redirection target and the next command
-is folded into the validation segment. The coordinator ruled (A1-SECRETS S18.4) that
-Python keeps that behavior, recorded known-bad, while native lexes it correctly. For
-those rows the vector carries Python's live answer under ``python_parsed`` and
+``KNOWN_BAD``. Python keeps those answers, recorded known-bad, while native lexes the
+command as a shell does:
+
+- a redirection right before a newline: ``_SHELL_REDIRECTION_RE`` ends in ``$``, which
+  matches before a trailing newline, so the next command is folded into the segment;
+- adjacent operator characters joined across a newline (``&\\n``, ``>\\n\\n``, a blank
+  line), which yield a token that neither separates nor redirects;
+- an unquoted backslash-newline, which Python keeps as a newline word instead of
+  removing it as a line continuation;
+- a quoted operator, which Python cannot tell from an unquoted one.
+
+For those rows the vector carries Python's live answer under ``python_parsed`` and
 ``python_matches`` and the native expectation under ``parsed`` and ``matches``, marked
 ``python_known_bad``. The native expectation is Python's answer for an equivalent input
-with the dangling redirection removed, with ``redirected`` set and the original command
-kept, so the next command survives as its own newline-separated segment.
+that a shell reads the same way, with the original command kept and the fields Python
+cannot produce from any input (``redirected``, quoted operator words) set explicitly.
 
 Inputs are drawn from ``tests/config/test_validation_detection.py``,
 ``tests/config/test_shell_lexing.py`` and ``tests/tasks/test_transcript_outcomes.py``.
@@ -25,16 +31,18 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from gobby.config.shell_lexing import ParsedShellCommand, parse_shell_command, safe_split
 from gobby.config.validation_detection import (
     ValidationCommandMatch,
     ValidationDetectionConfig,
     classify_validation_segments,
+    default_validation_wrapper_rules,
     unwrap_env_tokens,
     unwrap_validation_launcher_tokens,
 )
+from gobby.config.validation_matchers import builtin_validation_matchers
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = REPO_ROOT / "crates" / "gruntime" / "tests" / "fixtures" / "classifier_vectors.json"
@@ -303,6 +311,19 @@ CLASSIFY_INPUTS: tuple[str, ...] = (
     "/usr/bin/nice -5 -- cargo clippy -p gobby-code",
     "nice -n x pytest",
     "nice -n+5 pytest",
+    # `\d` takes decimal digits only; env names refuse a leading `str.isdigit` digit and
+    # any character outside `str.isalnum` (combining marks included).
+    "nice -n ٣ pytest",
+    "nice -n٣ pytest",
+    "nice -n ² pytest",
+    "nice -n² pytest",
+    "nice -½ pytest",
+    "½=1 pytest",
+    "Ⅻ=1 pytest",
+    "²=1 pytest",
+    "٣=1 pytest",
+    "Aͅ=1 pytest",
+    "का=1 pytest",
     *(f"{launcher} uv run pytest tests/a.py -q" for launcher in _LAUNCHERS_CREDITED),
     *(f"{launcher} uv run pytest tests/a.py -q" for launcher in _LAUNCHERS_REFUSED),
     "pytest>/dev/null",
@@ -315,13 +336,56 @@ CLASSIFY_INPUTS: tuple[str, ...] = (
     'bash -lc \'bash -lc "bash -lc \\"pytest\\""\'',
 )
 
-# Each python-known-bad input maps to an input whose Python answer is the native one,
-# apart from ``redirected`` (native still saw a redirection) and the original command.
-KNOWN_BAD: dict[str, str] = {
-    "pytest >\nrm -rf x": "pytest\nrm -rf x",
-    "pytest > \nrm -rf x": "pytest \nrm -rf x",
-    "pytest 2>\nrm x": "pytest\nrm x",
+
+class KnownBad(NamedTuple):
+    """The native answer for a Python-known-bad input.
+
+    ``equivalent`` is an input a shell reads the same way, whose Python answer is the
+    native one apart from ``redirected`` and, when set, ``segments``: words that hold a
+    quoted operator, which no Python input produces.
+    """
+
+    equivalent: str
+    redirected: bool
+    segments: tuple[tuple[str, ...], ...] | None = None
+
+
+KNOWN_BAD: dict[str, KnownBad] = {
+    # A redirection right before a newline.
+    "pytest >\nrm -rf x": KnownBad("pytest\nrm -rf x", True),
+    "pytest > \nrm -rf x": KnownBad("pytest \nrm -rf x", True),
+    "pytest 2>\nrm x": KnownBad("pytest\nrm x", True),
+    # Operator characters joined across a newline, and blank lines.
+    "pytest &\nrm -rf x": KnownBad("pytest & \nrm -rf x", False),
+    "pytest >\n\nrm -rf x": KnownBad("pytest\n \nrm -rf x", True),
+    "pytest\n\nrm -rf x": KnownBad("pytest\n \nrm -rf x", False),
+    "a\nb\n\nc": KnownBad("a\nb\n \nc", False),
+    # An unquoted backslash-newline is a line continuation.
+    "echo ok > \\\n pytest": KnownBad("echo ok > pytest", True),
+    "echo ok >\\\n pytest": KnownBad("echo ok > pytest", True),
+    "echo ok < \\\n pytest": KnownBad("echo ok < pytest", True),
+    "pytest > \\\n out.log": KnownBad("pytest > out.log", True),
+    "echo ok \\\n pytest": KnownBad("echo ok pytest", False),
+    "py\\\ntest tests/a.py": KnownBad("pytest tests/a.py", False),
+    # A quoted operator is a word.
+    "echo '&&' pytest": KnownBad("echo and pytest", False, (("echo", "&&", "pytest"),)),
+    "echo '>' pytest": KnownBad("echo gt pytest", False, (("echo", ">", "pytest"),)),
+    'echo "\n" pytest': KnownBad("echo nl pytest", False, (("echo", "\n", "pytest"),)),
 }
+
+# Every built-in matcher and default wrapper rule, configured again under its own id.
+# Each matcher copy is configured alone, with the built-ins off, and run on its first
+# prefix followed by a project path.
+_BUILTIN_ROW_CASES: tuple[tuple[dict[str, Any], tuple[str, ...]], ...] = tuple(
+    (
+        {"builtin_matchers_enabled": False, "custom_matchers": [matcher.model_dump(mode="json")]},
+        (f"{matcher.prefixes[0]} requirements.txt",),
+    )
+    for matcher in builtin_validation_matchers()
+)
+_DEFAULT_WRAPPER_COPIES: list[dict[str, Any]] = [
+    wrapper.model_dump(mode="json") for wrapper in default_validation_wrapper_rules()
+]
 
 _CUSTOM_MATCHER: dict[str, Any] = {
     "id": "project-ci",
@@ -389,6 +453,12 @@ CONFIG_CASES: tuple[tuple[dict[str, Any], tuple[str, ...]], ...] = (
             "scoped check --strict --a --fix",
         ),
     ),
+    # A configured row that reuses a built-in id follows that built-in's grammar.
+    *_BUILTIN_ROW_CASES,
+    (
+        {"wrapper_rules": _DEFAULT_WRAPPER_COPIES},
+        ("env --bogus -- pytest", "nice -n x -- pytest", "nice -n 5 -- pytest"),
+    ),
 )
 
 PARSE_INPUTS: tuple[str, ...] = (
@@ -400,7 +470,6 @@ PARSE_INPUTS: tuple[str, ...] = (
     "pytest -k 'value<3'",
     "pytest |& tee pytest.log",
     "a && b || c ; d | e & f",
-    "a\nb\n\nc",
     "pytest >",
     "cmd 2>&1 >out <in",
     "cmd &>all.log",
@@ -450,6 +519,12 @@ PARSE_INPUTS: tuple[str, ...] = (
     "echo trailing\\",
     "café 'naïve über' \U0001f600",
     "a\tb\rc",
+    # Only `str.isdigit` words are file-descriptor numbers: superscripts are, fractions
+    # and Roman numerals are not.
+    "echo ²>x",
+    "echo ٣>x",
+    "echo ½>x",
+    "echo Ⅻ>x",
 )
 
 SAFE_SPLIT_INPUTS: tuple[str, ...] = (
@@ -548,14 +623,19 @@ def _matches(matches: tuple[ValidationCommandMatch, ...]) -> list[dict[str, Any]
 
 
 def _native_parsed(text: str) -> dict[str, Any]:
-    return {**_parsed(parse_shell_command(KNOWN_BAD[text])), "redirected": True}
+    known = KNOWN_BAD[text]
+    native = {**_parsed(parse_shell_command(known.equivalent)), "redirected": known.redirected}
+    if known.segments is not None:
+        native["segments"] = [list(segment) for segment in known.segments]
+    return native
 
 
 def _native_matches(text: str) -> list[dict[str, Any]]:
-    return [
-        {**match, "command": text}
-        for match in _matches(classify_validation_segments(KNOWN_BAD[text]))
-    ]
+    known = KNOWN_BAD[text]
+    matches = _matches(classify_validation_segments(known.equivalent))
+    if known.segments is not None and matches:
+        raise AssertionError(f"equivalent input matches with substituted words: {text!r}")
+    return [{**match, "command": text} for match in matches]
 
 
 def _parse_case(text: str) -> dict[str, Any]:
@@ -577,10 +657,11 @@ def _classify_case(text: str, config: dict[str, Any] | None = None) -> dict[str,
     if config is not None:
         case["config"] = config
     elif text in KNOWN_BAD:
+        # Some known-bad parses still classify alike, for example when neither
+        # reading runs a validation command; those rows carry the shared answer.
         native = _native_matches(text)
-        if native == case["matches"]:
-            raise AssertionError(f"known-bad input now classifies as native expects: {text!r}")
-        case.update(python_known_bad=True, python_matches=case["matches"], matches=native)
+        if native != case["matches"]:
+            case.update(python_known_bad=True, python_matches=case["matches"], matches=native)
     return case
 
 

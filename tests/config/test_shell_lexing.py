@@ -28,8 +28,8 @@ _CLASSIFIER_VECTORS = (
 def test_redirection_before_newline_known_bad_pinned() -> None:
     """Python folds the command after `>` and a newline into the redirected segment.
 
-    A1-SECRETS S18.4 keeps this behavior in Python, recorded known-bad, while the
-    native classifier keeps `rm -rf x` as its own segment. This pins today's Python
+    Python keeps this behavior, recorded known-bad, while the native classifier keeps
+    `rm -rf x` as its own segment. This pins today's Python
     answer, and the native vector file's record of it.
     """
     command = "pytest >\nrm -rf x"
