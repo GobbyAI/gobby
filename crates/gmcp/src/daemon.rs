@@ -209,6 +209,17 @@ pub(crate) fn cancelled_call() -> Value {
     json!({"success": false, "error": "the client cancelled this call"})
 }
 
+/// A caller's id as a header value. HTTP would drop padding and name another session or
+/// project, so a padded id is refused with the text of Python's client.
+fn unpadded(id: &str) -> anyhow::Result<&str> {
+    anyhow::ensure!(
+        id.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']) == id,
+        "Illegal header value b'{}'",
+        id.as_bytes().escape_ascii()
+    );
+    Ok(id)
+}
+
 impl Dialer {
     /// Probe the current endpoint without authentication, retries, or starting anything.
     pub fn probe_health(&self) -> anyhow::Result<HealthProbe> {
@@ -479,6 +490,8 @@ impl Dialer {
         if let Some(project) = options
             .project_id
             .filter(|id| !id.is_empty())
+            .map(unpadded)
+            .transpose()?
             .or(caller.as_deref())
         {
             headers.insert("X-Gobby-Project-Id".into(), project.into());
@@ -495,6 +508,10 @@ impl Dialer {
         if let Some(record) = &binding {
             headers.insert(SESSION_ID_HEADER.into(), record.session_id.clone());
         } else if let Some(session) = session {
+            let session = match self.environment_session {
+                Some(_) => session,
+                None => unpadded(session)?,
+            };
             headers.insert("X-Gobby-Session-Id".into(), session.into());
         } else {
             headers.insert(

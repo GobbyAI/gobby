@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, Implementation, InitializeResult, ListToolsResult,
-    PaginatedRequestParams, ProgressNotificationParam, PromptsCapability, ProtocolVersion,
-    ResourcesCapability, ServerCapabilities, ServerConfig, ToolsCapability,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    PromptsCapability, ProtocolVersion, ResourcesCapability, ServerCapabilities, ServerConfig,
+    ToolsCapability,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -21,7 +22,7 @@ use crate::tools;
 const BUNDLED_PROMPT: &str = include_str!("../assets/progressive-discovery.md");
 
 /// The tool list the wrapper answers `tools/list` with.
-const TOOLS_LIST: &str = include_str!("../contracts/tools_list.v1.json");
+pub(crate) const TOOLS_LIST: &str = include_str!("../contracts/tools_list.v1.json");
 
 /// Error codes the wrapper retries. Any other failure ends the readiness report.
 pub const RETRYABLE_ERROR_CODES: [&str; 3] =
@@ -104,7 +105,14 @@ impl ServerHandler for WrapperServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let dialer = Arc::clone(&self.dialer);
         let name = request.name.into_owned();
-        let arguments = request.arguments.unwrap_or_default();
+        let arguments =
+            match crate::arguments::validate(&name, &request.arguments.unwrap_or_default()) {
+                Ok(arguments) => arguments,
+                Err(text) => {
+                    let refusal = CallToolResult::error(vec![ContentBlock::text(text)]);
+                    return Ok(CallToolResponse::from(refusal));
+                }
+            };
         // Under Codex's shared worker only the call's `_meta` names its thread.
         let thread = crate::session_binding::codex_thread_id(&context.meta);
         if name == "call_tool" {
@@ -124,21 +132,16 @@ impl ServerHandler for WrapperServer {
                     }
                 }
             });
-            let answer = crate::call_tool::call(
-                dialer,
-                Value::Object(arguments),
-                progress,
-                thread,
-                context.ct.cancelled(),
-            )
-            .await;
+            let answer =
+                crate::call_tool::call(dialer, arguments, progress, thread, context.ct.cancelled())
+                    .await;
             return Ok(CallToolResponse::from(tools::envelope(answer)));
         }
         let answer = tokio::task::spawn_blocking(move || {
             crate::daemon::for_thread(thread, || tools::call(&dialer, &name, &arguments))
         })
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))??;
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(CallToolResponse::from(tools::envelope(answer)))
     }
 }
