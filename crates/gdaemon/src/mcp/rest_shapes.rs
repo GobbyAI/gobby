@@ -11,6 +11,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Response, StatusCode};
 use gobby_core::family::FamilyContext;
 use gobby_core::json::Json;
+use gobby_core::mcp::RegisteredTool;
 use gobby_core::tool_error_text::{extract_error_snippet, render_bounded_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use serde::Deserialize;
@@ -205,6 +206,36 @@ pub(super) fn native_entries(
         })
         .filter(|(_, entries): &(String, Vec<Value>)| !entries.is_empty())
         .collect()
+}
+
+/// The servers, `server` or every one, whose Compare entries a list route compares, in
+/// table order without repeats.
+pub(super) fn compare_servers(tools: &NativeTools, server: Option<&str>) -> Vec<String> {
+    let mut servers: Vec<String> = Vec::new();
+    for (key, backend) in tools.table().entries() {
+        if backend == Backend::Compare
+            && server.is_none_or(|server| server == key.server)
+            && !servers.contains(&key.server)
+        {
+            servers.push(key.server.clone());
+        }
+    }
+    servers
+}
+
+/// Python's answer to `POST /api/mcp/tools/schema` for a registered tool of `server`
+/// (`execution.py:441-457`): its name, input schema and server, and its description when it
+/// has one.
+pub(super) fn described(registered: &RegisteredTool, server: &str) -> Value {
+    let mut described = serde_json::Map::new();
+    described.insert("success".into(), json!(true));
+    described.insert("name".into(), json!(registered.name()));
+    described.insert("inputSchema".into(), registered.input_schema().clone());
+    described.insert("server".into(), json!(server));
+    if !registered.description().is_empty() {
+        described.insert("description".into(), json!(registered.description()));
+    }
+    Value::Object(described)
 }
 
 /// One server's list with that server's `native` entries overlaid by name: Python's entries

@@ -12,10 +12,10 @@
 //! 1. The route's own checks: the inbound bound, Python's refusals, a stale wrapper's
 //!    wait-tool result, and the outbound bound.
 //! 2. Whether the policy pass runs: for a wrapper or a session-bound credential.
-//! 3. The caller context from the endpoint, on every Native call and on a Proxy call whose
-//!    pass runs. Python's refusal of it answers verbatim, and a pass with no caller session
-//!    relays whole. A Native call with no pass takes the context's pair as its scope; a
-//!    Proxy call with no pass takes the pair the endpoint dispatched in.
+//! 3. The caller context from the endpoint, on every Native or Compare call and on a Proxy
+//!    call whose pass runs. Python's refusal of it answers verbatim, and a pass with no
+//!    caller session relays whole. A Native or Compare call with no pass takes the context's
+//!    pair as its scope; a Proxy call with no pass takes the pair the endpoint dispatched in.
 //! 4. The call entry: the pass, the cancel step, the dispatch and completion.
 //! 5. Python's REST shape of the result, and the call counters.
 
@@ -34,6 +34,7 @@ use serde_json::{Map, Value, json};
 
 use super::authority::{AuthorizedScope, EffectAuthority};
 use super::cancel::{CALL_ID_HEADER, CallEntry, Registry, RestEntryCall, Upstream};
+use super::compare;
 use super::compat_client::{
     CallReq, CompatClient, CompatError, ContextReply, ContextReq, REQUEST_MAX_BYTES,
 };
@@ -169,6 +170,8 @@ impl<'a> Ready<'a> {
 enum Outcome {
     Answer(Response<Body>),
     Relay,
+    /// Relay whole, and compare Python's answer with this one under the schema ledger.
+    Compare(Value),
 }
 
 /// Answers one request a REST row claimed: the rows claim a list route only by `GET` and
@@ -196,10 +199,25 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
     } else {
         call(state, &ready, &parts, &bytes, &path).await
     };
+    let resent = Request::from_parts(parts, resend(bytes, trailers));
     match outcome {
         Outcome::Answer(response) => response,
-        Outcome::Relay => {
-            proxy::forward(state, Request::from_parts(parts, resend(bytes, trailers))).await
+        Outcome::Relay => proxy::forward(state, resent).await,
+        Outcome::Compare(native) => {
+            let response = proxy::forward(state, resent).await;
+            let Some(compare) = &ready.tools.compare else {
+                return response;
+            };
+            match read_answer(state, response).await {
+                Ok((head, bytes, trailers, answer)) => {
+                    compare.record(&compare::REST_SCHEMA, Some(&native), Some(&answer));
+                    Response::from_parts(head, resend(bytes, trailers))
+                }
+                Err(response) => {
+                    compare.record(&compare::REST_SCHEMA, Some(&native), None);
+                    response
+                }
+            }
         }
     }
 }
@@ -208,7 +226,8 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
 /// Python reads its scope and session selectors as it always does, with the Native entries
 /// it concerns overlaid. Under enforcement, a server listed by its Native entries alone is
 /// recorded for the caller's session, asked for only then, as Python records a server it lists
-/// (`execution.py:278-282`). Python's answer stands for:
+/// (`execution.py:278-282`). Each Compare entry the listing concerns is compared by name with
+/// Python's list, which answers as it stands. Python's answer stands for:
 /// - a listing with no Native entry, or one asking for metrics;
 /// - a caller with no outbound form;
 /// - any answer that is not the list or not-found shape.
@@ -219,20 +238,36 @@ async fn list(
     path: &str,
 ) -> Response<Body> {
     let (parts, body) = request.into_parts();
-    let native = native_listing(ready.tools, &parts, path);
+    let per_server = path != TOOLS_PATH;
+    let (native, compared) = match listed_server(&parts, path) {
+        Some(server) => (
+            rest_shapes::native_entries(ready.tools, server.clone()),
+            ready
+                .tools
+                .compare
+                .as_ref()
+                .map(|compare| {
+                    (
+                        compare,
+                        rest_shapes::compare_servers(ready.tools, server.as_deref()),
+                    )
+                })
+                .filter(|(_, servers)| !servers.is_empty()),
+        ),
+        None => (Vec::new(), None),
+    };
     let (Ok(wrapper), Admission::Admitted(caller)) =
         (wrapper_version(&parts), admission::of(&parts))
     else {
         return proxy::forward(state, Request::from_parts(parts, body)).await;
     };
-    if native.is_empty()
+    if (native.is_empty() && compared.is_none())
         || EffectAuthority::from_verified(&parts, ready.pool)
             .await
             .is_err()
     {
         return proxy::forward(state, Request::from_parts(parts, body)).await;
     }
-    let per_server = path != TOOLS_PATH;
     // Only a server listed by its Native entries alone needs the caller's session.
     let enforced = (per_server
         && preflight::pass_runs(Served::RestCall, wrapper.is_some(), caller))
@@ -243,6 +278,26 @@ async fn list(
         Err(response) => return response,
     };
     let status = head.status.as_u16();
+    if let Some((compare, servers)) = compared
+        && status == 200
+        && answer.get("success") == Some(&Value::Bool(true))
+    {
+        for server in &servers {
+            let (listed, ledger) = if per_server {
+                (answer.get("tools"), &compare::REST_LIST_SERVER)
+            } else {
+                (
+                    answer.get("tools").and_then(|tools| tools.get(server)),
+                    &compare::REST_LIST,
+                )
+            };
+            let listed = listed.and_then(Value::as_array).map(Vec::as_slice);
+            compare.listed(ready.tools, server, listed, ledger);
+        }
+    }
+    if native.is_empty() {
+        return Response::from_parts(head, resend(bytes, trailers));
+    }
     let overlaid = match &native[..] {
         [(server, entries)] if per_server => {
             rest_shapes::overlay_server(status, &answer, server, entries)
@@ -267,27 +322,24 @@ async fn list(
     rest_shapes::ok(&listed)
 }
 
-/// The Native entries a list route concerns, by server in registry order, each `{name,
-/// brief}` as Python's internal registry lists it; servers with none are left out. None
-/// for a listing that asks for metrics, which only Python composes.
-fn native_listing(tools: &NativeTools, parts: &Parts, path: &str) -> Vec<(String, Vec<Value>)> {
-    let server = if path == TOOLS_PATH {
+/// The server a list route concerns, `Some(None)` for every one. None for a listing that
+/// asks for metrics, which only Python composes.
+fn listed_server(parts: &Parts, path: &str) -> Option<Option<String>> {
+    if path == TOOLS_PATH {
         if query_pairs(parts)
             .iter()
             .any(|(name, _)| name == "include_metrics")
         {
-            return Vec::new();
+            return None;
         }
-        query_param(parts, "server_filter")
-    } else {
-        // The server-list row's template claimed exactly these five segments.
-        let segments: Vec<&str> = path.split('/').collect();
-        let ["", "api", "mcp", server, "tools"] = segments[..] else {
-            return Vec::new();
-        };
-        Some(server.to_owned())
+        return Some(query_param(parts, "server_filter"));
+    }
+    // The server-list row's template claimed exactly these five segments.
+    let segments: Vec<&str> = path.split('/').collect();
+    let ["", "api", "mcp", server, "tools"] = segments[..] else {
+        return None;
     };
-    rest_shapes::native_entries(tools, server)
+    Some(Some(server.to_owned()))
 }
 
 /// Python's answer read whole, when it is JSON of a known length within the outbound bound
@@ -568,12 +620,14 @@ async fn call(
     // any other, the call route asks even for an unmarked Proxy call, for Python's server
     // checks alone (staging); the name they resolve, maybe a Native entry, is classified anew.
     let checked = !per_tool && ready.tools.registry().tools(&rest.server).next().is_none();
-    let reply = if native || pass_runs || checked {
+    // A Native or Compare call takes its caller context from the endpoint, pass or not.
+    let contextual = backend != Backend::Proxy || pass_runs;
+    let reply = if contextual || checked {
         let arguments = Value::Object(rest.arguments.clone());
         match caller_context(state, ready.client, parts, arguments, &body).await {
             Ok(reply) => Some(reply),
             // A failed verdict-only ask leaves the call as it stands without one.
-            Err(_) if !(native || pass_runs) => None,
+            Err(_) if !contextual => None,
             Err(NoContext::Refused(refusal)) => {
                 rest_shapes::count(&state.context, Counter::Total);
                 return Outcome::Answer(refusal);
@@ -593,8 +647,7 @@ async fn call(
         return Outcome::Answer(answer);
     }
     let backend = ready.tools.table().backend(&rest.server, &rest.tool);
-    let native = backend == Backend::Native;
-    let context = if let Some(reply) = reply.filter(|_| native || pass_runs) {
+    let context = if let Some(reply) = reply.filter(|_| backend != Backend::Proxy || pass_runs) {
         // An unbound pass-running call is never dispatched natively: Python answers it. A
         // Proxy call goes to the endpoint, behind which Python dispatches it anyway.
         if pass_runs && reply.session_id.is_none() && backend != Backend::Proxy {
@@ -675,7 +728,9 @@ fn too_large(state: &FrontDoorState, answer: &Value) -> Response<Body> {
 }
 
 /// Serves `POST /api/mcp/tools/schema` for a Native tool named as written, with Python's
-/// shape and the schema lease under enforcement. Every other lookup relays whole.
+/// shape and the schema lease under enforcement. A Compare tool named as written relays
+/// whole, and Python's answer, which writes its own lease, is compared with the registered
+/// definition in that shape. Every other lookup relays whole.
 async fn schema(
     state: &FrontDoorState,
     ready: &Ready<'_>,
@@ -700,17 +755,21 @@ async fn schema(
         return Outcome::Relay;
     };
     let plain = |name: &str| !name.is_empty() && name.trim() == name;
+    let backend = ready.tools.table().backend(server, tool);
     if body.get("server_id").is_some_and(truthy)
         || !plain(server)
         || !plain(tool)
         || tool.starts_with("mcp__")
-        || ready.tools.table().backend(server, tool) != Backend::Native
+        || backend == Backend::Proxy
     {
         return Outcome::Relay;
     }
     let Some(registered) = ready.tools.registry().tool(server, tool) else {
         return Outcome::Relay;
     };
+    if backend == Backend::Compare {
+        return Outcome::Compare(rest_shapes::described(registered, server));
+    }
     let whole = Value::Object(body.clone());
     let reply = match caller_context(state, ready.client, parts, whole.clone(), &whole).await {
         Ok(reply) => reply,
@@ -722,15 +781,7 @@ async fn schema(
     if enforced && let (Some(session), Some(leases)) = (&reply.session_id, ready.tools.leases()) {
         leases.record(session, server, tool).await;
     }
-    let mut described = Map::new();
-    described.insert("success".into(), json!(true));
-    described.insert("name".into(), json!(registered.name()));
-    described.insert("inputSchema".into(), registered.input_schema().clone());
-    described.insert("server".into(), json!(server));
-    if !registered.description().is_empty() {
-        described.insert("description".into(), json!(registered.description()));
-    }
-    Outcome::Answer(rest_shapes::ok(&Value::Object(described)))
+    Outcome::Answer(rest_shapes::ok(&rest_shapes::described(registered, server)))
 }
 
 /// The call entry's upstream leg on REST, which sends nothing: a REST call that is not

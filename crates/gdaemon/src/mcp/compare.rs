@@ -40,6 +40,18 @@ const REST_PER_TOOL: Ledger = Ledger::new(
     "/api/mcp/{server_name}/tools/{tool_name}",
     "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
 );
+pub(super) const REST_SCHEMA: Ledger = Ledger::new(
+    "POST",
+    "/api/mcp/tools/schema",
+    "HTTP POST /api/mcp/tools/schema",
+);
+pub(super) const REST_LIST: Ledger =
+    Ledger::new("GET", "/api/mcp/tools", "HTTP GET /api/mcp/tools");
+pub(super) const REST_LIST_SERVER: Ledger = Ledger::new(
+    "GET",
+    "/api/mcp/{server_name}/tools",
+    "HTTP GET /api/mcp/{server_name}/tools",
+);
 
 /// The method, path and ledger row of the surface that initiated a comparison.
 pub struct Ledger {
@@ -168,10 +180,22 @@ impl CompareBackend {
         let server = request.server_name.clone();
         let proxy = tools.proxy().ok_or(CompatError::Unavailable)?;
         let answer = proxy.client().list(inbound, request).await?;
-        let Some(server) = server else {
-            return Ok(answer);
-        };
-        let listed = answer.get("tools").and_then(Value::as_array);
+        if let Some(server) = server {
+            let listed = answer.get("tools").and_then(Value::as_array);
+            self.listed(tools, &server, listed.map(Vec::as_slice), ledger);
+        }
+        Ok(answer)
+    }
+
+    /// Compares each Compare entry of `server` by tool name against Python's `listed`
+    /// entries for it, one record per entry.
+    pub(super) fn listed(
+        &self,
+        tools: &NativeTools,
+        server: &str,
+        listed: Option<&[Value]>,
+        ledger: &Ledger,
+    ) {
         for (key, backend) in tools.table().entries() {
             if backend != Backend::Compare || server != key.server {
                 continue;
@@ -187,7 +211,6 @@ impl CompareBackend {
             });
             self.record(ledger, native.as_ref(), python);
         }
-        Ok(answer)
     }
 
     pub(super) async fn rest(
@@ -363,7 +386,8 @@ impl CompareBackend {
         (answer, dispatched.tool_result)
     }
 
-    fn record(&self, ledger: &Ledger, native: Option<&Value>, python: Option<&Value>) {
+    /// Writes one comparison of the `native` answer with Python's under `ledger`.
+    pub(super) fn record(&self, ledger: &Ledger, native: Option<&Value>, python: Option<&Value>) {
         let (outcome, detail) = match (native, python) {
             (None, _) => (Outcome::NativeError, Some("native result unavailable")),
             (_, None) => (Outcome::Diff, Some("endpoint entry missing")),
