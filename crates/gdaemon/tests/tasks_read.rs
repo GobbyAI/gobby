@@ -29,12 +29,12 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Request, Response};
 use bytes::Bytes;
-use gobby_core::admission::AgentClaims;
+use gobby_core::admission::{AgentClaims, InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::family::lifecycle::start_families;
-use gobby_core::family::{ConfigEpoch, Extensions as ContextExtensions};
+use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions as ContextExtensions};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
@@ -55,6 +55,8 @@ use gobby_daemon::mcp::dispatch::{
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::runtime::NativeRuntime;
+use gobby_daemon::mcp::session::OwnerKey;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
 use gobby_test_support::database::RunDatabase;
@@ -66,6 +68,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::fixture_database::migrated_database;
@@ -242,6 +245,11 @@ const CASE_PROJECTS: &[(&str, &str, Option<&str>)] = &[
     (
         "tasks_http_preflight_disallowed_origin",
         "f3a97c5f-f584-5b61-8cdf-428a616261f9",
+        None,
+    ),
+    (
+        "tasks_mcp_suggest_next_task_ok",
+        "da5768aa-fdab-52ab-83a0-a11818c9e9d9",
         None,
     ),
 ];
@@ -669,6 +677,70 @@ impl CallerSessions for NoSessions {
     }
 }
 
+/// The gateway session an MCP-session door holds for the operator's API key.
+const MCP_SESSION: &str = "tasks-read-mcp-session";
+
+/// The MCP protocol version the SDK sends on every request after the handshake.
+const MCP_PROTOCOL: &str = "2025-06-18";
+
+/// The owner of a session the operator's API key opened.
+fn operator_owner() -> OwnerKey {
+    OwnerKey::ApiKey {
+        user_id: USER.to_owned(),
+        machine_id: MACHINE.to_owned(),
+        key_id: "tasks-read-operator".to_owned(),
+    }
+}
+
+/// Resolves [`AGENT_SESSION`] to itself in `project`, or in the project the call names when
+/// that is `project`; any other reference resolves to nothing.
+struct CaseSessions {
+    project: &'static str,
+}
+
+impl CallerSessions for CaseSessions {
+    fn resolve<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        reference: &'a str,
+        project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async move {
+            (reference == AGENT_SESSION && project.is_none_or(|project| project == self.project))
+                .then(|| CallContext::new(AGENT_SESSION, Some(self.project.to_owned())))
+        })
+    }
+}
+
+/// An internal caller that answers each session probe's `ping` with a result, so a held
+/// session stays servable. It never reaches the fake Python.
+struct PingAnswered;
+
+impl InternalCall for PingAnswered {
+    fn forward<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        outbound: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async move {
+            let bytes = outbound
+                .body
+                .collect()
+                .await
+                .map(|body| body.to_bytes())
+                .unwrap_or_default();
+            let ping: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let id = ping.get("id").cloned().unwrap_or(Value::Null);
+            let answer = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+            Ok(Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(Body::from(answer.to_string()))
+                .expect("a ping answer"))
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The harness
 // ---------------------------------------------------------------------------------------------
@@ -693,6 +765,9 @@ struct TaskDoor {
     passes: Arc<Mutex<usize>>,
     /// The Gobby home the door's compare log is written under.
     log_home: tempfile::TempDir,
+    /// The backend status an MCP-session door's session table watches, held open for the
+    /// door's life.
+    _status: Option<watch::Sender<BackendStatus>>,
 }
 
 /// A status, its headers and its body.
@@ -812,6 +887,27 @@ impl Harness {
     /// starts its families (`family_start.rs:168-169`). The native mount's runtime holds the
     /// production tool registry over the same pool, with every listed tool routed Native.
     async fn door(&self, tasks: Option<RouteBackend>, mount: GatewayMount) -> TaskDoor {
+        self.build(tasks, mount, None).await
+    }
+
+    /// A native-mount door with native task routing whose gateway holds [`MCP_SESSION`] for
+    /// the operator's API key, and whose caller sessions resolve [`AGENT_SESSION`] in
+    /// `project`: an admitted API-key `/mcp` call meets every interception condition.
+    async fn mcp_door(&self, project: &'static str) -> TaskDoor {
+        self.build(
+            Some(RouteBackend::Native),
+            GatewayMount::Native,
+            Some(project),
+        )
+        .await
+    }
+
+    async fn build(
+        &self,
+        tasks: Option<RouteBackend>,
+        mount: GatewayMount,
+        mcp_project: Option<&'static str>,
+    ) -> TaskDoor {
         let pool = Arc::new(
             Pool::build(
                 &self.db_url,
@@ -824,7 +920,16 @@ impl Harness {
             .expect("a run database pool"),
         );
         let passes: Arc<Mutex<usize>> = Arc::default();
-        let mut handles = ContextHandles::new(None, ConfigEpoch::unpublished());
+        // An MCP-session door's session table watches a running backend and probes it through
+        // an internal caller that answers every ping.
+        let (status, receiver) = match mcp_project {
+            Some(_) => {
+                let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
+                (Some(status), Some(receiver))
+            }
+            None => (None, None),
+        };
+        let mut handles = ContextHandles::new(receiver, ConfigEpoch::unpublished());
         handles.serve_pool = Some(Arc::clone(&pool));
         let context = match mount {
             GatewayMount::Proxy => handles.context(ContextExtensions::new()),
@@ -846,11 +951,29 @@ impl Harness {
                 });
                 let table = BackendTable::new(entries, Some(policy))
                     .expect("Native entries with a bound policy build");
+                let sessions: Arc<dyn CallerSessions> = match mcp_project {
+                    Some(project) => Arc::new(CaseSessions { project }),
+                    None => Arc::new(NoSessions),
+                };
                 let mut extensions = ContextExtensions::new();
-                extensions.insert(NativeTools::new(registry, table, Arc::new(NoSessions)));
-                handles
+                extensions.insert(NativeTools::new(registry, table, sessions));
+                if mcp_project.is_some() {
+                    extensions.insert(Arc::new(PingAnswered) as Arc<dyn InternalCall>);
+                }
+                let context = handles
                     .install(extensions, GatewayMount::Native, no_node_name())
-                    .await
+                    .await;
+                if mcp_project.is_some() {
+                    let table = context
+                        .extension::<NativeRuntime>()
+                        .and_then(|runtime| runtime.sessions().cloned())
+                        .expect("the native mount holds a session table");
+                    let snapshot = table.snapshot();
+                    table
+                        .admit(MCP_SESSION, operator_owner(), &snapshot)
+                        .expect("the operator's MCP session is admitted");
+                }
+                context
             }
         };
         let context = Arc::new(context);
@@ -899,6 +1022,7 @@ impl Harness {
             pool,
             passes,
             log_home,
+            _status: status,
         }
     }
 }
@@ -1831,6 +1955,227 @@ fn tasks_mcp_browser_confined_post_refused_like_proxy() {
                 Some(&refusal["body"]),
             ),
             "the refusal is Python's"
+        );
+    });
+    run.teardown().expect("drop the run database");
+}
+
+/// The recorded suggestion read the admitted-caller MCP vectors replay.
+const SUGGEST_CASE: &str = "tasks_mcp_suggest_next_task_ok";
+
+/// The fake Python's answer to a relayed `/mcp` tool call: one SSE event no native answer
+/// could produce.
+fn relayed_mcp_answer() -> Canned {
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"content": [{"type": "text", "text": "answered by Python"}], "isError": false},
+    });
+    Canned {
+        status: 200,
+        headers: vec![header("content-type", "text/event-stream")],
+        body: Bytes::from(format!("event: message\r\ndata: {reply}\r\n\r\n")),
+    }
+}
+
+/// A `/mcp` `call_tool` of `suggest_next_task` with `arguments`, as [`AGENT_SESSION`].
+fn suggest_call(arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "call_tool",
+            "arguments": {
+                "server_name": TASK_SERVERS[0],
+                "tool_name": "suggest_next_task",
+                "arguments": arguments,
+                "session_id": AGENT_SESSION,
+            },
+        },
+    })
+}
+
+/// `credential` with the headers the SDK sends on every request in [`MCP_SESSION`].
+fn in_mcp_session(credential: &[(String, String)]) -> Vec<(String, String)> {
+    [
+        credential.to_vec(),
+        vec![
+            header("Origin", ORIGIN),
+            header("accept", "application/json, text/event-stream"),
+            header("mcp-session-id", MCP_SESSION),
+            header("mcp-protocol-version", MCP_PROTOCOL),
+        ],
+    ]
+    .concat()
+}
+
+/// The tool result a native `call_tool` answer carries: its one SSE event's text content,
+/// read as JSON.
+fn native_tool_result(answer: &Answer) -> Result<Value, String> {
+    let body = String::from_utf8_lossy(&answer.body);
+    let event: Value = body
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .and_then(|data| serde_json::from_str(data).ok())
+        .ok_or_else(|| format!("no SSE event in {}", answer.describe()))?;
+    let result = &event["result"];
+    if result["isError"] != json!(false) {
+        return Err(format!("an error result: {result}"));
+    }
+    result["content"][0]["text"]
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .ok_or_else(|| format!("no JSON text content in {result}"))
+}
+
+/// Sends `call` in [`MCP_SESSION`] with `credential` and requires that it relays: Python
+/// receives it once and its answer is Python's, with no native read and no native dispatch.
+async fn relays_whole(
+    harness: &Harness,
+    door: &TaskDoor,
+    credential: &[(String, String)],
+    call: &Value,
+) -> Result<(), String> {
+    let before = harness.python.count();
+    let answer = door
+        .send(
+            &Method::POST,
+            "/mcp",
+            &in_mcp_session(credential),
+            Some(call),
+        )
+        .await;
+    let relayed = harness.python.count() - before;
+    let python = relayed_mcp_answer();
+    if relayed != 1 || answer.status != python.status || answer.body != python.body {
+        return Err(format!(
+            "{relayed} relays and answer {} where the call relays once and Python answers",
+            answer.describe()
+        ));
+    }
+    match (door.native_reads(), door.dispatches()) {
+        (0, 0) => Ok(()),
+        (reads, dispatches) => Err(format!(
+            "{reads} native reads and {dispatches} native dispatches for a relayed call"
+        )),
+    }
+}
+
+/// Admitted callers on `/mcp`, with native task routing selected on the native mount
+/// (plan option B, chunk rulings section 5):
+/// - the operator's API key in a gateway session it owns is served natively, and the
+///   suggestion it reads is the one Python recorded for the same seed. The compiled mount
+///   relays the same request whole;
+/// - a `suggest_next_task` that carries `session_id` relays whole to Python, which writes the
+///   selection record, with no native read and no native dispatch;
+/// - a valid agent token's tool call relays whole on the compiled mount, and the native mount
+///   gives Python's own refusal (`gateway_mcp_agent_run_rejected`), since `/mcp` is outside
+///   agent capability.
+///
+/// At plan commit 5 the production registry composes no task tool (`registry_hook.rs:21-23`),
+/// so every task tool is a Proxy entry and the API key's call relays: that vector is red until
+/// commit 6 registers the tools. The session-bearing relay holds already and stays pinned once
+/// the tool is native.
+#[test]
+fn tasks_mcp_admitted_callers_and_session_suggestions() {
+    let run = seeded(&[SUGGEST_CASE]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let (project, _) = case_projects(SUGGEST_CASE);
+        let recorded = recording(SUGGEST_CASE)["response"]["result"].clone();
+        harness
+            .python
+            .answer(&Method::POST, "/mcp", relayed_mcp_answer());
+        let operator = harness.operator();
+        let agent = harness.agent(project);
+        let unscoped = suggest_call(json!({}));
+        let scoped = suggest_call(json!({"session_id": AGENT_SESSION}));
+        let mut failures = Vec::new();
+
+        // The compiled mount relays every admitted caller's tool call whole.
+        for (name, credential) in [("API key", &operator), ("agent token", &agent)] {
+            let compiled = harness.door(None, GatewayMount::Proxy).await;
+            if let Err(difference) = relays_whole(&harness, &compiled, credential, &unscoped).await
+            {
+                panic!("{name}: the compiled mount relays the tool call: {difference}");
+            }
+        }
+
+        // The API key's session-less suggestion is served natively, as Python recorded it.
+        let native = harness.mcp_door(project).await;
+        let before = harness.python.count();
+        let answer = native
+            .send(
+                &Method::POST,
+                "/mcp",
+                &in_mcp_session(&operator),
+                Some(&unscoped),
+            )
+            .await;
+        let served = if harness.python.count() != before || native.dispatches() != 1 {
+            Err(format!(
+                "{} relays and {} native dispatches where the call is served natively once: {}",
+                harness.python.count() - before,
+                native.dispatches(),
+                answer.describe()
+            ))
+        } else {
+            native_tool_result(&answer).and_then(|result| {
+                (result == recorded)
+                    .then_some(())
+                    .ok_or_else(|| format!("result {result} where Python answered {recorded}"))
+            })
+        };
+        check(&mut failures, "api_key_suggestion_served_natively", served);
+
+        // The same caller's suggestion carrying `session_id` relays, on a fresh door.
+        let native = harness.mcp_door(project).await;
+        check(
+            &mut failures,
+            "session_suggestion_relays_to_python",
+            relays_whole(&harness, &native, &operator, &scoped).await,
+        );
+
+        // An agent token's tool call is refused on the native mount as Python refuses it:
+        // `/mcp` is outside agent capability (matrix.rs, Python's route table), recorded as
+        // `gateway_mcp_agent_run_rejected`. Nothing reaches Python and nothing dispatches.
+        let refusal = recording("gateway_mcp_agent_run_rejected")["response"].clone();
+        let native = harness.mcp_door(project).await;
+        let before = harness.python.count();
+        let answer = native
+            .send(
+                &Method::POST,
+                "/mcp",
+                &in_mcp_session(&agent),
+                Some(&unscoped),
+            )
+            .await;
+        let refused = (
+            harness.python.count() - before,
+            native.dispatches(),
+            u64::from(answer.status),
+            answer.json(),
+        ) == (
+            0,
+            0,
+            refusal["status"].as_u64().expect("a recorded status"),
+            Some(refusal["body"].clone()),
+        );
+        check(
+            &mut failures,
+            "agent_token_call_refused_as_python",
+            refused.then_some(()).ok_or_else(|| {
+                format!(
+                    "answer {} where Python refuses with {refusal}",
+                    answer.describe()
+                )
+            }),
+        );
+
+        report(
+            &failures,
+            "admitted MCP callers are served or relayed as Python routes them",
         );
     });
     run.teardown().expect("drop the run database");
