@@ -398,7 +398,8 @@ fn confined_list_preserves_local_rows_only() {
         assert_eq!(body["sessions"][1]["id"], json!(SESSION));
         for row in body["sessions"].as_array().expect("local rows") {
             assert_eq!(row["project_id"], json!(PROJECT));
-            assert_eq!(row["project_name"], json!("read-home"));
+            assert_eq!(row["ref"], json!(format!("read-home#{}", row["seq_num"])));
+            assert!(row.get("project_name").is_none(), "project name key: {row}");
         }
         assert_eq!(
             body["next_cursor"],
