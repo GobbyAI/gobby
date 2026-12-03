@@ -392,6 +392,11 @@ async fn observe_request(
         && let Some(bearer) = door.bearer()
     {
         request["headers"]["authorization"] = Value::String(bearer);
+        if let Presents::Agent(agent) = &door.presents {
+            for (name, value) in &agent.identity {
+                request["headers"][*name] = Value::String(value.clone());
+            }
+        }
     }
     let request = &request;
     let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.

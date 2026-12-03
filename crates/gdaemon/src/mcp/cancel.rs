@@ -42,11 +42,13 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::authority::{AuthorizedScope, DaemonOwnedAuthority, DispatchedPair, EffectAuthority};
+use super::compat_client::CompatError;
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};
-use super::intercept::{self, Invoked, NativeTools};
+use super::intercept::{self, Invoked, NativeTools, Target};
 use super::preflight::Served;
-use super::routing::Dispatch;
+use super::proxy_backend::{self, ProxyCall, RestAnswer, Surface};
+use super::routing::{Backend, Dispatch};
 
 /// The request header naming a call's client-chosen id.
 pub const CALL_ID_HEADER: &str = "x-gobby-call-id";
@@ -491,6 +493,8 @@ impl CallEntry {
                     call: &canonical,
                     enforce: true,
                     offload: true,
+                    cli_internal: false,
+                    intent: None,
                 },
             )
             .await;
@@ -548,9 +552,136 @@ impl CallEntry {
                 call: &canonical,
                 enforce: false,
                 offload: false,
+                cli_internal: false,
+                intent: None,
             },
         )
         .await
+    }
+
+    /// The result of a REST route's `call`, in the context the route built.
+    ///
+    /// The policy pass runs first when the route says it runs: the table's policy for a
+    /// Native tool, the Proxy backend's resolving policy for any other. Then the call is
+    /// admitted, a decision under a replaced generation authorizes nothing, and the call is
+    /// dispatched natively or through the Proxy backend. A Proxy call with no pass is sent
+    /// undecided, and its scope is the pair the endpoint dispatched in. Under the pass, an
+    /// `INVALID_ARGUMENTS` result carrying a schema records the tool's schema lease.
+    pub async fn call_rest(&self, call: RestEntryCall<'_>) -> RestAnswer {
+        let RestEntryCall {
+            inbound,
+            scope,
+            call_id,
+            context,
+            served,
+            pass_runs,
+            offload,
+            cli_internal,
+            intent,
+            timeout,
+            body,
+            call: canonical,
+        } = call;
+        let caller = canonical.clone();
+        let table = self.tools.table();
+        let proxy = self.tools.proxy();
+        let (policy, native) = match table.backend(&canonical.server, &canonical.tool) {
+            Backend::Native => match table.dispatch(&canonical.server, &canonical.tool) {
+                Dispatch::Native(policy) => (Some(policy), true),
+                Dispatch::Proxy => (None, true),
+            },
+            Backend::Compare | Backend::Proxy => {
+                (proxy.map(|proxy| Arc::clone(proxy.policy())), false)
+            }
+        };
+        let Some(policy) = policy else {
+            return RestAnswer::plain(proxy_backend::error_answer(
+                &canonical,
+                &CompatError::Unavailable,
+            ));
+        };
+        let (canonical, target) = if pass_runs {
+            let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
+            match intercept::policy_route(table, &*policy, &context, canonical, proxy.is_some())
+                .await
+            {
+                Ok(routed) => routed,
+                Err(payload) => {
+                    // An invalid-call answer's lease derives from the policy's reply, so it
+                    // is written only while that decision's generation stands.
+                    if let Some(leases) = self.tools.leases()
+                        && intercept::latches_schema_lease(&payload)
+                    {
+                        if intercept::admits_effect(&*policy, &context) {
+                            leases.record(&context.session_id, &server, &tool).await;
+                        } else {
+                            leases.skip(&server, &tool);
+                        }
+                    }
+                    return RestAnswer::plain(payload);
+                }
+            }
+        } else if native {
+            (canonical, Target::Native)
+        } else {
+            (canonical, Target::Proxy)
+        };
+        let _running = match self.cancel.admit(scope, call_id) {
+            Ok(running) => running,
+            Err(refused) => {
+                return RestAnswer::plain(refused.payload(&canonical.server, &canonical.tool));
+            }
+        };
+        // A decision made under a generation since replaced authorizes no effect.
+        if !intercept::admits_effect(&*policy, &context) {
+            return RestAnswer::plain(super::call_tool::failure("policy evaluation unavailable"));
+        }
+        let answer = match (target, proxy) {
+            (Target::Proxy, Some(proxy)) => {
+                let leg = proxy_backend::RestLeg {
+                    proxy: ProxyCall {
+                        inbound,
+                        context: &context,
+                        call: &canonical,
+                        session_ref: "",
+                        project_ref: None,
+                        timeout,
+                        surface: Surface::Rest { body, cli_internal },
+                    },
+                    caller: &caller,
+                    served,
+                    enforce: pass_runs,
+                    offload,
+                    intent,
+                };
+                proxy_backend::dispatch_rest(proxy, &**self.tools.post_dispatch(), leg).await
+            }
+            (Target::Proxy, None) => RestAnswer::plain(proxy_backend::error_answer(
+                &canonical,
+                &CompatError::Unavailable,
+            )),
+            (Target::Native, _) => {
+                let leg = NativeLeg {
+                    served,
+                    caller: &caller,
+                    call: &canonical,
+                    enforce: pass_runs,
+                    offload,
+                    cli_internal,
+                    intent,
+                };
+                RestAnswer::plain(self.native(&context, leg).await)
+            }
+        };
+        if pass_runs
+            && let Some(leases) = self.tools.leases()
+            && intercept::latches_schema_lease(&answer.result)
+        {
+            leases
+                .record(&context.session_id, &canonical.server, &canonical.tool)
+                .await;
+        }
+        answer
     }
 
     /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
@@ -568,6 +699,7 @@ impl CallEntry {
         let tool_context = ToolContext {
             session_id: session_id.clone(),
             project_id: project_id.clone(),
+            intent: leg.intent.map(str::to_owned),
             ..ToolContext::default()
         };
         match intercept::invoke(
@@ -592,8 +724,8 @@ impl CallEntry {
                     },
                     enforce: leg.enforce,
                     offload: leg.offload,
-                    cli_internal: false,
-                    intent: None,
+                    cli_internal: leg.cli_internal,
+                    intent: leg.intent,
                     form: ResultForm::Plain,
                 };
                 completion::finish(&**self.tools.post_dispatch(), finish, result).await
@@ -615,6 +747,34 @@ pub struct InProcessCall<'a> {
     pub call: CanonicalCall,
 }
 
+/// One call a REST route presents to a [`CallEntry`].
+pub struct RestEntryCall<'a> {
+    /// The inbound request the call arrived on.
+    pub inbound: &'a Parts,
+    /// The caller's cancel namespace.
+    pub scope: Option<&'a Scope>,
+    /// The call's client-chosen id.
+    pub call_id: Option<&'a str>,
+    /// The call's context: its authority, and the scope when no pass runs on a Native call.
+    pub context: CallContext,
+    /// The route the call arrived on.
+    pub served: Served,
+    /// Whether the policy pass runs.
+    pub pass_runs: bool,
+    /// Whether a large result is offloaded.
+    pub offload: bool,
+    /// Whether the call is a CLI's internal call.
+    pub cli_internal: bool,
+    /// The intent the call names.
+    pub intent: Option<&'a str>,
+    /// The tool timeout a Proxy call is sent with, in seconds.
+    pub timeout: Option<f64>,
+    /// The route's request body.
+    pub body: &'a Value,
+    /// The call.
+    pub call: CanonicalCall,
+}
+
 /// How a call entry dispatches one Native call.
 struct NativeLeg<'a> {
     served: Served,
@@ -622,6 +782,8 @@ struct NativeLeg<'a> {
     call: &'a CanonicalCall,
     enforce: bool,
     offload: bool,
+    cli_internal: bool,
+    intent: Option<&'a str>,
 }
 
 #[cfg(test)]

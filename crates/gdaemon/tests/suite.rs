@@ -140,6 +140,10 @@ mod mcp_preflight;
 #[path = "mcp_proxy_compat.rs"]
 mod mcp_proxy_compat;
 
+#[cfg(unix)]
+#[path = "mcp_rest.rs"]
+mod mcp_rest;
+
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
 

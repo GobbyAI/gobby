@@ -48,6 +48,7 @@ from gobby.servers.auth_service import request_path
 from gobby.servers.responses import JSONResponse
 from gobby.servers.routes._database import require_hub_database
 from gobby.servers.routes.mcp.endpoints import request_context
+from gobby.servers.routes.mcp.endpoints.compat_server_check import server_resolution
 from gobby.servers.routes.mcp.endpoints.discovery import _mcp_call_timeout
 from gobby.servers.routes.mcp.endpoints.execution import _http_request_scope
 from gobby.utils.datetime import to_json_safe
@@ -908,14 +909,24 @@ async def _context(server: HTTPServer, request: Request) -> Response:
         if caller.refusal is not None:
             return _route_reply({"compat": 1, "refusal": caller.refusal})
         dispatch_project = await _dispatch_project(service, caller)
-    return _route_reply(
-        {
+        reply: dict[str, Any] = {
             "compat": 1,
             "session_id": caller.session_id,
             "project_id": caller.project_id,
             "dispatch_project_id": dispatch_project,
         }
-    )
+        if payload.get("surface") == "rest" and caller.project_id is not None:
+            body = _object_field(payload, "body")
+            checks = server_resolution(
+                server,
+                service,
+                body,
+                scope_project=caller.project_id,
+                dispatch_project=dispatch_project,
+            )
+            if checks is not None:
+                reply["server_resolution"] = checks
+    return _route_reply(reply)
 
 
 async def _list(server: HTTPServer, request: Request) -> Response:
