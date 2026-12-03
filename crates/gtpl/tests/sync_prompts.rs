@@ -468,6 +468,34 @@ fn prompt_frontmatter_refuses_native_only_yaml_limits() {
 }
 
 #[test]
+fn malformed_explicit_prompt_scalars_preserve_previous_inventory() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let previous = "shared/prompts/synth/previous.md";
+    assert_eq!(
+        fixture.sync(&Tree::from([(previous.to_owned(), "previous".to_owned())]))["synced"],
+        1
+    );
+    let before = fixture.rows();
+    let mut malformed = Tree::new();
+    let mut errors = Vec::new();
+    for (tag, kind) in [("bool", "boolean"), ("float", "float"), ("int", "integer")] {
+        let path = format!("shared/prompts/synth/{tag}.md");
+        errors.push(format!(
+            "Failed to sync prompt '<tree>/{path}': invalid YAML {kind} scalar in prompt frontmatter"
+        ));
+        malformed.insert(path, format!("---\nversion: !!{tag} abc\n---\nbody"));
+    }
+    assert_eq!(
+        fixture.sync(&malformed),
+        json!({"success": true, "synced": 0, "updated": 0, "skipped": 0, "orphaned": 0, "errors": errors})
+    );
+    assert_eq!(fixture.rows(), before);
+}
+
+#[test]
 fn bundled_prompt_frontmatter_uses_supported_keys() {
     let Some(db) = isolated_database() else {
         return;
