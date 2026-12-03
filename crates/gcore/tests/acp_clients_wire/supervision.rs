@@ -50,17 +50,14 @@ async fn launch_tree() -> (tempfile::TempDir, ProviderTree) {
     (scratch, tree)
 }
 
-async fn await_reaped(tree: &ProviderTree) {
-    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+async fn provider_tree_exits(tree: &ProviderTree) -> bool {
+    tokio::time::timeout(Duration::from_secs(20), async {
         while tree.pids.iter().any(|&pid| alive(pid)) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await;
-    assert!(
-        outcome.is_ok(),
-        "a fixture provider process survived the owner"
-    );
+    .await
+    .is_ok()
 }
 
 #[tokio::test]
@@ -70,14 +67,20 @@ async fn acp_cli_dies_with_a_hard_killed_owner() {
         .kill()
         .await
         .expect("hard-kill isolated fixture owner");
-    await_reaped(&tree).await;
+    assert!(
+        provider_tree_exits(&tree).await,
+        "a fixture provider process survived the owner"
+    );
 }
 
 #[tokio::test]
 async fn supervisor_reaps_child_tree_before_restart() {
     let (scratch, mut prior) = launch_tree().await;
     std::fs::write(scratch.path().join("abort-provider"), b"").unwrap();
-    await_reaped(&prior).await;
+    assert!(
+        provider_tree_exits(&prior).await,
+        "old provider survived abort"
+    );
     drop(prior.owner.stdin.take());
     assert!(
         prior
@@ -96,7 +99,10 @@ async fn supervisor_reaps_child_tree_before_restart() {
             .expect("reap fixture owner")
             .success()
     );
-    await_reaped(&next).await;
+    assert!(
+        provider_tree_exits(&next).await,
+        "new provider survived EOF"
+    );
 }
 
 #[tokio::test]
@@ -114,6 +120,7 @@ async fn supervisor_does_not_spawn_after_owner_disappears() {
         .spawn()
         .expect("spawn gated fixture owner");
     let arrived = scratch.path().join("watchdog-arrived");
+    // test-quality: allow SLEEP_IN_TEST -- bounded polls for watchdog markers from an isolated process that outlives its owner
     let wait = tokio::time::timeout(Duration::from_secs(20), async {
         while !arrived.is_file() {
             if owner.try_wait().unwrap().is_some() {

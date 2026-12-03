@@ -222,6 +222,7 @@ if sys.stdin.readline():
             Box::pin(async move {
                 tokio::time::timeout(std::time::Duration::from_secs(20), async {
                     while !pid_file.is_file() {
+                        // test-quality: allow SLEEP_IN_TEST -- bounded poll for a marker written by the real provider process
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
                 })
@@ -265,11 +266,15 @@ async fn terminal_tool_event_masks_only_env_value_bytes() {
             json!({"SYNTHETIC_KEY":"[REDACTED]"}),
         ),
     ] {
-        assert_terminal_tool_event_masks_env(private, public).await;
+        let (actual, expected) = terminal_tool_event_bytes(private, public).await;
+        assert_eq!(
+            actual, expected,
+            "only terminal env entry value changes in the event bytes"
+        );
     }
 }
 
-async fn assert_terminal_tool_event_masks_env(private: Value, public: Value) {
+async fn terminal_tool_event_bytes(private: Value, public: Value) -> (Vec<u8>, Vec<u8>) {
     let fixture = Fixture::new("grok_terminal_pre_tool_block");
     let mut script =
         document(repo().join("tests/contracts/agent_wire/grok_terminal_pre_tool_block.json"));
@@ -329,11 +334,10 @@ async fn assert_terminal_tool_event_masks_env(private: Value, public: Value) {
         "mcp_server": "grok",
         "pre_tool_checked": true,
     });
-    assert_eq!(
+    (
         serde_json::to_vec(call).unwrap(),
         serde_json::to_vec(&expected).unwrap(),
-        "only terminal env entry value changes in the event bytes"
-    );
+    )
 }
 
 #[tokio::test]
@@ -685,6 +689,7 @@ async fn terminal_wait_timeout_preserves_wire_status_and_error_code() {
         .iter_mut()
         .find(|frame| frame["json"]["method"] == "terminal/create")
         .unwrap();
+    // test-quality: allow SLEEP_IN_TEST -- the isolated child must remain alive past the terminal wait timeout
     create["json"]["params"]["args"] = json!(["-c", "import time; time.sleep(20)"]);
     fixture.write_script(&script);
     let mut options = fixture.options();

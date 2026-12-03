@@ -52,9 +52,11 @@ async fn prompt_cancellation_preserves_cancellation_when_cancel_write_fails() {
 async fn write_json_rpc_result_ignores_closed_client_pipe() {
     let (mut writer, reader) = tokio::io::duplex(64);
     drop(reader);
-    write_rpc_result(&mut writer, &json!(2), &Value::Null)
-        .await
-        .expect("a closed input pipe cannot turn a provider request into a client error");
+    let response = write_rpc_result(&mut writer, &json!(2), &Value::Null).await;
+    assert!(
+        response.is_ok(),
+        "a closed input pipe cannot turn a provider request into a client error: {response:?}"
+    );
 }
 
 #[test]

@@ -20,6 +20,7 @@ pub fn scripted_options(fixture: &Fixture, program: &str) -> AcpLaunchOptions {
 #[tokio::test]
 async fn acp_request_and_prompt_reset_their_idle_clocks_on_each_read() {
     let fixture = Fixture::new("grok_handshake_prompt");
+    // test-quality: allow SLEEP_IN_TEST -- the subprocess spaces stdout reads to exercise the real wall-clock idle reset
     let mut options = scripted_options(
         &fixture,
         r#"
@@ -145,9 +146,13 @@ sys.stdin.read()
         ("FIXTURE_LAYER".into(), "required".into()),
         ("GOBBY_HOOKS_DISABLED".into(), "0".into()),
     ]);
-    let mut client = AcpClient::start(options, AcpCallbacks::default())
-        .await
-        .expect("provider received the ordered environment");
+    let started = AcpClient::start(options, AcpCallbacks::default()).await;
+    assert!(
+        started.is_ok(),
+        "provider initialization confirms the ordered environment: {:?}",
+        started.as_ref().err()
+    );
+    let mut client = started.unwrap();
     client.stop().await;
 }
 

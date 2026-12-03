@@ -288,6 +288,7 @@ for line in sys.stdin:
     drop(stream);
     let observed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while !marker.is_file() {
+            // test-quality: allow SLEEP_IN_TEST -- bounded poll for the real provider's cancellation receipt
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
