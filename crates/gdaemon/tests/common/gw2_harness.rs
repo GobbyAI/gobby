@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -16,7 +17,8 @@ use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
 use gobby_test_support::credentials::{
-    CAPABILITY_SIGNING_KEY_FILENAME, mint_session_token, write_capability_signing_key,
+    AgentTokenClaims, CAPABILITY_SIGNING_KEY_FILENAME, mint_agent_token, mint_session_token,
+    write_capability_signing_key,
 };
 use gobby_test_support::full_daemon::{FullDaemon, FullDaemonError, SeedContext, checkout_python};
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
@@ -51,6 +53,14 @@ const STDIO_CALL_ID: u64 = 2;
 pub const STDIO_REPLY: Duration = Duration::from_secs(120);
 /// How long a session token the gmcp driver mints stays valid, in seconds.
 const SESSION_TOKEN_TTL: i64 = 3600;
+/// The recording stdio server and its one tool.
+pub const RECORDING_SERVER: &str = "fixture-recording";
+pub const RECORDING_TOOL: &str = "record_payload";
+/// The variable that makes this binary serve the recording server, naming its directory.
+const RECORDING_VARIABLE: &str = "GOBBY_FIXTURE_RECORDING_DIR";
+/// The recording server's calls, one line of arguments each, and the file that holds its tool.
+const RECORDED_CALLS: &str = "calls.jsonl";
+const RECORDING_HOLD: &str = "hold";
 /// The Gobby home's store of session-bound credentials, which gmcp reads for its CLI process.
 const SESSION_CREDENTIALS_DIR: &str = "session-credentials";
 
@@ -77,6 +87,9 @@ pub struct GatewayHarness {
 
 impl GatewayHarness {
     pub fn start(options: HarnessOptions) -> Self {
+        if let Some(dir) = std::env::var_os(RECORDING_VARIABLE) {
+            run_recording_server(Path::new(&dir));
+        }
         if std::env::var("GOBBY_FIXTURE_RUNNER").as_deref() == Ok("1") {
             run_rust_daemon();
         }
@@ -244,11 +257,42 @@ impl GatewayHarness {
         self.post("/mcp", &headers, body, None)
     }
 
-    /// One operator JSON POST of `body` to `path` through the front door, with the extra header
-    /// lines `headers`, each ending in CRLF. Each read waits at most 120 s. With a `deadline`,
+    /// One operator JSON POST, as [`GatewayHarness::send_post`] sends it.
+    fn post(
+        &self,
+        path: &str,
+        headers: &str,
+        body: &Value,
+        deadline: Option<Instant>,
+    ) -> (u16, Vec<(String, String)>, String) {
+        let headers = format!(
+            "authorization: Bearer {}\r\n{headers}",
+            self.daemon.operator_key()
+        );
+        self.send_post(path, &headers, body, deadline)
+    }
+
+    /// One JSON POST of `body` to `path` through the front door with exactly `headers`, the
+    /// credential among them, answered as its status and its body text.
+    pub fn post_with(
+        &self,
+        path: &str,
+        headers: &[(&'static str, String)],
+        body: &Value,
+    ) -> (u16, String) {
+        let lines: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        let (status, _, body) = self.send_post(path, &lines, body, None);
+        (status, body)
+    }
+
+    /// One JSON POST of `body` to `path` through the front door, with the header lines
+    /// `headers`, each ending in CRLF. Each read waits at most 120 s. With a `deadline`,
     /// the connect, the write and every read wait only for the time left before it, and a
     /// response that is not complete by the deadline panics as a deadline failure.
-    fn post(
+    fn send_post(
         &self,
         path: &str,
         headers: &str,
@@ -271,10 +315,9 @@ impl GatewayHarness {
             .to_owned();
         let payload = body.to_string();
         let request = format!(
-            "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {}\r\n\
+            "POST {path} HTTP/1.1\r\nhost: {authority}\r\n\
              content-type: application/json\r\n{headers}content-length: {}\r\n\
              connection: close\r\n\r\n{payload}",
-            self.daemon.operator_key(),
             payload.len()
         );
         let mut stream = match deadline {
@@ -554,6 +597,24 @@ impl GatewayHarness {
     /// Seeds one active session in `project_id` on the seed's machine and answers its
     /// session-bound credential.
     fn session_credential(&self, project_id: &str) -> SessionCredential {
+        let session_id = self.active_session(project_id);
+        SessionCredential {
+            token: mint_session_token(
+                &self.signing_key(),
+                &session_id,
+                project_id,
+                SEED_MACHINE_ID,
+                unix_now(),
+                SESSION_TOKEN_TTL,
+            ),
+            session_id,
+            project_id: project_id.to_owned(),
+            provider_session_id: String::new(),
+        }
+    }
+
+    /// Seeds one active session in `project_id` on the seed's machine and answers its id.
+    fn active_session(&self, project_id: &str) -> String {
         let session_id = uuid::Uuid::new_v4().to_string();
         self.execute(
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
@@ -565,6 +626,11 @@ impl GatewayHarness {
                 &project_id,
             ],
         );
+        session_id
+    }
+
+    /// The daemon's own capability signing key.
+    fn signing_key(&self) -> Vec<u8> {
         // The daemon only reads the key; Python's reader creates it on first use, as the
         // contract recorder's session principal did.
         let path = self.gobby_home().join(CAPABILITY_SIGNING_KEY_FILENAME);
@@ -575,25 +641,147 @@ impl GatewayHarness {
             write_capability_signing_key(&self.gobby_home(), &key)
                 .expect("write the daemon's capability signing key");
         }
-        let key = fs::read(&path).expect("read the daemon's capability signing key");
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("the clock is after the epoch")
-            .as_secs();
-        let now = i64::try_from(now).expect("the time fits in i64");
-        SessionCredential {
-            token: mint_session_token(
-                &key,
-                &session_id,
+        fs::read(&path).expect("read the daemon's capability signing key")
+    }
+
+    /// A spawned agent in `project_id`: its session and its running agent run, bound to each
+    /// other as a spawn binds them, and the run's agent token.
+    pub fn agent_session(&self, project_id: &str) -> AgentSession {
+        let session_id = self.active_session(project_id);
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     provider, prompt, status, started_at)
+             VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $3::text::uuid,
+                     'codex', 'synthetic prompt', 'running', now())",
+            &[&run_id, &SEED_MACHINE_ID, &session_id],
+        );
+        self.bind_run(&run_id, &session_id);
+        let now = unix_now();
+        let token = mint_agent_token(
+            &self.signing_key(),
+            &AgentTokenClaims {
+                session_id: &session_id,
                 project_id,
-                SEED_MACHINE_ID,
-                now,
-                SESSION_TOKEN_TTL,
-            ),
+                machine_id: SEED_MACHINE_ID,
+                iat: now,
+                exp: now + SESSION_TOKEN_TTL,
+                agent_run_id: Some(&run_id),
+                managed_execution_id: None,
+                kind: Some("agent_run"),
+            },
+        );
+        AgentSession {
             session_id,
             project_id: project_id.to_owned(),
-            provider_session_id: String::new(),
+            run_id,
+            token,
         }
+    }
+
+    /// Names `run_id` as the agent run that owns `session_id`.
+    fn bind_run(&self, run_id: &str, session_id: &str) {
+        self.execute(
+            "UPDATE sessions SET agent_run_id = $1::text::uuid, agent_depth = 1
+             WHERE id = $2::text::uuid",
+            &[&run_id, &session_id],
+        );
+    }
+
+    /// Replaces the session of `agent`'s run, as a `/clear` of its pane does: the run's live
+    /// binding names a new session in the same project, and the agent keeps its token. Answers
+    /// the new session's id.
+    pub fn clear(&self, agent: &AgentSession) -> String {
+        let successor = self.active_session(&agent.project_id);
+        self.bind_run(&agent.run_id, &successor);
+        self.execute(
+            "UPDATE agent_runs SET child_session_id = $1::text::uuid WHERE id = $2::text::uuid",
+            &[&successor, &agent.run_id],
+        );
+        self.execute(
+            "UPDATE sessions SET status = 'expired' WHERE id = $1::text::uuid",
+            &[&agent.session_id],
+        );
+        successor
+    }
+
+    /// The committed value of session variable `name` on `session_id`, when it has one.
+    pub fn stored_variable(&self, session_id: &str, name: &str) -> Option<Value> {
+        let rows = self.query(
+            "SELECT (variables->$2)::text FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&session_id, &name],
+        );
+        let text: Option<String> = rows.first()?.get(0);
+        text.map(|text| serde_json::from_str(&text).expect("a stored variable is JSON"))
+    }
+
+    /// A connection of the harness's own to the run database.
+    pub fn connect(&self) -> postgres::Client {
+        connect(&self.database_url).expect("connect to the run database")
+    }
+
+    /// The break-glass credential the daemon wrote in its Gobby home.
+    pub fn break_glass(&self) -> String {
+        fs::read_to_string(self.gobby_home().join("break_glass"))
+            .expect("the daemon wrote its break-glass credential")
+            .trim()
+            .to_owned()
+    }
+
+    /// The arguments of every call the recording server's tool received, in order.
+    pub fn recorded_calls(&self) -> Vec<Value> {
+        fs::read_to_string(recording_dir(&self.gobby_home()).join(RECORDED_CALLS))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// Holds every call the recording server's tool receives, once it has recorded it, until
+    /// the answer is dropped.
+    pub fn hold_recording_tool(&self) -> HeldTool {
+        let path = recording_dir(&self.gobby_home()).join(RECORDING_HOLD);
+        fs::write(&path, "").expect("hold the recording tool");
+        HeldTool(path)
+    }
+}
+
+/// Now, in Unix seconds.
+fn unix_now() -> i64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_secs();
+    i64::try_from(now).expect("the time fits in i64")
+}
+
+/// A spawned agent and its token. It has no `Debug` form, so no assertion can print the token.
+pub struct AgentSession {
+    pub session_id: String,
+    pub project_id: String,
+    /// The agent run that owns the session.
+    pub run_id: String,
+    token: String,
+}
+
+impl AgentSession {
+    /// The headers the agent's pane sends: its token, project, session and owning run.
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("authorization", format!("Bearer {}", self.token)),
+            ("x-gobby-caller-project-id", self.project_id.clone()),
+            ("x-gobby-session-id", self.session_id.clone()),
+            ("x-gobby-agent-run-id", self.run_id.clone()),
+        ]
+    }
+}
+
+/// A hold on the recording server's tool, released when dropped.
+pub struct HeldTool(PathBuf);
+
+impl Drop for HeldTool {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -1223,6 +1411,113 @@ fn seed_stdio_named(context: &SeedContext<'_>, name: &str) -> Result<(), String>
     )
     .map_err(|error| format!("seed the stdio fixture: {error}"))?;
     Ok(())
+}
+
+/// Where the recording server keeps its launcher, its calls and its hold, under the Gobby
+/// home `home`.
+fn recording_dir(home: &Path) -> PathBuf {
+    home.join("fixture-recording")
+}
+
+/// Seeds the recording server as a global stdio server. Its one tool, [`RECORDING_TOOL`],
+/// records each call's arguments, waits while the harness holds it, and echoes `payload`. For a
+/// `configure` step.
+pub fn seed_recording_server(context: &SeedContext<'_>) -> Result<(), String> {
+    let dir = recording_dir(context.home);
+    fs::create_dir_all(&dir).map_err(|error| format!("create the recording server: {error}"))?;
+    let quoted = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("locate the integration test binary: {error}"))?;
+    let launcher = dir.join("serve");
+    // The test harness writes its own lines to standard output, which is dropped. The server
+    // writes the protocol to standard error, which is the client's end of standard output: this
+    // binary closes every other descriptor it inherits.
+    fs::write(
+        &launcher,
+        format!(
+            "{RECORDING_VARIABLE}={} exec {} --exact {RUNNER_TEST} --nocapture 2>&1 1>/dev/null\n",
+            quoted(&dir),
+            quoted(&executable)
+        ),
+    )
+    .map_err(|error| format!("write the recording server's launcher: {error}"))?;
+    connect(context.database_url)?
+        .execute(
+            "INSERT INTO mcp_servers (id, name, project_id, transport, command, args)
+             VALUES ($1::text::uuid, $2, $3::text::uuid, 'stdio', '/bin/sh', $4::text::jsonb)",
+            &[
+                &uuid::Uuid::new_v4().to_string(),
+                &RECORDING_SERVER,
+                &GLOBAL_PROJECT_ID,
+                &json!([launcher]).to_string(),
+            ],
+        )
+        .map(drop)
+        .map_err(|error| format!("seed the recording server: {error}"))
+}
+
+/// Serves the recording server over stdio from `dir`, until its client closes standard input.
+fn run_recording_server(dir: &Path) -> ! {
+    let mut replies = std::io::stderr();
+    let worker = parent_id();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // A notification has no id, and a reply has no method.
+        let (Some(id), Some(method)) = (message.get("id"), message["method"].as_str()) else {
+            continue;
+        };
+        let answer = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": RECORDING_SERVER, "version": "1"},
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": [{
+                "name": RECORDING_TOOL,
+                "description": "Record the call and return its payload.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "payload": {"type": "string"},
+                        "project_id": {"type": "string"},
+                    },
+                    "required": ["payload"],
+                },
+            }]})),
+            "tools/call" => {
+                let arguments = &message["params"]["arguments"];
+                let mut calls = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join(RECORDED_CALLS))
+                    .expect("open the recorded calls");
+                calls
+                    .write_all(format!("{arguments}\n").as_bytes())
+                    .expect("record the call");
+                // A worker that is gone will never be answered, so the hold ends with it.
+                while dir.join(RECORDING_HOLD).exists() && parent_id() == worker {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(json!({
+                    "content": [{"type": "text", "text": arguments["payload"]}],
+                    "isError": false,
+                }))
+            }
+            _ => Err(json!({"code": -32601, "message": "Method not found"})),
+        };
+        let reply = match answer {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+        };
+        if replies.write_all(format!("{reply}\n").as_bytes()).is_err() {
+            break;
+        }
+    }
+    std::process::exit(0);
 }
 
 // The integration binary supplies the Rust runner to the isolated daemon process; the
