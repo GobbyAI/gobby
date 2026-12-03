@@ -49,8 +49,10 @@ const OTHER_USER: &str = "58000000-0000-4000-8000-000000000002";
 const OTHER_EMAIL: &str = "bootstrap-other@example.test";
 const OTHER_PASSWORD: &str = "other-fixture-password";
 
-/// A machine no row names until a bootstrap claims it.
-const MACHINE: &str = "58100000-0000-4000-8000-000000000001";
+/// A machine no row names until a bootstrap claims it. Its hex letters give it an upper-case
+/// spelling, so a claim sent in upper case shows the issued body carries Python's lower-case
+/// `str(req.machine_id)` (`src/gobby/servers/routes/api_keys.py:138-140`).
+const MACHINE: &str = "58100000-0000-4000-8000-00000000abcd";
 /// A second unclaimed machine.
 const SECOND_MACHINE: &str = "58100000-0000-4000-8000-000000000002";
 /// A machine `OTHER_USER` owns from the start.
