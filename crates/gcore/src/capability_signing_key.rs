@@ -72,6 +72,13 @@ pub fn read_capability_signing_key(
     }
 }
 
+/// Create the signing key under `gobby_home` when it is absent, then read it.
+pub fn ensure_capability_signing_key(
+    gobby_home: &Path,
+) -> Result<CapabilitySigningKey, SigningKeyUnavailable> {
+    read_capability_signing_key(gobby_home)
+}
+
 /// Read and check the key file at `path`, which must be owned by `owner_uid`.
 ///
 /// The leaf is opened `O_NOFOLLOW | O_NONBLOCK`, so a symlink is refused and a FIFO

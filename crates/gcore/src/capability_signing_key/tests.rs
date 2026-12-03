@@ -255,3 +255,175 @@ fn the_key_debug_form_never_shows_its_bytes() {
         "the debug form is redacted"
     );
 }
+
+fn staging_path(home: &Path) -> std::path::PathBuf {
+    home.join(".capability_signing_key-staging")
+}
+
+fn ensure_bytes(home: &Path) -> Option<[u8; 32]> {
+    ensure_capability_signing_key(home)
+        .ok()
+        .map(|key| *key.as_bytes())
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).expect("stat").mode() & 0o7777
+}
+
+// Key bytes are compared with `assert!`, so a failure never prints them.
+
+#[test]
+fn an_absent_key_is_created_owner_only_and_then_kept() {
+    let home = home();
+    let created = ensure_bytes(home.path());
+    assert!(created.is_some(), "an absent key is created");
+    assert!(
+        created == read_bytes(home.path()),
+        "the returned key is the one the reader accepts"
+    );
+    let path = key_path(home.path());
+    assert_eq!(mode(&path), 0o600, "the key is owner-only");
+    assert_eq!(
+        fs::metadata(&path).expect("stat key").nlink(),
+        1,
+        "no staged link to the key is left"
+    );
+    let staging = staging_path(home.path());
+    assert_eq!(mode(&staging), 0o700, "the staging directory is owner-only");
+    assert_eq!(
+        fs::read_dir(&staging).expect("staging").count(),
+        0,
+        "the staging directory is left empty"
+    );
+    assert!(
+        created == ensure_bytes(home.path()),
+        "a second call keeps the key"
+    );
+
+    let other = self::home();
+    assert!(
+        created != ensure_bytes(other.path()),
+        "each home gets its own random key"
+    );
+}
+
+#[test]
+fn concurrent_creators_all_get_the_one_published_key() {
+    let home = home();
+    let start = std::sync::Barrier::new(8);
+    let keys: Vec<_> = std::thread::scope(|scope| {
+        let creators: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    ensure_bytes(home.path())
+                })
+            })
+            .collect();
+        creators
+            .into_iter()
+            .map(|creator| creator.join().expect("creator"))
+            .collect()
+    });
+    let published = read_bytes(home.path());
+    assert!(published.is_some(), "one creator publishes the key");
+    assert!(
+        keys.iter().all(|key| *key == published),
+        "every creator returns the published key"
+    );
+}
+
+#[test]
+fn an_existing_key_file_is_never_replaced() {
+    for (bytes, file_mode, usable) in [
+        (&KEY_A[..], 0o600, true),
+        (&KEY_A[..], 0o644, false),
+        (&KEY_A[..31], 0o600, false),
+        (&[][..], 0o600, false),
+    ] {
+        let home = home();
+        let path = key_path(home.path());
+        write_key(&path, bytes, file_mode);
+        let inode = fs::metadata(&path).expect("stat key").ino();
+        assert_eq!(
+            ensure_bytes(home.path()).is_some(),
+            usable,
+            "{} bytes, mode {file_mode:o}: an unsafe or damaged key is refused",
+            bytes.len()
+        );
+        assert_eq!(
+            (fs::metadata(&path).expect("stat key").ino(), mode(&path)),
+            (inode, file_mode),
+            "the file is left as it was"
+        );
+        assert!(fs::read(&path).expect("read key") == bytes, "same bytes");
+    }
+}
+
+#[test]
+fn a_dangling_symlink_at_the_key_path_is_refused_and_kept() {
+    let home = home();
+    let target = home.path().join("nowhere");
+    std::os::unix::fs::symlink(&target, key_path(home.path())).expect("symlink key");
+    assert!(ensure_bytes(home.path()).is_none(), "the link is refused");
+    assert!(
+        fs::symlink_metadata(&target).is_err(),
+        "no key is written through the link"
+    );
+    assert_eq!(
+        fs::read_link(key_path(home.path())).expect("the link"),
+        target,
+        "the link is left as it was"
+    );
+}
+
+#[test]
+fn a_shared_staging_directory_is_refused_until_it_is_owner_only() {
+    let home = home();
+    let staging = staging_path(home.path());
+    fs::create_dir(&staging).expect("staging");
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o750)).expect("set mode");
+    assert!(ensure_bytes(home.path()).is_none(), "0750 is refused");
+    assert!(
+        fs::symlink_metadata(key_path(home.path())).is_err(),
+        "no key is published"
+    );
+
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).expect("set mode");
+    assert!(
+        ensure_bytes(home.path()).is_some(),
+        "an existing owner-only staging directory is reused"
+    );
+}
+
+#[test]
+fn a_symlinked_staging_directory_is_refused() {
+    let home = home();
+    let elsewhere = self::home();
+    let staging = staging_path(home.path());
+    std::os::unix::fs::symlink(elsewhere.path(), &staging).expect("symlink staging");
+    assert!(ensure_bytes(home.path()).is_none(), "the link is refused");
+    assert!(
+        fs::symlink_metadata(key_path(home.path())).is_err(),
+        "no key is published"
+    );
+    assert_eq!(
+        fs::read_dir(elsewhere.path()).expect("elsewhere").count(),
+        0,
+        "nothing is staged through the link"
+    );
+
+    fs::remove_file(&staging).expect("remove the link");
+    assert!(
+        ensure_bytes(home.path()).is_some(),
+        "the key is created once the link is gone"
+    );
+}
+
+#[test]
+fn a_missing_gobby_home_is_refused_and_not_created() {
+    let home = home();
+    let absent = home.path().join("absent");
+    assert!(ensure_bytes(&absent).is_none(), "no home, no key");
+    assert!(!absent.exists(), "the home is not created");
+}
