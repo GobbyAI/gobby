@@ -6,6 +6,7 @@ pub mod files;
 pub mod git;
 pub mod graph;
 pub mod hub;
+pub mod mcp;
 pub mod model;
 mod ordering;
 pub mod query;

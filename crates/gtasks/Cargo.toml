@@ -41,3 +41,7 @@ path = "tests/reads.rs"
 [[test]]
 name = "detail"
 path = "tests/detail.rs"
+
+[[test]]
+name = "mcp"
+path = "tests/mcp.rs"

@@ -1,0 +1,1904 @@
+//! Task read routing through the real front door, against recorded Python answers.
+//!
+//! Every test builds its doors over the compiled `FAMILIES` with the `tasks` entry of the
+//! `front_door.routes` map set as the case needs, a family context whose serve pool reads an
+//! isolated, seeded run database, and a fake Python backend that answers the recorded Python
+//! response and logs each request it receives. The doors are driven in-process with
+//! `FrontDoor::handle`.
+//!
+//! Each test runs its setup, then its Proxy leg, which must answer the recording, then its native
+//! leg. Native failures are collected per vector and reported together.
+//!
+//! The tests count three things without naming any Tasks symbol:
+//! - requests that reached Python, from the fake backend's log;
+//! - native reads, as the connections the door's dedicated serve pool opened. No other part of
+//!   the door holds that pool, so a request that never reaches a native handler opens none;
+//! - native MCP dispatches, as the passes of a recording dispatch policy.
+//!
+//! Compare legs are read from the compare log.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, Method, Request, Response};
+use bytes::Bytes;
+use gobby_core::admission::AgentClaims;
+use gobby_core::api_key_format;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::capability_token::SESSION_TOKEN_KIND;
+use gobby_core::family::lifecycle::start_families;
+use gobby_core::family::{ConfigEpoch, Extensions as ContextExtensions};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::browser::{
+    BROWSER_COOKIE_PREFIX, BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+    SESSION_SECONDS,
+};
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::registry::activation_plan;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::dispatch::{
+    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
+};
+use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
+use gobby_test_support::database::RunDatabase;
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use crate::fixture_database::migrated_database;
+use crate::mcp_runtime::{ContextHandles, no_node_name};
+
+/// The `front_door.routes` key of the native Tasks family. Commit 6 registers a family of this
+/// name in `FAMILIES`; until then the key names no family and the table ignores it.
+const TASKS: &str = "tasks";
+/// The path prefix the Tasks family owns.
+const TASKS_PREFIX: &str = "/api/tasks";
+/// The MCP servers whose read tools the Tasks family contributes to the production registry.
+const TASK_SERVERS: [&str; 3] = ["gobby-tasks", "gobby-tasks-ops", "gobby-hub"];
+
+/// The Host every request carries and the loopback peer it arrives from.
+const HOST: &str = "127.0.0.1:60887";
+const PEER: &str = "127.0.0.1:4100";
+/// The origin a browser request sends, inside the default CORS list.
+const ORIGIN: &str = "http://localhost:5173";
+
+/// The capability signing key agent tokens are signed with.
+const SIGNING_KEY: [u8; 32] = [0x6b; 32];
+/// The operator's API key seed: the hub key the recorder's `operator` credential stands for.
+const OPERATOR_SEED: [u8; 32] = [0x3d; 32];
+/// The user every browser cookie is minted for, and the machine every credential names.
+const USER: &str = "7f000000-0000-4000-8000-000000000001";
+const MACHINE: &str = "7f000000-0000-4000-8000-000000000002";
+/// The session a browser cookie's capability belongs to, and one whose capability is revoked.
+const CALLER_SESSION: &str = "7f000000-0000-4000-8000-000000000003";
+const REVOKED_SESSION: &str = "7f000000-0000-4000-8000-000000000004";
+/// The session an agent token is bound to.
+const AGENT_SESSION: &str = "7f000000-0000-4000-8000-000000000005";
+/// The lifetime of a minted credential, in seconds.
+const TOKEN_TTL: i64 = 3600;
+
+/// The projects each replayed case seeds, as the recorder seeded them: `uuid5(PILOT_NS, name)`
+/// for the case project and `uuid5(PILOT_NS, "{name}/peer")` for an aliased peer
+/// (tests/contracts/recorder_v3_seeds.py:34, :162-164, :247-251).
+const CASE_PROJECTS: &[(&str, &str, Option<&str>)] = &[
+    (
+        "tasks_http_list_default",
+        "2282fe52-484e-5551-9d2b-010980c997a3",
+        None,
+    ),
+    (
+        "tasks_http_list_page_2",
+        "7368d55f-1dce-5459-8cb3-8dbb185aa114",
+        None,
+    ),
+    (
+        "tasks_http_list_unknown_project",
+        "549c48e3-f25f-583e-9e9b-0e4b5e18ba35",
+        None,
+    ),
+    (
+        "tasks_http_list_limit_zero",
+        "62f99484-7314-5a68-ae69-7b2abf9652a0",
+        None,
+    ),
+    (
+        "tasks_http_get_uuid",
+        "0d1ba09c-adbb-5592-a7b5-53e7534b6ebc",
+        None,
+    ),
+    (
+        "tasks_http_get_numeric",
+        "424ffcfd-f130-52e3-9337-b01ec22b9dd7",
+        None,
+    ),
+    (
+        "tasks_http_get_pct23_seq",
+        "401eed9c-e7de-58f1-aa98-408261ae397a",
+        None,
+    ),
+    (
+        "tasks_http_get_dotted",
+        "56c57bce-572e-5802-86c0-43d5519bb6f9",
+        None,
+    ),
+    (
+        "tasks_http_get_missing_uuid",
+        "5633e157-e9dc-5c59-91f7-252cac971101",
+        None,
+    ),
+    (
+        "tasks_http_get_missing_seq",
+        "6ddae86f-eee7-56ae-8f83-54b99f5cdbf5",
+        None,
+    ),
+    (
+        "tasks_http_get_seq_malformed",
+        "5d129fb0-7c00-5d58-9653-4890bcb951f9",
+        None,
+    ),
+    (
+        "tasks_http_get_invalid_bearer_garbage",
+        "728afb57-53e8-591a-a386-d6985f0b9c15",
+        None,
+    ),
+    (
+        "tasks_http_comments_list_paged_thread",
+        "30d28cc9-aab0-50a4-95f5-f29e1a981353",
+        None,
+    ),
+    (
+        "tasks_http_comments_list_missing_task",
+        "6dd9551b-537f-51cb-8773-60c96cc85667",
+        None,
+    ),
+    (
+        "tasks_http_comments_list_limit_501",
+        "a424d52c-9d81-5949-b00d-66df779f4f8b",
+        None,
+    ),
+    (
+        "tasks_http_dependencies_list_both",
+        "de430985-2bdf-5fe3-95c5-e390df1482e6",
+        None,
+    ),
+    (
+        "tasks_http_dependencies_list_truncated",
+        "bacf3ef4-13b0-5e70-86e7-10e4a1df2f9e",
+        None,
+    ),
+    (
+        "tasks_http_dependencies_list_missing",
+        "4c6c2831-2bec-50d3-8a3e-6a593c1e3881",
+        None,
+    ),
+    (
+        "tasks_http_dependencies_list_bad_direction",
+        "eed5d72b-74a7-559d-a3d1-6f536abc9e19",
+        None,
+    ),
+    (
+        "tasks_http_get_browser_cross_project",
+        "27a9ecc6-0790-5318-bd3f-c0f528490f25",
+        Some("004b28e0-e287-5e09-935e-9acac5e66015"),
+    ),
+    (
+        "tasks_http_list_browser_omitted_project",
+        "c21b430f-d17d-54ce-b54c-57d76c2a34c6",
+        Some("f9722aaa-f2e0-5195-b03b-67fb4ab1005f"),
+    ),
+    (
+        "tasks_http_dependencies_list_browser",
+        "07690fce-45a6-5c6e-85d0-5f9824d674d9",
+        None,
+    ),
+    (
+        "tasks_http_authority_foreign_project_get",
+        "bc48e571-478e-54ce-8a0d-f835cb390524",
+        Some("d633078b-9f75-5b9d-bf64-7b1a313c3543"),
+    ),
+    (
+        "tasks_http_list_preflight",
+        "056b8fa4-e462-5cc7-8201-4397449985ac",
+        None,
+    ),
+    (
+        "tasks_http_get_preflight",
+        "7f2276a1-d4fd-5c1b-aee3-cec3b2926942",
+        None,
+    ),
+    (
+        "tasks_http_comments_list_preflight",
+        "7b9092c4-7811-56c6-92f3-d632258b4939",
+        None,
+    ),
+    (
+        "tasks_http_dependencies_list_preflight",
+        "6c3439b7-ea4a-5441-938b-00b1733fce7f",
+        None,
+    ),
+    (
+        "tasks_http_preflight_disallowed_origin",
+        "f3a97c5f-f584-5b61-8cdf-428a616261f9",
+        None,
+    ),
+];
+
+// ---------------------------------------------------------------------------------------------
+// Recordings
+// ---------------------------------------------------------------------------------------------
+
+fn v3_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/v3")
+}
+
+/// The recording file of `case`.
+fn recording(case: &str) -> Value {
+    let path = v3_dir().join(format!("{case}.json"));
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{case} is recorded: {error}"));
+    serde_json::from_slice(&bytes).expect("a recording is JSON")
+}
+
+/// The case project and the aliased peer project `case` seeds.
+fn case_projects(case: &str) -> (&'static str, Option<&'static str>) {
+    CASE_PROJECTS
+        .iter()
+        .find(|(name, _, _)| *name == case)
+        .map(|(_, project, peer)| (*project, *peer))
+        .unwrap_or_else(|| panic!("{case} names its seeded projects in CASE_PROJECTS"))
+}
+
+/// One recorded HTTP request and the answer Python gave it.
+#[derive(Clone)]
+struct Exchange {
+    case: String,
+    method: Method,
+    /// The path and query, as a client sends them.
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Option<Value>,
+    status: u16,
+    response_headers: Vec<(String, String)>,
+    response_body: Value,
+}
+
+impl Exchange {
+    /// The recorded exchange of `case`.
+    fn recorded(case: &str) -> Self {
+        let recorded = recording(case);
+        let request = &recorded["request"];
+        let response = &recorded["response"];
+        assert_eq!(
+            recorded["mask"],
+            json!([]),
+            "{case} is compared whole, so it carries no mask"
+        );
+        let mut target = request["path"]
+            .as_str()
+            .expect("a recorded path")
+            .to_owned();
+        let query: Vec<String> = request["query"]
+            .as_object()
+            .map(|query| {
+                query
+                    .iter()
+                    .map(|(name, value)| {
+                        format!("{name}={}", value.as_str().expect("a query value"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !query.is_empty() {
+            target = format!("{target}?{}", query.join("&"));
+        }
+        Self {
+            case: case.to_owned(),
+            method: Method::from_bytes(request["method"].as_str().expect("a method").as_bytes())
+                .expect("an HTTP method"),
+            target,
+            headers: pairs(&request["headers"]),
+            body: Some(request["body"].clone()).filter(|body| !body.is_null()),
+            status: u16::try_from(response["status"].as_u64().expect("a recorded status"))
+                .expect("a status code"),
+            response_headers: pairs(&response["headers"]),
+            response_body: response["body"].clone(),
+        }
+    }
+
+    /// An exchange the recorder did not capture: Python's answer as its source states it.
+    fn cited(case: &str, method: Method, target: &str, status: u16, body: Value) -> Self {
+        Self {
+            case: case.to_owned(),
+            method,
+            target: target.to_owned(),
+            headers: Vec::new(),
+            body: None,
+            status,
+            response_headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            response_body: body,
+        }
+    }
+
+    /// The same exchange sent with `headers` in place of the recorded request headers.
+    fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// The recorded response as the fake Python sends it.
+    fn canned(&self) -> Canned {
+        let body = match &self.response_body {
+            Value::String(text) => Bytes::from(text.clone()),
+            other => Bytes::from(other.to_string()),
+        };
+        Canned {
+            status: self.status,
+            headers: self.response_headers.clone(),
+            body,
+        }
+    }
+}
+
+/// The string pairs of a recorded header object.
+fn pairs(headers: &Value) -> Vec<(String, String)> {
+    headers
+        .as_object()
+        .map(|headers| {
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.clone(),
+                        value.as_str().expect("a header value").to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run database
+// ---------------------------------------------------------------------------------------------
+
+/// A fresh run database with the schema applied.
+fn run_database() -> RunDatabase {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => panic!("DATABASE_URL must name the isolated test hub"),
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    migrated_database(&guard).expect("start a migrated run database")
+}
+
+/// A run database seeded with each of `cases`, as the recorder seeded it.
+fn seeded(cases: &[&str]) -> RunDatabase {
+    let run = run_database();
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    for case in cases {
+        seed_case(&mut client, case);
+    }
+    run
+}
+
+/// Inserts `case`'s projects, then runs its recorded seed SQL.
+fn seed_case(client: &mut postgres::Client, case: &str) {
+    let (project, peer) = case_projects(case);
+    insert_project(client, project, case);
+    if let Some(peer) = peer {
+        insert_project(client, peer, &format!("{case}-peer"));
+    }
+    for step in recording(case)["seed"].as_array().into_iter().flatten() {
+        if let Some(file) = step["sql"].as_str() {
+            let sql = std::fs::read_to_string(v3_dir().join("seeds").join(file))
+                .unwrap_or_else(|error| panic!("{case} seed {file} is readable: {error}"));
+            client
+                .batch_execute(&sql)
+                .unwrap_or_else(|error| panic!("{case} seed {file} applies: {error}"));
+        }
+    }
+}
+
+fn insert_project(client: &mut postgres::Client, id: &str, name: &str) {
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2)",
+            &[&id, &name],
+        )
+        .unwrap_or_else(|error| panic!("insert project {name}: {error}"));
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fake Python backend
+// ---------------------------------------------------------------------------------------------
+
+/// An answer the fake Python gives.
+#[derive(Clone)]
+struct Canned {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Bytes,
+}
+
+/// The method and target of one request the fake Python received.
+type Relayed = (String, String);
+
+type Answers = Arc<Mutex<Vec<(String, String, Canned)>>>;
+
+/// The status the fake Python answers a request it has no answer for.
+const UNANSWERED: u16 = 418;
+
+/// A Python backend that answers each request from its table and logs it.
+struct Python {
+    addr: SocketAddr,
+    relayed: Arc<Mutex<Vec<Relayed>>>,
+    answers: Answers,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Python {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Python {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake Python");
+        let addr = listener.local_addr().expect("the fake Python's address");
+        let relayed: Arc<Mutex<Vec<Relayed>>> = Arc::default();
+        let answers: Answers = Arc::default();
+        let (log, table) = (Arc::clone(&relayed), Arc::clone(&answers));
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (log, table) = (Arc::clone(&log), Arc::clone(&table));
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let (log, table) = (Arc::clone(&log), Arc::clone(&table));
+                        async move {
+                            let (parts, body) = request.into_parts();
+                            let _ = body.collect().await;
+                            Ok::<_, Infallible>(python_answer(&parts, &log, &table))
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        Self {
+            addr,
+            relayed,
+            answers,
+            task,
+        }
+    }
+
+    /// Python answers `method target` with `canned`.
+    fn answer(&self, method: &Method, target: &str, canned: Canned) {
+        self.answers
+            .lock()
+            .expect("answers")
+            .push((method.to_string(), target.to_owned(), canned));
+    }
+
+    /// Python answers the exchange's request with its recorded response.
+    fn answer_exchange(&self, exchange: &Exchange) {
+        self.answer(&exchange.method, &exchange.target, exchange.canned());
+    }
+
+    fn count(&self) -> usize {
+        self.relayed.lock().expect("relays").len()
+    }
+}
+
+fn python_answer(
+    parts: &axum::http::request::Parts,
+    log: &Mutex<Vec<Relayed>>,
+    table: &Mutex<Vec<(String, String, Canned)>>,
+) -> Response<Full<Bytes>> {
+    let method = parts.method.to_string();
+    let target = parts.uri.path_and_query().map_or_else(
+        || parts.uri.path().to_owned(),
+        |target| target.as_str().to_owned(),
+    );
+    log.lock()
+        .expect("relays")
+        .push((method.clone(), target.clone()));
+    let canned = table
+        .lock()
+        .expect("answers")
+        .iter()
+        .find(|(answer_method, answer_target, _)| {
+            *answer_method == method && *answer_target == target
+        })
+        .map(|(_, _, canned)| canned.clone());
+    let canned = canned.unwrap_or_else(|| Canned {
+        status: UNANSWERED,
+        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+        body: Bytes::from(format!(
+            "the fake Python has no answer for {method} {target}"
+        )),
+    });
+    let mut response = Response::builder().status(canned.status);
+    for (name, value) in &canned.headers {
+        response = response.header(name.as_str(), value.as_str());
+    }
+    response
+        .body(Full::new(canned.body))
+        .expect("a fake Python answer")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hub state and credentials
+// ---------------------------------------------------------------------------------------------
+
+/// The hub's liveness for agent tokens and browser cookie capabilities: every session is live
+/// except [`REVOKED_SESSION`], and every session reference resolves to itself.
+struct Hub;
+
+fn live(claims: &AgentClaims) -> bool {
+    claims.session_id != REVOKED_SESSION
+}
+
+impl AgentAuthority for Hub {
+    fn is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(live(claims)) })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        reference: &'a str,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(Some(reference.to_owned())) })
+    }
+}
+
+impl CapabilityLiveness for Hub {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async move { live(claims) })
+    }
+}
+
+/// Resolves the operator's key, and no other, to the operator.
+struct OperatorKeys {
+    hash: String,
+}
+
+impl KeyResolver for OperatorKeys {
+    fn resolve<'a>(&'a self, key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async move {
+            Ok((key_hash == self.hash).then(|| KeyIdentity {
+                user_id: USER.to_owned(),
+                machine_id: MACHINE.to_owned(),
+                key_id: "tasks-read-operator".to_owned(),
+            }))
+        })
+    }
+}
+
+fn operator_key() -> String {
+    api_key_format::encode(&OPERATOR_SEED)
+}
+
+fn now_seconds() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_secs(),
+    )
+    .expect("the clock fits in an i64")
+}
+
+fn header(name: &str, value: &str) -> (String, String) {
+    (name.to_owned(), value.to_owned())
+}
+
+/// A dispatch policy that allows every call and counts each pass.
+struct CountingPolicy {
+    passes: Arc<Mutex<usize>>,
+}
+
+impl PreDispatch for CountingPolicy {
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn before<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async move {
+            *self.passes.lock().expect("passes") += 1;
+            Ok(PolicyOutcome::Allow)
+        })
+    }
+}
+
+/// Resolves no caller session reference.
+struct NoSessions;
+
+impl CallerSessions for NoSessions {
+    fn resolve<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        _reference: &'a str,
+        _project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async { None })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The harness
+// ---------------------------------------------------------------------------------------------
+
+/// What every door of one test shares: the fake Python, the run database, the Gobby home that
+/// holds the signing key, and the class B registry with its clock.
+struct Harness {
+    python: Python,
+    db_url: String,
+    home: tempfile::TempDir,
+    registry: Arc<BrowserTestingRegistry>,
+    /// Seconds added to the wall clock the class B registry reads.
+    clock_offset: Arc<AtomicI64>,
+}
+
+/// One front door and what its native side touched.
+struct TaskDoor {
+    door: FrontDoor,
+    /// The door's dedicated serve pool, which only native Tasks reads use.
+    pool: Arc<Pool>,
+    /// The native MCP dispatch passes.
+    passes: Arc<Mutex<usize>>,
+    /// The Gobby home the door's compare log is written under.
+    log_home: tempfile::TempDir,
+}
+
+/// A status, its headers and its body.
+struct Answer {
+    status: u16,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    fn json(&self) -> Option<Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{} {}",
+            self.status,
+            String::from_utf8_lossy(&self.body)
+                .chars()
+                .take(400)
+                .collect::<String>()
+        )
+    }
+}
+
+impl Harness {
+    async fn new(run: &RunDatabase) -> Self {
+        let home = tempfile::tempdir().expect("a Gobby home");
+        write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
+        let clock_offset = Arc::new(AtomicI64::new(0));
+        let offset = Arc::clone(&clock_offset);
+        let registry = Arc::new(BrowserTestingRegistry::with_clock(Arc::new(move || {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+            now + offset.load(Ordering::SeqCst) as f64
+        })));
+        Self {
+            python: Python::start().await,
+            db_url: run.url().to_owned(),
+            home,
+            registry,
+            clock_offset,
+        }
+    }
+
+    /// The operator's credential headers.
+    fn operator(&self) -> Vec<(String, String)> {
+        vec![header(
+            "Authorization",
+            &format!("Bearer {}", operator_key()),
+        )]
+    }
+
+    /// The headers of a browser-testing cookie confined to `project` for `session`.
+    fn cookie_for(&self, project: &str, session: &str) -> Vec<(String, String)> {
+        let claims = AgentClaims {
+            kind: SESSION_TOKEN_KIND.to_owned(),
+            session_id: session.to_owned(),
+            project_id: project.to_owned(),
+            machine_id: MACHINE.to_owned(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: now_seconds(),
+            exp: now_seconds() + TOKEN_TTL,
+        };
+        let token = self.registry.mint(USER, &claims);
+        vec![
+            header("Cookie", &format!("gobby_session={token}")),
+            header("Origin", ORIGIN),
+        ]
+    }
+
+    /// A live browser-testing cookie confined to `project`.
+    fn cookie(&self, project: &str) -> Vec<(String, String)> {
+        self.cookie_for(project, CALLER_SESSION)
+    }
+
+    /// A browser-testing cookie confined to `project` that expired before it is sent.
+    fn expired_cookie(&self, project: &str) -> Vec<(String, String)> {
+        let back = -(2.0 * SESSION_SECONDS) as i64;
+        self.clock_offset.store(back, Ordering::SeqCst);
+        let cookie = self.cookie(project);
+        self.clock_offset.store(0, Ordering::SeqCst);
+        cookie
+    }
+
+    /// The headers of a valid session token bound to `project` and [`AGENT_SESSION`].
+    fn agent(&self, project: &str) -> Vec<(String, String)> {
+        let token = mint_session_token(
+            &SIGNING_KEY,
+            AGENT_SESSION,
+            project,
+            MACHINE,
+            now_seconds(),
+            TOKEN_TTL,
+        );
+        vec![
+            header("Authorization", &format!("Bearer {token}")),
+            header("X-Gobby-Session-Id", AGENT_SESSION),
+            header("X-Gobby-Project-Id", project),
+        ]
+    }
+
+    /// A front door over the compiled families under `mount`, with the `tasks` route set to
+    /// `tasks` (absent leaves the routes map empty), proxying to the fake Python. Its family
+    /// context's serve pool reads the run database, and the activation entries of the `tasks`
+    /// key run their `start` hook over that context before the table is built, as the daemon
+    /// starts its families (`family_start.rs:168-169`). The native mount's runtime holds the
+    /// production tool registry over the same pool, with every listed tool routed Native.
+    async fn door(&self, tasks: Option<RouteBackend>, mount: GatewayMount) -> TaskDoor {
+        let pool = Arc::new(
+            Pool::build(
+                &self.db_url,
+                PoolSettings {
+                    max_size: 4,
+                    application_name: "gobby-gdaemon-tasks-read-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .expect("a run database pool"),
+        );
+        let passes: Arc<Mutex<usize>> = Arc::default();
+        let mut handles = ContextHandles::new(None, ConfigEpoch::unpublished());
+        handles.serve_pool = Some(Arc::clone(&pool));
+        let context = match mount {
+            GatewayMount::Proxy => handles.context(ContextExtensions::new()),
+            GatewayMount::Native => {
+                let registry = production_registry(&ServeDeps {
+                    pool: Arc::clone(&pool),
+                })
+                .expect("the production registry composes");
+                let entries: Vec<(ToolKey, Backend)> = registry
+                    .servers()
+                    .flat_map(|(server, _)| {
+                        registry
+                            .tools(server)
+                            .map(move |tool| (ToolKey::new(server, tool.name()), Backend::Native))
+                    })
+                    .collect();
+                let policy: Arc<dyn PreDispatch> = Arc::new(CountingPolicy {
+                    passes: Arc::clone(&passes),
+                });
+                let table = BackendTable::new(entries, Some(policy))
+                    .expect("Native entries with a bound policy build");
+                let mut extensions = ContextExtensions::new();
+                extensions.insert(NativeTools::new(registry, table, Arc::new(NoSessions)));
+                handles
+                    .install(extensions, GatewayMount::Native, no_node_name())
+                    .await
+            }
+        };
+        let context = Arc::new(context);
+        let resolver: Arc<dyn KeyResolver> = Arc::new(OperatorKeys {
+            hash: api_key_format::hash(&operator_key()),
+        });
+        let auth = Arc::new(
+            AuthState::new(
+                "tasks-read-front-door".into(),
+                Some(resolver),
+                PathBuf::new(),
+            )
+            .expect("auth state"),
+        );
+        let hub = Arc::new(Hub);
+        let log_home = tempfile::tempdir().expect("a compare log home");
+        let mut state = FrontDoorState {
+            context: Arc::clone(&context),
+            ..FrontDoorState::new(self.python.addr, BackendState::Down, auth)
+        }
+        .with_credential_home(self.home.path().to_owned())
+        .with_agent_authority(hub.clone())
+        .with_browser_testing(BrowserTestingOwner::Native, Arc::clone(&self.registry), hub);
+        state.compare_log = Some(Arc::new(
+            CompareLog::open(log_home.path()).expect("the compare log"),
+        ));
+        let routes: BTreeMap<String, RouteBackend> = tasks
+            .map(|backend| (TASKS.to_owned(), backend))
+            .into_iter()
+            .collect();
+        let families = mount.families(FAMILIES);
+        let tasks_entries: Vec<_> = activation_plan(&families, &routes)
+            .into_iter()
+            .filter(|entry| entry.family.name() == TASKS)
+            .collect();
+        if let Err(failure) = start_families(&tasks_entries, &context, Duration::from_secs(5)).await
+        {
+            panic!(
+                "the {} family starts over the test context: {}",
+                failure.family, failure.message
+            );
+        }
+        let table = RouteTable::new(&families, &routes, &state);
+        TaskDoor {
+            door: FrontDoor::new(state, table),
+            pool,
+            passes,
+            log_home,
+        }
+    }
+}
+
+impl TaskDoor {
+    async fn send(
+        &self,
+        method: &Method,
+        target: &str,
+        headers: &[(String, String)],
+        body: Option<&Value>,
+    ) -> Answer {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(target)
+            .header("host", HOST);
+        for (name, value) in headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let body = match body {
+            Some(body) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let request = builder.body(body).expect("a request");
+        let peer: SocketAddr = PEER.parse().expect("a loopback peer");
+        let response = self.door.handle(request, peer, false).await;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a readable answer")
+            .to_bytes();
+        Answer {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    /// Sends the exchange's request with its headers and `credential`.
+    async fn exchange(&self, exchange: &Exchange, credential: &[(String, String)]) -> Answer {
+        let mut headers = exchange.headers.clone();
+        headers.extend_from_slice(credential);
+        self.send(
+            &exchange.method,
+            &exchange.target,
+            &headers,
+            exchange.body.as_ref(),
+        )
+        .await
+    }
+
+    /// The connections the native side opened on the door's serve pool.
+    fn native_reads(&self) -> usize {
+        self.pool.status().size
+    }
+
+    fn dispatches(&self) -> usize {
+        *self.passes.lock().expect("passes")
+    }
+
+    fn records(&self) -> Vec<Record> {
+        std::fs::read_to_string(log_path(self.log_home.path()))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a compare record"))
+            .collect()
+    }
+}
+
+/// How `answer` differs from the exchange's Python answer: status, content type, the
+/// `access-control-` headers when the recording carries any, and the body (JSON-equal, or
+/// byte-equal text).
+fn answers_exchange(answer: &Answer, exchange: &Exchange) -> Result<(), String> {
+    if answer.status != exchange.status {
+        return Err(format!(
+            "status {} where Python answered {}: {}",
+            answer.status,
+            exchange.status,
+            answer.describe()
+        ));
+    }
+    let recorded = |name: &str| {
+        exchange
+            .response_headers
+            .iter()
+            .find(|(recorded, _)| recorded.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    };
+    for name in ["content-type", "allow"] {
+        if let Some(value) = recorded(name)
+            && answer.header(name).as_deref() != Some(value.as_str())
+        {
+            return Err(format!(
+                "{name} {:?} where Python answered {value:?}",
+                answer.header(name)
+            ));
+        }
+    }
+    let cors_recorded: BTreeMap<String, String> = exchange
+        .response_headers
+        .iter()
+        .filter(|(name, _)| name.to_ascii_lowercase().starts_with("access-control-"))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
+    if !cors_recorded.is_empty() {
+        let cors_answered: BTreeMap<String, String> = answer
+            .headers
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with("access-control-"))
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        if cors_answered != cors_recorded {
+            return Err(format!(
+                "CORS headers {cors_answered:?} where Python answered {cors_recorded:?}"
+            ));
+        }
+    }
+    let same_body = match &exchange.response_body {
+        Value::String(text) => answer.body == text.as_bytes(),
+        expected => answer.json().as_ref() == Some(expected),
+    };
+    if !same_body {
+        return Err(format!(
+            "body {} where Python answered {}",
+            answer.describe(),
+            exchange.response_body
+        ));
+    }
+    Ok(())
+}
+
+/// The Proxy leg: the request reaches Python once and its answer is Python's. A failure here is
+/// a harness fault, so it panics.
+async fn proxy_leg(
+    harness: &Harness,
+    door: &TaskDoor,
+    exchange: &Exchange,
+    credential: &[(String, String)],
+) {
+    let before = harness.python.count();
+    let answer = door.exchange(exchange, credential).await;
+    assert_eq!(
+        harness.python.count(),
+        before + 1,
+        "{}: the Proxy leg relays the request to Python once",
+        exchange.case
+    );
+    if let Err(difference) = answers_exchange(&answer, exchange) {
+        panic!(
+            "{}: the Proxy leg answers as Python did: {difference}",
+            exchange.case
+        );
+    }
+}
+
+/// The native leg: Python is not reached, and the answer is `expected`.
+async fn native_leg(
+    harness: &Harness,
+    door: &TaskDoor,
+    expected: &Exchange,
+    credential: &[(String, String)],
+) -> Result<Answer, String> {
+    let before = harness.python.count();
+    let answer = door.exchange(expected, credential).await;
+    let relayed = harness.python.count() - before;
+    if relayed != 0 {
+        return Err(format!(
+            "the request reached Python ({relayed} relay); no native tasks route served it"
+        ));
+    }
+    answers_exchange(&answer, expected)?;
+    Ok(answer)
+}
+
+/// The native leg of a request the front door must refuse before any handler: Python is not
+/// reached, no native read runs, and the answer is `expected`.
+async fn refused_leg(
+    harness: &Harness,
+    door: &TaskDoor,
+    expected: &Exchange,
+    credential: &[(String, String)],
+) -> Result<(), String> {
+    native_leg(harness, door, expected, credential).await?;
+    match door.native_reads() {
+        0 => Ok(()),
+        reads => Err(format!(
+            "{reads} native read(s) ran for a request refused before its handler"
+        )),
+    }
+}
+
+/// Records `result` under `name`.
+fn check(failures: &mut Vec<String>, name: &str, result: Result<(), String>) {
+    if let Err(error) = result {
+        failures.push(format!("{name}: {error}"));
+    }
+}
+
+fn report(failures: &[String], what: &str) {
+    assert!(failures.is_empty(), "{what}:\n{}", failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+/// The owned GETs, each replayed with the operator's key against its recorded seed.
+const OWNED_GETS: &[&str] = &[
+    "tasks_http_list_default",
+    "tasks_http_list_page_2",
+    "tasks_http_list_unknown_project",
+    "tasks_http_list_limit_zero",
+    "tasks_http_get_uuid",
+    "tasks_http_get_numeric",
+    "tasks_http_get_pct23_seq",
+    "tasks_http_get_missing_seq",
+    "tasks_http_get_seq_malformed",
+    "tasks_http_comments_list_paged_thread",
+    "tasks_http_comments_list_missing_task",
+    "tasks_http_comments_list_limit_501",
+    "tasks_http_dependencies_list_both",
+    "tasks_http_dependencies_list_truncated",
+    "tasks_http_dependencies_list_missing",
+    "tasks_http_dependencies_list_bad_direction",
+];
+
+/// Each owned GET answers its recording through Proxy, then through the native `tasks` route
+/// without reaching Python.
+#[test]
+fn tasks_native_replays_owned_gets() {
+    let mut failures = Vec::new();
+    for &case in OWNED_GETS {
+        let run = seeded(&[case]);
+        runtime().block_on(async {
+            let harness = Harness::new(&run).await;
+            let exchange = Exchange::recorded(case);
+            harness.python.answer_exchange(&exchange);
+            let operator = harness.operator();
+
+            let proxy = harness
+                .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                .await;
+            proxy_leg(&harness, &proxy, &exchange, &operator).await;
+
+            let native = harness
+                .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                .await;
+            check(
+                &mut failures,
+                case,
+                native_leg(&harness, &native, &exchange, &operator)
+                    .await
+                    .map(drop),
+            );
+        });
+        run.teardown().expect("drop the run database");
+    }
+    report(
+        &failures,
+        "every owned task GET is served by the native tasks route as Python recorded it",
+    );
+}
+
+/// The GETs replayed under Compare.
+const COMPARED_GETS: &[&str] = &[
+    "tasks_http_list_default",
+    "tasks_http_get_uuid",
+    "tasks_http_comments_list_paged_thread",
+    "tasks_http_dependencies_list_both",
+];
+
+/// Under Compare the caller receives Python's answer, Python is reached once, and the native
+/// read leg runs and matches it, as one compare record of the `tasks` family.
+#[test]
+fn tasks_compare_serves_proxy_and_runs_read_legs() {
+    let mut failures = Vec::new();
+    for &case in COMPARED_GETS {
+        let run = seeded(&[case]);
+        runtime().block_on(async {
+            let harness = Harness::new(&run).await;
+            let exchange = Exchange::recorded(case);
+            harness.python.answer_exchange(&exchange);
+            let operator = harness.operator();
+
+            let compare = harness
+                .door(Some(RouteBackend::Compare), GatewayMount::Proxy)
+                .await;
+            proxy_leg(&harness, &compare, &exchange, &operator).await;
+
+            let records: Vec<Record> = compare
+                .records()
+                .into_iter()
+                .filter(|record| record.family == TASKS)
+                .collect();
+            let result = match records.as_slice() {
+                [record]
+                    if record.outcome == Outcome::Match
+                        && record.method == "GET"
+                        && record.native_status == Some(exchange.status)
+                        && record.proxied_status == Some(exchange.status) =>
+                {
+                    Ok(())
+                }
+                [record] => Err(format!(
+                    "the compare record is {:?} (native {:?}, proxied {:?}, detail {:?}), \
+                     not a matching read leg",
+                    record.outcome, record.native_status, record.proxied_status, record.detail
+                )),
+                [] => Err("no compare record of the tasks family: no native read leg ran".into()),
+                many => Err(format!("{} compare records for one GET", many.len())),
+            };
+            check(&mut failures, case, result);
+            if compare.native_reads() == 0 {
+                failures.push(format!("{case}: the native read leg opened no connection"));
+            }
+        });
+        run.teardown().expect("drop the run database");
+    }
+    report(
+        &failures,
+        "Compare serves Python's answer and runs a matching native read leg",
+    );
+}
+
+/// The synthetic peer project holding a foreign blocker of the local dependency root.
+const FOREIGN_BRANCH_PROJECT: &str = "7e000000-0000-4000-8000-000000000003";
+/// The foreign blocker, and the comment on the peer task of the cross-project case.
+const FOREIGN_BLOCKER: &str = "7e000000-0000-4000-8000-0000000000f3";
+const PEER_COMMENT: &str = "7e000000-0000-4000-8000-0000000000c1";
+/// Seeded task ids of the recorded browser cases.
+const LOCAL_ROOT: &str = "c0c0e512-4a1b-4c2d-8e3f-000000003501";
+const LOCAL_BLOCKER: &str = "c0c0e512-4a1b-4c2d-8e3f-000000003502";
+const PEER_TASK: &str = "c0c0e512-4a1b-4c2d-8e3f-000000003201";
+const LOCAL_TASK: &str = "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b4e31";
+
+/// The approved H1 answer to a confined caller addressing a foreign object.
+fn not_found() -> Value {
+    json!({"detail": "Not Found"})
+}
+
+/// The browser cases, plus a foreign blocker on the local dependency root and a comment on the
+/// peer task.
+fn browser_database() -> RunDatabase {
+    let run = seeded(&[
+        "tasks_http_list_browser_omitted_project",
+        "tasks_http_get_browser_cross_project",
+        "tasks_http_dependencies_list_browser",
+    ]);
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    insert_project(
+        &mut client,
+        FOREIGN_BRANCH_PROJECT,
+        "tasks-read-foreign-branch",
+    );
+    client
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, priority, task_type, review_status, \
+             category, review_fail_count, seq_num, path_cache, created_at, updated_at) \
+             VALUES ($1::text::uuid, $2::text::uuid, 'Synthetic foreign blocker', 2, 'task', \
+             'pending', 'code', 0, 1, '1', '2026-01-05T00:00:00Z', '2026-01-05T00:00:00Z')",
+            &[&FOREIGN_BLOCKER, &FOREIGN_BRANCH_PROJECT],
+        )
+        .expect("insert the foreign blocker");
+    client
+        .execute(
+            "INSERT INTO task_dependencies (task_id, depends_on, dep_type, created_at) \
+             VALUES ($1::text::uuid, $2::text::uuid, 'blocks', '2026-01-05T00:00:00Z')",
+            &[&LOCAL_ROOT, &FOREIGN_BLOCKER],
+        )
+        .expect("block the local root on the foreign task");
+    client
+        .execute(
+            "INSERT INTO task_comments (id, task_id, author, author_type, body, created_at, \
+             updated_at) VALUES ($1::text::uuid, $2::text::uuid, 'synthetic-peer', 'session', \
+             'Synthetic peer comment', '2026-01-06T00:00:00Z', '2026-01-06T00:00:00Z')",
+            &[&PEER_COMMENT, &PEER_TASK],
+        )
+        .expect("comment on the peer task");
+    run
+}
+
+/// A confined browser caller is scoped by the shared admission seam: an omitted project lists
+/// the cookie's project only, a foreign selector is refused by the seam, a foreign object answers
+/// the approved 404, and a local dependency tree omits its foreign branch. The operator keeps the
+/// foreign root and blocker, a bad cookie stops before any handler, and a confined write is
+/// refused by the existing front door.
+#[test]
+fn tasks_browser_uses_shared_admission() {
+    let run = browser_database();
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let (omitted_project, omitted_peer) =
+            case_projects("tasks_http_list_browser_omitted_project");
+        let omitted_peer = omitted_peer.expect("the omitted-project case seeds a peer");
+        let (cross_project, _) = case_projects("tasks_http_get_browser_cross_project");
+        let (dependency_project, _) = case_projects("tasks_http_dependencies_list_browser");
+        let mut failures = Vec::new();
+
+        // list_omitted_project_is_confined: Python's cookie-scoped list, recorded as V3.
+        let listed = Exchange::recorded("tasks_http_list_browser_omitted_project");
+        harness.python.answer_exchange(&listed);
+        let cookie = harness.cookie(omitted_project);
+        let proxy = harness
+            .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+            .await;
+        proxy_leg(&harness, &proxy, &listed, &cookie).await;
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        let result = native_leg(&harness, &native, &listed, &cookie).await;
+        check(
+            &mut failures,
+            "list_omitted_project_is_confined",
+            result.and_then(|_| match native.native_reads() {
+                0 => Err("the native list opened no connection".to_owned()),
+                _ => Ok(()),
+            }),
+        );
+
+        // list_foreign_selector_is_refused: the outer seam refuses the explicit foreign
+        // selector, as Python's middleware does
+        // (tasks_http_browser_confinement_project_mismatch).
+        let mismatch = Exchange::recorded("tasks_http_browser_confinement_project_mismatch");
+        let selector = Exchange {
+            target: format!("{TASKS_PREFIX}?project_id={omitted_peer}"),
+            headers: Vec::new(),
+            ..mismatch
+        };
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        check(
+            &mut failures,
+            "list_foreign_selector_is_refused",
+            refused_leg(&harness, &native, &selector, &cookie).await,
+        );
+
+        // foreign_detail_404: Python answered the peer task (recorded); native answers the
+        // approved H1 404 (plan H1 table, GET /api/tasks/{task_id}).
+        let cross_cookie = harness.cookie(cross_project);
+        let python_detail = Exchange::recorded("tasks_http_get_browser_cross_project");
+        harness.python.answer_exchange(&python_detail);
+        let proxy = harness
+            .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+            .await;
+        proxy_leg(&harness, &proxy, &python_detail, &cross_cookie).await;
+        let native_detail = Exchange {
+            status: 404,
+            response_body: not_found(),
+            ..python_detail.clone()
+        };
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        check(
+            &mut failures,
+            "foreign_detail_404",
+            native_leg(&harness, &native, &native_detail, &cross_cookie)
+                .await
+                .map(drop),
+        );
+
+        // foreign_comments_404 and foreign_dependency_root_404: no Python recording addresses a
+        // foreign task's comments or dependency root through a confined cookie; the native
+        // answer is the approved H1 404 (plan H1 table).
+        for (name, suffix) in [
+            ("foreign_comments_404", "comments"),
+            ("foreign_dependency_root_404", "dependencies"),
+        ] {
+            let expected = Exchange {
+                case: name.to_owned(),
+                target: format!("{TASKS_PREFIX}/{PEER_TASK}/{suffix}"),
+                status: 404,
+                response_body: not_found(),
+                ..python_detail.clone()
+            };
+            let proxy = harness
+                .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                .await;
+            let before = harness.python.count();
+            proxy.exchange(&expected, &cross_cookie).await;
+            assert_eq!(
+                harness.python.count(),
+                before + 1,
+                "{name}: the Proxy leg relays the confined read to Python"
+            );
+            let native = harness
+                .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                .await;
+            check(
+                &mut failures,
+                name,
+                native_leg(&harness, &native, &expected, &cross_cookie)
+                    .await
+                    .map(drop),
+            );
+        }
+
+        // local_dependency_tree_omits_foreign_branch: the recorded local tree is the confined
+        // answer once the foreign blocker's edge is filtered out before traversal.
+        let local_tree = Exchange::recorded("tasks_http_dependencies_list_browser");
+        let dependency_cookie = harness.cookie(dependency_project);
+        harness.python.answer_exchange(&local_tree);
+        let proxy = harness
+            .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+            .await;
+        proxy_leg(&harness, &proxy, &local_tree, &dependency_cookie).await;
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        check(
+            &mut failures,
+            "local_dependency_tree_omits_foreign_branch",
+            native_leg(&harness, &native, &local_tree, &dependency_cookie)
+                .await
+                .map(drop),
+        );
+
+        // operator_keeps_foreign_root_and_blocker: the operator is not confined. Python leaves
+        // the owning project of an addressed task unchecked, so the recorded cross-project detail
+        // is the operator's answer, and the dependency tree of a root foreign to the request's
+        // project keeps its foreign blocker.
+        let operator = harness.operator();
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        check(
+            &mut failures,
+            "operator_keeps_foreign_root_and_blocker",
+            native_leg(&harness, &native, &python_detail, &operator)
+                .await
+                .map(drop),
+        );
+        let before = harness.python.count();
+        let tree = native
+            .send(
+                &Method::GET,
+                &format!("{TASKS_PREFIX}/{LOCAL_ROOT}/dependencies"),
+                &[
+                    operator.clone(),
+                    vec![header("X-Gobby-Project-Id", FOREIGN_BRANCH_PROJECT)],
+                ]
+                .concat(),
+                None,
+            )
+            .await;
+        let blockers: Vec<String> = tree
+            .json()
+            .and_then(|body| body["blockers"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|node| node["id"].as_str().map(str::to_owned))
+            .collect();
+        let tree_result = if harness.python.count() != before {
+            Err("the operator's dependency read reached Python".to_owned())
+        } else if tree.status != 200
+            || tree.json().map(|body| body["id"].clone()) != Some(json!(LOCAL_ROOT))
+            || !blockers.iter().any(|id| id == LOCAL_BLOCKER)
+            || !blockers.iter().any(|id| id == FOREIGN_BLOCKER)
+        {
+            Err(format!(
+                "the operator's tree keeps the root and both blockers: {}",
+                tree.describe()
+            ))
+        } else {
+            Ok(())
+        };
+        check(
+            &mut failures,
+            "operator_keeps_foreign_root_and_blocker",
+            tree_result,
+        );
+
+        // malformed_revoked_or_expired_credential_stops_before_handler: Python's refusal of an
+        // invalid session cookie on a task read (tasks_http_get_cookie_revoked).
+        let refused = Exchange::recorded("tasks_http_get_cookie_revoked");
+        let local_read = Exchange {
+            target: format!("{TASKS_PREFIX}/{LOCAL_TASK}"),
+            headers: Vec::new(),
+            ..refused
+        };
+        let malformed = vec![
+            header(
+                "Cookie",
+                &format!("gobby_session={BROWSER_COOKIE_PREFIX}malformed"),
+            ),
+            header("Origin", ORIGIN),
+        ];
+        let revoked = harness.cookie_for(omitted_project, REVOKED_SESSION);
+        let expired = harness.expired_cookie(omitted_project);
+        for (label, credential) in [
+            ("malformed", malformed),
+            ("revoked", revoked),
+            ("expired", expired),
+        ] {
+            let native = harness
+                .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                .await;
+            check(
+                &mut failures,
+                &format!("malformed_revoked_or_expired_credential_stops_before_handler ({label})"),
+                refused_leg(&harness, &native, &local_read, &credential).await,
+            );
+        }
+
+        // confined_mutation_refused_by_existing_front_door: a confined write is refused before
+        // any family (tasks_http_create_browser).
+        let create = Exchange::recorded("tasks_http_create_browser");
+        let local_create = Exchange {
+            headers: Vec::new(),
+            body: Some(json!({"title": "Synthetic browser task", "project_id": omitted_project})),
+            ..create
+        };
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        check(
+            &mut failures,
+            "confined_mutation_refused_by_existing_front_door",
+            refused_leg(&harness, &native, &local_create, &cookie).await,
+        );
+
+        report(
+            &failures,
+            "a confined browser caller is scoped by the shared admission seam",
+        );
+    });
+    run.teardown().expect("drop the run database");
+}
+
+/// A valid agent token keeps Python's unconfined reads: a task of another project by UUID and an
+/// explicit foreign project selector answer as Python recorded them, and Python's credential
+/// refusal still stops a bad bearer before any handler.
+///
+/// No all-project HTTP vector exists: Python's list resolves an omitted selector to one project,
+/// the request's project context or the daemon checkout's (tasks.py:127-132,
+/// http.py:648-678), never all projects. The Hub read is MCP-only, and its recordings use the
+/// REST transport (`/api/mcp/{server}/tools/{tool}`), a path no native route owns.
+#[test]
+fn agent_token_cross_project_reads_match_python() {
+    let run = seeded(&[
+        "tasks_http_authority_foreign_project_get",
+        "tasks_http_list_default",
+    ]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let (agent_project, _) = case_projects("tasks_http_authority_foreign_project_get");
+        let agent = harness.agent(agent_project);
+        let mut failures = Vec::new();
+
+        // A task of the peer project, addressed by UUID from the agent's project.
+        let foreign_get =
+            Exchange::recorded("tasks_http_authority_foreign_project_get").with_headers(Vec::new());
+        // Another project's list, selected explicitly by a caller bound to the agent's project.
+        let foreign_list = Exchange::recorded("tasks_http_list_default").with_headers(Vec::new());
+        for exchange in [&foreign_get, &foreign_list] {
+            harness.python.answer_exchange(exchange);
+            let proxy = harness
+                .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                .await;
+            proxy_leg(&harness, &proxy, exchange, &agent).await;
+            let native = harness
+                .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                .await;
+            check(
+                &mut failures,
+                &exchange.case,
+                native_leg(&harness, &native, exchange, &agent)
+                    .await
+                    .map(drop),
+            );
+        }
+
+        // Python's refusal of a garbage bearer on a task read.
+        let garbage = Exchange::recorded("tasks_http_get_invalid_bearer_garbage");
+        let bad_bearer = vec![header("Authorization", "Bearer tasks-read-garbage")];
+        harness.python.answer_exchange(&garbage);
+        let proxy = harness
+            .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+            .await;
+        proxy_leg(&harness, &proxy, &garbage, &bad_bearer).await;
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        check(
+            &mut failures,
+            "tasks_http_get_invalid_bearer_garbage",
+            refused_leg(&harness, &native, &garbage, &bad_bearer).await,
+        );
+
+        report(
+            &failures,
+            "a valid agent token reads across projects as Python does",
+        );
+    });
+    run.teardown().expect("drop the run database");
+}
+
+/// A task id no seed holds, used where only the route's method handling is exercised.
+const ABSENT_TASK: &str = "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff23";
+
+/// Python's 405 for a method a task route does not serve: Starlette answers the first route
+/// whose path matches (`starlette/routing.py`, `Router.app` partial match) with
+/// `HTTPException(405, headers={"Allow": ...})`, rendered by FastAPI as
+/// `{"detail":"Method Not Allowed"}`. The GET route is the first registered on each path
+/// (tasks.py:227, :334, tasks_comment_routes.py:41, tasks_dependency_routes.py:138), and FastAPI
+/// adds no HEAD to it, so `Allow` is `GET`.
+fn method_not_allowed() -> Value {
+    json!({"detail": "Method Not Allowed"})
+}
+
+/// Dotted and absent-UUID references answer each object path's Python error; HEAD and plain
+/// OPTIONS answer 405 with `Allow: GET` and an actual preflight is answered by the shared CORS
+/// layer, each on every one of the four paths, with no handler and no Python.
+#[test]
+fn tasks_http_refs_and_methods_match_python() {
+    let run = seeded(&[
+        "tasks_http_get_dotted",
+        "tasks_http_get_missing_uuid",
+        "tasks_http_comments_list_missing_task",
+        "tasks_http_dependencies_list_missing",
+    ]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let operator = harness.operator();
+        let mut failures = Vec::new();
+
+        // Reference vectors, per object path.
+        let dotted = Exchange::recorded("tasks_http_get_dotted");
+        let dotted_headers = dotted.headers.clone();
+        let not_found_dotted = json!({"detail": "Task 1.2 not found"});
+        let references = [
+            dotted,
+            Exchange::recorded("tasks_http_get_missing_uuid"),
+            // The comments route renders the resolver's ValueError as 400
+            // (tasks_comment_routes.py:48-72; plan H1 table).
+            Exchange::cited(
+                "comments_dotted",
+                Method::GET,
+                &format!("{TASKS_PREFIX}/1.2/comments"),
+                400,
+                not_found_dotted.clone(),
+            )
+            .with_headers(dotted_headers.clone()),
+            Exchange::recorded("tasks_http_comments_list_missing_task"),
+            // The dependencies route renders ValueError and TaskNotFoundError as 404
+            // (tasks_dependency_routes.py:147-157; plan H1 table).
+            Exchange::cited(
+                "dependencies_dotted",
+                Method::GET,
+                &format!("{TASKS_PREFIX}/1.2/dependencies"),
+                404,
+                not_found_dotted,
+            )
+            .with_headers(dotted_headers),
+            Exchange::recorded("tasks_http_dependencies_list_missing"),
+        ];
+        for exchange in &references {
+            harness.python.answer_exchange(exchange);
+            let proxy = harness
+                .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                .await;
+            proxy_leg(&harness, &proxy, exchange, &operator).await;
+            let native = harness
+                .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                .await;
+            check(
+                &mut failures,
+                &exchange.case,
+                native_leg(&harness, &native, exchange, &operator)
+                    .await
+                    .map(drop),
+            );
+        }
+
+        // Method vectors, per path.
+        let paths = [
+            TASKS_PREFIX.to_owned(),
+            format!("{TASKS_PREFIX}/{ABSENT_TASK}"),
+            format!("{TASKS_PREFIX}/{ABSENT_TASK}/comments"),
+            format!("{TASKS_PREFIX}/{ABSENT_TASK}/dependencies"),
+        ];
+        for path in &paths {
+            for method in [Method::HEAD, Method::OPTIONS] {
+                let body = if method == Method::HEAD {
+                    Value::String(String::new())
+                } else {
+                    method_not_allowed()
+                };
+                let mut expected =
+                    Exchange::cited(&format!("{method} {path}"), method.clone(), path, 405, body);
+                // A HEAD answer carries no body, so only its `Allow` field is compared.
+                if method == Method::HEAD {
+                    expected.response_headers.clear();
+                }
+                expected.response_headers.push(header("allow", "GET"));
+                harness.python.answer_exchange(&expected);
+                let proxy = harness
+                    .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                    .await;
+                proxy_leg(&harness, &proxy, &expected, &operator).await;
+                let native = harness
+                    .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                    .await;
+                check(
+                    &mut failures,
+                    &expected.case,
+                    refused_leg(&harness, &native, &expected, &operator).await,
+                );
+            }
+        }
+
+        // Actual preflights: the shared CORS layer answers, as Python's outermost CORS layer
+        // did (recorded per path, and the disallowed origin on the list path).
+        for case in [
+            "tasks_http_list_preflight",
+            "tasks_http_get_preflight",
+            "tasks_http_comments_list_preflight",
+            "tasks_http_dependencies_list_preflight",
+            "tasks_http_preflight_disallowed_origin",
+        ] {
+            let exchange = Exchange::recorded(case);
+            harness.python.answer_exchange(&exchange);
+            let proxy = harness
+                .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                .await;
+            proxy_leg(&harness, &proxy, &exchange, &[]).await;
+            let native = harness
+                .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                .await;
+            check(
+                &mut failures,
+                case,
+                refused_leg(&harness, &native, &exchange, &[]).await,
+            );
+        }
+
+        report(
+            &failures,
+            "task references and methods answer as Python does, with no handler for 405s",
+        );
+    });
+    run.teardown().expect("drop the run database");
+}
+
+/// Regression invariant: a verified browser-testing cookie on a `POST /mcp` tool call is refused
+/// on the native mount, with native task routing configured, exactly as on the compiled mount:
+/// the same status, content type and body, no request to Python, no native read and no native
+/// tool dispatch. Python refuses it the same way, since `browser_route_allowed` admits only GET,
+/// HEAD and OPTIONS (browser_sessions.py:81-87, middleware/auth.py:197-208); its recorded answer
+/// on the same middleware path is `callers_browser_tools_call`.
+#[test]
+fn tasks_mcp_browser_confined_post_refused_like_proxy() {
+    let run = seeded(&["tasks_http_list_browser_omitted_project"]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let (project, _) = case_projects("tasks_http_list_browser_omitted_project");
+        let refusal = recording("callers_browser_tools_call")["response"].clone();
+        let headers = [
+            harness.cookie(project),
+            vec![header("accept", "application/json, text/event-stream")],
+        ]
+        .concat();
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "call_tool",
+                "arguments": {
+                    "server_name": TASK_SERVERS[0],
+                    "tool_name": "list_tasks",
+                    "arguments": {},
+                },
+            },
+        });
+
+        let mut answers = Vec::new();
+        for (mount, tasks) in [
+            (GatewayMount::Proxy, None),
+            (GatewayMount::Native, Some(RouteBackend::Native)),
+        ] {
+            let door = harness.door(tasks, mount).await;
+            let before = harness.python.count();
+            let answer = door
+                .send(&Method::POST, "/mcp", &headers, Some(&call))
+                .await;
+            assert_eq!(
+                harness.python.count(),
+                before,
+                "{mount:?}: the confined tool call never reaches Python; answered {}",
+                answer.describe()
+            );
+            assert_eq!(
+                door.native_reads(),
+                0,
+                "{mount:?}: no native read runs for a confined tool call"
+            );
+            assert_eq!(
+                door.dispatches(),
+                0,
+                "{mount:?}: no native tool dispatch runs for a confined tool call"
+            );
+            answers.push((answer.status, answer.header("content-type"), answer.json()));
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "the native mount refuses the confined tool call as the compiled mount does"
+        );
+        assert_eq!(
+            (
+                u64::from(answers[1].0),
+                answers[1].1.as_deref(),
+                answers[1].2.as_ref()
+            ),
+            (
+                refusal["status"].as_u64().expect("a recorded status"),
+                refusal["headers"]["content-type"].as_str(),
+                Some(&refusal["body"]),
+            ),
+            "the refusal is Python's"
+        );
+    });
+    run.teardown().expect("drop the run database");
+}
+
+/// Regression invariant: with no `tasks` route, and with `tasks` explicitly Proxy, a task read
+/// reaches Python and runs no native read; every compiled family under the Tasks prefix defaults
+/// to Proxy, and the production registry compiles every tool of the task servers to Proxy.
+#[test]
+fn tasks_default_routing_stays_proxy() {
+    let run = seeded(&["tasks_http_get_uuid"]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let exchange = Exchange::recorded("tasks_http_get_uuid");
+        harness.python.answer_exchange(&exchange);
+        let operator = harness.operator();
+        for tasks in [None, Some(RouteBackend::Proxy)] {
+            let door = harness.door(tasks, GatewayMount::Proxy).await;
+            proxy_leg(&harness, &door, &exchange, &operator).await;
+            assert_eq!(
+                door.native_reads(),
+                0,
+                "{tasks:?}: a proxied task read runs no native read"
+            );
+            assert!(
+                door.records().is_empty(),
+                "{tasks:?}: a proxied task read writes no compare record"
+            );
+        }
+
+        for family in FAMILIES {
+            if family
+                .prefixes()
+                .iter()
+                .any(|prefix| prefix.starts_with(TASKS_PREFIX))
+            {
+                assert_eq!(
+                    family.default_backend(),
+                    RouteBackend::Proxy,
+                    "the {} family under {TASKS_PREFIX} defaults to Proxy",
+                    family.name()
+                );
+            }
+        }
+
+        let door = harness.door(None, GatewayMount::Proxy).await;
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(&door.pool),
+        })
+        .expect("the production registry composes");
+        let compiled = BackendTable::compiled_default(&registry);
+        for (key, backend) in compiled.entries() {
+            assert_eq!(
+                backend,
+                Backend::Proxy,
+                "{key:?} compiles to Proxy by default"
+            );
+        }
+        for server in TASK_SERVERS {
+            for tool in registry.tools(server) {
+                assert_eq!(
+                    compiled.backend(server, tool.name()),
+                    Backend::Proxy,
+                    "{server}:{} compiles to Proxy by default",
+                    tool.name()
+                );
+            }
+        }
+    });
+    run.teardown().expect("drop the run database");
+}
