@@ -5852,367 +5852,6 @@
       ]
     },
     {
-      "input": "pytest &\nrm -rf x",
-      "matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "pytest &\nrm -rf x",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest"
-          ],
-          "normalized_command": "pytest",
-          "segment_count": 2,
-          "segment_index": 0,
-          "shell_operators": [
-            "&",
-            "\n"
-          ],
-          "wrapper_chain": []
-        }
-      ],
-      "python_known_bad": true,
-      "python_matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "pytest &\nrm -rf x",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest",
-            "&\n",
-            "rm",
-            "-rf",
-            "x"
-          ],
-          "normalized_command": "pytest '&\n' rm -rf x",
-          "segment_count": 1,
-          "segment_index": 0,
-          "shell_operators": [],
-          "wrapper_chain": []
-        }
-      ]
-    },
-    {
-      "input": "pytest >\n\nrm -rf x",
-      "matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "pytest >\n\nrm -rf x",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest"
-          ],
-          "normalized_command": "pytest",
-          "segment_count": 2,
-          "segment_index": 0,
-          "shell_operators": [
-            "\n",
-            "\n"
-          ],
-          "wrapper_chain": []
-        }
-      ],
-      "python_known_bad": true,
-      "python_matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "pytest >\n\nrm -rf x",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest",
-            ">\n\n",
-            "rm",
-            "-rf",
-            "x"
-          ],
-          "normalized_command": "pytest '>\n\n' rm -rf x",
-          "segment_count": 1,
-          "segment_index": 0,
-          "shell_operators": [],
-          "wrapper_chain": []
-        }
-      ]
-    },
-    {
-      "input": "pytest\n\nrm -rf x",
-      "matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "pytest\n\nrm -rf x",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest"
-          ],
-          "normalized_command": "pytest",
-          "segment_count": 2,
-          "segment_index": 0,
-          "shell_operators": [
-            "\n",
-            "\n"
-          ],
-          "wrapper_chain": []
-        }
-      ],
-      "python_known_bad": true,
-      "python_matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "pytest\n\nrm -rf x",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest",
-            "\n\n",
-            "rm",
-            "-rf",
-            "x"
-          ],
-          "normalized_command": "pytest '\n\n' rm -rf x",
-          "segment_count": 1,
-          "segment_index": 0,
-          "shell_operators": [],
-          "wrapper_chain": []
-        }
-      ]
-    },
-    {
-      "input": "a\nb\n\nc",
-      "matches": []
-    },
-    {
-      "input": "echo ok > \\\n pytest",
-      "matches": []
-    },
-    {
-      "input": "echo ok >\\\n pytest",
-      "matches": []
-    },
-    {
-      "input": "echo ok < \\\n pytest",
-      "matches": []
-    },
-    {
-      "input": "pytest > \\\n out.log",
-      "matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "pytest > \\\n out.log",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest"
-          ],
-          "normalized_command": "pytest",
-          "segment_count": 1,
-          "segment_index": 0,
-          "shell_operators": [],
-          "wrapper_chain": []
-        }
-      ],
-      "python_known_bad": true,
-      "python_matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "pytest > \\\n out.log",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest",
-            "out.log"
-          ],
-          "normalized_command": "pytest out.log",
-          "segment_count": 1,
-          "segment_index": 0,
-          "shell_operators": [],
-          "wrapper_chain": []
-        }
-      ]
-    },
-    {
-      "input": "echo ok \\\n pytest",
-      "matches": [],
-      "python_known_bad": true,
-      "python_matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "echo ok \\\n pytest",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest"
-          ],
-          "normalized_command": "pytest",
-          "segment_count": 2,
-          "segment_index": 1,
-          "shell_operators": [
-            "\n"
-          ],
-          "wrapper_chain": []
-        }
-      ]
-    },
-    {
-      "input": "py\\\ntest tests/a.py",
-      "matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "py\\\ntest tests/a.py",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest",
-            "tests/a.py"
-          ],
-          "normalized_command": "pytest tests/a.py",
-          "segment_count": 1,
-          "segment_index": 0,
-          "shell_operators": [],
-          "wrapper_chain": []
-        }
-      ],
-      "python_known_bad": true,
-      "python_matches": []
-    },
-    {
-      "input": "echo '&&' pytest",
-      "matches": [],
-      "python_known_bad": true,
-      "python_matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "echo '&&' pytest",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest"
-          ],
-          "normalized_command": "pytest",
-          "segment_count": 2,
-          "segment_index": 1,
-          "shell_operators": [
-            "&&"
-          ],
-          "wrapper_chain": []
-        }
-      ]
-    },
-    {
-      "input": "echo '>' pytest",
-      "matches": []
-    },
-    {
-      "input": "echo \"\n\" pytest",
-      "matches": [],
-      "python_known_bad": true,
-      "python_matches": [
-        {
-          "bounded_inputs": false,
-          "categories": [
-            "test"
-          ],
-          "command": "echo \"\n\" pytest",
-          "evidence_requires_confirmation": false,
-          "label": "Python tests",
-          "languages": [
-            "python"
-          ],
-          "matcher_id": "python-tests",
-          "normalized_argv": [
-            "pytest"
-          ],
-          "normalized_command": "pytest",
-          "segment_count": 2,
-          "segment_index": 1,
-          "shell_operators": [
-            "\n"
-          ],
-          "wrapper_chain": []
-        }
-      ]
-    },
-    {
       "config": {},
       "input": "rust-token-killer -- 'cargo check'",
       "matches": [
@@ -11883,435 +11522,2651 @@
           ]
         ]
       }
-    },
-    {
-      "input": "pytest &\nrm -rf x",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [
-          "&",
-          "\n"
-        ],
-        "redirected": false,
-        "segments": [
-          [
-            "pytest"
-          ],
-          [
-            "rm",
-            "-rf",
-            "x"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "pytest",
-            "&\n",
-            "rm",
-            "-rf",
-            "x"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "pytest >\n\nrm -rf x",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [
-          "\n",
-          "\n"
-        ],
-        "redirected": true,
-        "segments": [
-          [
-            "pytest"
-          ],
-          [
-            "rm",
-            "-rf",
-            "x"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "pytest",
-            ">\n\n",
-            "rm",
-            "-rf",
-            "x"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "pytest\n\nrm -rf x",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [
-          "\n",
-          "\n"
-        ],
-        "redirected": false,
-        "segments": [
-          [
-            "pytest"
-          ],
-          [
-            "rm",
-            "-rf",
-            "x"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "pytest",
-            "\n\n",
-            "rm",
-            "-rf",
-            "x"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "a\nb\n\nc",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [
-          "\n",
-          "\n",
-          "\n"
-        ],
-        "redirected": false,
-        "segments": [
-          [
-            "a"
-          ],
-          [
-            "b"
-          ],
-          [
-            "c"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [
-          "\n"
-        ],
-        "redirected": false,
-        "segments": [
-          [
-            "a"
-          ],
-          [
-            "b",
-            "\n\n",
-            "c"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "echo ok > \\\n pytest",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "echo",
-            "ok"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "echo",
-            "ok",
-            "pytest"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "echo ok >\\\n pytest",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "echo",
-            "ok"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "echo",
-            "ok",
-            "pytest"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "echo ok < \\\n pytest",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "echo",
-            "ok"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "echo",
-            "ok",
-            "pytest"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "pytest > \\\n out.log",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "pytest"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "pytest",
-            "out.log"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "echo ok \\\n pytest",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "echo",
-            "ok",
-            "pytest"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [
-          "\n"
-        ],
-        "redirected": false,
-        "segments": [
-          [
-            "echo",
-            "ok"
-          ],
-          [
-            "pytest"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "py\\\ntest tests/a.py",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "pytest",
-            "tests/a.py"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "py\ntest",
-            "tests/a.py"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "echo '&&' pytest",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "echo",
-            "&&",
-            "pytest"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [
-          "&&"
-        ],
-        "redirected": false,
-        "segments": [
-          [
-            "echo"
-          ],
-          [
-            "pytest"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "echo '>' pytest",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "echo",
-            ">",
-            "pytest"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": true,
-        "segments": [
-          [
-            "echo"
-          ]
-        ]
-      }
-    },
-    {
-      "input": "echo \"\n\" pytest",
-      "parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [],
-        "redirected": false,
-        "segments": [
-          [
-            "echo",
-            "\n",
-            "pytest"
-          ]
-        ]
-      },
-      "python_known_bad": true,
-      "python_parsed": {
-        "commented": false,
-        "expanded": false,
-        "operators": [
-          "\n"
-        ],
-        "redirected": false,
-        "segments": [
-          [
-            "echo"
-          ],
-          [
-            "pytest"
-          ]
-        ]
-      }
     }
   ],
+  "python_config": {
+    "refused": [
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "",
+              "label": "Project CI",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ]
+        },
+        "reason": "matcher id is required"
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": " \t\n",
+              "label": "Project CI",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ]
+        },
+        "reason": "matcher id is required"
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "\u001f\u00a0",
+              "label": "Project CI",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ]
+        },
+        "reason": "matcher id is required"
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": "",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ]
+        },
+        "reason": "matcher label is required"
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": " \t\n",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ]
+        },
+        "reason": "matcher label is required"
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": "\u001f\u00a0",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ]
+        },
+        "reason": "matcher label is required"
+      },
+      {
+        "config": {
+          "wrapper_rules": [
+            {
+              "id": "",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "reason": "wrapper id is required"
+      },
+      {
+        "config": {
+          "wrapper_rules": [
+            {
+              "id": " \t\n",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "reason": "wrapper id is required"
+      },
+      {
+        "config": {
+          "wrapper_rules": [
+            {
+              "id": "\u001f\u00a0",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "reason": "wrapper id is required"
+      },
+      {
+        "config": {
+          "wrapper_rules": [
+            {
+              "id": "project-wrapper",
+              "label": "",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "reason": "wrapper label is required"
+      },
+      {
+        "config": {
+          "wrapper_rules": [
+            {
+              "id": "project-wrapper",
+              "label": " \t\n",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "reason": "wrapper label is required"
+      },
+      {
+        "config": {
+          "wrapper_rules": [
+            {
+              "id": "project-wrapper",
+              "label": "\u001f\u00a0",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "reason": "wrapper label is required"
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "bounded_inputs": true,
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": "Project CI",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ]
+        },
+        "reason": "bounded_inputs requires languages"
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "bounded_inputs": true,
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": "Project CI",
+              "languages": [],
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ]
+        },
+        "reason": "bounded_inputs requires languages"
+      }
+    ],
+    "trimmed": [
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "  project-ci\t",
+              "label": "Project CI",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ],
+          "wrapper_rules": [
+            {
+              "id": "project-wrapper",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "input": "project-wrapper ./scripts/ci --fast",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "project-wrapper ./scripts/ci --fast",
+            "evidence_requires_confirmation": false,
+            "label": "Project CI",
+            "languages": [],
+            "matcher_id": "project-ci",
+            "normalized_argv": [
+              "./scripts/ci",
+              "--fast"
+            ],
+            "normalized_command": "./scripts/ci --fast",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": [
+              "project-wrapper"
+            ]
+          }
+        ],
+        "normalized": {
+          "builtin_matchers_enabled": true,
+          "custom_matchers": [
+            {
+              "bounded_inputs": false,
+              "categories": [
+                "test"
+              ],
+              "enabled": true,
+              "evidence_weakening_args_any": [],
+              "evidence_weakening_bare_args_after": [],
+              "forbidden_args_any": [],
+              "id": "project-ci",
+              "label": "Project CI",
+              "languages": [],
+              "non_executing_args_any": [],
+              "prefixes": [
+                "./scripts/ci"
+              ],
+              "required_args_all": [],
+              "required_args_any": []
+            }
+          ],
+          "disabled_builtin_matcher_ids": [],
+          "enabled": true,
+          "recognized_wrappers": [],
+          "wrapper_rules": [
+            {
+              "delimiter": "--",
+              "id": "project-wrapper",
+              "kind": "prefix",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ],
+              "strip_options_with_values": []
+            }
+          ]
+        }
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": "\nProject CI ",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ],
+          "wrapper_rules": [
+            {
+              "id": "project-wrapper",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "input": "project-wrapper ./scripts/ci --fast",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "project-wrapper ./scripts/ci --fast",
+            "evidence_requires_confirmation": false,
+            "label": "Project CI",
+            "languages": [],
+            "matcher_id": "project-ci",
+            "normalized_argv": [
+              "./scripts/ci",
+              "--fast"
+            ],
+            "normalized_command": "./scripts/ci --fast",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": [
+              "project-wrapper"
+            ]
+          }
+        ],
+        "normalized": {
+          "builtin_matchers_enabled": true,
+          "custom_matchers": [
+            {
+              "bounded_inputs": false,
+              "categories": [
+                "test"
+              ],
+              "enabled": true,
+              "evidence_weakening_args_any": [],
+              "evidence_weakening_bare_args_after": [],
+              "forbidden_args_any": [],
+              "id": "project-ci",
+              "label": "Project CI",
+              "languages": [],
+              "non_executing_args_any": [],
+              "prefixes": [
+                "./scripts/ci"
+              ],
+              "required_args_all": [],
+              "required_args_any": []
+            }
+          ],
+          "disabled_builtin_matcher_ids": [],
+          "enabled": true,
+          "recognized_wrappers": [],
+          "wrapper_rules": [
+            {
+              "delimiter": "--",
+              "id": "project-wrapper",
+              "kind": "prefix",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ],
+              "strip_options_with_values": []
+            }
+          ]
+        }
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "\u001fproject-ci\u00a0",
+              "label": "\u0085Project CI\u001c",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ],
+          "wrapper_rules": [
+            {
+              "id": "project-wrapper",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "input": "project-wrapper ./scripts/ci --fast",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "project-wrapper ./scripts/ci --fast",
+            "evidence_requires_confirmation": false,
+            "label": "Project CI",
+            "languages": [],
+            "matcher_id": "project-ci",
+            "normalized_argv": [
+              "./scripts/ci",
+              "--fast"
+            ],
+            "normalized_command": "./scripts/ci --fast",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": [
+              "project-wrapper"
+            ]
+          }
+        ],
+        "normalized": {
+          "builtin_matchers_enabled": true,
+          "custom_matchers": [
+            {
+              "bounded_inputs": false,
+              "categories": [
+                "test"
+              ],
+              "enabled": true,
+              "evidence_weakening_args_any": [],
+              "evidence_weakening_bare_args_after": [],
+              "forbidden_args_any": [],
+              "id": "project-ci",
+              "label": "Project CI",
+              "languages": [],
+              "non_executing_args_any": [],
+              "prefixes": [
+                "./scripts/ci"
+              ],
+              "required_args_all": [],
+              "required_args_any": []
+            }
+          ],
+          "disabled_builtin_matcher_ids": [],
+          "enabled": true,
+          "recognized_wrappers": [],
+          "wrapper_rules": [
+            {
+              "delimiter": "--",
+              "id": "project-wrapper",
+              "kind": "prefix",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ],
+              "strip_options_with_values": []
+            }
+          ]
+        }
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": "Project CI",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ],
+          "wrapper_rules": [
+            {
+              "id": " project-wrapper ",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "input": "project-wrapper ./scripts/ci --fast",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "project-wrapper ./scripts/ci --fast",
+            "evidence_requires_confirmation": false,
+            "label": "Project CI",
+            "languages": [],
+            "matcher_id": "project-ci",
+            "normalized_argv": [
+              "./scripts/ci",
+              "--fast"
+            ],
+            "normalized_command": "./scripts/ci --fast",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": [
+              "project-wrapper"
+            ]
+          }
+        ],
+        "normalized": {
+          "builtin_matchers_enabled": true,
+          "custom_matchers": [
+            {
+              "bounded_inputs": false,
+              "categories": [
+                "test"
+              ],
+              "enabled": true,
+              "evidence_weakening_args_any": [],
+              "evidence_weakening_bare_args_after": [],
+              "forbidden_args_any": [],
+              "id": "project-ci",
+              "label": "Project CI",
+              "languages": [],
+              "non_executing_args_any": [],
+              "prefixes": [
+                "./scripts/ci"
+              ],
+              "required_args_all": [],
+              "required_args_any": []
+            }
+          ],
+          "disabled_builtin_matcher_ids": [],
+          "enabled": true,
+          "recognized_wrappers": [],
+          "wrapper_rules": [
+            {
+              "delimiter": "--",
+              "id": "project-wrapper",
+              "kind": "prefix",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ],
+              "strip_options_with_values": []
+            }
+          ]
+        }
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": "Project CI",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ],
+          "wrapper_rules": [
+            {
+              "id": "project-wrapper",
+              "label": "\tProject wrapper\r\n",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "input": "project-wrapper ./scripts/ci --fast",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "project-wrapper ./scripts/ci --fast",
+            "evidence_requires_confirmation": false,
+            "label": "Project CI",
+            "languages": [],
+            "matcher_id": "project-ci",
+            "normalized_argv": [
+              "./scripts/ci",
+              "--fast"
+            ],
+            "normalized_command": "./scripts/ci --fast",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": [
+              "project-wrapper"
+            ]
+          }
+        ],
+        "normalized": {
+          "builtin_matchers_enabled": true,
+          "custom_matchers": [
+            {
+              "bounded_inputs": false,
+              "categories": [
+                "test"
+              ],
+              "enabled": true,
+              "evidence_weakening_args_any": [],
+              "evidence_weakening_bare_args_after": [],
+              "forbidden_args_any": [],
+              "id": "project-ci",
+              "label": "Project CI",
+              "languages": [],
+              "non_executing_args_any": [],
+              "prefixes": [
+                "./scripts/ci"
+              ],
+              "required_args_all": [],
+              "required_args_any": []
+            }
+          ],
+          "disabled_builtin_matcher_ids": [],
+          "enabled": true,
+          "recognized_wrappers": [],
+          "wrapper_rules": [
+            {
+              "delimiter": "--",
+              "id": "project-wrapper",
+              "kind": "prefix",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ],
+              "strip_options_with_values": []
+            }
+          ]
+        }
+      },
+      {
+        "config": {
+          "custom_matchers": [
+            {
+              "categories": [
+                "test"
+              ],
+              "id": "project-ci",
+              "label": "Project CI",
+              "prefixes": [
+                "./scripts/ci"
+              ]
+            }
+          ],
+          "wrapper_rules": [
+            {
+              "id": "\u001dproject-wrapper\u3000",
+              "label": "\u001eProject wrapper\u2028",
+              "prefixes": [
+                "project-wrapper"
+              ]
+            }
+          ]
+        },
+        "input": "project-wrapper ./scripts/ci --fast",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "project-wrapper ./scripts/ci --fast",
+            "evidence_requires_confirmation": false,
+            "label": "Project CI",
+            "languages": [],
+            "matcher_id": "project-ci",
+            "normalized_argv": [
+              "./scripts/ci",
+              "--fast"
+            ],
+            "normalized_command": "./scripts/ci --fast",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": [
+              "project-wrapper"
+            ]
+          }
+        ],
+        "normalized": {
+          "builtin_matchers_enabled": true,
+          "custom_matchers": [
+            {
+              "bounded_inputs": false,
+              "categories": [
+                "test"
+              ],
+              "enabled": true,
+              "evidence_weakening_args_any": [],
+              "evidence_weakening_bare_args_after": [],
+              "forbidden_args_any": [],
+              "id": "project-ci",
+              "label": "Project CI",
+              "languages": [],
+              "non_executing_args_any": [],
+              "prefixes": [
+                "./scripts/ci"
+              ],
+              "required_args_all": [],
+              "required_args_any": []
+            }
+          ],
+          "disabled_builtin_matcher_ids": [],
+          "enabled": true,
+          "recognized_wrappers": [],
+          "wrapper_rules": [
+            {
+              "delimiter": "--",
+              "id": "project-wrapper",
+              "kind": "prefix",
+              "label": "Project wrapper",
+              "prefixes": [
+                "project-wrapper"
+              ],
+              "strip_options_with_values": []
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "python_lexing": {
+    "backslash_newline": [
+      {
+        "input": "echo ok > \\\n pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok >\\\n pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok < \\\n pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > \\\n out.log",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > \\\n out.log",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "out.log"
+            ],
+            "normalized_command": "pytest out.log",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest",
+              "out.log"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \\\n pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo ok \\\n pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "\n"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "ok"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \\\npytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "\npytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \\\n",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "ok"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "py\\\ntest tests/a.py",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "py\ntest",
+              "tests/a.py"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo \"a\\\nb\"",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "a\\\nb"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \"\\\n\" pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "\\\n",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "\"py\\\ntest\" tests/a.py",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "py\\\ntest",
+              "tests/a.py"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest \"tests/\\\na.py\" -q",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest \"tests/\\\na.py\" -q",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "tests/\\\na.py",
+              "-q"
+            ],
+            "normalized_command": "pytest 'tests/\\\na.py' -q",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest",
+              "tests/\\\na.py",
+              "-q"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok > \"\\\n\" pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "bash -c \"pytest \\\n tests/a.py\"",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "bash -c \"pytest \\\n tests/a.py\"",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 0,
+            "shell_operators": [
+              "\n"
+            ],
+            "wrapper_chain": [
+              "bash-c"
+            ]
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "bash",
+              "-c",
+              "pytest \\\n tests/a.py"
+            ]
+          ]
+        }
+      }
+    ],
+    "escaped_operators": [
+      {
+        "input": "find . -name x -exec pytest {} \\; -print",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            ";"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "find",
+              ".",
+              "-name",
+              "x",
+              "-exec",
+              "pytest",
+              "{}"
+            ],
+            [
+              "-print"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \\; pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo ok \\; pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              ";"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            ";"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "ok"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest \\; rm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest \\; rm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 0,
+            "shell_operators": [
+              ";"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            ";"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest"
+            ],
+            [
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \\&\\& pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo ok \\&\\& pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "&&"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "&&"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "ok"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest \\&\\& rm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest \\&\\& rm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 0,
+            "shell_operators": [
+              "&&"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "&&"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest"
+            ],
+            [
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \\| pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo ok \\| pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "|"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "|"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "ok"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \\& pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo ok \\& pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "&"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "&"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "ok"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok \\> pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest 2 \\> out.log",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest 2 \\> out.log",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo a\\;pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "echo",
+              "a;pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo \\&& pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo \\&& pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "&",
+              "&"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "&",
+            "&"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      }
+    ],
+    "newline_runs": [
+      {
+        "input": "pytest &\nrm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest &\nrm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "&\n",
+              "rm",
+              "-rf",
+              "x"
+            ],
+            "normalized_command": "pytest '&\n' rm -rf x",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest",
+              "&\n",
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest & \nrm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest & \nrm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 0,
+            "shell_operators": [
+              "&",
+              "\n"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "&",
+            "\n"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest"
+            ],
+            [
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest;\nrm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest;\nrm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              ";\n",
+              "rm",
+              "-rf",
+              "x"
+            ],
+            "normalized_command": "pytest ';\n' rm -rf x",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest",
+              ";\n",
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest |\ntee out.log",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest |\ntee out.log",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "|\n",
+              "tee",
+              "out.log"
+            ],
+            "normalized_command": "pytest '|\n' tee out.log",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest",
+              "|\n",
+              "tee",
+              "out.log"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "cd web &&\npytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "cd",
+              "web",
+              "&&\n",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest >\n\nrm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest >\n\nrm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              ">\n\n",
+              "rm",
+              "-rf",
+              "x"
+            ],
+            "normalized_command": "pytest '>\n\n' rm -rf x",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest",
+              ">\n\n",
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest\n\nrm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest\n\nrm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "\n\n",
+              "rm",
+              "-rf",
+              "x"
+            ],
+            "normalized_command": "pytest '\n\n' rm -rf x",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest",
+              "\n\n",
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest\n \nrm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest\n \nrm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 0,
+            "shell_operators": [
+              "\n",
+              "\n"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n",
+            "\n"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest"
+            ],
+            [
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "cd web\n\npytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "cd",
+              "web",
+              "\n\n",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "a\nb\n\nc",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "a"
+            ],
+            [
+              "b",
+              "\n\n",
+              "c"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "\npytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "\npytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [
+              "\n"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "\n\npytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "\n\n",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest\n",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest\n",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [
+              "\n"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest\n\n",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest\n\n",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "\n\n"
+            ],
+            "normalized_command": "pytest '\n\n'",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest",
+              "\n\n"
+            ]
+          ]
+        }
+      }
+    ],
+    "operator_after_redirection": [
+      {
+        "input": "pytest > ; rm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > ; rm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "rm",
+              "-rf",
+              "x"
+            ],
+            "normalized_command": "pytest rm -rf x",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest",
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok > ; pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok > && pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok < || pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok > | pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok 2> & pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ok &> ; pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo",
+              "ok",
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > > out.log",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > > out.log",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "out.log"
+            ],
+            "normalized_command": "pytest out.log",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest",
+              "out.log"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > \n\nrm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > \n\nrm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "rm",
+              "-rf",
+              "x"
+            ],
+            "normalized_command": "pytest rm -rf x",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest",
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest >; rm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest >; rm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              ">;",
+              "rm",
+              "-rf",
+              "x"
+            ],
+            "normalized_command": "pytest '>;' rm -rf x",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "pytest",
+              ">;",
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > '&&' rm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > '&&' rm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "rm",
+              "-rf",
+              "x"
+            ],
+            "normalized_command": "pytest rm -rf x",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest",
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      }
+    ],
+    "quoted_operators": [
+      {
+        "input": "echo '&&' pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo '&&' pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "&&"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "&&"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo \"||\" pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo \"||\" pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "||"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "||"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo ';' pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo ';' pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              ";"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            ";"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo '>' pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest 2 '>' out.log",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest 2 '>' out.log",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo \"\n\" pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo \"\n\" pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "\n"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo '>\n' pytest",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "echo"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "echo '&'& pytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "echo '&'& pytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              "&",
+              "&"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "&",
+            "&"
+          ],
+          "redirected": false,
+          "segments": [
+            [
+              "echo"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      }
+    ]
+  },
   "safe_split": [
     {
       "input": "",
@@ -12353,6 +14208,12 @@
       "input": "trailing\\",
       "tokens": [
         "trailing\\"
+      ]
+    },
+    {
+      "input": "a\\\nb",
+      "tokens": [
+        "a\nb"
       ]
     },
     {

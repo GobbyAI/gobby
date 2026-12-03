@@ -1,18 +1,18 @@
 //! `gruntime::classifier` matches Python's validation classifier for every vector
-//! `tests/config/generate_classifier_vectors.py` recorded, and lexes the commands
-//! Python's lexer misreads as a shell reads them: a redirection or operator before a
-//! newline, a blank line, a backslash-newline continuation and a quoted operator.
+//! `tests/config/generate_classifier_vectors.py` recorded, except that a redirection
+//! right before a newline keeps the next command.
 
 use anyhow::{Context, Result, ensure};
 use gobby_runtime::classifier::shlex::{
     ParsedShellCommand, has_shell_expansion, parse_shell_command, safe_split,
-    shell_command_segments, split,
+    shell_command_segments,
 };
 use gobby_runtime::classifier::{
     ValidationCommandMatch, ValidationDetectionConfig, classify_validation_command,
     classify_validation_segments, unwrap_env_tokens, unwrap_validation_launcher_tokens,
 };
 use serde::Deserialize;
+use serde_json::Value;
 
 const VECTORS: &str = include_str!("fixtures/classifier_vectors.json");
 
@@ -20,6 +20,8 @@ const VECTORS: &str = include_str!("fixtures/classifier_vectors.json");
 struct Vectors {
     classify: Vec<ClassifyCase>,
     parse: Vec<ParseCase>,
+    python_config: PythonConfig,
+    python_lexing: PythonLexing,
     safe_split: Vec<SafeSplitCase>,
     unwrap_env: Vec<EnvCase>,
     unwrap_launcher: Vec<LauncherCase>,
@@ -44,6 +46,45 @@ struct ParseCase {
     #[serde(default)]
     python_known_bad: bool,
     python_parsed: Option<ParsedShellCommand>,
+}
+
+/// Commands whose Python tokens lose quoting, escaping or newline runs, by topic.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PythonLexing {
+    backslash_newline: Vec<LexingCase>,
+    escaped_operators: Vec<LexingCase>,
+    newline_runs: Vec<LexingCase>,
+    operator_after_redirection: Vec<LexingCase>,
+    quoted_operators: Vec<LexingCase>,
+}
+
+#[derive(Deserialize)]
+struct LexingCase {
+    input: String,
+    matches: Vec<ValidationCommandMatch>,
+    parsed: ParsedShellCommand,
+}
+
+#[derive(Deserialize)]
+struct PythonConfig {
+    refused: Vec<RefusedConfig>,
+    trimmed: Vec<TrimmedConfig>,
+}
+
+#[derive(Deserialize)]
+struct RefusedConfig {
+    config: Value,
+    reason: String,
+}
+
+/// `normalized` is Python's dump of the validated `config`.
+#[derive(Deserialize)]
+struct TrimmedConfig {
+    config: Value,
+    input: String,
+    matches: Vec<ValidationCommandMatch>,
+    normalized: Value,
 }
 
 #[derive(Deserialize)]
@@ -212,74 +253,152 @@ fn newline_after_redirection_keeps_next_command() {
     );
 }
 
-#[test]
-fn continuation_lines_and_quoted_operators_read_as_a_shell_reads_them() {
-    let pytest_then_rm = || vec![strings(&["pytest"]), strings(&["rm", "-rf", "x"])];
-    // (command, its segments, the argv of each validation command it runs)
-    for (command, segments, validated) in [
-        // A backslash-newline joins lines, so the word after it is the redirection
-        // target or an argument of the same command, never a command of its own.
-        (
-            "echo ok > \\\n pytest",
-            vec![strings(&["echo", "ok"])],
-            vec![],
-        ),
-        (
-            "echo ok >\\\n pytest",
-            vec![strings(&["echo", "ok"])],
-            vec![],
-        ),
-        (
-            "echo ok < \\\n pytest",
-            vec![strings(&["echo", "ok"])],
-            vec![],
-        ),
-        (
-            "echo ok \\\n pytest",
-            vec![strings(&["echo", "ok", "pytest"])],
-            vec![],
-        ),
-        ("a\\\nb", vec![strings(&["ab"])], vec![]),
-        ("echo ok \\\n", vec![strings(&["echo", "ok"])], vec![]),
-        // Each newline is its own operator, after `&` and on a blank line alike, so
-        // `rm` is never folded into the pytest segment.
-        (
-            "pytest &\nrm -rf x",
-            pytest_then_rm(),
-            vec![strings(&["pytest"])],
-        ),
-        (
-            "pytest >\n\nrm -rf x",
-            pytest_then_rm(),
-            vec![strings(&["pytest"])],
-        ),
-        // A quoted operator is an ordinary word.
-        (
-            "echo '&&' pytest",
-            vec![strings(&["echo", "&&", "pytest"])],
-            vec![],
-        ),
-        (
-            "echo \"\n\" pytest",
-            vec![strings(&["echo", "\n", "pytest"])],
-            vec![],
-        ),
-    ] {
-        assert_eq!(shell_command_segments(command), segments, "{command:?}");
-        let argvs: Vec<Vec<String>> = classify_validation_segments(command, None)
-            .into_iter()
-            .map(|found| found.normalized_argv)
-            .collect();
-        assert_eq!(argvs, validated, "{command:?} validation commands");
+/// The differences from Python over `cases`, one line each.
+fn lexing_differences(cases: &[LexingCase]) -> Vec<String> {
+    let mut differences = Vec::new();
+    for case in cases {
+        let parsed = parse_shell_command(&case.input);
+        if parsed != case.parsed {
+            differences.push(format!(
+                "parse {:?}: native {:?} {:?}, Python {:?} {:?}",
+                case.input,
+                parsed.segments,
+                parsed.operators,
+                case.parsed.segments,
+                case.parsed.operators
+            ));
+        }
+        let matches = classify_validation_segments(&case.input, None);
+        if matches != case.matches {
+            differences.push(format!(
+                "classify {:?}: native {:?}, Python {:?}",
+                case.input,
+                argvs(&matches),
+                argvs(&case.matches)
+            ));
+        }
     }
-    assert_eq!(
-        parse_shell_command("pytest \\"),
-        ParsedShellCommand::default(),
-        "a trailing escape is still refused"
-    );
-    assert_eq!(
-        split("a\\\nb"),
-        Ok(strings(&["a\nb"])),
-        "shlex.split keeps CPython's escaped newline"
-    );
+    differences
+}
+
+fn argvs(matches: &[ValidationCommandMatch]) -> Vec<&[String]> {
+    matches
+        .iter()
+        .map(|found| found.normalized_argv.as_slice())
+        .collect()
+}
+
+#[test]
+fn escaped_operators_separate_and_redirect_as_python() -> Result<()> {
+    let cases = vectors()?.python_lexing.escaped_operators;
+    ensure!(!cases.is_empty(), "no escaped operator vectors");
+    let differences = lexing_differences(&cases);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn operator_after_redirection_is_its_target_as_python() -> Result<()> {
+    let cases = vectors()?.python_lexing.operator_after_redirection;
+    ensure!(!cases.is_empty(), "no redirection target vectors");
+    let differences = lexing_differences(&cases);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn backslash_newline_stays_in_words_as_python() -> Result<()> {
+    let cases = vectors()?.python_lexing.backslash_newline;
+    ensure!(!cases.is_empty(), "no backslash-newline vectors");
+    let differences = lexing_differences(&cases);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn newline_runs_are_one_token_as_python() -> Result<()> {
+    let cases = vectors()?.python_lexing.newline_runs;
+    ensure!(!cases.is_empty(), "no newline run vectors");
+    let differences = lexing_differences(&cases);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn quoted_operators_separate_and_redirect_as_python() -> Result<()> {
+    let cases = vectors()?.python_lexing.quoted_operators;
+    ensure!(!cases.is_empty(), "no quoted operator vectors");
+    let differences = lexing_differences(&cases);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn config_refuses_what_python_refuses() -> Result<()> {
+    let cases = vectors()?.python_config.refused;
+    ensure!(!cases.is_empty(), "no refused configuration vectors");
+    let differences: Vec<String> = cases
+        .into_iter()
+        .filter_map(|RefusedConfig { config, reason }| {
+            let shown = config.to_string();
+            match serde_json::from_value::<ValidationDetectionConfig>(config) {
+                Ok(_) => Some(format!("native accepts {shown}, Python: {reason}")),
+                Err(error) if error.to_string().contains(&reason) => None,
+                Err(error) => Some(format!("native refuses {shown}: {error}, Python: {reason}")),
+            }
+        })
+        .collect();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+fn ids_and_labels(config: &Value) -> Vec<(&Value, &Value)> {
+    ["custom_matchers", "wrapper_rules"]
+        .iter()
+        .filter_map(|key| config[key].as_array())
+        .flatten()
+        .map(|row| (&row["id"], &row["label"]))
+        .collect()
+}
+
+fn provenance(matches: &[ValidationCommandMatch]) -> Vec<(&str, &str, &[String])> {
+    matches
+        .iter()
+        .map(|found| {
+            (
+                found.matcher_id.as_str(),
+                found.label.as_str(),
+                found.wrapper_chain.as_slice(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn config_trims_ids_and_labels_as_python() -> Result<()> {
+    let cases = vectors()?.python_config.trimmed;
+    ensure!(!cases.is_empty(), "no trimmed configuration vectors");
+    let mut differences = Vec::new();
+    for case in cases {
+        let config: ValidationDetectionConfig = serde_json::from_value(case.config)
+            .with_context(|| format!("Python accepts {}", case.normalized))?;
+        let normalized = serde_json::to_value(&config)?;
+        if normalized != case.normalized {
+            differences.push(format!(
+                "config: native {:?}, Python {:?}",
+                ids_and_labels(&normalized),
+                ids_and_labels(&case.normalized)
+            ));
+        }
+        let matches = classify_validation_segments(&case.input, Some(&config));
+        if matches != case.matches {
+            differences.push(format!(
+                "classify: native {:?}, Python {:?}",
+                provenance(&matches),
+                provenance(&case.matches)
+            ));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
 }
