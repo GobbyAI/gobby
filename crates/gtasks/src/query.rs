@@ -235,15 +235,33 @@ pub struct QueueFilters<'a> {
 /// one snapshot (`storage/tasks/_queries.py:429-527`, `_aggregates.py:200-238`). `limit`
 /// slices as Python does: 0 is no limit, and a negative one drops that many from the end.
 pub async fn queue_page(
-    _client: &mut Client,
-    _queue: TaskQueue,
-    _filters: &QueueFilters<'_>,
-    _limit: i64,
-    _offset: usize,
+    client: &mut Client,
+    queue: TaskQueue,
+    filters: &QueueFilters<'_>,
+    limit: i64,
+    offset: usize,
 ) -> Result<TaskPage, Error> {
+    let transaction = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await?;
+    let ordered = queue_order(&transaction, queue, filters).await?;
+    let size = usize::try_from(limit.unsigned_abs()).unwrap_or(usize::MAX);
+    let end = match limit {
+        0 => ordered.len(),
+        1.. => ordered.len().min(offset.saturating_add(size)),
+        // A negative limit past `offset` is a negative slice end, counted from the last row.
+        _ if size > offset => ordered.len().saturating_sub(size - offset),
+        _ => offset - size,
+    };
+    let page = ordered.get(offset..end).unwrap_or_default();
+    let rows = hydrate(&transaction, page).await?;
+    transaction.commit().await?;
     Ok(TaskPage {
-        rows: Vec::new(),
-        total: 0,
+        rows,
+        total: i64::try_from(ordered.len()).unwrap_or(i64::MAX),
     })
 }
 
@@ -254,31 +272,61 @@ pub async fn queue_task_ids(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<String>, Error> {
-    let state = projected_state();
-    let ready = format!(
-        "WITH RECURSIVE ready_tasks(id, path, depth) AS (
-        SELECT t.id, ARRAY[t.id], 0 FROM tasks t
-        WHERE t.parent_task_id IS NULL AND ({state}) IN ('open', 'in_progress')
-        UNION ALL
-        SELECT t.id, rt.path || t.id, rt.depth + 1 FROM tasks t
-        JOIN ready_tasks rt ON t.parent_task_id = rt.id
-        WHERE ({state}) IN ('open', 'in_progress') AND rt.depth < 100 AND NOT t.id = ANY(rt.path)
-    ),"
-    );
-    let blocked = format!(
-        "SELECT t.id, t.parent_task_id, t.priority, t.created_at FROM tasks t
-        WHERE t.project_id = $1::text::uuid AND ({state}) = 'blocked'"
-    );
-    let (prefix, matching) = match queue {
-        TaskQueue::Ready => (
-            ready.as_str(),
-            "SELECT t.id, t.parent_task_id, t.priority, t.created_at FROM tasks t
-            JOIN ready_tasks rt ON t.id = rt.id WHERE t.project_id = $1::text::uuid",
-        ),
-        TaskQueue::Blocked => ("", blocked.as_str()),
+    let filters = QueueFilters {
+        project: Some(project),
+        ..QueueFilters::default()
     };
-    let ids = hierarchy_page(client, prefix, matching, &[&project], limit, offset).await?;
-    Ok(ids.into_iter().map(|id| id.to_string()).collect())
+    let ids = queue_order(client, queue, &filters).await?;
+    Ok(ids
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(Uuid::to_string)
+        .collect())
+}
+
+/// Every match of `filters` in a queue, in hierarchy order.
+pub(crate) async fn queue_order(
+    client: &impl GenericClient,
+    queue: TaskQueue,
+    filters: &QueueFilters<'_>,
+) -> Result<Vec<Uuid>, Error> {
+    let state = projected_state();
+    let (prefix, source) = match queue {
+        TaskQueue::Ready => (
+            format!(
+                "WITH RECURSIVE ready_tasks(id, path, depth) AS (
+                SELECT t.id, ARRAY[t.id], 0 FROM tasks t
+                WHERE t.parent_task_id IS NULL AND ({state}) IN ('open', 'in_progress')
+                UNION ALL
+                SELECT t.id, rt.path || t.id, rt.depth + 1 FROM tasks t
+                JOIN ready_tasks rt ON t.parent_task_id = rt.id
+                WHERE ({state}) IN ('open', 'in_progress')
+                  AND rt.depth < 100 AND NOT t.id = ANY(rt.path)
+                ),"
+            ),
+            "JOIN ready_tasks rt ON t.id = rt.id WHERE TRUE".to_owned(),
+        ),
+        TaskQueue::Blocked => (String::new(), format!("WHERE ({state}) = 'blocked'")),
+    };
+    let matching = format!(
+        "SELECT t.id, t.parent_task_id, t.priority, t.created_at FROM tasks t {source}
+         AND ($1::text IS NULL OR t.project_id = $1::text::uuid)
+         AND ($2::text IS NULL OR t.parent_task_id = $2::text::uuid)
+         AND ($3::integer IS NULL OR t.priority = $3)
+         AND ($4::text IS NULL OR t.task_type = $4)"
+    );
+    let [project, parent, task_type] = [filters.project, filters.parent, filters.task_type]
+        .map(|value| value.filter(|text| !text.is_empty()));
+    hierarchy_page(
+        client,
+        &prefix,
+        &matching,
+        &[&project, &parent, &filters.priority, &task_type],
+        usize::MAX,
+        0,
+    )
+    .await
 }
 
 async fn hierarchy_page(

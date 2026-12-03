@@ -74,6 +74,9 @@ fn readiness_matches_python() -> Result<()> {
     })
 }
 
+/// A listing case: its name, filters, limit and offset, then the page's ids and the total.
+type QueueCase<'a> = (&'a str, QueueFilters<'a>, i64, usize, &'a [&'a str], i64);
+
 /// The ids of a page, with each brief projection naming the same task.
 fn page_ids(page: &TaskPage) -> Vec<&str> {
     page.rows
@@ -120,7 +123,7 @@ fn ready_pages_match_python() -> Result<()> {
             ..all
         };
         let every: &[&str] = &[FOREIGN, ROOT, CHILD, BLOCKER];
-        let cases: [(&str, QueueFilters<'_>, i64, usize, &[&str], i64); 11] = [
+        let cases: [QueueCase<'_>; 11] = [
             ("project", project, 10, 0, &[ROOT, CHILD, BLOCKER], 3),
             ("every project", all, 10, 0, every, 4),
             ("empty texts", empty, 10, 0, every, 4),
@@ -158,7 +161,7 @@ fn blocked_pages_match_python() -> Result<()> {
             parent: Some(ROOT),
             ..project
         };
-        let cases: [(&str, QueueFilters<'_>, i64, usize, &[&str], i64); 4] = [
+        let cases: [QueueCase<'_>; 4] = [
             ("project", project, 20, 0, &[CHILD, BLOCKED], 2),
             ("every project", all, 20, 0, &[FOREIGN, CHILD, BLOCKED], 3),
             ("second page", project, 1, 1, &[BLOCKED], 2),
