@@ -816,7 +816,7 @@ fn v3_case(file: &str) -> (Value, Case) {
 async fn v2_down_cases_in_process() {
     let cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
-    assert_eq!(down.len(), 4, "the v2 corpus has four backend-down cases");
+    assert_eq!(down.len(), 5, "the v2 corpus has five backend-down cases");
     let home = tempfile::tempdir().expect("home");
     for case in down {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
@@ -831,7 +831,7 @@ async fn v2_down_cases_in_process() {
 async fn v2_proxy_driver_replay() {
     let cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
-    assert_eq!(cases.len(), 17, "the v2 corpus has seventeen cases");
+    assert_eq!(cases.len(), 18, "the v2 corpus has eighteen cases");
     let home = tempfile::tempdir().expect("home");
     for case in &cases {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded())

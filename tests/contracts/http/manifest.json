@@ -17,7 +17,8 @@
     "hooks_execute_replay.json",
     "hooks_execute_below_floor.json",
     "hooks_execute_bad_schema.json",
-    "startup_progress_backend_down.json"
+    "startup_progress_backend_down.json",
+    "runtime_signed_backend_down.json"
   ],
   "families": {
     "hooks": {
@@ -47,6 +48,10 @@
     "runtime_challenge": {
       "parity": "native",
       "origin": "gdaemon"
+    },
+    "runtime_signed": {
+      "parity": "native",
+      "origin": "python"
     },
     "auth": {
       "parity": "proxy",

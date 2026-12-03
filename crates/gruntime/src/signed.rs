@@ -1,20 +1,50 @@
 //! Signed requests for a spawned seat's restart and protected-run preflight (rulings R16, R24).
 //!
 //! The native twin of `src/gobby/runtime_grants/signed_request.py` and of
-//! `AuthService.admit_signed_request` (auth_service.py:495-535). Not built yet: no nonce is
-//! issued and no request is admitted.
+//! `AuthService.admit_signed_request` (auth_service.py:495-535). The seat asks for a single-use
+//! nonce, derives a key from its own capability signature, and MACs the operation, the request,
+//! the nonce and the payload. The daemon recomputes the signature from the payload.
+//!
+//! The store is one per process, as Python's is. A nonce can be spent only in the process that
+//! issued it, so the issuer and every spender engage the native path only while
+//! [`native_owner`] is true.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, Method};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::capability_signing_key::CapabilitySigningKey;
-use gobby_core::capability_token::TokenClaims;
+use gobby_core::capability_token::{AGENT_TOKEN_VERSION, TokenClaims, classify_agent_token};
+use gobby_core::json::{COMPACT, Json, dumps};
 use openssl::error::ErrorStack;
+use openssl::sha::sha256;
+use url::form_urlencoded;
 
+use crate::challenge::hmac_sha256;
+
+const LABEL: &str = "gobby-managed-signed-request-v1";
 pub const PAYLOAD_HEADER: &str = "x-gobby-signed-payload";
 pub const NONCE_HEADER: &str = "x-gobby-signed-nonce";
 pub const MAC_HEADER: &str = "x-gobby-signed-mac";
+
+/// Python's `NONCE_TTL_SECONDS` and `NONCE_CAPACITY`.
+const NONCE_TTL: Duration = Duration::from_secs(30);
+const NONCE_CAPACITY: usize = 256;
+
+/// Python's `_SIGNED_ROUTES`: the routes that take a signed request, and the operation each names.
+const SIGNED_ROUTES: [(Method, &str, &str); 2] = [
+    (Method::POST, "/api/admin/restart", "restart"),
+    (
+        Method::GET,
+        "/api/admin/cron/protected-runs",
+        "protected-runs",
+    ),
+];
 
 /// One request as the route received it. `now` is Unix seconds, against which the capability's
 /// expiry is read.
@@ -39,33 +69,122 @@ pub enum SignedVerdict {
     RunInactive,
 }
 
+/// A live nonce: when it expires, and the digest of the payload it was issued for.
+struct Issued {
+    expires_at: Instant,
+    payload: [u8; 32],
+}
+
 /// Single-use nonces, each bound to the payload it was issued for and valid for 30 seconds.
-pub struct SignedRequests;
+pub struct SignedRequests {
+    issued: Mutex<HashMap<String, Issued>>,
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+}
 
 impl SignedRequests {
     /// A store that reads its time from `clock`, which never goes back.
-    pub fn new(_clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
-        Self
+    pub fn new(clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self {
+            issued: Mutex::new(HashMap::new()),
+            clock: Box::new(clock),
+        }
     }
 
     /// A fresh nonce for `payload`, or `None` when the store is full.
-    pub fn issue(&self, _payload: &str) -> Result<Option<String>, ErrorStack> {
-        Ok(None)
+    pub fn issue(&self, payload: &str) -> Result<Option<String>, ErrorStack> {
+        let mut issued = self.issued.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = (self.clock)();
+        issued.retain(|_, nonce| now < nonce.expires_at);
+        if issued.len() >= NONCE_CAPACITY {
+            return Ok(None);
+        }
+        let mut bytes = [0u8; 32];
+        openssl::rand::rand_bytes(&mut bytes)?;
+        let nonce = URL_SAFE_NO_PAD.encode(bytes);
+        issued.insert(
+            nonce.clone(),
+            Issued {
+                expires_at: now + NONCE_TTL,
+                payload: sha256(payload.as_bytes()),
+            },
+        );
+        Ok(Some(nonce))
     }
 
-    /// `admit_signed_request`, in Python's order.
+    /// Spend `nonce`. A nonce is single-use whether or not it matches `payload`.
+    fn consume(&self, nonce: &str, payload: &str) -> bool {
+        let mut issued = self.issued.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = (self.clock)();
+        issued.remove(nonce).is_some_and(|entry| {
+            now < entry.expires_at
+                && openssl::memcmp::eq(&entry.payload, &sha256(payload.as_bytes()))
+        })
+    }
+
+    /// `admit_signed_request`, in Python's order. The MAC is checked before the nonce is spent, so
+    /// a forged request cannot burn a seat's nonce. `live` is the front door's capability
+    /// liveness, which reads a failed lookup as not live.
     pub async fn admit<F, Fut>(
         &self,
-        _request: &SignedRequest<'_>,
-        _key: Option<&CapabilitySigningKey>,
-        _live: F,
+        request: &SignedRequest<'_>,
+        key: Option<&CapabilitySigningKey>,
+        live: F,
     ) -> Result<SignedVerdict, ErrorStack>
     where
         F: FnOnce(TokenClaims) -> Fut,
         Fut: Future<Output = bool>,
     {
-        Ok(SignedVerdict::NotSigned)
+        let Some((method, path, operation)) = SIGNED_ROUTES
+            .iter()
+            .find(|(method, path, _)| method == request.method && *path == request.path)
+        else {
+            return Ok(SignedVerdict::NotSigned);
+        };
+        let payload = header(request.headers, PAYLOAD_HEADER);
+        let nonce = header(request.headers, NONCE_HEADER);
+        let presented = header(request.headers, MAC_HEADER);
+        let (Some(key), false) = (
+            key,
+            payload.is_empty() || nonce.is_empty() || presented.is_empty(),
+        ) else {
+            return Ok(SignedVerdict::Rejected);
+        };
+        let signed = format!("{AGENT_TOKEN_VERSION}.{payload}");
+        let signature = hmac_sha256(key.as_bytes(), signed.as_bytes())?;
+        let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(&signature));
+        let Ok(claims) = classify_agent_token(&token, Some(key), request.now) else {
+            return Ok(SignedVerdict::Rejected);
+        };
+        if !live(claims.clone()).await {
+            return Ok(SignedVerdict::RunInactive);
+        }
+        let expected = request_mac(
+            &request_key(&signature),
+            &MacFields {
+                operation,
+                method,
+                path,
+                query: request.query.unwrap_or_default(),
+                body: request.body,
+                nonce: &nonce,
+                payload: &payload,
+            },
+        )?;
+        let matches = expected.len() == presented.len()
+            && openssl::memcmp::eq(expected.as_bytes(), presented.as_bytes());
+        Ok(if matches && self.consume(&nonce, &payload) {
+            SignedVerdict::Admitted(claims)
+        } else {
+            SignedVerdict::Rejected
+        })
     }
+}
+
+/// A header as Starlette reads it: its first value, decoded as latin-1, or empty when absent.
+fn header(headers: &HeaderMap, name: &str) -> String {
+    headers.get(name).map_or_else(String::new, |value| {
+        value.as_bytes().iter().copied().map(char::from).collect()
+    })
 }
 
 /// Every field a relay could change.
@@ -80,25 +199,60 @@ pub struct MacFields<'a> {
     pub payload: &'a str,
 }
 
-/// Python's `derive_signed_request_key`.
-pub fn request_key(_signature: &[u8]) -> [u8; 32] {
-    [0; 32]
+/// Python's `derive_signed_request_key`. A digest, because the public challenge answers
+/// HMAC(signature, nonce) for any nonce a caller picks.
+pub fn request_key(signature: &[u8]) -> [u8; 32] {
+    sha256(&[LABEL.as_bytes(), signature].concat())
 }
 
 /// Python's `signed_request_mac`, as lowercase hex.
-pub fn request_mac(_key: &[u8], _fields: &MacFields<'_>) -> Result<String, ErrorStack> {
-    Ok(String::new())
+pub fn request_mac(key: &[u8], fields: &MacFields<'_>) -> Result<String, ErrorStack> {
+    let mut query: Vec<(String, String)> = form_urlencoded::parse(fields.query.as_bytes())
+        .into_owned()
+        .collect();
+    query.sort();
+    let text = |value: &str| Json::Str(value.to_owned());
+    let message = dumps(
+        &Json::Array(vec![
+            text(LABEL),
+            text(fields.operation),
+            text(fields.method.as_str()),
+            text(fields.path),
+            Json::Array(
+                query
+                    .iter()
+                    .map(|(name, value)| Json::Array(vec![text(name), text(value)]))
+                    .collect(),
+            ),
+            text(&hex(&sha256(fields.body))),
+            text(fields.nonce),
+            text(fields.payload),
+        ]),
+        COMPACT,
+    )
+    .expect("an array of strings always encodes");
+    Ok(hex(&hmac_sha256(key, message.as_bytes())?))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The process's one store, Python's `signed_request_nonces`.
 pub fn requests() -> &'static SignedRequests {
-    &SignedRequests
+    static REQUESTS: OnceLock<SignedRequests> = OnceLock::new();
+    REQUESTS.get_or_init(|| SignedRequests::new(Instant::now))
 }
 
-/// Record whether this process issues and spends the nonces.
-pub fn set_native_owner(_native: bool) {}
+static NATIVE_OWNER: AtomicBool = AtomicBool::new(false);
+
+/// Record whether this process issues and spends the nonces. The `runtime_signed` family sets it
+/// once, at activation.
+pub fn set_native_owner(native: bool) {
+    NATIVE_OWNER.store(native, Ordering::Release);
+}
 
 /// Whether this process issues and spends the nonces. While it is false, Python does.
 pub fn native_owner() -> bool {
-    false
+    NATIVE_OWNER.load(Ordering::Acquire)
 }
