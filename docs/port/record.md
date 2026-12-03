@@ -2711,6 +2711,8 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 - Pre-welcome input. Python starts reading application frames after its welcome and reconnect replay (`src/gobby/servers/websocket/server.py:392-413`, excerpt `03257e66ac22433f81538a344678ddabb8768249474a3be763fedc98dd428a91`). The verified Rust bridge observes public Close and EOF while awaiting the private welcome. It holds early frames within the existing queue limits and replays them after the welcome write and connect hooks. Overflow uses the existing queue close (ruling `47d4f8b6-a5af-41c2-a218-e85a7812f9b5`).
 
+- Confined bridge input (ruling `386df65b-91c1-41df-be4f-c75338e7d8de`). The bridge sends `Browser message refused` for text or binary input it cannot classify using strict JSON. This includes malformed input that Python's more permissive decoder accepted. Unconfined application frames retain their original bytes and opcode.
+
 <!-- gport:end debt:SEAM-WS -->
 
 ### GW-1: GW-1: native /mcp gateway with per-tool routing

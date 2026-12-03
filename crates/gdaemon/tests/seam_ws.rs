@@ -825,22 +825,25 @@ async fn confined_controls_and_claims_emit_identical_python_frame() {
 #[tokio::test]
 async fn confined_bridge_refuses_unclassifiable_frames() {
     let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
-    let (mut public, mut leg) = fixture.confined().await;
-    for frame in [
-        Message::binary(b"fixture".as_slice()),
-        Message::binary([0xff].as_slice()),
-        Message::text("fixture"),
-    ] {
-        public.send(frame).await;
-        let reply = tokio::select! {
-            reply = public.text("unclassifiable frame refusal") => reply,
-            _ = leg.next("unexpected relay") => panic!("unclassifiable frame reached the private connection"),
-        };
-        assert_eq!(reply, confined_refusal_frame());
+    let cookie = fixture.cookie.clone();
+    for private_confined in [true, false] {
+        let (mut public, mut leg) = fixture.open(&[("cookie", &cookie)], private_confined).await;
+        for frame in [
+            Message::binary(b"fixture".as_slice()),
+            Message::binary([0xff].as_slice()),
+            Message::text("fixture"),
+        ] {
+            public.send(frame).await;
+            let reply = tokio::select! {
+                reply = public.text("unclassifiable frame refusal") => reply,
+                _ = leg.next("unexpected relay") => panic!("unclassifiable frame reached the private connection"),
+            };
+            assert_eq!(reply, confined_refusal_frame());
+        }
+        let marker = Message::text(r#"{"type":"heartbeat","tag":"after refusal"}"#);
+        public.send(marker.clone()).await;
+        assert_eq!(leg.next("allowed frame after refusal").await, marker);
     }
-    let marker = Message::text(r#"{"type":"heartbeat","tag":"after refusal"}"#);
-    public.send(marker.clone()).await;
-    assert_eq!(leg.next("allowed frame after refusal").await, marker);
 }
 
 #[tokio::test]

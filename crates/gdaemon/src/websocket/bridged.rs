@@ -10,11 +10,10 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-use crate::websocket::broker::{Batch, MAX_QUEUED_BATCHES, MAX_QUEUED_BYTES};
+use crate::websocket::broker::{Batch, BridgeInput, MAX_QUEUED_BATCHES, MAX_QUEUED_BYTES};
 use crate::websocket::connection::Connection;
 use crate::websocket::dispatch::{Claims, Verified};
 use crate::websocket::registry::WsRegistry;
-use crate::websocket::subscriptions::is_subscription_control;
 use crate::websocket::transport_support::{close_frame, close_leg, send_leg};
 
 use super::leg_free::json_text;
@@ -188,9 +187,9 @@ impl NativeWs {
             tokio::select! {
                 message = public.next() => match message {
                     Some(Ok(Message::Text(text))) => {
-                        if let Some(app) = broker.receive(registration, text.as_str())
-                            && !claims.take(broker, registration, app.as_bytes()).await
-                            && !send_leg(leg_tx, Message::text(app.to_owned())).await
+                        if broker.receive_bridge(registration, BridgeInput::Text(text.as_str()))
+                            && !claims.take(broker, registration, text.as_bytes()).await
+                            && !send_leg(leg_tx, Message::Text(text)).await
                         {
                             let frame = close_frame(CloseCode::Error, BRIDGE_GONE);
                             broker.close(registration, frame);
@@ -198,10 +197,11 @@ impl NativeWs {
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
-                        let claimed = match json_text(&bytes) {
-                            Some(text) if is_subscription_control(&text) => {
-                                broker.receive(registration, &text).is_none()
-                            }
+                        let text = json_text(&bytes);
+                        if !broker.receive_bridge(registration, BridgeInput::Binary(text.as_deref())) {
+                            continue;
+                        }
+                        let claimed = match text {
                             Some(text) => claims.take(broker, registration, text.as_bytes()).await,
                             None => false,
                         };

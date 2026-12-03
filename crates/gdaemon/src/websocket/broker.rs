@@ -29,7 +29,9 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use super::dispatch::BROWSER_REFUSED;
-use super::subscriptions::{EntryMode, Inbound, SubscriptionState, parse_control};
+use super::subscriptions::{
+    EntryMode, Inbound, SubscriptionState, is_subscription_control, parse_control,
+};
 
 /// Whether a confined caller's frame meets Python's uniform refusal. Python answers invalid
 /// JSON and a non-object first, then holds the caller to its allow-list, which names no
@@ -39,6 +41,19 @@ fn confined_refusal(text: &str) -> bool {
         Ok(control) => control.is_some(),
         // The same object read as `parse_control`, so an escaped key is still an object.
         Err(_) => serde_json::from_str::<BTreeMap<String, &RawValue>>(text).is_ok(),
+    }
+}
+
+pub(super) enum BridgeInput<'a> {
+    Text(&'a str),
+    Binary(Option<&'a str>),
+}
+
+fn subscription_reply(state: &mut SubscriptionState, text: &str) -> Option<Utf8Bytes> {
+    match state.apply_subscription_request(text) {
+        Inbound::Application(_) => None,
+        Inbound::Ack(ack) => Some(Utf8Bytes::from(ack)),
+        Inbound::Rejected(error) => Some(Utf8Bytes::from_static(error)),
     }
 }
 
@@ -421,23 +436,52 @@ impl BroadcastBroker {
     /// change, and `None` is returned; an application frame is returned
     /// unchanged. A retired connection's frames are dropped.
     pub fn receive<'a>(&self, registration: &Registration, text: &'a str) -> Option<&'a str> {
+        self.receive_with(registration, |entry| {
+            if entry.confined && confined_refusal(text) {
+                Some(Utf8Bytes::from_static(BROWSER_REFUSED))
+            } else {
+                subscription_reply(&mut entry.state, text)
+            }
+        })
+        .then_some(text)
+    }
+
+    /// Apply broker controls and return whether the bridge may dispatch the frame.
+    pub(super) fn receive_bridge(
+        &self,
+        registration: &Registration,
+        input: BridgeInput<'_>,
+    ) -> bool {
+        self.receive_with(registration, |entry| {
+            if entry.confined {
+                let text = match input {
+                    BridgeInput::Text(text) => Some(text),
+                    BridgeInput::Binary(text) => text,
+                };
+                let allowed = text.is_some_and(|text| matches!(parse_control(text), Ok(None)));
+                return (!allowed).then(|| Utf8Bytes::from_static(BROWSER_REFUSED));
+            }
+            match input {
+                BridgeInput::Text(text) => subscription_reply(&mut entry.state, text),
+                BridgeInput::Binary(Some(text)) if is_subscription_control(text) => {
+                    subscription_reply(&mut entry.state, text)
+                }
+                BridgeInput::Binary(_) => None,
+            }
+        })
+    }
+
+    fn receive_with(
+        &self,
+        registration: &Registration,
+        reply: impl FnOnce(&mut Entry) -> Option<Utf8Bytes>,
+    ) -> bool {
         let mut entries = self.entries();
-        let entry = owned(&mut entries, registration)?;
-        if entry.confined && confined_refusal(text) {
-            let refusal = Utf8Bytes::from_static(BROWSER_REFUSED);
-            deliver(
-                &mut entries,
-                registration,
-                Batch::single(refusal),
-                None,
-                false,
-            );
-            return None;
-        }
-        let reply = match entry.state.apply_subscription_request(text) {
-            Inbound::Application(frame) => return Some(frame),
-            Inbound::Ack(ack) => Utf8Bytes::from(ack),
-            Inbound::Rejected(error) => Utf8Bytes::from_static(error),
+        let Some(entry) = owned(&mut entries, registration) else {
+            return false;
+        };
+        let Some(reply) = reply(entry) else {
+            return true;
         };
         deliver(
             &mut entries,
@@ -446,7 +490,7 @@ impl BroadcastBroker {
             None,
             false,
         );
-        None
+        false
     }
 
     /// Queues `batch` for every connection whose subscriptions select
