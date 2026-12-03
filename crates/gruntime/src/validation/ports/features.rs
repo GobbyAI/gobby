@@ -6,11 +6,12 @@ use super::{Port, ai, field, set, str_field, text};
 use crate::json::Json;
 use crate::validation::carrier;
 use crate::validation::interpret::{self, Refusal, value_error};
-use crate::validation::messages::{self, ErrorKind, LineError};
+use crate::validation::messages::{self, ErrorKind, LineError, Loc};
 use crate::validation::schema::{Node, member};
 
 const CANDIDATE: &str = "gobby.config.feature_base.FeatureCandidateConfig";
 const DAEMON: &str = "gobby.config.app.DaemonConfig";
+const REMOVED_SELECTOR: &str = "removed local: selector";
 
 pub(super) fn lookup(name: &str) -> Option<Port> {
     match name {
@@ -50,9 +51,8 @@ pub(super) fn populate_and_validate_candidates(
 /// re-raises its own `ValidationError`, whose lines pydantic reports as they are; the
 /// others are named together.
 ///
-/// Python looks for the selector text in `str(exc)`, which also quotes the (shortened)
-/// input. Only the errors' own text is searched here, so an input that merely contains
-/// that sentence is refused with the other message.
+/// Python looks for the selector text in `str(exc)`: the errors' own text, and the
+/// shortened input each one quotes.
 fn validate_feature_candidates(candidates: &[Json]) -> Result<Vec<Json>, Vec<LineError>> {
     let schema = &carrier().candidate;
     let Some(model) = schema.refs.get(CANDIDATE) else {
@@ -64,7 +64,11 @@ fn validate_feature_candidates(candidates: &[Json]) -> Result<Vec<Json>, Vec<Lin
         match interpret::validate_node(schema, model, candidate) {
             Ok(valid) => parsed.push(valid),
             Err(Refusal::Invalid(lines)) => {
-                if messages::detail(&lines).contains("removed local: selector") {
+                if messages::detail(&lines).contains(REMOVED_SELECTOR)
+                    || lines
+                        .iter()
+                        .any(|line| preview_names_selector(quoted_input(line, candidate)))
+                {
                     return Err(lines);
                 }
                 invalid.push(messages::value_repr(candidate));
@@ -84,6 +88,24 @@ fn validate_feature_candidates(candidates: &[Json]) -> Result<Vec<Json>, Vec<Lin
         )));
     }
     Ok(ai::dedupe_normalized_candidates(&parsed))
+}
+
+/// The input pydantic quotes for `line`: the named member's value, or the whole
+/// candidate when that member is missing or the candidate is a bare label.
+fn quoted_input<'a>(line: &LineError, candidate: &'a Json) -> &'a Json {
+    match line.loc.first() {
+        Some(Loc::Key(key)) => member(candidate, key).unwrap_or(candidate),
+        _ => candidate,
+    }
+}
+
+/// Whether pydantic-core's `input_value=` keeps the selector text: it quotes a repr of
+/// up to 50 bytes whole, and a longer one as its first 25 and last 24 bytes.
+fn preview_names_selector(input: &Json) -> bool {
+    let repr = messages::value_repr(input);
+    repr.match_indices(REMOVED_SELECTOR).any(|(start, found)| {
+        repr.len() <= 50 || start + found.len() <= 25 || start >= repr.len() - 24
+    })
 }
 
 /// `iter_feature_default_configs(DaemonConfig)`: the dump path of every feature section,
