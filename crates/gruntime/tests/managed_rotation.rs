@@ -1078,7 +1078,7 @@ async fn reuse_refuses_payload_dsn_host_or_db() -> Result<()> {
 }
 
 /// Three unrevoked bindings, one draining: the two-binding guard refuses as not live (:482).
-/// `rotate_principal` refuses while two bindings are active (baseline.sql:1517-1524), so the
+/// `rotate_principal` refuses while a predecessor drains (migration 466, lines 190-196), so the
 /// third row is written directly, a copy of the current binding at generation 3 with no role.
 #[tokio::test]
 async fn reuse_refuses_three_bindings() -> Result<()> {
@@ -1262,9 +1262,9 @@ async fn reuse_refuses_binding_revoked_between_reads() -> Result<()> {
     .await
 }
 
-/// Another process publishes a successor between the reads. The SQL rotates only with one
-/// active binding (baseline.sql:1517-1524), so the drain ends first: the predecessor is revoked
-/// and the current generation rotated to the next.
+/// Another process publishes a successor between the reads. The SQL refuses to rotate while a
+/// predecessor drains (migration 466, lines 293-297), so the drain ends first: the predecessor is
+/// revoked and the current generation rotated to the next.
 #[tokio::test]
 async fn reuse_refuses_successor_published_between_reads() -> Result<()> {
     database_case(async |db| {
@@ -1447,7 +1447,10 @@ async fn failed_reuse_guard_cannot_continue_to_issue_or_rotate() -> Result<()> {
 
 /// R28's zero-write split: the owner is not live (:620-621) and the SQL's lost race (:636-637)
 /// answer `None`; a predecessor bootstrap read failure raises before the SQL (:628-629, :682);
-/// `rotate` without a live binding refuses (:443-445). Nothing is written in any case.
+/// `rotate` without a live binding refuses (:443-445). Nothing is written in any case. Python's
+/// own pins: tests/storage/test_managed_capability_renewal.py:280-328 (an owner guard refusal
+/// answers `None` and leaves the bootstrap) and tests/storage/test_managed_rotation_drain.py:
+/// 277-319 (an unproven predecessor fails the owner guard and the bootstrap is unchanged).
 #[tokio::test]
 async fn rotation_zero_write_cases_touch_nothing() -> Result<()> {
     database_case(async |db| {
