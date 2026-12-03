@@ -8,8 +8,11 @@
 //! which carries the synthetic secrets and token.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, Permissions};
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::io;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -443,5 +446,164 @@ fn grant_file_escapes_non_ascii() -> Result<()> {
         "token escaped as Python escapes it"
     );
     assert!(written.ends_with("}\n"), "one trailing newline");
+    Ok(())
+}
+
+/// A launch path that is not UTF-8 refuses as invalid data and leaves nothing behind (R44.4):
+/// no directory, no `grant.json` and no `.grant-` temporary file. Python spells such a path
+/// with surrogate escapes; the native env holds UTF-8 text, so it refuses before the write.
+#[test]
+fn launch_non_utf8_paths_refuse_before_writing() -> Result<()> {
+    let document = grant_rewrite_vector()?;
+    let grant = launch_grant(&document)?;
+    let key = signing_key(&document)?;
+    let not_utf8 = OsStr::from_bytes(b"\xff-not-utf8");
+    let mut failures = Vec::new();
+    for case in ["dest_dir", "dest_dir_in_fresh_parent", "home", "gobby_home"] {
+        let work = tempfile::tempdir()?;
+        let odd = work.path().join(not_utf8);
+        let dest_dir = match case {
+            "dest_dir" => odd.clone(),
+            "dest_dir_in_fresh_parent" => work.path().join("fresh").join(not_utf8),
+            _ => work.path().join("execution"),
+        };
+        let home = if case == "home" { &odd } else { work.path() };
+        let gobby_home = if case == "gobby_home" {
+            &odd
+        } else {
+            work.path()
+        };
+        let refused = materialize_managed_launch(&LaunchRequest {
+            grant: &grant,
+            dest_dir: &dest_dir,
+            signing_key: &key,
+            deadline_seconds: 30.0,
+            now: at(grant.issued_at)?,
+            home,
+            gobby_home,
+        });
+        if !matches!(refused, Err(LaunchError::Io(io::ErrorKind::InvalidData))) {
+            failures.push(format!(
+                "{case}: a non-UTF-8 launch path refuses as invalid data, got {:?}",
+                refused.as_ref().err()
+            ));
+        }
+        let left = entries(work.path())?;
+        if !left.is_empty() {
+            failures.push(format!(
+                "{case}: the refusal leaves nothing behind, left {left:?}"
+            ));
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new(), "non-UTF-8 launch paths");
+    Ok(())
+}
+
+/// `HOME` and `GOBBY_HOME` are pathlib's non-strict `Path.resolve()` (launch.py:128-129, R44.6),
+/// which is `os.path.realpath(strict=False)`: symbolic links resolve along the existing prefix,
+/// through dangling and relative links, a missing name is kept as written, and `..` drops the
+/// name resolved so far. Python's `Path.resolve()` gave each expected value on the same layout.
+#[test]
+fn launch_env_resolves_paths_like_pathlib() -> Result<()> {
+    let document = grant_rewrite_vector()?;
+    let grant = launch_grant(&document)?;
+    let key = signing_key(&document)?;
+    let work = tempfile::tempdir()?;
+    let real = work.path().join("real");
+    fs::create_dir_all(real.join("inner"))?;
+    symlink(&real, work.path().join("link"))?;
+    symlink(real.join("inner"), work.path().join("nested"))?;
+    symlink(real.join("absent"), work.path().join("dangling"))?;
+    symlink("../real/inner/../absent", real.join("relative"))?;
+    // The tempdir sits under a symbolic link on some hosts (macOS `/var`), so the expected
+    // values hang off the canonical directory, as `os.path.realpath` spells it.
+    let canonical = fs::canonicalize(&real)?;
+    let cases = [
+        ("link/missing", "missing"),
+        ("nested/../missing", "missing"),
+        ("link/gone/../other", "other"),
+        ("dangling/leaf", "absent/leaf"),
+        ("link/relative/leaf", "absent/leaf"),
+    ];
+    let mut failures = Vec::new();
+    for (index, (raw, resolved)) in cases.into_iter().enumerate() {
+        let path = work.path().join(raw);
+        let launched = materialize_managed_launch(&LaunchRequest {
+            grant: &grant,
+            dest_dir: &work.path().join(format!("execution-{index}")),
+            signing_key: &key,
+            deadline_seconds: 30.0,
+            now: at(grant.issued_at)?,
+            home: &path,
+            gobby_home: &path,
+        })
+        .map_err(|error| anyhow!("{raw}: the launch must succeed: {error}"))?;
+        let expected = canonical.join(resolved);
+        let expected = expected
+            .to_str()
+            .ok_or_else(|| anyhow!("the tempdir is UTF-8"))?;
+        for key in ["HOME", "GOBBY_HOME"] {
+            let got = launched.env.get(key).map(String::as_str);
+            if got != Some(expected) {
+                failures.push(format!(
+                    "{raw}: {key} is {got:?}, Path.resolve() is {expected}"
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        failures,
+        Vec::<String>::new(),
+        "launch paths resolve as Path.resolve()"
+    );
+    Ok(())
+}
+
+/// Python's launch `grant.json` reaches the native rewrite through rotation while Python runs
+/// (R44.5): its exact launch bytes, with and without the capability token, are rewritten to
+/// Python's `rewrite_managed_grant_file` bytes.
+#[test]
+fn rewrite_accepts_python_launch_envelopes() -> Result<()> {
+    let document = grant_rewrite_vector()?;
+    let key = signing_key(&document)?;
+    let inputs = RewriteInputs::from_vector(&document)?;
+    let cases = document["cases"]
+        .as_array()
+        .ok_or_else(|| anyhow!("the grant-rewrite vector lists its cases"))?;
+    let names: Vec<&str> = cases
+        .iter()
+        .filter_map(|case| case["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["with_managed_api_token", "without_token"],
+        "both launch envelopes"
+    );
+    for case in cases {
+        let name = text(case, "name")?;
+        let launch_bytes = text(case, "launch_bytes")?;
+        let rewritten_bytes = text(case, "rewritten_bytes")?;
+        let carries_token =
+            serde_json::from_str::<Value>(launch_bytes)?["managed_api_token"].is_string();
+        let work = tempfile::tempdir()?;
+        let path = launch_envelope(
+            work.path(),
+            name,
+            launch_bytes,
+            octal(text(case, "launch_file_mode")?)?,
+        )?;
+        let rewritten = rewrite_managed_grant_file(
+            &path,
+            &inputs.rewrite(),
+            carries_token.then_some(key.as_slice()),
+            inputs.issued_at,
+        )
+        .map_err(|error| anyhow!("{name}: Python's launch envelope must be rewritten: {error}"))?;
+        assert_eq!(rewritten, path, "{name}: rewritten grant path");
+        assert!(
+            fs::read_to_string(&path).is_ok_and(|bytes| bytes == rewritten_bytes),
+            "{name}: rewritten grant.json bytes differ from Python's rewrite_managed_grant_file"
+        );
+    }
     Ok(())
 }
