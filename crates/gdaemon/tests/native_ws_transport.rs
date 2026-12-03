@@ -914,6 +914,93 @@ async fn bridge_ready_confines_browser_and_defaults_to_operator() {
 }
 
 #[tokio::test]
+async fn session_stop_request_preserves_python_bridge_admission_and_fanout() {
+    let mut h = Harness::start().await;
+    let generation = h.bind().await;
+    let ready = json!({
+        "type": "bridge_ready", "version": 1, "generation": generation,
+        "admitted": true, "confined": true,
+    });
+    let (stream, head, rest, mut browser_leg) = h
+        .open(BROWSER, &[], Some(Message::text(ready.to_string())))
+        .await;
+    let mut browser = Public::upgraded(stream, head, rest).await;
+    let (mut operator, mut operator_leg) = h.admit(BROWSER, &[]).await;
+    let (mut observer, mut observer_leg) = h.admit(BROWSER, &[]).await;
+    wait_connections(&h.broker, 3).await;
+    for public in [&mut operator, &mut observer] {
+        let subscribe = json!({"type": "subscribe", "events": ["*"]});
+        public.send(Message::text(subscribe.to_string())).await;
+        let ack: Value = serde_json::from_str(&public.text("operator subscription").await).unwrap();
+        assert_eq!(ack["type"], "subscribe_success");
+    }
+
+    let target = "32000000-0000-4000-8000-000000000007";
+    let request = json!({
+        "type": "stop_request", "session_id": target, "reason": "fixture stop",
+    });
+    browser.send(Message::text(request.to_string())).await;
+    assert_eq!(
+        browser_leg.next("confined stop request").await,
+        Message::text(request.to_string())
+    );
+    let refusal = json!({"type": "error", "message": "Browser message refused"});
+    browser_leg.send(Message::text(refusal.to_string())).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&browser.text("stop refusal").await).unwrap(),
+        refusal
+    );
+    assert!(
+        frames_before_marker(&mut observer, &mut observer_leg, "after refused stop")
+            .await
+            .is_empty()
+    );
+
+    operator.send(Message::text(request.to_string())).await;
+    assert_eq!(
+        operator_leg.next("admitted stop request").await,
+        Message::text(request.to_string())
+    );
+    let instant = "2026-01-01T00:00:00+00:00";
+    let response = json!({
+        "type": "stop_response", "session_id": target, "success": true, "signaled_at": instant,
+    });
+    let event = json!({
+        "type": "autonomous_event", "event": "stop_requested", "session_id": target,
+        "reason": "fixture stop", "source": "websocket", "timestamp": instant,
+    });
+    operator_leg.send(Message::text(response.to_string())).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&operator.text("stop acknowledgement").await).unwrap(),
+        response
+    );
+    h.publish(json!([publish_op(&event)])).await;
+    assert_eq!(
+        frames_before_marker(
+            &mut operator,
+            &mut operator_leg,
+            "after operator stop event"
+        )
+        .await,
+        texts(&[&event])
+    );
+    assert_eq!(
+        frames_before_marker(
+            &mut observer,
+            &mut observer_leg,
+            "after observer stop event"
+        )
+        .await,
+        texts(&[&event])
+    );
+    assert!(
+        frames_before_marker(&mut browser, &mut browser_leg, "after confined stop event")
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn bind_and_publish_admit_only_the_current_pair() {
     let mut h = Harness::start().await;
 

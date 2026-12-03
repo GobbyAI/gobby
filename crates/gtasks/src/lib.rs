@@ -7,6 +7,7 @@ mod ordering;
 pub mod query;
 pub mod refs;
 pub mod search;
+pub mod session_refs;
 
 pub use graph::{DependencyDirection, dependency_cycles, dependency_tree};
 pub use hub::list_cross_project_tasks;

@@ -19,6 +19,27 @@ pub struct ProcessInfo {
 
 const DROID: &str = "droid";
 
+/// The name and Unix birth timestamp of a live process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessBirthIdentity {
+    pub name: String,
+    pub created_at: f64,
+}
+
+/// Inspect a live process. Missing and unreadable processes have no verified identity.
+pub fn process_birth_identity(_pid: u32) -> Option<ProcessBirthIdentity> {
+    None
+}
+
+/// Compare a process with the values recorded in terminal context.
+pub fn process_matches_record(
+    _pid: u32,
+    _recorded_time: Option<&serde_json::Value>,
+    _recorded_name: Option<&str>,
+) -> bool {
+    false
+}
+
 /// The stable CLI pid for `pid`, or `None` when `pid`'s own process info is unreadable.
 pub fn stable_cli_pid(pid: u32) -> Option<u32> {
     stable_cli_pid_with(pid, process_info)

@@ -1,0 +1,884 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use gobby_core::admission::AgentClaims;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::browser::{
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
+use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::lifecycle::worker_exchange::{ExchangeDriver, Request as WorkerRequest};
+use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+use gobby_sessions::mutate::{status_effect_sink, update_status_in};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
+use http_body_util::BodyExt;
+use hyper::Request;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use super::stub_backend;
+
+const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3");
+const API_KEY: &str = "Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP";
+const USER: &str = "32000000-0000-4000-8000-000000000003";
+const MACHINE: &str = "32000000-0000-4000-8000-000000000004";
+const SESSION: &str = "32000000-0000-4000-8000-000000000001";
+const PROJECT: &str = "32000000-0000-4000-8000-000000000002";
+const FOREIGN_PROJECT: &str = "32000000-0000-4000-8000-000000000007";
+const RUN: &str = "32000000-0000-4000-8000-000000000008";
+const COOKIE: &str = "sessions-family-fixture-cookie";
+
+struct FailingCommsWorker(mpsc::UnboundedSender<Value>);
+
+impl WorkerChannel for FailingCommsWorker {
+    async fn exchange(
+        &mut self,
+        request: &[u8],
+        _reply_limit: usize,
+    ) -> Result<Vec<u8>, ChannelError> {
+        let frame: Value = serde_json::from_slice(request).expect("worker request frame");
+        assert_eq!(frame["command"], "invoke");
+        self.0
+            .send(frame["body"].clone())
+            .expect("test worker observer");
+        Ok(serde_json::to_vec(&json!({
+            "protocol_version": frame["protocol_version"],
+            "generation": frame["generation"],
+            "operation_id": frame["operation_id"],
+            "error": {"code": "op_failed", "message": "fixture comms failure"},
+        }))
+        .expect("worker reply frame"))
+    }
+}
+
+#[test]
+fn comms_worker_receives_only_native_commits() -> anyhow::Result<()> {
+    let Some(run) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    let mut seed = connect_readwrite_without_grant(run.url())?;
+    seed.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ('{USER}', 'sessions-worker@example.test', 'Synthetic', 'synthetic');
+         INSERT INTO machines (id, hostname, owner_user_id)
+         VALUES ('{MACHINE}', 'sessions-worker', '{USER}');
+         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'sessions-worker');
+         INSERT INTO sessions (id, machine_id, external_id, source, project_id, status, seq_num)
+         VALUES ('{SESSION}', '{MACHINE}', 'worker-fixture', 'codex', '{PROJECT}', 'active', 9);"
+    ))?;
+    drop(seed);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                run.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-test-sessions-worker".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let (frames, mut observed) = mpsc::unbounded_channel();
+            let (retire, _retirements) = mpsc::unbounded_channel();
+            let session = WorkerSession::new(1).expect("worker generation is nonzero");
+            let (driver, exchange) =
+                ExchangeDriver::spawn(FailingCommsWorker(frames), session, retire);
+            let sink = status_effect_sink(Arc::new(|_| {}), move |op, params| {
+                let reply = exchange
+                    .try_request(WorkerRequest::Invoke {
+                        op: op.into(),
+                        params,
+                        not_after: None,
+                    })
+                    .expect("the fixture worker accepts its one invocation");
+                tokio::spawn(async move {
+                    let _ = reply.await;
+                });
+            });
+            let python = Command::new("uv")
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+                .env("DATABASE_URL", run.url())
+                .env("GOBBY_TEST_PROTECT", "1")
+                .env("SES2_FIXTURE_SESSION", SESSION)
+                .args([
+                    "run",
+                    "--no-sync",
+                    "python",
+                    "-c",
+                    r#"
+import os
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.sessions import SessionManager
+
+db = PostgresHubDatabase(os.environ["DATABASE_URL"])
+try:
+    db.open()
+    row = SessionManager(db).update_status(os.environ["SES2_FIXTURE_SESSION"], "paused")
+    assert row is not None and row.status == "paused"
+finally:
+    db.close()
+"#,
+                ])
+                .output()?;
+            anyhow::ensure!(
+                python.status.success(),
+                "Python fixture status write: {}",
+                python.status
+            );
+            assert!(observed.try_recv().is_err());
+            let id: uuid::Uuid = SESSION.parse()?;
+            let timestamp = "2026-01-02T03:04:05.000678Z";
+            let rolled_back = pool
+                .transaction(None, async |tx| -> anyhow::Result<()> {
+                    update_status_in(
+                        tx,
+                        id,
+                        "active",
+                        Some(timestamp.parse()?),
+                        Arc::clone(&sink),
+                    )
+                    .await?;
+                    assert!(observed.try_recv().is_err());
+                    anyhow::bail!("fixture rollback")
+                })
+                .await
+                .expect_err("caller rolled back");
+            assert_eq!(rolled_back.to_string(), "fixture rollback");
+            assert!(observed.try_recv().is_err());
+            pool.transaction(None, async |tx| -> anyhow::Result<()> {
+                update_status_in(tx, id, "active", Some(timestamp.parse()?), sink).await?;
+                assert!(observed.try_recv().is_err());
+                Ok(())
+            })
+            .await?;
+            let frame = tokio::time::timeout(Duration::from_secs(5), observed.recv()).await?;
+            assert_eq!(
+                frame,
+                Some(json!({
+                    "op": "communications.session_status_transition",
+                    "params": {
+                        "session_id": SESSION, "project_id": PROJECT, "agent_run_id": null,
+                        "status": "active", "transitioned_at": timestamp, "seq_num": 9,
+                        "source": "codex", "session_ref": "sessions-worker#9",
+                    },
+                }))
+            );
+            driver.drain().await;
+            assert!(
+                observed.try_recv().is_err(),
+                "worker failure triggered a second invocation"
+            );
+            let status: String = pool
+                .get()
+                .await?
+                .query_one("SELECT status FROM sessions WHERE id = $1", &[&id])
+                .await?
+                .get(0);
+            assert_eq!(status, "active");
+            Ok::<_, anyhow::Error>(())
+        })?;
+    run.teardown()?;
+    Ok(())
+}
+
+struct FixtureKey;
+
+impl KeyResolver for FixtureKey {
+    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async {
+            Ok(Some(KeyIdentity {
+                user_id: USER.into(),
+                machine_id: MACHINE.into(),
+                key_id: "32000000-0000-4000-8000-000000000006".into(),
+            }))
+        })
+    }
+}
+
+struct FixtureCapability;
+
+impl AgentAuthority for FixtureCapability {
+    fn is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(claims.session_id == SESSION && claims.project_id == PROJECT) })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        reference: &'a str,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async move {
+            Ok((reference == SESSION && project_id == PROJECT).then(|| SESSION.to_owned()))
+        })
+    }
+}
+
+impl CapabilityLiveness for FixtureCapability {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async move { claims.session_id == SESSION && claims.project_id == PROJECT })
+    }
+}
+
+fn recording(name: &str) -> Value {
+    let file = Path::new(CORPUS).join(format!("{name}.json"));
+    serde_json::from_slice(&std::fs::read(&file).expect("read the Python session recording"))
+        .expect("parse the Python session recording")
+}
+
+async fn elected_request(
+    door: &FrontDoor,
+    case: &Value,
+    credential: Option<(&str, &str)>,
+) -> (u16, Value) {
+    let request = &case["request"];
+    let mut builder = Request::builder()
+        .method(request["method"].as_str().expect("recorded method"))
+        .uri(request["path"].as_str().expect("recorded path"))
+        .header("host", "localhost");
+    for (name, value) in request["headers"].as_object().expect("recorded headers") {
+        builder = builder.header(name, value.as_str().expect("recorded header value"));
+    }
+    if let Some((header, value)) = credential {
+        builder = builder.header(header, value);
+    }
+    let body = if request["body"].is_null() {
+        Body::empty()
+    } else {
+        builder = builder.header("content-type", "application/json");
+        Body::from(serde_json::to_vec(&request["body"]).expect("encode recorded request body"))
+    };
+    let request = builder.body(body).expect("request");
+    let response = door
+        .handle(request, "127.0.0.1:4000".parse().unwrap(), false)
+        .await;
+    let status = response.status().as_u16();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        if bytes.is_empty() {
+            Value::Null
+        } else {
+            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    });
+    (status, body)
+}
+
+fn context(home: &Path, pool: Arc<Pool>) -> Arc<FamilyContext> {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    Arc::new(FamilyContext::new(ContextParts {
+        publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(pool),
+        config,
+        home: home.to_path_buf(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Extensions::new(),
+    }))
+}
+
+fn with_sessions_hub(
+    test: impl AsyncFnOnce(&FrontDoor, &Arc<Pool>, &str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let Some(run) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    let home = tempfile::tempdir()?;
+    std::fs::write(home.path().join("machine_id"), MACHINE)?;
+    let mut seed = connect_readwrite_without_grant(run.url())?;
+    seed.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ('{USER}', 'sessions-family@example.test', 'Synthetic', 'synthetic');
+         INSERT INTO machines (id, hostname, owner_user_id)
+         VALUES ('{MACHINE}', 'sessions-family', '{USER}');
+         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'sessions-family'),
+            ('{FOREIGN_PROJECT}', 'sessions-family-foreign');"
+    ))?;
+    seed.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
+        &[&USER, &token_hash(COOKIE)],
+    )?;
+    drop(seed);
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Arc::new(Pool::build(
+                run.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-test-sessions".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?);
+            let auth = AuthState::new(
+                "fixture-backend-proof".into(),
+                Some(Arc::new(FixtureKey)),
+                home.path().join("bootstrap.yaml"),
+            )?;
+            let (claims, agent) = fixture_agent(home.path());
+            let browser_testing = Arc::new(BrowserTestingRegistry::new());
+            let confined = format!("gobby_session={}", browser_testing.mint(USER, &claims));
+            let mut state =
+                FrontDoorState::new("127.0.0.1:9".parse()?, BackendState::Down, Arc::new(auth))
+                    .with_credential_home(home.path().to_path_buf())
+                    .with_session_cookies(Arc::new(SessionCookieVerifier::new(Arc::clone(&pool))))
+                    .with_agent_authority(Arc::new(FixtureCapability))
+                    .with_browser_testing(
+                        BrowserTestingOwner::Native,
+                        browser_testing,
+                        Arc::new(FixtureCapability),
+                    );
+            state.context = context(home.path(), Arc::clone(&pool));
+            let table = RouteTable::new(
+                FAMILIES,
+                &BTreeMap::from([("sessions".into(), RouteBackend::Native)]),
+                &state,
+            );
+            let door = FrontDoor::new(state, table);
+            test(&door, &pool, &agent, &confined).await
+        })?;
+    run.teardown()?;
+    Ok(())
+}
+
+#[test]
+fn registration_at_the_front_door_matches_python() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, _, _| {
+        let cookie = format!("gobby_session={COOKIE}");
+        for (variant, credential) in [
+            ("api_key", ("authorization", API_KEY)),
+            ("cookie", ("cookie", cookie.as_str())),
+        ] {
+            let mut case = recording(&format!(
+                "sessions_http_admission_post_sessions_register_{variant}"
+            ));
+            case["request"]["body"]["project_id"] = json!(PROJECT);
+            let (status, body) = elected_request(door, &case, Some(credential)).await;
+            assert_eq!(
+                json!(status),
+                case["response"]["status"],
+                "{variant}: {body}"
+            );
+            let id: uuid::Uuid = body["id"]
+                .as_str()
+                .expect("registered session ID")
+                .parse()?;
+            let mut expected = case["response"]["body"].clone();
+            expected["id"] = json!(id);
+            expected["machine_id"] = json!(MACHINE);
+            assert_eq!(body, expected);
+            let stored = pool.get().await?.query_one(
+                    "SELECT external_id, project_id::text, machine_id::text, status FROM sessions WHERE id = $1", &[&id],
+                ).await?;
+            assert_eq!(
+                stored.get::<_, String>(0),
+                expected["external_id"].as_str().unwrap()
+            );
+            assert_eq!(stored.get::<_, String>(1), PROJECT);
+            assert_eq!(stored.get::<_, String>(2), MACHINE);
+            assert_eq!(stored.get::<_, String>(3), "active");
+            assert_eq!(
+                elected_request(door, &case, Some(credential)).await,
+                (status, body)
+            );
+        }
+        let mut missing = recording("sessions_http_register_no_external_id");
+        missing["request"]["body"]["project_id"] = json!(PROJECT);
+        missing["response"]["body"]["detail"][0]["input"] = missing["request"]["body"].clone();
+        assert_eq!(
+            elected_request(door, &missing, Some(("authorization", API_KEY))).await,
+            (422, missing["response"]["body"].clone())
+        );
+        let unknown = recording("sessions_http_register_unknown_project");
+        assert_eq!(
+            elected_request(door, &unknown, Some(("authorization", API_KEY))).await,
+            (500, unknown["response"]["body"].clone())
+        );
+        let count: i64 = pool
+            .get()
+            .await?
+            .query_one("SELECT count(*) FROM sessions", &[])
+            .await?
+            .get(0);
+        assert_eq!(count, 2);
+        Ok::<_, anyhow::Error>(())
+    })
+}
+
+#[test]
+fn reregistration_revives_only_the_resolved_http_caller() -> anyhow::Result<()> {
+    const OTHER: &str = "32000000-0000-4000-8000-000000000009";
+    with_sessions_hub(async |door, pool, _, _| {
+        let client = pool.get().await?;
+        client.batch_execute(&format!(
+            "INSERT INTO sessions
+                 (id, external_id, machine_id, source, project_id, seq_num, session_type, status, transcript_processed)
+             VALUES ('{SESSION}', 'expired-terminal', '{MACHINE}', 'codex', '{PROJECT}', 1, 'terminal', 'expired', true),
+                    ('{OTHER}', 'other-terminal', '{MACHINE}', 'codex', '{PROJECT}', 2, 'terminal', 'active', false);"
+        )).await?;
+        drop(client);
+        for (caller, expected_status, processed) in [
+            (None, "expired", true),
+            (Some("missing-project#999"), "expired", true),
+            (Some(OTHER), "expired", true),
+            (Some("sessions-family#1"), "active", false),
+        ] {
+            let mut case = json!({
+                "request": {
+                    "method": "POST",
+                    "path": "/api/sessions/register",
+                    "headers": {},
+                    "body": {"external_id": "expired-terminal", "source": "codex", "project_id": PROJECT}
+                }
+            });
+            if let Some(caller) = caller {
+                case["request"]["headers"]["X-Gobby-Session-Id"] = json!(caller);
+            }
+            assert_eq!(
+                elected_request(door, &case, Some(("authorization", API_KEY))).await,
+                (
+                    200,
+                    json!({
+                        "status": "registered",
+                        "external_id": "expired-terminal",
+                        "id": SESSION,
+                        "machine_id": MACHINE,
+                        "session_status": expected_status,
+                    })
+                ),
+                "caller {caller:?}",
+            );
+            let row = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT status, transcript_processed FROM sessions WHERE id = $1::text::uuid",
+                    &[&SESSION],
+                )
+                .await?;
+            assert_eq!(row.get::<_, String>(0), expected_status);
+            assert_eq!(row.get::<_, bool>(1), processed);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn expire_at_the_front_door_preserves_cross_project_admission_and_effects() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, agent, confined| {
+        let browser = format!("gobby_session={COOKIE}");
+        let credentials = [
+            ("agent_token", ("authorization", agent), "active"),
+            ("managed_cookie", ("cookie", confined), "active"),
+            ("api_key", ("authorization", API_KEY), "expired"),
+            ("cookie", ("cookie", browser.as_str()), "expired"),
+        ];
+        for (variant, credential, expected_status) in credentials {
+            let id = uuid::Uuid::new_v4();
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO sessions (id, machine_id, external_id, source, project_id, status)
+                 VALUES ($1, $2::text::uuid, $3, 'codex', $4::text::uuid, 'active')",
+                    &[&id, &MACHINE, &variant, &FOREIGN_PROJECT],
+                )
+                .await?;
+            let mut case = recording(&format!(
+                "sessions_http_admission_post_sessions_session_id_expire_{variant}"
+            ));
+            case["request"]["path"] = json!(format!("/api/sessions/{id}/expire"));
+            if expected_status == "expired" {
+                case["response"]["body"]["session_id"] = json!(id);
+            }
+            let (status, body) = elected_request(door, &case, Some(credential)).await;
+            assert_eq!(
+                json!(status),
+                case["response"]["status"],
+                "{variant}: {body}"
+            );
+            assert_eq!(body, case["response"]["body"], "{variant}");
+            let actual: String = pool
+                .get()
+                .await?
+                .query_one("SELECT status FROM sessions WHERE id = $1", &[&id])
+                .await?
+                .get(0);
+            assert_eq!(actual, expected_status, "{variant}");
+        }
+        Ok(())
+    })
+}
+
+fn fixture_agent(home: &Path) -> (AgentClaims, String) {
+    let sign_key = [0x52; 32];
+    write_capability_signing_key(home, &sign_key).expect("write synthetic signing key");
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let agent_claims = AgentClaims {
+        kind: "agent_run".into(),
+        session_id: SESSION.into(),
+        project_id: PROJECT.into(),
+        machine_id: MACHINE.into(),
+        agent_run_id: Some(RUN.into()),
+        managed_execution_id: None,
+        iat: now,
+        exp: now + 3600,
+    };
+    let agent = format!(
+        "Bearer {}",
+        mint_agent_token(
+            &sign_key,
+            &AgentTokenClaims {
+                session_id: SESSION,
+                project_id: PROJECT,
+                machine_id: MACHINE,
+                iat: agent_claims.iat,
+                exp: agent_claims.exp,
+                agent_run_id: Some(RUN),
+                managed_execution_id: None,
+                kind: Some("agent_run"),
+            }
+        ),
+    );
+    (agent_claims, agent)
+}
+
+#[tokio::test]
+async fn routes_match_session_admission_for_unbound_credentials() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(home.path().join("break_glass"))
+        .expect("private synthetic break-glass credential")
+        .write_all(b"fixture-break-glass")
+        .unwrap();
+    let tripwire = json!({
+        "response": {"status": 418, "headers": {"content-type": "application/json"}, "body": {"unexpected_proxy": true}}
+    });
+    let (backend, seen) = stub_backend(&tripwire).await;
+    let (agent_claims, agent) = fixture_agent(home.path());
+    let browser_testing = Arc::new(BrowserTestingRegistry::new());
+    let confined_cookie = format!(
+        "gobby_session={}",
+        browser_testing.mint(USER, &agent_claims)
+    );
+    let auth = AuthState::new(
+        "fixture-backend-proof".into(),
+        Some(Arc::new(FixtureKey)),
+        home.path().join("bootstrap.yaml"),
+    )
+    .expect("fixture auth state");
+    let state = FrontDoorState::new(backend, BackendState::Down, Arc::new(auth))
+        .with_credential_home(home.path().to_owned())
+        .with_agent_authority(Arc::new(FixtureCapability))
+        .with_browser_testing(
+            BrowserTestingOwner::Native,
+            browser_testing,
+            Arc::new(FixtureCapability),
+        );
+    let table = RouteTable::new(
+        FAMILIES,
+        &BTreeMap::from([("sessions".into(), RouteBackend::Native)]),
+        &state,
+    );
+    let door = FrontDoor::new(state, table);
+    let routes = [
+        "post_sessions_register",
+        "post_sessions_update_status",
+        "post_sessions_bulk_move",
+        "post_sessions_session_id_expire",
+        "post_sessions_session_id_release_composer",
+        "post_sessions_variables_get",
+        "post_sessions_variables_set",
+        "post_sessions_session_ref_dirty_path_approvals",
+        "post_sessions_session_ref_native_terminal_binding",
+        "post_sessions_session_id_stop",
+        "get_sessions_session_id_stop",
+        "delete_sessions_session_id_stop",
+    ];
+    let credentials = [
+        ("none", None),
+        ("api_key_selector", Some(("authorization", API_KEY))),
+        (
+            "break_glass_selector",
+            Some(("x-gobby-break-glass", "fixture-break-glass")),
+        ),
+        ("agent_token", Some(("authorization", agent.as_str()))),
+        ("managed_cookie", Some(("cookie", confined_cookie.as_str()))),
+    ];
+    for route in routes {
+        for (variant, credential) in credentials {
+            let name = format!("sessions_http_admission_{route}_{variant}");
+            let case = recording(&name);
+            if case["response"]["status"] == 200 {
+                // The GET-stop managed cookie probes stored signal state in the Hub fixture.
+                continue;
+            }
+            let (status, body) = elected_request(&door, &case, credential).await;
+            assert_eq!(json!(status), case["response"]["status"], "{name}: {body}");
+            assert_eq!(body, case["response"]["body"], "{name}");
+        }
+    }
+    let wrong = recording(
+        "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_wrong_break_glass",
+    );
+    let (status, body) = elected_request(
+        &door,
+        &wrong,
+        Some(("x-gobby-break-glass", "wrong-fixture-value")),
+    )
+    .await;
+    assert_eq!(json!(status), wrong["response"]["status"]);
+    assert_eq!(body, wrong["response"]["body"]);
+
+    let retired = json!({
+        "request": {"method": "POST", "path": "/api/sessions/statusline", "headers": {}, "body": {}}
+    });
+    let (status, body) = elected_request(&door, &retired, Some(("authorization", API_KEY))).await;
+    assert_eq!((status, body), (404, json!({"detail": "Not Found"})));
+    assert!(seen.lock().expect("fixture backend requests").is_empty());
+}
+#[test]
+fn mcp_registration_preserves_ambient_identity_and_revival() -> anyhow::Result<()> {
+    use gobby_core::mcp::ToolContext;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+
+    with_sessions_hub(async |_, pool, _, _| {
+        let client = pool.get().await?;
+        client.batch_execute(&format!(
+            "INSERT INTO sessions
+                 (id, external_id, machine_id, source, project_id, seq_num, session_type, status, transcript_processed)
+             VALUES ('{SESSION}', 'expired-terminal', '{MACHINE}', 'codex', '{PROJECT}', 1, 'terminal', 'expired', true);"
+        )).await?;
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        let canonical_ref = "sessions-family#1";
+        let caller_mismatch = |observed| {
+            json!({
+                "error": "Registration identity does not match the current MCP session.",
+                "error_code": "identity_mismatch",
+                "session_id": SESSION,
+                "session_ref": canonical_ref,
+                "canonical_external_id": "expired-terminal",
+                "observed_external_id": observed,
+            })
+        };
+        let registered = |status, terminal_binding: Value| {
+            json!({
+                "session_id": SESSION,
+                "session_ref": canonical_ref,
+                "external_id": "expired-terminal",
+                "status": status,
+                "source": "codex",
+                "project_id": PROJECT,
+                "terminal_binding": terminal_binding,
+            })
+        };
+
+        for (caller, external_id, project_id, expected, revived) in [
+            (
+                Some("missing-project#999"),
+                "expired-terminal",
+                PROJECT,
+                json!({
+                    "error": "Current MCP session could not be resolved.",
+                    "error_code": "ambient_session_not_found",
+                }),
+                false,
+            ),
+            (
+                Some(SESSION),
+                "different-id",
+                PROJECT,
+                caller_mismatch("different-id"),
+                false,
+            ),
+            (
+                Some(SESSION),
+                "expired-terminal",
+                FOREIGN_PROJECT,
+                caller_mismatch("expired-terminal"),
+                false,
+            ),
+            (
+                None,
+                "expired-terminal",
+                PROJECT,
+                registered(
+                    "expired",
+                    json!({
+                        "status": "unbound",
+                        "reason": "Repair requires the current MCP session.",
+                    }),
+                ),
+                false,
+            ),
+            (
+                Some(SESSION),
+                "expired-terminal",
+                PROJECT,
+                registered(
+                    "active",
+                    json!({
+                        "status": "unbound",
+                        "reason": "No unique verified native seat; operator terminal registration is required.",
+                        "terminal_id": null,
+                    }),
+                ),
+                true,
+            ),
+        ] {
+            let result = registry
+                .call(
+                    "gobby-sessions",
+                    "register_session",
+                    ToolContext {
+                        session_id: caller.map(str::to_owned),
+                        project_id: Some(PROJECT.into()),
+                        principal: Some(USER.into()),
+                        machine_id: Some(MACHINE.into()),
+                        ..ToolContext::default()
+                    },
+                    json!({
+                        "external_id": external_id,
+                        "source": "codex",
+                        "machine_id": MACHINE,
+                        "project_id": project_id,
+                    }),
+                )
+                .await;
+            assert_eq!(
+                result.as_ref().ok(),
+                Some(&expected),
+                "caller={caller:?} external_id={external_id} project={project_id}: {result:?}"
+            );
+            let row = client
+                .query_one(
+                    "SELECT id::text, project_id::text, status, transcript_processed FROM sessions",
+                    &[],
+                )
+                .await?;
+            assert_eq!(row.get::<_, String>(0), SESSION);
+            assert_eq!(row.get::<_, String>(1), PROJECT);
+            assert_eq!(
+                row.get::<_, String>(2),
+                if revived { "active" } else { "expired" }
+            );
+            assert_eq!(row.get::<_, bool>(3), !revived);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn mcp_status_line_checks_the_target_against_the_caller() -> anyhow::Result<()> {
+    use gobby_core::mcp::ToolContext;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+
+    const FOREIGN: &str = "32000000-0000-4000-8000-000000000009";
+    with_sessions_hub(async |_, pool, _, _| {
+        let client = pool.get().await?;
+        client.batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status_line)
+             VALUES ('{SESSION}', 'home-status', '{MACHINE}', 'codex', '{PROJECT}', 1, NULL),
+                    ('{FOREIGN}', 'away-status', '{MACHINE}', 'codex', '{FOREIGN_PROJECT}', 1, 'Untouched');"
+        )).await?;
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        let refusal = &recording("sessions_mcp_status_line_other_session")["response"];
+        for (credential, principal, agent_run_id) in [
+            ("agent", None, Some(RUN.into())),
+            ("API key", Some(USER.into()), None),
+        ] {
+            let caller = ToolContext {
+                session_id: Some(SESSION.into()),
+                project_id: Some(PROJECT.into()),
+                machine_id: Some(MACHINE.into()),
+                principal,
+                agent_run_id,
+                ..ToolContext::default()
+            };
+            for (target, expected) in [
+                (FOREIGN, refusal.clone()),
+                (
+                    SESSION,
+                    json!({"success": true, "session_id": SESSION, "status_line": credential}),
+                ),
+            ] {
+                let result = registry
+                    .call(
+                        "gobby-sessions",
+                        "set_status_line",
+                        caller.clone(),
+                        json!({"session_id": target, "status_line": credential}),
+                    )
+                    .await;
+                assert_eq!(
+                    result.as_ref().ok(),
+                    Some(&expected),
+                    "{credential} target={target}: {result:?}"
+                );
+            }
+            let foreign: String = client
+                .query_one(
+                    "SELECT status_line FROM sessions WHERE id = $1::text::uuid",
+                    &[&FOREIGN],
+                )
+                .await?
+                .get(0);
+            assert_eq!(foreign, "Untouched");
+            let home: String = client
+                .query_one(
+                    "SELECT status_line FROM sessions WHERE id = $1::text::uuid",
+                    &[&SESSION],
+                )
+                .await?
+                .get(0);
+            assert_eq!(home, credential);
+        }
+        Ok(())
+    })
+}

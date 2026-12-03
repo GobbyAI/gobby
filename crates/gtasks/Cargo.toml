@@ -35,3 +35,7 @@ path = "tests/refs.rs"
 [[test]]
 name = "reads"
 path = "tests/reads.rs"
+
+[[test]]
+name = "session_refs"
+path = "tests/session_refs.rs"

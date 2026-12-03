@@ -40,6 +40,9 @@ use tokio::net::TcpStream;
 
 #[path = "sessions_contract.rs"]
 mod sessions_contract;
+#[cfg(unix)]
+#[path = "sessions_family.rs"]
+mod sessions_family;
 
 /// The gdaemon-authored family: its typed 503 covers every proxied path, so it is not
 /// a `RouteFamily` and the parity precheck exempts it.
