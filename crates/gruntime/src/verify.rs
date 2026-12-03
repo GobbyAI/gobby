@@ -1,6 +1,7 @@
 //! Compare a proxied handshake without issuing a second PostgreSQL credential.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
@@ -10,6 +11,7 @@ use gobby_core::grant::{
     GRANT_VERSION, GrantBundle, GrantPrincipal, MACHINE_HEADER, PostgresCapability, PrincipalKind,
     deployment_token,
 };
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::ProxiedCheck;
 use serde::Deserialize;
 use serde_json::Value;
@@ -43,7 +45,11 @@ pub(crate) async fn check(
     {
         return ProxiedCheck::Skipped;
     }
-    match verify(state, parts, request, response).await {
+    // Without a pool there is no published state to recompute the grant from.
+    let Some(pool) = &state.pool else {
+        return ProxiedCheck::Skipped;
+    };
+    match verify(state, pool, parts, request, response).await {
         Ok(result) => result,
         Err(pointer) => ProxiedCheck::Mismatch(pointer.to_owned()),
     }
@@ -51,6 +57,7 @@ pub(crate) async fn check(
 
 async fn verify(
     state: &RuntimeState,
+    pool: &Arc<Pool>,
     parts: &Parts,
     request: &[u8],
     response: &[u8],
@@ -58,7 +65,7 @@ async fn verify(
     let token = deployment_token(&state.home);
     // Read one published snapshot before checking the grant. A revision move means
     // its original capabilities can no longer be recomputed from the active row.
-    let active = active_state(&state.pool, &token)
+    let active = active_state(pool, &token)
         .await
         .map_err(|_| "/grant/config_revision")?
         .ok_or("/grant/config_revision")?;
@@ -68,7 +75,7 @@ async fn verify(
         return Ok(ProxiedCheck::Skipped);
     }
     let request: HandshakeRequest = serde_json::from_slice(request).map_err(|_| "/request")?;
-    let fence = read_fence(&state.pool, &token)
+    let fence = read_fence(pool, &token)
         .await
         .map_err(|_| "/grant/deployment")?
         .ok_or("/grant/deployment")?;
@@ -133,7 +140,7 @@ async fn verify(
         PostgresCapability::Direct { .. } => return Err("/grant/expires_at"),
         _ => return Err("/grant/capabilities/postgres/valid_until"),
     }
-    let store = SecretStore::new(state.pool.clone(), state.home.clone());
+    let store = SecretStore::new(pool.clone(), state.home.clone());
     let secrets = active_secrets(&store, &token, &active)
         .await
         .map_err(|_| "/grant/capabilities")?;

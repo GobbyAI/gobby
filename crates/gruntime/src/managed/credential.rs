@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gobby_core::postgres_pool::{Pool, quote_identifier};
+use gobby_core::postgres_pool::{Pool, PoolError, quote_identifier};
 use gobby_core::schema::auth_schema_for;
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
@@ -44,6 +44,80 @@ pub enum CredentialError {
     /// A request the manager refuses before any hub call.
     #[error("{0}")]
     InvalidRequest(&'static str),
+    /// `Issuance` caused by a hub pool outage: Python's `CredentialIssuanceError` raised from
+    /// the outage (managed_credentials.py:222), or the driver's outage error where Python lets
+    /// it escape. The outage is the source, so [`is_pool_unavailable`] finds it.
+    #[error("managed credential issuance failed")]
+    IssuanceOutage(#[source] HubOutage),
+}
+
+/// A hub pool outage, as Python's `is_pool_unavailable` reads one. It carries nothing from the
+/// hub, and stands as the source of the error the outage caused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the hub pool is unavailable")]
+pub struct HubOutage;
+
+/// The SQLSTATEs outside classes 08, 40 and 53 that Python reads as an outage.
+const OUTAGE_SQLSTATES: [&str; 4] = ["57P01", "57P02", "57P03", "57P05"];
+
+/// The kinds of a SQLSTATE-less driver error that mean the connection is gone, as
+/// tokio-postgres renders them. They stand for Python's connection-outage messages.
+const CONNECTION_LOST: [&str; 4] = [
+    "connection closed",
+    "error communicating with the server",
+    "error connecting to server",
+    "timeout waiting for server",
+];
+
+/// Python's `is_pool_unavailable` (storage/hub/postgres_pool.py:114-142): `error` or any error in
+/// its source chain is a hub outage. A checkout the pool cannot serve is psycopg_pool's
+/// `PoolTimeout`, whether every slot is busy, the hub refuses connections or the session hook
+/// fails, since psycopg_pool discards a connection whose `configure` raises and keeps waiting;
+/// a closed pool is `PoolClosed`, which is not an outage. A driver error is an outage by its
+/// SQLSTATE class (08, 40, 53, and the shutdown and idle-session codes), or, without one, when
+/// the connection is gone.
+pub fn is_pool_unavailable(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error.is::<HubOutage>()
+            || error.downcast_ref::<PoolError>().is_some_and(pool_outage)
+            || error
+                .downcast_ref::<tokio_postgres::Error>()
+                .is_some_and(query_outage)
+    })
+}
+
+fn pool_outage(error: &PoolError) -> bool {
+    matches!(
+        error,
+        PoolError::AcquireTimeout
+            | PoolError::Unavailable { .. }
+            | PoolError::RuntimeRoleUnavailable { .. }
+    )
+}
+
+fn query_outage(error: &tokio_postgres::Error) -> bool {
+    match error.code() {
+        Some(state) => {
+            let code = state.code();
+            code.starts_with("08")
+                || code.starts_with("40")
+                || code.starts_with("53")
+                || OUTAGE_SQLSTATES.contains(&code)
+        }
+        None => {
+            let text = error.to_string();
+            error.is_closed() || CONNECTION_LOST.iter().any(|kind| text.starts_with(kind))
+        }
+    }
+}
+
+/// `Issuance`, or `IssuanceOutage` when `error` is a hub outage.
+pub(super) fn issuance(error: &(dyn std::error::Error + 'static)) -> CredentialError {
+    if is_pool_unavailable(error) {
+        CredentialError::IssuanceOutage(HubOutage)
+    } else {
+        CredentialError::Issuance
+    }
 }
 
 /// The managed owner kinds `issue` accepts (`issue_principal` and `issue_tool_principal`).
@@ -106,15 +180,60 @@ pub struct MaintenanceRequest {
     pub code_overlay_project_id: Option<Uuid>,
 }
 
-/// Why a step inside issuance's `try` failed: the hub's SQLSTATE when it refused, else nothing.
-/// It never holds the hub error, whose context can quote a statement.
+/// Why a step inside issuance's `try` failed: a hub outage, the hub's SQLSTATE when it refused,
+/// else nothing. It never holds the hub error, whose context can quote a statement.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
+    Outage,
     Hub(Option<SqlState>),
     Issuance,
 }
 
+impl Failure {
+    /// The failure where Python lets it escape, or wraps it in `CredentialIssuanceError`.
+    pub(super) fn into_issuance(self) -> CredentialError {
+        match self {
+            Self::Outage => CredentialError::IssuanceOutage(HubOutage),
+            Self::Hub(_) | Self::Issuance => CredentialError::Issuance,
+        }
+    }
+}
+
+impl From<tokio_postgres::Error> for Failure {
+    fn from(error: tokio_postgres::Error) -> Self {
+        if query_outage(&error) {
+            Self::Outage
+        } else {
+            Self::Hub(error.code().cloned())
+        }
+    }
+}
+
+impl From<PoolError> for Failure {
+    fn from(error: PoolError) -> Self {
+        if is_pool_unavailable(&error) {
+            Self::Outage
+        } else {
+            Self::Issuance
+        }
+    }
+}
+
 pub(super) fn hub(error: tokio_postgres::Error) -> Failure {
-    Failure::Hub(error.code().cloned())
+    Failure::from(error)
+}
+
+/// `issue`'s `except` arm (managed_credentials.py:205-222): the hub's `23505` and `42501` refuse
+/// as `Authorization`; anything else is `CredentialIssuanceError` raised from the failure.
+pub(super) fn issue_refusal(failure: Failure) -> CredentialError {
+    match failure {
+        Failure::Hub(Some(code))
+            if code == SqlState::UNIQUE_VIOLATION || code == SqlState::INSUFFICIENT_PRIVILEGE =>
+        {
+            CredentialError::Authorization
+        }
+        failure => failure.into_issuance(),
+    }
 }
 
 /// Python's `ManagedCredentialManager` for one machine: the hub pool, the hub conninfo the scoped
@@ -164,15 +283,7 @@ impl ManagedCredentials {
             Ok(credential) => Ok(credential),
             Err(failure) => {
                 self.roll_back(request.managed_execution_id, minted).await;
-                Err(match failure {
-                    Failure::Hub(Some(code))
-                        if code == SqlState::UNIQUE_VIOLATION
-                            || code == SqlState::INSUFFICIENT_PRIVILEGE =>
-                    {
-                        CredentialError::Authorization
-                    }
-                    _ => CredentialError::Issuance,
-                })
+                Err(issue_refusal(failure))
             }
         }
     }
@@ -188,7 +299,7 @@ impl ManagedCredentials {
     ) -> Result<ManagedCredential, Failure> {
         let execution = request.managed_execution_id;
         let (role_name, generation) = {
-            let client = self.pool.get().await.map_err(|_| Failure::Issuance)?;
+            let client = self.pool.get().await?;
             let auth = auth_schema(&client).await?;
             let row = match request.owner_kind {
                 OwnerKind::ToolChat => {
@@ -291,9 +402,9 @@ impl ManagedCredentials {
         drop(password);
         match issued {
             Ok(credential) => Ok(credential),
-            Err(_) => {
+            Err(failure) => {
                 self.roll_back(request.managed_execution_id, minted).await;
-                Err(CredentialError::Issuance)
+                Err(failure.into_issuance())
             }
         }
     }
@@ -309,7 +420,7 @@ impl ManagedCredentials {
     ) -> Result<MaintenanceCredential, Failure> {
         let execution = request.managed_execution_id;
         let (role_name, generation) = {
-            let client = self.pool.get().await.map_err(|_| Failure::Issuance)?;
+            let client = self.pool.get().await?;
             let auth = auth_schema(&client).await?;
             let row = client
                 .query_opt(
@@ -492,21 +603,15 @@ impl ManagedCredentials {
         &self,
         managed_execution_id: Uuid,
     ) -> Result<bool, CredentialError> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|_| CredentialError::Issuance)?;
-        let auth = auth_schema(&client)
-            .await
-            .map_err(|_| CredentialError::Issuance)?;
+        let client = self.pool.get().await.map_err(|error| issuance(&error))?;
+        let auth = auth_schema(&client).await.map_err(Failure::into_issuance)?;
         let row = client
             .query_one(
                 &format!("SELECT {auth}.release_forced_revocation($1)"),
                 &[&managed_execution_id],
             )
             .await
-            .map_err(|_| CredentialError::Issuance)?;
+            .map_err(|error| issuance(&error))?;
         let released: Option<bool> = row.try_get(0).map_err(|_| CredentialError::Issuance)?;
         Ok(released.unwrap_or(false))
     }
@@ -518,14 +623,8 @@ impl ManagedCredentials {
         &self,
         managed_execution_id: Uuid,
     ) -> Result<Option<i32>, CredentialError> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|_| CredentialError::Issuance)?;
-        let auth = auth_schema(&client)
-            .await
-            .map_err(|_| CredentialError::Issuance)?;
+        let client = self.pool.get().await.map_err(|error| issuance(&error))?;
+        let auth = auth_schema(&client).await.map_err(Failure::into_issuance)?;
         let rows = client
             .query(
                 &format!(
@@ -536,7 +635,7 @@ impl ManagedCredentials {
                 &[&self.machine_id],
             )
             .await
-            .map_err(|_| CredentialError::Issuance)?;
+            .map_err(|error| issuance(&error))?;
         let mut candidates = Vec::new();
         for row in &rows {
             let execution: Uuid = row.try_get(0).map_err(|_| CredentialError::Issuance)?;
@@ -553,21 +652,15 @@ impl ManagedCredentials {
 
     /// `heartbeat` (:123-128): `heartbeat_daemon(machine, 2 minutes)`.
     pub(super) async fn heartbeat(&self) -> Result<(), CredentialError> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|_| CredentialError::Issuance)?;
-        let auth = auth_schema(&client)
-            .await
-            .map_err(|_| CredentialError::Issuance)?;
+        let client = self.pool.get().await.map_err(|error| issuance(&error))?;
+        let auth = auth_schema(&client).await.map_err(Failure::into_issuance)?;
         client
             .query_one(
                 &format!("SELECT {auth}.heartbeat_daemon($1, interval '2 minutes')"),
                 &[&self.machine_id],
             )
             .await
-            .map_err(|_| CredentialError::Issuance)?;
+            .map_err(|error| issuance(&error))?;
         Ok(())
     }
 }

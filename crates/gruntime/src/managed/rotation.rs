@@ -19,8 +19,10 @@
 //!   rotation counts as done.
 //!
 //! A hub read or write that fails where Python lets the driver's error escape (the reuse and
-//! liveness reads, `cancel_principal_rotation`) answers `Credential(Issuance)`: native has no
-//! counterpart of a raw driver error, and the variant carries none of its text.
+//! liveness reads, `cancel_principal_rotation`) answers `Credential(Issuance)`, or
+//! `Credential(IssuanceOutage)` for a hub pool outage: native has no counterpart of a raw driver
+//! error, and the variant carries none of its text. A rotation whose `try` failed on an outage
+//! answers `IssuanceOutage`, so the retry reads it as transient, as Python's cause chain does.
 //!
 //! The fault seam: [`RotationProbe`] is awaited at each named [`RotationPoint`]. Production
 //! passes [`NoProbe`], which always answers `Ok`. A probe error at a point is that step's own
@@ -45,8 +47,8 @@ use super::bootstrap::{
     Bootstrap, execution_root, materialize_bootstrap, python_equals_int, replace_private_file,
 };
 use super::credential::{
-    CredentialError, IssueRequest, ManagedCredential, ManagedCredentials, OwnerKind, auth_schema,
-    scoped_dsn, validate_expiry,
+    CredentialError, Failure, HubOutage, IssueRequest, ManagedCredential, ManagedCredentials,
+    OwnerKind, auth_schema, is_pool_unavailable, scoped_dsn, validate_expiry,
 };
 use super::fromisoformat::fromisoformat_instant;
 use super::launch::{GrantRewrite, rewrite_managed_grant_file};
@@ -86,13 +88,27 @@ pub enum RotationError {
     /// A refusal of `issue`, `revoke` or the expiry check, or a hub failure Python lets escape.
     #[error(transparent)]
     Credential(#[from] CredentialError),
+    /// `Issuance` with Python's message, raised from a hub pool outage
+    /// (`raise CredentialIssuanceError(...) from error`, managed_credentials.py:682).
+    #[error("{0}")]
+    IssuanceOutage(&'static str, #[source] HubOutage),
 }
 
 impl RotationError {
-    /// `_transient_rotation_failure` (runner_init/servers.py:425-429) for the errors this module
-    /// raises: only the lost race is retried.
+    /// `_transient_rotation_failure` (runner_init/servers.py:426-430): the lost race, or a hub
+    /// pool outage anywhere in the error's source chain (`is_pool_unavailable`). Python's
+    /// `TimeoutError` arm has no producer on this path (R47.3).
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::LostRace)
+        matches!(self, Self::LostRace) || is_pool_unavailable(self)
+    }
+}
+
+/// `_rotate_if_generation`'s `raise CredentialIssuanceError(...) from error` (:682) for the
+/// failure that ended its `try`.
+pub(super) fn rotation_failure(failure: Failure) -> RotationError {
+    match failure {
+        Failure::Outage => RotationError::IssuanceOutage(ROTATION_FAILED, HubOutage),
+        Failure::Hub(_) | Failure::Issuance => RotationError::Issuance(ROTATION_FAILED),
     }
 }
 
@@ -208,9 +224,9 @@ impl BindingState {
     }
 }
 
-/// The hub failure Python lets escape as the driver's error.
-fn hub_failure<E>(_error: E) -> RotationError {
-    RotationError::Credential(CredentialError::Issuance)
+/// The hub failure Python lets escape as the driver's error; an outage stays an outage.
+fn hub_failure(failure: impl Into<Failure>) -> RotationError {
+    RotationError::Credential(failure.into().into_issuance())
 }
 
 fn owner_kind_text(kind: OwnerKind) -> &'static str {
@@ -281,9 +297,10 @@ impl ManagedCredentials {
             )
             .await;
         drop(password);
-        if let Ok(credential) = rotated {
-            return Ok(credential);
-        }
+        let failure = match rotated {
+            Ok(credential) => return Ok(credential),
+            Err(failure) => failure,
+        };
         if let Some(successor_generation) = successor {
             if let Some(payload) = predecessor_bootstrap {
                 let restored = match context.probe.reached(RotationPoint::Restore).await {
@@ -313,7 +330,7 @@ impl ManagedCredentials {
             )
             .await?;
         }
-        Err(RotationError::Issuance(ROTATION_FAILED))
+        Err(rotation_failure(failure))
     }
 
     /// The body of `_rotate_if_generation`'s `try`: `Ok(None)` when the SQL returns no row.
@@ -324,15 +341,16 @@ impl ManagedCredentials {
         minting: &Minting<'_>,
         successor: &mut Option<i32>,
         predecessor_bootstrap: &mut Option<Vec<u8>>,
-    ) -> Result<Option<ManagedCredential>, ()> {
+    ) -> Result<Option<ManagedCredential>, Failure> {
         let execution = minting.managed_execution_id;
         let grant_path = minting.bootstrap_path.with_file_name(GRANT_FILE);
         if grant_path.exists() {
-            *predecessor_bootstrap = Some(std::fs::read(minting.bootstrap_path).map_err(drop)?);
+            *predecessor_bootstrap =
+                Some(std::fs::read(minting.bootstrap_path).map_err(|_| Failure::Issuance)?);
         }
         let (role_name, generation) = {
-            let client = self.pool.get().await.map_err(drop)?;
-            let auth = auth_schema(&client).await.map_err(drop)?;
+            let client = self.pool.get().await?;
+            let auth = auth_schema(&client).await?;
             let Some(row) = client
                 .query_opt(
                     &format!(
@@ -346,24 +364,23 @@ impl ManagedCredentials {
                         &minting.password,
                     ],
                 )
-                .await
-                .map_err(drop)?
+                .await?
             else {
                 return Ok(None);
             };
-            let role_name: String = row.try_get(0).map_err(drop)?;
-            let generation: i32 = row.try_get(1).map_err(drop)?;
+            let role_name: String = row.try_get(0).map_err(|_| Failure::Issuance)?;
+            let generation: i32 = row.try_get(1).map_err(|_| Failure::Issuance)?;
             (role_name, generation)
         };
         *successor = Some(generation);
         let scoped = scoped_dsn(&self.hub_conninfo, &role_name, minting.password, execution)
-            .map_err(drop)?;
+            .map_err(|_| Failure::Issuance)?;
         minting
             .context
             .probe
             .reached(RotationPoint::Materialize)
             .await
-            .map_err(drop)?;
+            .map_err(|_| Failure::Issuance)?;
         let bootstrap_path = materialize_bootstrap(
             &self.runtime_root,
             &Bootstrap {
@@ -374,7 +391,7 @@ impl ManagedCredentials {
                 scoped_dsn: &scoped,
             },
         )
-        .map_err(drop)?;
+        .map_err(|_| Failure::Issuance)?;
         let credential = ManagedCredential {
             managed_execution_id: execution,
             role_name,
@@ -384,7 +401,9 @@ impl ManagedCredentials {
             bootstrap_path,
         };
         if predecessor_bootstrap.is_some() {
-            rewrite_launch_grant(&credential, &scoped, minting.context).await?;
+            rewrite_launch_grant(&credential, &scoped, minting.context)
+                .await
+                .map_err(|()| Failure::Issuance)?;
         }
         Ok(Some(credential))
     }
@@ -461,7 +480,7 @@ impl ManagedCredentials {
         probe
             .reached(RotationPoint::ReuseReread)
             .await
-            .map_err(hub_failure)?;
+            .map_err(|_| hub_failure(Failure::Issuance))?;
         let latest = self.binding_states(execution).await?;
         if latest != bindings || !self.rotation_owner_is_live(execution).await? {
             return Err(RotationError::Authorization(CHANGED));

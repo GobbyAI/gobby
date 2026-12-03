@@ -1,20 +1,26 @@
 //! Native `POST /api/runtime/handshake`: an API-key caller's handshake issues the
-//! interactive principal and the signed grant that `GET /api/runtime/config` presents.
-//! Mirrors `src/gobby/runtime_grants/handshake.py::HandshakeService.issue_for_operator`
-//! and the route in `src/gobby/servers/routes/runtime_handshake.py`.
+//! interactive principal, and an agent capability's handshake issues or rotates its managed
+//! principal, each with the signed grant its holder presents.
+//! Mirrors `src/gobby/runtime_grants/handshake.py::HandshakeService` (`issue_for_operator`,
+//! `issue_for_agent`), the route in `src/gobby/servers/routes/runtime_handshake.py` and the
+//! factory and issuer in `src/gobby/runner_init/servers.py`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::CACHE_CONTROL;
-use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{Extensions, HeaderMap, HeaderValue, Response, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::bootstrap::postgres_database_url_from_bootstrap_file;
+use gobby_core::capability_signing_key::read_capability_signing_key;
+use gobby_core::domain_error::http::python::hub_unavailable;
 use gobby_core::grant::presentation::sign_grant;
 use gobby_core::grant::{
     EXPECTED_API_CONTRACT, GRANT_VERSION, GrantBundle, GrantDeployment, GrantPrincipal,
@@ -26,7 +32,7 @@ use gobby_core::schema::auth_schema_for;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
@@ -35,10 +41,20 @@ use crate::RuntimeState;
 use crate::capabilities::capabilities_from_snapshot;
 use crate::config::{ActiveState, active_state, json_response};
 use crate::conninfo::Conninfo;
-use crate::grant::{grant_unavailable, internal, read_fence, unix_now};
+use crate::grant::{Fence, grant_unavailable, internal, read_fence, unix_now};
+use crate::managed::{
+    CredentialError, ManagedCredentials, OwnedGrantSigning, OwnerKind, ReuseRequest, RotationError,
+    is_pool_unavailable, issue_managed_with_retry,
+};
 use crate::secrets::{SecretError, SecretStore};
 
 pub(crate) const GRANT_TTL_SECONDS: i64 = 3600;
+
+/// The managed credential's lifetime `issue_grant_postgres` asks for (runner_init/servers.py:503).
+const MANAGED_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+/// The capability kind Python's maintenance branch issues for (handshake.py:169).
+const MAINTENANCE_KIND: &str = "maintenance";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,26 +67,100 @@ pub(crate) struct HandshakeRequest {
 
 pub(crate) async fn handshake(
     State(state): State<Arc<RuntimeState>>,
+    extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    match issue(&state, &headers, &body).await {
+    match serve(&state, &extensions, &headers, &body).await {
         Ok(reply) => reply,
         Err(reply) => *reply,
     }
 }
 
-async fn issue(
+/// A maintenance capability's handshake, which the family does not serve natively yet: it is
+/// left unclaimed and reaches Python.
+pub(crate) fn is_maintenance_handshake(parts: &Parts) -> bool {
+    parts.method == axum::http::Method::POST
+        && parts.uri.path() == crate::HANDSHAKE_PATH
+        && matches!(
+            parts.extensions.get::<Admission>(),
+            Some(Admission::Admitted(Caller::Agent(claims)))
+                if managed_kind(claims) == MAINTENANCE_KIND
+        )
+}
+
+/// `claims.kind or ("agent_run" if claims.agent_run_id is not None else "tool_chat")`
+/// (handshake.py:168).
+fn managed_kind(claims: &AgentClaims) -> &str {
+    match claims.kind.as_str() {
+        "" if claims.agent_run_id.is_some() => "agent_run",
+        "" => "tool_chat",
+        kind => kind,
+    }
+}
+
+/// The route (runtime_handshake.py:180-244) after admission: the body, the service
+/// (`{"detail": "handshake service unavailable"}` without one), the factory, then the
+/// caller's branch.
+async fn serve(
     state: &RuntimeState,
+    extensions: &Extensions,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response<Body>, Box<Response<Body>>> {
     let request: HandshakeRequest = serde_json::from_slice(body).map_err(|_| invalid_request())?;
+    let Some(pool) = state.pool.as_ref() else {
+        return Err(Box::new(handshake_unavailable()));
+    };
     let token = deployment_token(&state.home);
-    let fence = read_fence(&state.pool, &token)
-        .await
-        .map_err(internal)?
-        .ok_or_else(grant_unavailable)?;
+    let fence = signing_fence(pool, &token).await?;
+    let signing = Signing {
+        token: &token,
+        fence: &fence,
+    };
+    match extensions.get::<Admission>() {
+        Some(Admission::Admitted(Caller::Agent(claims))) => {
+            issue_for_agent(state, pool, signing, claims, &request).await
+        }
+        _ => issue_for_operator(state, pool, signing, headers, &request).await,
+    }
+}
+
+/// Python's `_handshake_factory` (runner_init/servers.py:690-713): the deployment's signing
+/// context. Its failures reach the app's catch-all handler (exception_handlers.py:74-134, R11,
+/// R47.1): a pool outage answers 503 "Hub temporarily unavailable", and a deployment without a
+/// signing context, or any other failure, 500 "Internal server error".
+async fn signing_fence(pool: &Pool, token: &str) -> Result<Fence, Box<Response<Body>>> {
+    match read_fence(pool, token).await {
+        Ok(Some(fence)) if !fence.secret.is_empty() => Ok(fence),
+        Ok(_) => Err(Box::new(internal(
+            "the active deployment has no grant signing context",
+        ))),
+        Err(error) if is_pool_unavailable(&*error) => {
+            eprintln!("gdaemon runtime: hub temporarily unavailable for the handshake");
+            let (status, body) = hub_unavailable();
+            Err(Box::new(json_response(status, body)))
+        }
+        Err(error) => Err(Box::new(internal(error))),
+    }
+}
+
+/// The deployment a grant is signed for.
+#[derive(Clone, Copy)]
+struct Signing<'a> {
+    token: &'a str,
+    fence: &'a Fence,
+}
+
+/// `issue_for_operator` (handshake.py:121-146) with `issue_grant_postgres`'s interactive branch.
+async fn issue_for_operator(
+    state: &RuntimeState,
+    pool: &Arc<Pool>,
+    signing: Signing<'_>,
+    headers: &HeaderMap,
+    request: &HandshakeRequest,
+) -> Result<Response<Body>, Box<Response<Body>>> {
+    let token = signing.token;
     let (local_machine, daemon_machine) = local_machine(&state.home)?;
     let forwarded = headers
         .get(MACHINE_HEADER)
@@ -82,7 +172,7 @@ async fn issue(
             "operator machine_id must match the authenticated machine",
         )));
     }
-    let Some(project) = admitted_project(&state.pool, &request.project_id).await? else {
+    let Some(project) = admitted_project(pool, &request.project_id).await? else {
         return Err(Box::new(rejection(
             "claims_mismatch",
             "project is not admitted",
@@ -95,21 +185,11 @@ async fn issue(
     };
 
     // Everything that can refuse without side effects runs before the principal is issued.
-    let active = active_state(&state.pool, &token)
-        .await
-        .map_err(internal)?
-        .ok_or_else(handshake_unavailable)?;
-    let database_url =
-        postgres_database_url_from_bootstrap_file(&state.home.join("bootstrap.yaml"))
-            .map_err(internal)?
-            .ok_or_else(handshake_unavailable)?;
-    let store = SecretStore::new(state.pool.clone(), state.home.clone());
-    let secrets = active_secrets(&store, &token, &active).await?;
-
+    let (published, hub) = published(state, pool, token).await?;
     let now = unix_now();
     let valid_until = now + GRANT_TTL_SECONDS;
     let principal = Principal {
-        token: &token,
+        token,
         machine: daemon_machine,
         project,
         session,
@@ -117,55 +197,251 @@ async fn issue(
         expires_at: UNIX_EPOCH
             + Duration::from_secs(u64::try_from(valid_until).unwrap_or_default()),
     };
-    let hub = hub_conninfo(&database_url)?;
-    let issued = issue_principal(&state.pool, &store, &principal, random_password()).await?;
+    let issued = issue_principal(pool, &published.store, &principal, random_password()).await?;
     let dsn = principal_dsn(hub, &issued.role_name, &issued.password);
-    let capabilities = capabilities_from_snapshot(
-        &active.document.active_values,
-        &secrets,
-        PostgresCapability::Direct {
-            dsn,
-            role_name: issued.role_name,
-            credential_generation: i64::from(issued.generation),
-            valid_until,
+    let postgres = PostgresCapability::Direct {
+        dsn,
+        role_name: issued.role_name,
+        credential_generation: i64::from(issued.generation),
+        valid_until,
+    };
+    let principal = GrantPrincipal {
+        kind: PrincipalKind::Interactive,
+        machine_id: request.machine_id.clone(),
+        project_id: request.project_id.clone(),
+        execution_id: None,
+        session_id: request.session_id.clone(),
+        code_overlay_project_id: overlay.map(|overlay| overlay.to_string()),
+    };
+    signed_reply(signing, &published, principal, postgres, now, valid_until)
+}
+
+/// What a grant is built from besides its principal: the published runtime state, its opened
+/// secrets and the secret store.
+struct Published {
+    active: ActiveState,
+    secrets: BTreeMap<String, Option<String>>,
+    store: SecretStore,
+}
+
+/// The published state a grant needs and the hub conninfo from the bootstrap file, read before
+/// any principal is issued: a missing snapshot
+/// or bootstrap database URL is the handshake service unavailable, and a URL libpq would
+/// refuse is refused here, so neither leaves a principal behind.
+async fn published(
+    state: &RuntimeState,
+    pool: &Arc<Pool>,
+    token: &str,
+) -> Result<(Published, Conninfo), Box<Response<Body>>> {
+    let active = active_state(pool, token)
+        .await
+        .map_err(internal)?
+        .ok_or_else(handshake_unavailable)?;
+    let database_url =
+        postgres_database_url_from_bootstrap_file(&state.home.join("bootstrap.yaml"))
+            .map_err(internal)?
+            .ok_or_else(handshake_unavailable)?;
+    let store = SecretStore::new(pool.clone(), state.home.clone());
+    let secrets = active_secrets(&store, token, &active).await?;
+    let hub = hub_conninfo(&database_url)?;
+    Ok((
+        Published {
+            active,
+            secrets,
+            store,
         },
+        hub,
+    ))
+}
+
+/// `GrantService.issue` (runtime_grants/service.py:241-269): the grant over the published
+/// snapshot, signed with the deployment's secret, in the route's no-store envelope.
+fn signed_reply(
+    signing: Signing<'_>,
+    published: &Published,
+    principal: GrantPrincipal,
+    postgres: PostgresCapability,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Response<Body>, Box<Response<Body>>> {
+    let capabilities = capabilities_from_snapshot(
+        &published.active.document.active_values,
+        &published.secrets,
+        postgres,
     );
     let grant = GrantBundle {
         version: GRANT_VERSION,
         api_contract: EXPECTED_API_CONTRACT,
-        config_revision: active.revision,
+        config_revision: published.active.revision,
         deployment: GrantDeployment {
-            token: token.clone(),
-            fencing_epoch: fence.epoch,
+            token: signing.token.to_owned(),
+            fencing_epoch: signing.fence.epoch,
         },
         schema_identity: expected_schema_identity(),
-        principal: GrantPrincipal {
-            kind: PrincipalKind::Interactive,
-            machine_id: request.machine_id.clone(),
-            project_id: request.project_id.clone(),
-            execution_id: None,
-            session_id: request.session_id.clone(),
-            code_overlay_project_id: overlay.map(|overlay| overlay.to_string()),
-        },
+        principal,
         capabilities,
-        issued_at: now,
-        expires_at: valid_until,
+        issued_at,
+        expires_at,
         payload_checksum: String::new(),
         signature: String::new(),
     };
-    let grant = sign_grant(&grant, fence.secret.as_bytes()).map_err(internal)?;
+    let grant = sign_grant(&grant, signing.fence.secret.as_bytes()).map_err(internal)?;
     let mut reply = json_response(
         StatusCode::OK,
         json!({
             "grant": grant,
-            "deployment_token": token,
-            "fencing_epoch": fence.epoch,
+            "deployment_token": signing.token,
+            "fencing_epoch": signing.fence.epoch,
         }),
     );
     reply
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(reply)
+}
+
+/// `issue_for_agent` (handshake.py:148-178) with `issue_grant_postgres`'s managed branch
+/// (runner_init/servers.py:540-574): the body names the claims' machine and project, the kind
+/// is managed, the execution and session come from the claims (never the body), and the
+/// principal is issued, reused or rotated by `_issue_managed_with_retry`. The grant lives at
+/// most an hour, the token's remaining lifetime and the credential's (handshake.py:222-229).
+async fn issue_for_agent(
+    state: &RuntimeState,
+    pool: &Arc<Pool>,
+    signing: Signing<'_>,
+    claims: &AgentClaims,
+    request: &HandshakeRequest,
+) -> Result<Response<Body>, Box<Response<Body>>> {
+    if claims.machine_id != request.machine_id || claims.project_id != request.project_id {
+        return Err(Box::new(rejection(
+            "claims_mismatch",
+            "body machine_id/project_id must equal verified claims",
+        )));
+    }
+    let (kind, owner_kind) = match managed_kind(claims) {
+        "agent_run" => (PrincipalKind::AgentRun, OwnerKind::AgentRun),
+        "tool_chat" => (PrincipalKind::ToolChat, OwnerKind::ToolChat),
+        // The family leaves a maintenance capability's handshake unclaimed, for Python.
+        MAINTENANCE_KIND => {
+            return Err(Box::new(internal(
+                "a maintenance handshake reached the native handler",
+            )));
+        }
+        _ => {
+            return Err(Box::new(rejection(
+                "claims_mismatch",
+                "capability token kind is not managed",
+            )));
+        }
+    };
+    // `claims.agent_run_id or claims.managed_execution_id`.
+    let Some(execution) = claims
+        .agent_run_id
+        .as_deref()
+        .filter(|run| !run.is_empty())
+        .or(claims.managed_execution_id.as_deref())
+    else {
+        return Err(Box::new(rejection(
+            "claims_mismatch",
+            "managed grant requires execution and session identity",
+        )));
+    };
+
+    let (published, hub) = published(state, pool, signing.token).await?;
+    let (_, daemon_machine) = local_machine(&state.home)?;
+    let (Ok(execution_id), Ok(session_id), Ok(project_id)) = (
+        Uuid::parse_str(execution),
+        Uuid::parse_str(&claims.session_id),
+        Uuid::parse_str(&claims.project_id),
+    ) else {
+        return Err(Box::new(credential_failed()));
+    };
+    let credentials = Arc::new(ManagedCredentials::new(
+        pool.clone(),
+        hub.render(),
+        daemon_machine,
+        managed_runtime_root(&state.home),
+    ));
+    let launch_signing = OwnedGrantSigning {
+        deployment_token: signing.token.to_owned(),
+        fencing_epoch: signing.fence.epoch,
+        signing_secret: signing.fence.secret.clone(),
+        signing_key: read_capability_signing_key(&state.home)
+            .ok()
+            .map(|key| key.as_bytes().to_vec()),
+    };
+    let credential = issue_managed_with_retry(
+        credentials,
+        ReuseRequest {
+            managed_execution_id: execution_id,
+            owner_kind,
+            session_id,
+            project_id,
+        },
+        SystemTime::now() + MANAGED_CREDENTIAL_LIFETIME,
+        Some(launch_signing),
+    )
+    .await
+    .map_err(|error| Box::new(managed_refusal(&error)))?;
+    let dsn = bootstrap_dsn(&credential.bootstrap_path).ok_or_else(credential_failed)?;
+    let valid_until = credential
+        .expires_at
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .ok_or_else(credential_failed)?;
+    let now = unix_now();
+    let ttl = GRANT_TTL_SECONDS
+        .min((claims.exp - now).max(1))
+        .min((valid_until - now).max(1));
+    let postgres = PostgresCapability::Direct {
+        dsn,
+        role_name: credential.role_name,
+        credential_generation: i64::from(credential.credential_generation),
+        valid_until,
+    };
+    let principal = GrantPrincipal {
+        kind,
+        machine_id: claims.machine_id.clone(),
+        project_id: claims.project_id.clone(),
+        execution_id: Some(execution.to_owned()),
+        session_id: Some(claims.session_id.clone()),
+        code_overlay_project_id: None,
+    };
+    signed_reply(
+        signing,
+        &published,
+        principal,
+        postgres,
+        now,
+        (now + ttl).min(valid_until),
+    )
+}
+
+/// `<gobby home>/runtime/managed-executions` (runner_init/storage.py:218-222).
+fn managed_runtime_root(home: &Path) -> PathBuf {
+    home.join("runtime").join("managed-executions")
+}
+
+/// `_managed_bootstrap_dsn` (runner_init/servers.py:674-676): the bootstrap's `database_url`.
+fn bootstrap_dsn(bootstrap_path: &Path) -> Option<String> {
+    let payload: Value = serde_json::from_slice(&std::fs::read(bootstrap_path).ok()?).ok()?;
+    payload["database_url"].as_str().map(str::to_owned)
+}
+
+/// `issue_grant_postgres`'s `except` arms (runner_init/servers.py:558-574): an authorization
+/// refusal is a claim mismatch with its message, anything else the generic issuance failure.
+fn managed_refusal(error: &RotationError) -> Response<Body> {
+    match error {
+        RotationError::Authorization(_)
+        | RotationError::Credential(CredentialError::Authorization) => {
+            rejection("claims_mismatch", &error.to_string())
+        }
+        _ => {
+            eprintln!("gdaemon runtime: grant credential issuance failed: {error}");
+            credential_failed()
+        }
+    }
 }
 
 /// The daemon's own machine, as the file and as the UUID the issuer keys on.

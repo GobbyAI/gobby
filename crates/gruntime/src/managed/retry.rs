@@ -1,18 +1,15 @@
-//! `_issue_managed_with_retry` (src/gobby/runner_init/servers.py:421-469): issue or rotate a
+//! `_issue_managed_with_retry` (src/gobby/runner_init/servers.py:433-482): issue or rotate a
 //! managed principal, retrying transient failures in-request after Python's backoff
 //! (`_ROTATION_RETRY_DELAYS_SECONDS`, :423), and a final attempt after the last pause.
 //!
 //! Python runs the handshake's issuance synchronously in a worker thread, so a client that goes
-//! away never cancels it (its rollback included). The inputs are owned so the issuance can run
-//! on a task the request's cancellation cannot drop.
-//!
-//! Stub (plan commit 12): one attempt, inline. Commit 13 adds the retry loop, the transient
-//! classification (`_transient_rotation_failure`, :425-429) and the detached task.
+//! away never cancels it (its rollback included). The issuance here runs on its own task, which
+//! the request only awaits: dropping the request leaves the task, and its compensation, running.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use super::credential::{ManagedCredential, ManagedCredentials};
+use super::credential::{CredentialError, ManagedCredential, ManagedCredentials};
 use super::rotation::{GrantSigning, NoProbe, ReuseRequest, RotationContext, RotationError};
 
 /// `_ROTATION_RETRY_DELAYS_SECONDS` (runner_init/servers.py:423), Python's constants.
@@ -43,18 +40,110 @@ impl OwnedGrantSigning {
     }
 }
 
-/// `_issue_managed_with_retry`: each attempt is [`ManagedCredentials::issue_or_rotate`].
+/// `_issue_managed_with_retry`: each attempt is [`ManagedCredentials::issue_or_rotate`]; an
+/// attempt that fails transiently ([`RotationError::is_transient`]) is retried after each of
+/// [`ROTATION_RETRY_DELAYS`], then once more, and any other failure is returned as raised.
+///
+/// The attempts run on a spawned task the returned future only awaits, so a caller that is
+/// dropped never cancels an issuance or rotation half way through.
 pub async fn issue_managed_with_retry(
     credentials: Arc<ManagedCredentials>,
     request: ReuseRequest,
     expires_at: SystemTime,
     signing: Option<OwnedGrantSigning>,
 ) -> Result<ManagedCredential, RotationError> {
-    let context = RotationContext {
-        signing: signing.as_ref().map(OwnedGrantSigning::borrowed),
-        probe: &NoProbe,
-    };
+    let issuance = tokio::spawn(async move {
+        let context = RotationContext {
+            signing: signing.as_ref().map(OwnedGrantSigning::borrowed),
+            probe: &NoProbe,
+        };
+        retried(&credentials, &request, expires_at, &context).await
+    });
+    match issuance.await {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // Only a runtime shutting down cancels the task; nothing is left to answer.
+        Err(_) => Err(RotationError::Credential(CredentialError::Issuance)),
+    }
+}
+
+async fn retried(
+    credentials: &ManagedCredentials,
+    request: &ReuseRequest,
+    expires_at: SystemTime,
+    context: &RotationContext<'_>,
+) -> Result<ManagedCredential, RotationError> {
+    for delay in ROTATION_RETRY_DELAYS {
+        match credentials
+            .issue_or_rotate(request, expires_at, context)
+            .await
+        {
+            Err(error) if error.is_transient() => {
+                log::warn!(
+                    "managed credential rotation transient failure for {}; retrying in {delay:?}: {error}",
+                    request.managed_execution_id
+                );
+                tokio::time::sleep(delay).await;
+            }
+            outcome => return outcome,
+        }
+    }
     credentials
-        .issue_or_rotate(&request, expires_at, &context)
+        .issue_or_rotate(request, expires_at, context)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use gobby_core::postgres_pool::PoolError;
+
+    use super::super::credential::{
+        CredentialError, Failure, HubOutage, is_pool_unavailable, issue_refusal,
+    };
+    use super::super::rotation::{RotationError, rotation_failure};
+
+    /// Python's cause chain (postgres_pool.py:141): a pool outage wrapped in
+    /// `CredentialIssuanceError` (managed_credentials.py:222, :682) is transient, and the same
+    /// wrapper over any other failure is not.
+    #[test]
+    fn wrapped_pool_outage_is_transient() {
+        let issue = |error: PoolError| RotationError::Credential(issue_refusal(error.into()));
+        let rotate = |error: PoolError| rotation_failure(error.into());
+        for wrapped in [
+            issue(PoolError::AcquireTimeout),
+            rotate(PoolError::AcquireTimeout),
+            RotationError::Credential(Failure::Outage.into_issuance()),
+        ] {
+            assert!(wrapped.is_transient(), "{wrapped:?}");
+        }
+        for permanent in [
+            issue(PoolError::Closed),
+            rotate(PoolError::Closed),
+            RotationError::Credential(issue_refusal(Failure::Issuance)),
+            rotation_failure(Failure::Hub(None)),
+        ] {
+            assert!(!permanent.is_transient(), "{permanent:?}");
+        }
+        assert!(matches!(
+            issue_refusal(Failure::Hub(Some(
+                tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+            ))),
+            CredentialError::Authorization
+        ));
+    }
+
+    /// The walk follows the whole source chain, as Python's follows `__cause__`.
+    #[test]
+    fn outage_is_found_through_the_source_chain() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("outer")]
+        struct Outer(#[source] CredentialError);
+
+        let wrapped = Outer(CredentialError::IssuanceOutage(HubOutage));
+        assert!(is_pool_unavailable(&wrapped));
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(PoolError::AcquireTimeout);
+        assert!(is_pool_unavailable(&*boxed));
+        assert!(!is_pool_unavailable(&Outer(CredentialError::Issuance)));
+        assert!(!is_pool_unavailable(&PoolError::Closed));
+    }
 }

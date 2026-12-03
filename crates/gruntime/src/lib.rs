@@ -22,6 +22,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::routing::{MethodFilter, MethodRouter, on, post};
 use gobby_core::admission::{self, Admission, CallerClass};
+use gobby_core::capability_token::TokenRefusal;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 
@@ -50,11 +51,27 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     },
     NativeRoute {
         method: Method::POST,
-        path: "/api/runtime/handshake",
-        callers: &[CallerClass::ApiKey],
+        path: HANDSHAKE_PATH,
+        callers: &[CallerClass::ApiKey, CallerClass::Agent],
         gate: None,
     },
 ];
+
+pub(crate) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+
+/// R25's refusal arm: a refused admission on the handshake is the family's, so the door answers
+/// the refusal and never proxies it. An expired agent capability is still Python's: it may renew
+/// at the handshake (auth_service.py:337-351), which the family does not serve yet. Only an
+/// attached admission is read; a request the door never admitted is not claimed.
+fn claims_handshake_refusal(parts: &Parts) -> bool {
+    parts.method == Method::POST
+        && parts.uri.path() == HANDSHAKE_PATH
+        && matches!(
+            parts.extensions.get::<Admission>(),
+            Some(Admission::Rejected(refusal))
+                if refusal.code != Some(TokenRefusal::CapabilityExpired.code())
+        )
+}
 
 /// The family's one public row (R29): a managed challenge, claimed only for an
 /// unauthenticated request that carries no Authorization header. The front door's
@@ -68,9 +85,10 @@ fn claims_managed_challenge(parts: &Parts) -> bool {
         && !parts.headers.contains_key(AUTHORIZATION)
 }
 
-/// State shared by every native handler of the family.
+/// State shared by every native handler of the family. No pool is Python's server without the
+/// services the hub backs; each route answers that as Python's does.
 pub(crate) struct RuntimeState {
-    pool: Arc<Pool>,
+    pool: Option<Arc<Pool>>,
     home: PathBuf,
 }
 
@@ -82,27 +100,20 @@ pub struct RuntimeFamily {
 impl RuntimeFamily {
     pub fn new(pool: Arc<Pool>, home: PathBuf) -> Self {
         Self {
-            state: Arc::new(RuntimeState { pool, home }),
+            state: Arc::new(RuntimeState {
+                pool: Some(pool),
+                home,
+            }),
         }
     }
 
     /// The family with no hub pool, Python's handshake without a service
     /// (runtime_handshake.py:188-190, R31): the handshake answers 503
     /// `{"detail":"handshake service unavailable"}`.
-    ///
-    /// Stub (plan commit 12): until commit 13 makes the state's pool optional, the pool names
-    /// an address nothing listens on.
     pub fn without_service(home: PathBuf) -> Self {
-        let pool = Pool::build(
-            "postgresql://unavailable@127.0.0.1:1/unavailable",
-            gobby_core::postgres_pool::PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-runtime-without-service".into(),
-                acquire_timeout: std::time::Duration::from_secs(1),
-            },
-        )
-        .expect("a static conninfo builds a lazy pool");
-        Self::new(Arc::new(pool), home)
+        Self {
+            state: Arc::new(RuntimeState { pool: None, home }),
+        }
     }
 }
 
@@ -112,7 +123,7 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
     match row.path {
         "/api/config/effective" => on(filter, config::effective),
         "/api/runtime/config" => on(filter, grant::runtime_config),
-        "/api/runtime/handshake" => on(filter, handshake::handshake),
+        HANDSHAKE_PATH => on(filter, handshake::handshake),
         other => panic!("native route {other} has no handler"),
     }
 }
@@ -154,12 +165,15 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         routes.with_state(self.state.clone())
     }
     fn claims(&self, parts: &Parts) -> bool {
-        if claims_managed_challenge(parts) {
+        if claims_managed_challenge(parts) || claims_handshake_refusal(parts) {
             return true;
         }
         let Some(caller) = admission::of(parts).class() else {
             return false;
         };
+        if handshake::is_maintenance_handshake(parts) {
+            return false;
+        }
         NATIVE_ROUTES.iter().any(|row| {
             row.method == parts.method
                 && path_matches(row.path, parts.uri.path())

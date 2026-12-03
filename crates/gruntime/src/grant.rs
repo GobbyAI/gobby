@@ -37,12 +37,20 @@ pub(crate) async fn runtime_config(
     State(state): State<Arc<RuntimeState>>,
     headers: HeaderMap,
 ) -> Response<Body> {
+    // No pool is Python's server without a grant service, refused once a grant header is
+    // present and before it is decoded (runtime_config.py:26-31).
+    let Some(pool) = &state.pool else {
+        return match headers.get(GRANT_HEADER) {
+            Some(_) => grant_unavailable(),
+            None => grant_required(),
+        };
+    };
     let grant = match presented_grant(&headers) {
         Ok(grant) => grant,
         Err(response) => return *response,
     };
     let token = deployment_token(&state.home);
-    let fence = match read_fence(&state.pool, &token).await {
+    let fence = match read_fence(pool, &token).await {
         Ok(Some(fence)) => fence,
         Ok(None) => {
             return json_response(
@@ -60,12 +68,12 @@ pub(crate) async fn runtime_config(
     if let Err(rejection) = verify_static(&grant, &context, unix_now()) {
         return rejection_response(rejection);
     }
-    match interactive_revoked(&state, &grant, &token).await {
+    match interactive_revoked(&state, pool, &grant, &token).await {
         Ok(false) => {}
         Ok(true) => return rejection_response(Rejection::Revoked),
         Err(response) => return *response,
     }
-    match active_state(&state.pool, &token).await {
+    match active_state(pool, &token).await {
         Ok(Some(active)) => {
             let body = json!({
                 "config_revision": active.revision,
@@ -92,12 +100,16 @@ fn presented_grant(headers: &HeaderMap) -> Result<GrantBundle, Box<Response<Body
         .get(GRANT_HEADER)
         .and_then(|value| value.to_str().ok())
     else {
-        return Err(Box::new(json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"detail": "Runtime grant required"}),
-        )));
+        return Err(Box::new(grant_required()));
     };
     decode_grant_header(value).map_err(|_| Box::new(malformed_grant()))
+}
+
+fn grant_required() -> Response<Body> {
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({"detail": "Runtime grant required"}),
+    )
 }
 
 /// The deployment's fencing epoch and grant-signing secret, read per request so a
@@ -133,6 +145,7 @@ pub(crate) async fn read_fence(
 /// out-of-range credential generations are internal errors.
 async fn interactive_revoked(
     state: &RuntimeState,
+    pool: &Pool,
     grant: &GrantBundle,
     token: &str,
 ) -> Result<bool, Box<Response<Body>>> {
@@ -160,7 +173,7 @@ async fn interactive_revoked(
             "credential generation {generation} is outside i32"
         ))));
     };
-    let client = state.pool.get().await.map_err(internal)?;
+    let client = pool.get().await.map_err(internal)?;
     let schema_row = client
         .query_one("SELECT current_schema()::text", &[])
         .await

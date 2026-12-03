@@ -11,8 +11,9 @@ mod rotation;
 
 pub use bootstrap::{Bootstrap, materialize_bootstrap};
 pub use credential::{
-    CredentialError, IssueRequest, MaintenanceCredential, MaintenanceRequest, ManagedCredential,
-    ManagedCredentials, OwnerKind, RevocationOutcome, scoped_dsn,
+    CredentialError, HubOutage, IssueRequest, MaintenanceCredential, MaintenanceRequest,
+    ManagedCredential, ManagedCredentials, OwnerKind, RevocationOutcome, is_pool_unavailable,
+    scoped_dsn,
 };
 pub use launch::{
     GrantRewrite, LaunchError, LaunchRequest, ManagedLaunch, materialize_managed_launch,
