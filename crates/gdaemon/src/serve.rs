@@ -1,5 +1,9 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
+mod embedding_generation;
+pub(crate) use embedding_generation::ServingRegistration;
+pub use embedding_generation::{ServingConsumer, ServingSource};
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -319,7 +323,8 @@ where
         // The hub answers node admission for the Projects family, which reads the authority
         // when it starts and the hub's machine from the home. Without a readable hub machine id
         // the family refuses a node's question as admission unavailable.
-        if let Err(error) = gobby_core::machine::read_machine_id_from_home(home) {
+        let machine_id = gobby_core::machine::read_machine_id_from_home(home);
+        if let Err(error) = &machine_id {
             tracing::warn!(
                 target: TARGET,
                 "gdaemon serve: node admission is unavailable: {error}"
@@ -453,6 +458,21 @@ where
         });
         if let Ok(started) = started.as_ref() {
             supervisor = supervisor.with_native_families(&started.activation);
+            if let Some(consumer) = started.ctx.extension::<ServingConsumer>() {
+                let daemon_id = machine_id
+                    .as_deref()
+                    .ok()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok());
+                if let Some(daemon_id) = daemon_id {
+                    supervisor = supervisor.with_embedding_serving(ServingRegistration::new(
+                        Arc::clone(&pool),
+                        consumer,
+                        daemon_id,
+                    ));
+                } else {
+                    tracing::warn!(target: TARGET, "embedding serving requires a UUID machine ID");
+                }
+            }
         }
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)

@@ -1,53 +1,282 @@
 //! R4-owned embedding serving lease for a native consumer.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 use gobby_core::{
     embedding_generation::{
-        EmbeddingGenerationError, EmbeddingGenerationState, EmbeddingServingBinding,
-        ServingGeneration,
+        EmbeddingGenerationError as Error, EmbeddingGenerationState, EmbeddingServingBinding,
+        EmbeddingServingLease, EmbeddingServingSlot, ServingGeneration,
     },
+    postgres_pool::Pool,
     route_family::BoxFut,
+};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
 };
 use uuid::Uuid;
 
-use crate::periodic::registry::BindRefused;
+use crate::periodic::registry::{BindRefused, NativeFuture, NativeOutcome, NativeStep, NativeStop};
 use crate::periodic::{Cadence, GroupSpec, Registry, SegmentSpec};
 
 const STEP: &str = "embedding-serving-lease";
+// Match the Python lease and renewal timing in embedding_lease.py.
+const LEASE_DURATION: Duration = Duration::from_secs(30);
+const INITIAL_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(5);
+const REACQUIRE_POLL: Duration = Duration::from_secs(5);
 
-#[expect(
-    dead_code,
-    reason = "The fail-closed test stub does not call its source yet"
-)]
-pub(crate) trait ServingSource: Send + Sync {
-    fn capture(&self) -> BoxFut<'_, Result<EmbeddingServingBinding, EmbeddingGenerationError>>;
+/// A native consumer's resolved binding and catch-up proof, independent of the switch runner.
+pub trait ServingSource: Send + Sync {
+    /// Capture and verify a coherent serving binding from the current configuration.
+    fn capture(&self) -> BoxFut<'_, Result<EmbeddingServingBinding, Error>>;
 
     /// Rebuild through the watermark carried by the supplied binding.
-    fn rebuild<'a>(
-        &'a self,
-        binding: &'a EmbeddingServingBinding,
-    ) -> BoxFut<'a, Result<(), EmbeddingGenerationError>>;
+    fn rebuild<'a>(&'a self, binding: &'a EmbeddingServingBinding)
+    -> BoxFut<'a, Result<(), Error>>;
 }
 
-pub(crate) struct ServingOwner;
+/// Install this in the admitted family context to opt in to the daemon-owned lease.
+pub struct ServingConsumer {
+    source: Arc<dyn ServingSource>,
+    owner: Mutex<Weak<ServingOwner>>,
+}
+
+impl ServingConsumer {
+    pub fn new(source: Arc<dyn ServingSource>) -> Self {
+        Self {
+            source,
+            owner: Mutex::default(),
+        }
+    }
+
+    pub fn current(&self) -> Option<Arc<ServingGeneration>> {
+        self.owner()?.current()
+    }
+
+    pub async fn retarget(&self) -> Result<(), Error> {
+        self.owner().ok_or(Error::Unavailable)?.retarget().await
+    }
+
+    fn owner(&self) -> Option<Arc<ServingOwner>> {
+        self.owner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .upgrade()
+    }
+}
+
+pub(crate) struct ServingRegistration {
+    pool: Arc<Pool>,
+    consumer: Arc<ServingConsumer>,
+    daemon_id: Uuid,
+}
+
+impl ServingRegistration {
+    pub(crate) fn new(pool: Arc<Pool>, consumer: Arc<ServingConsumer>, daemon_id: Uuid) -> Self {
+        Self {
+            pool,
+            consumer,
+            daemon_id,
+        }
+    }
+
+    pub(crate) fn group() -> GroupSpec {
+        group(LEASE_DURATION / 3)
+    }
+
+    pub(crate) fn bind(&self, registry: &Registry) -> Result<(), BindRefused> {
+        let owner = Arc::new(ServingOwner::new(
+            EmbeddingGenerationState::new(Arc::clone(&self.pool)),
+            self.daemon_id,
+            LEASE_DURATION,
+            Arc::clone(&self.consumer.source),
+        ));
+        bind(registry, Some(Arc::clone(&owner)))?;
+        let previous = {
+            let mut installed = self
+                .consumer
+                .owner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::replace(&mut *installed, Arc::downgrade(&owner))
+        };
+        if let Some(previous) = previous.upgrade() {
+            previous.dispose();
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ServingOwner {
+    state: EmbeddingGenerationState,
+    daemon_id: Uuid,
+    duration: Duration,
+    source: Arc<dyn ServingSource>,
+    slot: EmbeddingServingSlot,
+    transition: tokio::sync::Mutex<()>,
+    lifecycle: watch::Sender<OwnerState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerState {
+    Pending,
+    Running,
+    Disposed,
+}
 
 impl ServingOwner {
     pub(crate) fn new(
-        _state: EmbeddingGenerationState,
-        _daemon_id: Uuid,
-        _duration: Duration,
-        _source: Arc<dyn ServingSource>,
+        state: EmbeddingGenerationState,
+        daemon_id: Uuid,
+        duration: Duration,
+        source: Arc<dyn ServingSource>,
     ) -> Self {
-        Self
+        Self {
+            state,
+            daemon_id,
+            duration,
+            source,
+            slot: EmbeddingServingSlot::default(),
+            transition: tokio::sync::Mutex::new(()),
+            lifecycle: watch::channel(OwnerState::Pending).0,
+        }
     }
 
     pub(crate) fn current(&self) -> Option<Arc<ServingGeneration>> {
-        None
+        self.slot.current()
     }
 
-    pub(crate) async fn retarget(&self) -> Result<(), EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
+    pub(crate) async fn retarget(&self) -> Result<(), Error> {
+        let mut lifecycle = self.lifecycle.subscribe();
+        match *lifecycle.borrow() {
+            OwnerState::Pending => return Err(Error::Unavailable),
+            OwnerState::Disposed => return Err(Error::StaleRetarget),
+            OwnerState::Running => {}
+        }
+        tokio::select! {
+            biased;
+            _ = lifecycle.wait_for(|state| *state == OwnerState::Disposed) => Err(Error::StaleRetarget),
+            result = async {
+                let _transition = self.transition.lock().await;
+                self.retarget_locked().await
+            } => result,
+        }
+    }
+
+    async fn retarget_locked(&self) -> Result<(), Error> {
+        if let Some(current) = self.current() {
+            current.lease.fence();
+        }
+        let binding = self.source.capture().await?;
+        let capture = self.slot.begin_retarget(&binding)?;
+        if capture.rebuild_required {
+            self.source.rebuild(&binding).await?;
+            if self.source.capture().await? != binding {
+                return Err(Error::StaleRetarget);
+            }
+        }
+        let lease = Arc::new(self.state.prepare_serving_lease(
+            self.daemon_id,
+            &binding,
+            self.duration,
+            binding.caught_up_watermark,
+        ));
+        lease.activate().await?;
+        self.slot.publish_retarget(capture, binding, lease)
+    }
+
+    async fn maintain(&self) -> Result<(), Error> {
+        let _transition = self.transition.lock().await;
+        if let Some(current) = self.current() {
+            match renew(&current.lease).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    current.lease.fence();
+                    tracing::warn!(%error, "embedding serving lease fenced; attempting reacquisition");
+                }
+            }
+        }
+        self.retarget_locked().await
+    }
+
+    fn dispose(&self) {
+        self.slot.dispose();
+        self.lifecycle.send_replace(OwnerState::Disposed);
+    }
+}
+
+async fn renew(lease: &EmbeddingServingLease) -> Result<(), Error> {
+    let mut backoff = INITIAL_RETRY;
+    loop {
+        match timeout(lease.remaining()?, lease.renew()).await {
+            Ok(Err(error @ Error::LeaseRenewTransient(_))) => {
+                if lease.remaining()? <= backoff {
+                    return Err(error);
+                }
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_RETRY);
+            }
+            Ok(result) => return result,
+            Err(_) => return Err(Error::LeaseExpired),
+        }
+    }
+}
+
+struct ServingStep(Arc<ServingOwner>);
+
+struct DisposeOnStop<'a>(&'a ServingOwner);
+
+impl Drop for DisposeOnStop<'_> {
+    fn drop(&mut self) {
+        self.0.dispose();
+    }
+}
+
+impl NativeStep for ServingStep {
+    fn run(&self, mut stop: NativeStop) -> NativeFuture {
+        let owner = Arc::clone(&self.0);
+        Box::pin(async move {
+            if !owner.lifecycle.send_if_modified(|state| {
+                if *state == OwnerState::Pending {
+                    *state = OwnerState::Running;
+                    true
+                } else {
+                    false
+                }
+            }) {
+                return NativeOutcome {
+                    ok: false,
+                    error: Some(Error::StaleRetarget.to_string()),
+                };
+            }
+            let _dispose = DisposeOnStop(&owner);
+            let mut lifecycle = owner.lifecycle.subscribe();
+            tokio::select! {
+                biased;
+                () = stop.stopped() => {},
+                _ = lifecycle.wait_for(|state| *state == OwnerState::Disposed) => {},
+                () = async {
+                    loop {
+                        let delay = match owner.maintain().await {
+                            Ok(()) => owner.duration / 3,
+                            Err(error) => {
+                                tracing::warn!(%error, "embedding serving lease is unavailable");
+                                REACQUIRE_POLL
+                            }
+                        };
+                        sleep(delay).await;
+                    }
+                } => {},
+            }
+            NativeOutcome {
+                ok: true,
+                error: None,
+            }
+        })
     }
 }
 
@@ -71,8 +300,11 @@ pub(crate) fn group(cadence: Duration) -> GroupSpec {
 }
 
 pub(crate) fn bind(
-    _registry: &Registry,
-    _owner: Option<Arc<ServingOwner>>,
+    registry: &Registry,
+    owner: Option<Arc<ServingOwner>>,
 ) -> Result<(), BindRefused> {
+    if let Some(owner) = owner {
+        registry.bind_native(STEP, Arc::new(ServingStep(owner)))?;
+    }
     Ok(())
 }

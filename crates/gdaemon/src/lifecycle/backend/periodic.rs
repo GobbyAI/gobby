@@ -22,6 +22,7 @@ use crate::periodic::natives::{NATIVE_STEPS, NativeEntry};
 use crate::periodic::{
     self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor, steps,
 };
+use crate::serve::ServingRegistration;
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
@@ -60,6 +61,7 @@ pub(super) struct LeaseWork {
     attached: Mutex<Option<ExchangeDriver>>,
     /// The families this process runs Native; only their family-gated natives bind.
     native_families: BTreeSet<&'static str>,
+    embedding_serving: Option<ServingRegistration>,
 }
 
 impl LeaseWork {
@@ -73,6 +75,7 @@ impl LeaseWork {
             driver: Mutex::new(None),
             attached: Mutex::new(None),
             native_families: BTreeSet::new(),
+            embedding_serving: None,
         }
     }
 }
@@ -86,7 +89,19 @@ fn daemon_lease(
     home: &Path,
     native_families: &BTreeSet<&'static str>,
 ) -> (Arc<Registry>, AdmissionDeps) {
-    let registry = Arc::new(Registry::new(steps::groups()));
+    daemon_lease_with_embedding(home, native_families, None)
+}
+
+fn daemon_lease_with_embedding(
+    home: &Path,
+    native_families: &BTreeSet<&'static str>,
+    embedding: Option<&ServingRegistration>,
+) -> (Arc<Registry>, AdmissionDeps) {
+    let mut groups = steps::groups();
+    if embedding.is_some() {
+        groups.push(ServingRegistration::group());
+    }
+    let registry = Arc::new(Registry::new(groups));
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
         Ok(bootstrap) => bootstrap,
         Err(error) => {
@@ -117,6 +132,12 @@ fn daemon_lease(
         native_families,
         deps.hub,
     );
+    if deps.hub
+        && let Some(embedding) = embedding
+        && let Err(error) = embedding.bind(&registry)
+    {
+        tracing::warn!(target: "gobby.lifecycle", ?error, "embedding serving native unbound");
+    }
     (registry, deps)
 }
 
@@ -178,6 +199,11 @@ fn native_families<S>(activation: &[ActivationEntry<S>]) -> BTreeSet<&'static st
 }
 
 impl BackendSupervisor {
+    pub(crate) fn with_embedding_serving(mut self, embedding: ServingRegistration) -> Self {
+        self.lease_work.embedding_serving = Some(embedding);
+        self
+    }
+
     /// Binds each lease's family-gated periodic natives for the families `activation`
     /// resolves to Native. Without it, or for a family under Proxy or Compare, such a step
     /// stays unbound and the worker keeps running it.
@@ -214,9 +240,14 @@ impl BackendSupervisor {
             return Ok(());
         }
         let (registry, deps) = match &self.lease_work.source {
-            LeaseSource::Daemon => {
-                daemon_lease(&self.config.home, &self.lease_work.native_families)
-            }
+            LeaseSource::Daemon => match &self.lease_work.embedding_serving {
+                Some(embedding) => daemon_lease_with_embedding(
+                    &self.config.home,
+                    &self.lease_work.native_families,
+                    Some(embedding),
+                ),
+                None => daemon_lease(&self.config.home, &self.lease_work.native_families),
+            },
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
         if let Some(recovery) = &self.recovery {

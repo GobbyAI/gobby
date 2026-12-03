@@ -5,9 +5,6 @@ use super::*;
 use gobby_core::family::Extensions;
 use tokio::net::TcpStream;
 
-#[path = "embedding_generation.rs"]
-mod embedding_generation;
-
 mod serving_owner {
     use std::{sync::Arc, time::Duration};
 
@@ -28,11 +25,13 @@ mod serving_owner {
     };
     use uuid::Uuid;
 
-    use super::embedding_generation::{ServingOwner, ServingSource, bind, group};
     use crate::{
         family_start::FAMILY_STOP_BUDGET,
         lifecycle::worker_handshake::RunnerMode,
         periodic::{self, AdmissionDeps, Registry},
+        serve::embedding_generation::{
+            ServingConsumer, ServingOwner, ServingRegistration, ServingSource, bind, group,
+        },
     };
 
     struct NativeConsumer;
@@ -69,7 +68,7 @@ mod serving_owner {
         let url = match database_url_for_tests() {
             Ok(url) => url,
             Err(DbUrlError::Unset) => {
-                eprintln!("skipped: DATABASE_URL is not set");
+                tracing::debug!("skipped serving owner test: DATABASE_URL is not set");
                 return;
             }
             Err(error) => panic!("{error}"),
@@ -112,10 +111,12 @@ mod serving_owner {
         Arc::new(Registry::new(vec![group(FAMILY_STOP_BUDGET / 3)]))
     }
 
-    async fn await_serving(owner: &ServingOwner) -> Option<Arc<ServingGeneration>> {
+    async fn await_serving(
+        current: impl Fn() -> Option<Arc<ServingGeneration>>,
+    ) -> Option<Arc<ServingGeneration>> {
         tokio::time::timeout(FAMILY_STOP_BUDGET, async {
             loop {
-                if let Some(serving) = owner.current() {
+                if let Some(serving) = current() {
                     break serving;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -152,7 +153,9 @@ mod serving_owner {
 
             let driver = periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
                 .expect("start the R4 driver");
-            let serving = await_serving(&owner).await.expect("lease activated");
+            let serving = await_serving(|| owner.current())
+                .await
+                .expect("lease activated");
             let acknowledged = acknowledged_at(&pool, id).await.expect("initial ack");
             let renewal = tokio::time::timeout(FAMILY_STOP_BUDGET, async {
                 loop {
@@ -203,13 +206,47 @@ mod serving_owner {
                 AdmissionDeps { hub: true },
             )
             .expect("start R4 with just the consumer");
-            let serving = await_serving(&owner).await;
+            let serving = await_serving(|| owner.current()).await;
             active.lease_lost().await;
             let serving = serving.expect("native consumer acquires a lease without switch seams");
             assert_eq!(serving.binding.config.model, "serving-owner-fixture");
             assert_eq!(
                 serving.binding.collection(Memory, "memories").unwrap(),
                 "memories@owner-fixture"
+            );
+            assert!(acknowledged_at(&pool, id).await.is_some());
+        });
+    }
+
+    #[test]
+    fn successive_daemon_serving_leases_share_one_acknowledgement() {
+        with_hub(async |pool, id| {
+            for _ in 0..2 {
+                let consumer = Arc::new(ServingConsumer::new(Arc::new(NativeConsumer)));
+                let registration =
+                    ServingRegistration::new(Arc::clone(&pool), Arc::clone(&consumer), id);
+                let registry = Arc::new(Registry::new(vec![ServingRegistration::group()]));
+                registration.bind(&registry).unwrap();
+                let driver =
+                    periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
+                        .expect("start the R4 driver");
+                let active = await_serving(|| consumer.current()).await;
+                driver.lease_lost().await;
+                assert!(active.is_some(), "the daemon lease activated");
+            }
+
+            let acknowledgements: i64 = pool
+                .transaction::<_, Error, _>(None, async |transaction| {
+                    Ok(transaction
+                        .query_one("SELECT COUNT(*) FROM embedding_generation_acks", &[])
+                        .await?
+                        .get(0))
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                acknowledgements, 1,
+                "the next lease reused the daemon's ack"
             );
             assert!(acknowledged_at(&pool, id).await.is_some());
         });
