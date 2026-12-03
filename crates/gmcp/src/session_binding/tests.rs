@@ -192,12 +192,16 @@ fn an_unspawned_request_without_a_record_is_refused_before_any_connection() {
                 .expect("an unspawned dialer reads no machine key");
             let answer = dialer.request("GET", "/api/probe", None, RequestOptions::default());
 
-            assert_eq!(answer["success"], json!(false));
-            assert_eq!(answer["error_code"], json!("session_credential_unbound"));
-            assert!(
-                answer["error"]
-                    .as_str()
-                    .is_some_and(|text| !text.is_empty())
+            // Python's text (stdio_proxy.py, `_session_credential_unbound_result`) without its
+            // second sentence, which says a Codex TUI on the shared app-server cannot be bound.
+            // gmcp binds those threads.
+            assert_eq!(
+                answer,
+                json!({
+                    "success": false,
+                    "error_code": "session_credential_unbound",
+                    "error": "no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act.",
+                })
             );
         },
     );

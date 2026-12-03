@@ -35,7 +35,10 @@ const UNBOUND_CASE: &str = "mcp_stdio_gobby_list_tools";
 const SESSION_ID: &str = "stdio-replay-session";
 const PROJECT_ID: &str = "stdio-replay-project";
 const PYTHON_UNBOUND: &str = "no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act. A Codex TUI attached to Codex's shared app-server daemon cannot be bound to one session: relaunch it with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)";
-const RUST_UNBOUND: &str = "this session has no session-bound credential, so the request was not sent; start the session from its CLI so its SessionStart hook stores one. A Codex thread on Codex's shared app-server binds once its start has registered it to that worker and its session exists; if it still cannot, relaunch it with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)";
+/// Python's text without its last sentence, "A Codex TUI attached to Codex's shared app-server
+/// daemon cannot be bound to one session: relaunch it with ...". That is false for gmcp, which
+/// binds those threads.
+const RUST_UNBOUND: &str = "no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act.";
 
 pub(super) fn admits(case: &Case) -> bool {
     case.kind == Kind::Mcp
