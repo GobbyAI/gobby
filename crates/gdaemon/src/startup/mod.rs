@@ -29,13 +29,20 @@
 //! 4. The supervisor's lifetime: the lease, the services, then the worker spawn and its
 //!    initialize phases, whose storage phase applies, verifies and writes identity.
 //!
+//! Under the Rust runner mode either form first publishes the break-glass credential
+//! (`gobby_core::break_glass`), before every step above; a start that cannot write it is a sticky
+//! refusal. The Python mode writes none: its worker writes its own.
+//!
 //! In either form a decided refusal from `before_bind` is published before any listener serves,
 //! and only a full restart retries it.
 //!
 //! # Steps that later work inserts
 //!
+//! The startup predecessor gate is not one of them: it runs in the supervisor's lifetime, on the
+//! held lease's own session after its entry heartbeat and before services are admitted, and in
+//! the Rust worker form the read-only schema verify runs before the readiness check.
+//!
 //! Each later step takes its place without moving the steps above:
-//! - the daemon's startup gate runs immediately before the readiness check;
 //! - the other pre-spawn steps run after the readiness check, and in the worker form before each
 //!   spawn in the supervisor;
 //! - the content phase, empty today, gains the native bundled template sync, the native import
@@ -51,6 +58,7 @@
 //! must precede admission belongs in the hook's own awaited body, not in the task it spawns.
 
 pub mod family;
+pub mod gate;
 pub mod hub;
 pub mod progress;
 pub mod readiness;

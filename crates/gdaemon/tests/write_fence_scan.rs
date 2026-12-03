@@ -1,0 +1,259 @@
+//! Review finding 4's structural guard: in the crates the daemon's native pools serve, a
+//! pooled checkout writes only inside `Pool::transaction`, whose prelude takes the write
+//! fence. A function that checks a connection out of a pool, or opens a dedicated session,
+//! and also issues DML fails this scan unless it is named below with its reason.
+//!
+//! The scan is textual and per function: it splits each non-test source file at its `fn`
+//! lines, and flags a function whose body has a raw checkout and a DML statement, either
+//! inline or through a `const` whose text (or `include_str!` file) holds one.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use fancy_regex::Regex;
+
+/// The crates whose code runs on the daemon's native pools.
+const CRATES: [&str; 5] = ["gdaemon", "gruntime", "gterminals", "gprojects", "gcore"];
+
+/// The guarded transaction itself, which owns the prelude.
+const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
+
+/// Raw checkouts that write by design, each with why the fence does not apply.
+const ALLOWED: [(&str, &str); 0] = [];
+
+fn crates_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crate sits in crates/")
+        .to_path_buf()
+}
+
+fn is_test_path(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or(relative);
+    relative.contains("/tests/")
+        || relative.contains("_tests/")
+        || relative.contains("/fixtures/")
+        || name == "tests.rs"
+        || name.ends_with("_tests.rs")
+        || name.starts_with("test_")
+        || name.ends_with("_test.rs")
+}
+
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            sources(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// The file's text up to its inline test module, with comment lines dropped.
+fn production_text(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#[cfg(test)]")
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| next.trim_start().starts_with("mod "))
+            && !lines
+                .get(index + 1)
+                .is_some_and(|next| next.trim_end().ends_with(';'))
+        {
+            break;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        kept.push(*line);
+    }
+    kept
+}
+
+struct Patterns {
+    function: Regex,
+    checkout: Regex,
+    dml: Regex,
+    raw_transaction: Regex,
+    constant: Regex,
+    include: Regex,
+}
+
+impl Patterns {
+    fn new() -> Self {
+        Self {
+            function: Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?fn\s+(\w+)")
+                .expect("fn pattern"),
+            // A checkout taken here, or a raw connection handed in.
+            checkout: Regex::new(
+                r"\.get\(\)\s*\.await|dedicated_session\(|&DedicatedSession\b|ClientWrapper\b|deadpool_postgres::Object\b",
+            )
+            .expect("checkout"),
+            dml: Regex::new(
+                r"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(?:SCHEMA|TABLE)|TRUNCATE\s)",
+            )
+            .expect("dml"),
+            raw_transaction: Regex::new(r"\.transaction\(\)").expect("raw transaction"),
+            constant: Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Z][A-Z0-9_]*)\s*:")
+                .expect("const"),
+            include: Regex::new(r#"include_str!\(\s*"([^"]+)"\s*\)"#).expect("include"),
+        }
+    }
+}
+
+/// The names of the file's constants whose text holds DML.
+fn dml_constants(patterns: &Patterns, path: &Path, lines: &[&str]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Ok(Some(found)) = patterns.constant.captures(line) else {
+            continue;
+        };
+        let name = found[1].to_owned();
+        // A constant's text runs to its closing semicolon.
+        let mut body = String::new();
+        for next in &lines[index..] {
+            body.push_str(next);
+            body.push('\n');
+            if next.trim_end().ends_with(';') {
+                break;
+            }
+        }
+        let mut text = body.clone();
+        if let Ok(Some(included)) = patterns.include.captures(&body) {
+            let file = path
+                .parent()
+                .expect("a file has a parent")
+                .join(&included[1]);
+            text.push_str(&std::fs::read_to_string(file).unwrap_or_default());
+        }
+        if patterns.dml.is_match(&text).unwrap_or(false) {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// `body` without the arguments of its guarded transactions (`.transaction(..)` and
+/// `.transaction_with_local(..)` with arguments), whose statements run under the fence. A raw
+/// client's argument-less `.transaction()` stays, since it opens an unguarded transaction.
+fn outside_guarded(body: &str) -> String {
+    const CALLS: [&str; 2] = [".transaction(", ".transaction_with_local("];
+    let mut kept = String::new();
+    let mut rest = body;
+    loop {
+        let next = CALLS
+            .iter()
+            .filter_map(|call| rest.find(call).map(|start| (start, start + call.len())))
+            .min();
+        let Some((start, open)) = next else {
+            kept.push_str(rest);
+            return kept;
+        };
+        if rest[open..].starts_with(')') {
+            kept.push_str(&rest[..open]);
+            rest = &rest[open..];
+            continue;
+        }
+        kept.push_str(&rest[..start]);
+        let mut depth = 1_usize;
+        let mut end = rest.len();
+        for (offset, c) in rest[open..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[end..];
+    }
+}
+
+/// Every `path::function` whose body checks out a raw connection and writes.
+fn violations() -> BTreeMap<String, usize> {
+    let patterns = Patterns::new();
+    let root = crates_root();
+    let mut found = BTreeMap::new();
+    for krate in CRATES {
+        let mut files = Vec::new();
+        sources(&root.join(krate).join("src"), &mut files);
+        for path in files {
+            let relative = path
+                .strip_prefix(&root)
+                .expect("under crates/")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_path(&relative) || SKIPPED_DIRS.iter().any(|dir| relative.starts_with(dir)) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source file reads");
+            let lines = production_text(&text);
+            let constants = dml_constants(&patterns, &path, &lines);
+            let mut current: Option<(String, usize)> = None;
+            let mut body = String::new();
+            let mut flush = |current: &Option<(String, usize)>, body: &str| {
+                let Some((name, line)) = current else { return };
+                let body = outside_guarded(body);
+                let body = body.as_str();
+                let writes = patterns.dml.is_match(body).unwrap_or(false)
+                    || patterns.raw_transaction.is_match(body).unwrap_or(false)
+                    || constants.iter().any(|constant| {
+                        Regex::new(&format!(r"\b{constant}\b"))
+                            .expect("constant pattern")
+                            .is_match(body)
+                            .unwrap_or(false)
+                    });
+                if writes && patterns.checkout.is_match(body).unwrap_or(false) {
+                    found.insert(format!("{relative}::{name}"), *line);
+                }
+            };
+            for (index, line) in lines.iter().enumerate() {
+                if let Ok(Some(function)) = patterns.function.captures(line) {
+                    flush(&current, &body);
+                    current = Some((function[1].to_owned(), index + 1));
+                    body.clear();
+                }
+                body.push_str(line);
+                body.push('\n');
+            }
+            flush(&current, &body);
+        }
+    }
+    found
+}
+
+#[test]
+fn pooled_writes_run_inside_the_guarded_transaction() {
+    let allowed: BTreeSet<&str> = ALLOWED.iter().map(|(site, _)| *site).collect();
+    let found = violations();
+    let unguarded: Vec<String> = found
+        .iter()
+        .filter(|(site, _)| !allowed.contains(site.as_str()))
+        .map(|(site, line)| format!("{site} (line {line})"))
+        .collect();
+    assert!(
+        unguarded.is_empty(),
+        "a raw pooled checkout issues DML outside Pool::transaction:\n  {}",
+        unguarded.join("\n  ")
+    );
+    let stale: Vec<&&str> = allowed
+        .iter()
+        .filter(|site| !found.contains_key(**site))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "allowed sites the scan no longer finds: {stale:?}"
+    );
+}

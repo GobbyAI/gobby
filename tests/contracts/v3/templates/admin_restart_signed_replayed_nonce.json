@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "admin_restart_signed_replayed_nonce",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "signed_restart",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {
+      "force": "true"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "fixture": "stub_schema_plan_refusal"
+    },
+    {
+      "fixture": "spend_signed_restart"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

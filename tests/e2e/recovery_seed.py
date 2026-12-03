@@ -7,7 +7,8 @@ inbox envelopes and processing markers into an
 isolated run database and temporary home, writes ``<home>/recovery-park.json`` and the fakes every
 worker start installs (the probe, the real panes a session or run seeded with ``pane: true``
 gets, and the agent CLI they run) to ``<home>/recovery-fakes.json``, and for the Rust
-leg routes the startup-progress row native in ``<home>/bootstrap.yaml``. It prints
+leg routes the startup-progress and admin lifecycle rows native in ``<home>/bootstrap.yaml``.
+It prints
 ``{"tables": [...], "seeded": <snapshot>, "session_ids": {<label>: <id>}, "run_ids": {<label>:
 <id>}}``. ``snapshot`` prints the same snapshot of the case's tables and the inbox. Rows are
 written through the storage managers; the only agent and pipeline names are synthetic ones. Every
@@ -401,7 +402,9 @@ def _native_row(home: Path) -> None:
     from gobby.config.bootstrap_io import update_bootstrap_yaml
 
     def route(data: dict[str, Any]) -> None:
-        data.setdefault("front_door", {}).setdefault("routes", {})["startup_progress"] = "native"
+        routes = data.setdefault("front_door", {}).setdefault("routes", {})
+        routes["startup_progress"] = "native"
+        routes["admin_lifecycle"] = "native"
 
     update_bootstrap_yaml(home / "bootstrap.yaml", route)
 

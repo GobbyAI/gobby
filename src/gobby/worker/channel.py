@@ -1,8 +1,9 @@
 """The worker channel: the one inherited socket a Rust-mode gdaemon gives its Python worker.
 
-A marked start carries three variables that only the Rust supervisor sets: the marker, the
-channel descriptor (one end of a connected socket pair) and the credential descriptor (a pipe
-the supervisor fills and closes before spawn). ``take_worker_boot`` consumes them. The worker
+A marked start carries four variables that only the Rust supervisor sets: the marker, the
+channel descriptor (one end of a connected socket pair), the credential descriptor (a pipe
+the supervisor fills and closes before spawn) and the fencing epoch of the lease gdaemon held
+when it spawned the worker. ``take_worker_boot`` consumes them. The worker
 then serves the facade over the socket with length-prefixed frames: a 4-byte big-endian length
 and the payload. A frame whose length is over the limit is refused before its body is read.
 """
@@ -21,7 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from gobby.runner_init import StartRefusal
+from gobby.start_refusal import StartRefusal
+from gobby.storage.hub.write_fence import parse_epoch, take_launch_epoch
 
 if TYPE_CHECKING:
     from gobby.runtime_grants.lease_view import RuntimeLeaseView
@@ -48,24 +50,28 @@ class FrameError(Exception):
 
 @dataclass(frozen=True)
 class WorkerBoot:
-    """The inherited channel descriptor and the per-spawn credential of a marked start.
+    """The inherited channel descriptor, launch epoch and per-spawn credential of a marked start.
 
     The credential is left out of the repr, so a logged boot does not carry it.
     """
 
     channel_fd: int
+    fencing_epoch: int
     credential: str = field(repr=False)
 
 
 def take_worker_boot() -> WorkerBoot | None:
     """Consume the worker variables. Return None for an unmarked start, else the boot.
 
-    All three variables leave the environment. The credential descriptor is read to end of
-    stream and closed here. The channel descriptor stays open for ``serve_worker``.
+    All four variables leave the environment, on every start, so no child inherits them.
+    The credential descriptor is read to end of stream and closed here. The channel
+    descriptor stays open for ``serve_worker``. A marked start without a valid launch epoch
+    is refused: it could not fence its own writes.
     """
     marker = os.environ.pop(WORKER_MARKER_ENV, None)
     channel_text = os.environ.pop(WORKER_CHANNEL_FD_ENV, None)
     credential_text = os.environ.pop(WORKER_CREDENTIAL_FD_ENV, None)
+    epoch_text = take_launch_epoch()
     if marker is None:
         return None
     if marker != "1":
@@ -76,7 +82,11 @@ def take_worker_boot() -> WorkerBoot | None:
     credential_fd = _inherited_descriptor(WORKER_CREDENTIAL_FD_ENV, credential_text)
     credential = _read_credential(credential_fd)
     _require_open_socket(channel_fd)
-    return WorkerBoot(channel_fd=channel_fd, credential=credential)
+    try:
+        fencing_epoch = parse_epoch(epoch_text)
+    except ValueError as exc:
+        raise StartRefusal(str(exc)) from exc
+    return WorkerBoot(channel_fd=channel_fd, fencing_epoch=fencing_epoch, credential=credential)
 
 
 def _inherited_descriptor(name: str, text: str | None) -> int:
@@ -154,8 +164,9 @@ async def serve_worker(
     ``lease`` becomes the runner's daemon lease and its runtime grants and front-door secret are
     bound, as Python mode binds them after create; then the stop is armed
     (``gobby.worker.stop``). Once it is stopping, a frame gets
-    ``worker_unusable``, and the stop closes the channel when Python's shutdown has run. The
-    channel is closed on return.
+    ``worker_unusable``, and the stop closes the channel when Python's shutdown has run. Once
+    armed, a channel that ends with no stop requested runs that same stop. The channel is
+    closed on return.
     """
     # Imported here so that a start which takes no worker boot never loads the facade chain.
     from gobby.worker import stop
@@ -173,11 +184,15 @@ async def serve_worker(
             verbose=verbose,
             on_ready=serving.arm,
         )
+        # Whether serving ended on its own rather than by a cancel; see stop.settle_stop.
+        channel_ended = False
         try:
             while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
                 await serving.serve_frame(facade.handle, request)
+            channel_ended = True
         except (FrameError, ConnectionError) as exc:
             logger.warning("worker channel closed: %s", exc)
+            channel_ended = True
         except asyncio.CancelledError:
             # The stop cancels an abandoned frame when it closes the channel; that cancel ends
             # serving. Any other cancel stays a cancel.
@@ -187,7 +202,7 @@ async def serve_worker(
             current.uncancel()
         finally:
             if serving.runner is not None:
-                await stop.settle_stop(serving.runner)
+                await stop.settle_stop(serving.runner, channel_ended=channel_ended)
             writer.close()
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
