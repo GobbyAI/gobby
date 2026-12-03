@@ -1,21 +1,33 @@
+use std::future::{Future, Ready, pending, poll_fn, ready};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::pin::{Pin, pin};
 #[cfg(unix)]
 use std::process::Command;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{
+    Arc,
+    mpsc::{self, RecvTimeoutError},
+};
+use std::task::Poll;
 use std::thread::{self, JoinHandle};
 
 #[cfg(unix)]
 use anyhow::ensure;
 use anyhow::{Context, Result};
+use gobby_mcp::{call_tool, daemon::Dialer};
 use serde_json::{Value, json};
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::oneshot,
+};
 
 use super::{Client, RESPONSE_TIMEOUT, read_http};
 
 const CALL: &str = "/api/mcp/test-server/tools/echo";
 const WAIT: &str = "/api/mcp/tools/call";
 const CANCEL: &str = "/api/mcp/tools/cancel";
+const INVENTORY: &str = "/api/mcp/bridge/tool-timeouts";
 const STOP: &str = "/fixture-stop";
 
 struct Pending {
@@ -56,6 +68,10 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Result<Self> {
+        Self::start_with_inventory(false)
+    }
+
+    fn start_with_inventory(hold_inventory: bool) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let (send, requests) = mpsc::channel();
@@ -72,7 +88,7 @@ impl Daemon {
                 match pending.path.as_str() {
                     STOP => return Ok(()),
                     "/api/health" => pending.answer(200, json!({"status":"healthy"}))?,
-                    "/api/mcp/bridge/tool-timeouts" => {
+                    INVENTORY if !hold_inventory => {
                         pending.answer(200, json!({"success":true,"tool_timeouts":{}}))?;
                     }
                     _ => {
@@ -92,12 +108,22 @@ impl Daemon {
     }
 
     fn recv(&self, expected: &str) -> Result<Pending> {
+        self.recv_request("post ", expected)
+    }
+
+    fn recv_inventory(&self) -> Result<Pending> {
+        let request = self.recv_request("get ", INVENTORY)?;
+        assert_eq!(request.header("x-gobby-call-id"), None);
+        Ok(request)
+    }
+
+    fn recv_request(&self, method: &str, expected: &str) -> Result<Pending> {
         let request = self
             .requests
             .recv_timeout(RESPONSE_TIMEOUT)
             .with_context(|| format!("expected daemon request {expected} did not arrive"))?;
         assert_eq!(request.path, expected);
-        assert!(request.headers.starts_with("post "));
+        assert!(request.headers.starts_with(method));
         Ok(request)
     }
 
@@ -243,6 +269,109 @@ fn check_cancellation(original: &Pending, cancelled: &Pending) {
         assert_eq!(original.header(name), Some(expected), "{name} on original");
         assert_eq!(cancelled.header(name), Some(expected), "{name} on cancel");
     }
+}
+
+#[test]
+fn cancelled_call_does_not_start_inventory_while_waiting_for_the_lookup_lock() -> Result<()> {
+    with_inventory_control(|daemon, runtime, dialer| {
+        let mut other = pin!(direct_call(Arc::clone(&dialer), 1, pending()));
+        start_waiting(runtime, other.as_mut());
+        let inventory = daemon.recv_inventory()?;
+
+        // The call polls its blocking worker first, but the other lookup holds the lock.
+        let cancelled = runtime.block_on(direct_call(dialer, 2, ready(())));
+        assert_eq!(cancelled, cancelled_reply());
+        inventory.answer(200, json!({"success": false}))?;
+
+        let target = daemon.recv(CALL)?;
+        assert_eq!(target.body, json!({"id": 1}));
+        target.succeed()?;
+        assert_eq!(runtime.block_on(other)["success"], true);
+        Ok(())
+    })
+}
+
+#[test]
+fn cancelled_call_does_not_retry_inventory_after_unauthorized() -> Result<()> {
+    assert_eq!(cancel_in_flight_inventory(false)?, cancelled_reply());
+    Ok(())
+}
+
+#[test]
+fn cancelled_call_does_not_renew_credentials_after_inventory_retry_expires() -> Result<()> {
+    assert_eq!(cancel_in_flight_inventory(true)?, cancelled_reply());
+    Ok(())
+}
+
+fn cancel_in_flight_inventory(retry_first: bool) -> Result<Value> {
+    with_inventory_control(|daemon, runtime, dialer| {
+        let (cancel, cancelled) = oneshot::channel();
+        let mut call = pin!(direct_call(dialer, 1, async { cancelled.await.unwrap() }));
+        start_waiting(runtime, call.as_mut());
+        let first = daemon.recv_inventory()?;
+        let (pending, answer) = if retry_first {
+            first.answer(401, json!({"error": "unauthorized"}))?;
+            (
+                daemon.recv_inventory()?,
+                json!({"error_code": "capability_expired"}),
+            )
+        } else {
+            (first, json!({"error": "unauthorized"}))
+        };
+
+        cancel.send(()).expect("call is waiting for inventory");
+        let reply = runtime.block_on(call);
+        pending.answer(401, answer)?;
+        Ok(reply)
+    })
+}
+
+fn with_inventory_control<T>(
+    run: impl FnOnce(&Daemon, &Runtime, Arc<Dialer>) -> Result<T>,
+) -> Result<T> {
+    let daemon = Daemon::start_with_inventory(true)?;
+    let home = tempfile::tempdir()?;
+    let url = format!("http://{}", daemon.addr);
+    temp_env::with_vars(
+        [
+            ("GOBBY_DAEMON_URL", Some(url.as_str())),
+            ("GOBBY_MANAGED_EXECUTION_BOOTSTRAP", None),
+            ("GOBBY_MANAGED_EXECUTION_ID", Some("fixture-execution")),
+            ("GOBBY_AGENT_RUN_ID", Some("fixture-run")),
+            ("GOBBY_AGENT_API_TOKEN", Some("fixture-token")),
+        ],
+        || {
+            let runtime = Builder::new_current_thread().enable_time().build()?;
+            let dialer = Arc::new(Dialer::with_context(home.path(), Default::default())?);
+            let outcome = run(&daemon, &runtime, dialer)?;
+            // The cancelled async waiter can return while its blocking worker still runs.
+            drop(runtime);
+            daemon.finish()?;
+            Ok(outcome)
+        },
+    )
+}
+
+fn start_waiting(runtime: &Runtime, mut call: Pin<&mut impl Future>) {
+    runtime.block_on(poll_fn(|cx| {
+        assert!(call.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    }));
+}
+
+async fn direct_call(dialer: Arc<Dialer>, id: u64, cancelled: impl Future<Output = ()>) -> Value {
+    call_tool::call(
+        dialer,
+        json!({"server_name": "test-server", "tool_name": "echo", "arguments": {"id": id}}),
+        None::<fn(Value) -> Ready<()>>,
+        None,
+        cancelled,
+    )
+    .await
+}
+
+fn cancelled_reply() -> Value {
+    json!({"success": false, "error": "the client cancelled this call"})
 }
 
 #[test]
