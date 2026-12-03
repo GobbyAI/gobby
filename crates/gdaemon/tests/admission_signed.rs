@@ -2,9 +2,9 @@
 //!
 //! The `runtime_signed` family issues the nonces only once it is activated Native. Until then
 //! Python issues them, so the route is forwarded under every other mode. The expected bodies are
-//! Python's own answers (`src/gobby/servers/routes/signed_request.py`), with two recorded
-//! differences: a body that is not JSON answers one fixed 422, and a body over 2 MiB answers 413,
-//! where Python has no bound.
+//! Python's own answers (`src/gobby/servers/routes/signed_request.py`), with three recorded
+//! differences: a body that is not JSON answers one fixed 422, a body over 2 MiB answers 413,
+//! where Python has no bound, and lone surrogates, `NaN` and infinities are refused.
 //!
 //! The store and its owner flag belong to the process, and nextest runs each test in its own.
 
@@ -237,8 +237,13 @@ async fn nonce_route_400_422_503_bodies() {
         assert_eq!(send(&door, content_type, body).await, expected, "{case}");
     }
 
-    let accepted: [(&str, Option<&str>, &[u8]); 4] = [
+    let accepted: [(&str, Option<&str>, &[u8]); 5] = [
         ("an object payload", JSON_TYPE, ACCEPTED),
+        (
+            "a JSON type outside ASCII",
+            Some("application/é+json"),
+            ACCEPTED,
+        ),
         (
             "a vendor JSON type",
             Some("application/x+json; charset=utf-8"),
@@ -270,6 +275,135 @@ async fn nonce_route_400_422_503_bodies() {
         (503, json!({"error": "signed request nonces are exhausted"})),
         "the store is full"
     );
+    assert_eq!(take_forwarded(&seen), vec![], "nothing reaches Python");
+}
+
+/// `json.loads` on bytes finds the encoding from a byte order mark or the zero bytes.
+#[tokio::test]
+async fn nonce_body_in_every_json_encoding() {
+    let home = home();
+    let (door, seen) = native_door(&home).await;
+    let text = std::str::from_utf8(ACCEPTED).expect("UTF-8");
+    let utf16 = |bytes: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(bytes).collect();
+    let utf32 = |bytes: fn(u32) -> [u8; 4]| text.chars().map(u32::from).flat_map(bytes).collect();
+    let encodings: [(&str, &[u8], Vec<u8>); 5] = [
+        ("UTF-8", b"\xef\xbb\xbf", ACCEPTED.to_vec()),
+        ("UTF-16-LE", b"\xff\xfe", utf16(u16::to_le_bytes)),
+        ("UTF-16-BE", b"\xfe\xff", utf16(u16::to_be_bytes)),
+        ("UTF-32-LE", b"\xff\xfe\0\0", utf32(u32::to_le_bytes)),
+        ("UTF-32-BE", b"\0\0\xfe\xff", utf32(u32::to_be_bytes)),
+    ];
+    let mut refused = Vec::new();
+    for (encoding, mark, body) in encodings {
+        for (form, body) in [
+            ("with a mark", [mark, body.as_slice()].concat()),
+            ("without a mark", body),
+        ] {
+            let answer = send(&door, JSON_TYPE, body).await;
+            if !is_nonce(&answer) {
+                refused.push((encoding, form, answer));
+            }
+        }
+    }
+    assert_eq!(refused, vec![], "Python issues a nonce for each");
+
+    let undecodable = (
+        400,
+        json!({"detail": "There was an error parsing the body"}),
+    );
+    let malformed = (422, json!({"detail": "invalid nonce request"}));
+    for (case, body, expected) in [
+        ("half a UTF-16 unit", &b"\xff\xfe{"[..], undecodable),
+        ("two marks", b"\xef\xbb\xbf\xef\xbb\xbf{}", malformed),
+    ] {
+        let answer = send(&door, JSON_TYPE, body.to_vec()).await;
+        assert_eq!(answer, expected, "{case}");
+    }
+    assert_eq!(take_forwarded(&seen), vec![], "nothing reaches Python");
+}
+
+/// The decoded capability payload is read as `json.loads` reads bytes too.
+#[tokio::test]
+async fn nonce_payload_in_every_json_encoding() {
+    let home = home();
+    let (door, seen) = native_door(&home).await;
+    let ask = |payload: &str| json!({"payload": payload}).to_string().into_bytes();
+    // Each is urlsafe base64 of `{}`.
+    let mut refused = Vec::new();
+    for (encoding, payload) in [
+        ("UTF-8 with a mark", "77u_e30"),
+        ("UTF-16-LE", "ewB9AA"),
+        ("UTF-16-BE", "AHsAfQ"),
+        ("UTF-16-LE with a mark", "__57AH0A"),
+        ("UTF-16-BE with a mark", "_v8AewB9"),
+        ("UTF-32-LE", "ewAAAH0AAAA"),
+        ("UTF-32-BE", "AAAAewAAAH0"),
+        ("UTF-32-LE with a mark", "__4AAHsAAAB9AAAA"),
+        ("UTF-32-BE with a mark", "AAD-_wAAAHsAAAB9"),
+    ] {
+        let answer = send(&door, JSON_TYPE, ask(payload)).await;
+        if !is_nonce(&answer) {
+            refused.push((encoding, answer));
+        }
+    }
+    assert_eq!(refused, vec![], "Python issues a nonce for each");
+
+    for (case, payload) in [
+        ("half a UTF-16 unit", "__57AH0"),
+        ("two marks", "77u_77u_e30"),
+        ("invalid UTF-8", "_w"),
+    ] {
+        assert_eq!(
+            send(&door, JSON_TYPE, ask(payload)).await,
+            (400, json!({"error": "invalid capability payload"})),
+            "{case}"
+        );
+    }
+    assert_eq!(take_forwarded(&seen), vec![], "nothing reaches Python");
+}
+
+/// Python issues a nonce for each of these. The shared parser refuses them by design.
+#[tokio::test]
+async fn nonce_json_only_python_accepts_is_refused() {
+    let home = home();
+    let (door, seen) = native_door(&home).await;
+    let undecodable = (
+        400,
+        json!({"detail": "There was an error parsing the body"}),
+    );
+    let malformed = (422, json!({"detail": "invalid nonce request"}));
+    let not_a_capability = (400, json!({"error": "invalid capability payload"}));
+    // Each payload is urlsafe base64 of an object that holds the same value as its body.
+    let cases: [(&str, &[u8], &str, &(u16, Value)); 5] = [
+        (
+            "a raw lone surrogate",
+            b"\"\xed\xa0\x80\"",
+            "eyJ4Ijoi7aCAIn0",
+            &undecodable,
+        ),
+        (
+            "an escaped lone surrogate",
+            br#""\ud800""#,
+            "eyJ4IjoiXHVkODAwIn0",
+            &malformed,
+        ),
+        ("NaN", b"NaN", "eyJ4IjpOYU59", &malformed),
+        ("Infinity", b"Infinity", "eyJ4IjpJbmZpbml0eX0", &malformed),
+        (
+            "-Infinity",
+            b"-Infinity",
+            "eyJ4IjotSW5maW5pdHl9",
+            &malformed,
+        ),
+    ];
+    for (case, value, payload, expected) in cases {
+        let body = [&br#"{"payload":"e30","x":"#[..], value, b"}"].concat();
+        let answer = send(&door, JSON_TYPE, body).await;
+        assert_eq!(&answer, expected, "{case} in the body");
+        let body = json!({"payload": payload}).to_string().into_bytes();
+        let answer = send(&door, JSON_TYPE, body).await;
+        assert_eq!(answer, not_a_capability, "{case} in the payload");
+    }
     assert_eq!(take_forwarded(&seen), vec![], "nothing reaches Python");
 }
 
