@@ -307,4 +307,43 @@ fn invalidate_follows_python_gates_and_errors() {
             json!({"status": "error", "message": "Hub temporarily unavailable"}),
         ),
     );
+    assert_eq!(
+        runtime.block_on(post(&mut unreachable, "{}")),
+        recorded_response(MISSING_PROJECT),
+    );
+
+    let mut conn =
+        connect_readwrite_without_grant(fixture.database().url()).expect("fixture database");
+    let token = gobby_core::grant::deployment_token(fixture.home(false));
+    assert_eq!(
+        conn.execute(
+            "UPDATE config_active_state
+             SET state = jsonb_set(state, '{active_values,code_index.enabled}', 'false')
+             WHERE deployment_token = $1",
+            &[&token],
+        )
+        .expect("disable the fixture indexer"),
+        1,
+    );
+    let mut disabled = fixture.router(false);
+    assert_eq!(
+        runtime.block_on(post(&mut disabled, "{}")),
+        recorded_response(MISSING_PROJECT),
+    );
+    assert_eq!(
+        runtime.block_on(post(&mut disabled, "")),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"detail": [{
+                "type": "missing", "loc": ["body"], "msg": "Field required", "input": null,
+            }]}),
+        ),
+    );
+    assert_eq!(
+        runtime.block_on(post(&mut disabled, project_body(""))),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "Code indexer not available"}),
+        ),
+    );
 }

@@ -22,6 +22,15 @@ pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response
 }
 
 async fn run(context: &FamilyContext, request: Request) -> Result<Value, Response> {
+    let body_is_json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| json_media_type(value.as_bytes()));
+    let body = Bytes::from_request(request, &())
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let project_id = invalidation_project(&body, body_is_json)?;
+
     let pool = context.serve_pool().ok_or_else(indexer_unavailable)?;
     let active = gobby_runtime::config::active_state(&pool, &deployment_token(context.home()))
         .await
@@ -36,15 +45,10 @@ async fn run(context: &FamilyContext, request: Request) -> Result<Value, Respons
     if !active_flag(&active.document.active_values, "code_index.enabled").map_err(internal)? {
         return Err(indexer_unavailable());
     }
+    if project_id.is_empty() {
+        return Err(detail(StatusCode::BAD_REQUEST, "project_id is required"));
+    }
 
-    let body_is_json = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|value| json_media_type(value.as_bytes()));
-    let body = Bytes::from_request(request, &())
-        .await
-        .map_err(IntoResponse::into_response)?;
-    let project_id = invalidation_project(&body, body_is_json)?;
     let home = context.home().to_path_buf();
     let (project_id, deleted) = tokio::task::spawn_blocking(move || {
         let (machine_id, database_url) = read_hub_identity(&home)
@@ -108,9 +112,6 @@ fn invalidation_project(bytes: &[u8], body_is_json: bool) -> Result<String, Resp
         validation_error(json!({"type": "string_type", "loc": ["body", "project_id"],
                                "msg": "Input should be a valid string", "input": project}))
     })?;
-    if project.is_empty() {
-        return Err(detail(StatusCode::BAD_REQUEST, "project_id is required"));
-    }
     Ok(project.to_owned())
 }
 
