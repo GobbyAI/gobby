@@ -597,10 +597,13 @@ fn a_symlink_that_another_user_owns_in_a_sticky_directory_is_refused() {
         .expect("link below /tmp");
     let uid = fs::symlink_metadata(place.path()).expect("stat link").uid();
     assert!(refuse_movable(place.path(), uid).is_ok(), "its own link");
-    assert!(
-        refuse_movable(place.path(), uid + 1).is_err(),
-        "another user's link"
-    );
+    // A trailing slash makes the system look up the link's target instead of the link.
+    for path in [place.path().to_path_buf(), place.path().join("")] {
+        assert!(
+            refuse_movable(&path, uid + 1).is_err(),
+            "another user's link at {path:?}"
+        );
+    }
 }
 
 /// The sandbox policy removes `..` from a path before it resolves symlinks, and leaves a relative
