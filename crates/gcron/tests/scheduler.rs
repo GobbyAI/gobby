@@ -518,6 +518,66 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tick_holds_agent_identity_after_owned_dispatch_reply_loss() -> Result<()> {
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [machine, _] = machines(&fixture.client).await?;
+    let owner = Uuid::new_v4();
+    let now = fixed_now();
+    let mut db = fixture.connect().await?;
+    let mut scheduler = Scheduler::new(machine, owner);
+    scheduler.reconcile(&mut db, now).await?;
+    let job_id = job(&fixture, "agent-reply-loss").await?;
+    db.execute(
+        "UPDATE cron_jobs SET action_type = 'agent_spawn', enabled = FALSE WHERE id = $1",
+        &[&job_id],
+    )
+    .await?;
+    let run_id = active(&db, job_id, machine, owner).await?;
+    let session = parent(&fixture, job_id, run_id, machine, "agent-spawn").await?;
+    let candidate = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt)
+         VALUES ($1, $2, $3, 'codex', 'running', 'fixture')",
+        &[&candidate, &machine, &session],
+    )
+    .await?;
+
+    assert!(
+        scheduler
+            .tick(&mut db, &SchedulerConfig::default(), now)
+            .await?
+            .is_empty()
+    );
+    let row = stored_run(&fixture, run_id).await?;
+    assert_eq!(row.status, RunStatus::Failed);
+    assert_eq!(
+        row.error,
+        Some(format!("cron_spawn_identity_held:no_terminal:{candidate}"))
+    );
+    let parent_status: String = db
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&session])
+        .await?
+        .get(0);
+    assert_eq!(parent_status, "active");
+    db.execute(
+        "UPDATE agent_runs SET status = 'success' WHERE id = $1",
+        &[&candidate],
+    )
+    .await?;
+    scheduler
+        .tick(&mut db, &SchedulerConfig::default(), now)
+        .await?;
+    let parent_status: String = db
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&session])
+        .await?
+        .get(0);
+    assert_eq!(parent_status, "deleted");
+    Ok(())
+}
+
+#[tokio::test]
 async fn manual_sweeps_before_admission() -> Result<()> {
     let Some(fixture) = TestDb::open().await? else {
         return Ok(());

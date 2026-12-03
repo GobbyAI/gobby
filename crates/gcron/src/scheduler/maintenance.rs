@@ -107,6 +107,23 @@ pub(super) async fn sweep(
             DomainError::new(DomainErrorClass::Validation, "invalid cron running timeout")
         })?;
     let tx = locked_transaction(db).await?;
+    let owned_children = tx
+        .query(
+            "SELECT r.id FROM cron_runs r JOIN cron_jobs j ON j.id = r.cron_job_id
+              WHERE r.machine_id = $1 AND r.scheduler_owner = $2
+                AND r.status IN ('pending', 'running') AND NOT (r.id = ANY($3::uuid[]))
+                AND j.action_type IN ('agent_spawn', 'pipeline')
+              ORDER BY j.id, r.id FOR UPDATE OF j, r",
+            &[&machine_id, &owner_id.to_string(), &live],
+        )
+        .await
+        .map_err(storage_error)?
+        .iter()
+        .map(|row| row.try_get::<_, Uuid>(0).map_err(storage_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !owned_children.is_empty() {
+        super::recovery::reconcile_children(&tx, machine_id, now, Some(&owned_children)).await?;
+    }
     tx.execute(
         "UPDATE cron_runs SET status = 'failed', completed_at = $2, error = $3
          WHERE machine_id = $1 AND status = 'running' AND NOT (id = ANY($5::uuid[]))
@@ -153,6 +170,10 @@ pub(super) async fn reap_finished_parents(
            AND s.source = 'cron' AND s.status NOT IN ('deleted', 'expired')
            AND starts_with(s.external_id, 'cron-' || j.id::text || '-' || r.id::text || '-')
            AND r.status IN ('dispatched', 'completed', 'failed', 'skipped')
+           AND NOT (r.status = 'failed' AND r.agent_run_id IS NULL
+                    AND starts_with(COALESCE(r.error, ''), 'cron_spawn_identity_held:')
+                    AND EXISTS (SELECT 1 FROM agent_runs held WHERE held.parent_session_id = s.id
+                                 AND held.status IN ('queued', 'pending', 'running')))
            AND CASE WHEN r.pipeline_execution_id IS NOT NULL THEN p.status IN ('completed', 'failed', 'cancelled')
                     WHEN r.agent_run_id IS NOT NULL THEN a.status IN ('success', 'error', 'timeout', 'cancelled')
                     ELSE r.status IN ('completed', 'failed', 'skipped') END",

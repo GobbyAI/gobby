@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use deadpool_postgres::Pool;
-use gobby_cron::executor::ActionResult;
+use gobby_cron::executor::{ActionResult, action_timeout};
 use gobby_cron::model::{ActionType, RunStatus};
 use gobby_cron::output_files::OutputFiles;
 use gobby_cron::runs::Runs;
@@ -22,6 +22,9 @@ use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Regis
 
 use super::actions::DomainActions;
 use super::{CLEANUP_GROUP, CronRuntime, TICK_GROUP};
+
+#[cfg(all(test, unix))]
+mod tests;
 
 pub struct CronSettings {
     pub scheduler: SchedulerConfig,
@@ -232,8 +235,13 @@ impl CronLease {
         settings: &CronSettings,
         mut stop: watch::Receiver<bool>,
     ) -> Result<()> {
-        let worker = match actions.claim(claim) {
-            Ok(worker) => worker,
+        let timeout =
+            Duration::from_secs(u64::try_from(settings.scheduler.stale_run_timeout_seconds)?);
+        let prepared = action_timeout(claim.job.action_config.get("timeout_seconds"), timeout)
+            .map_err(|error| error.to_string())
+            .and_then(|budget| actions.claim(claim).map(|worker| (worker, budget)));
+        let (worker, budget) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 tokio::select! {
                     biased;
@@ -244,9 +252,13 @@ impl CronLease {
             }
         };
         let dispatch = async {
-            let timeout =
-                Duration::from_secs(u64::try_from(settings.scheduler.stale_run_timeout_seconds)?);
-            let result = worker.initial(&claim.job, timeout).await;
+            let result = worker.initial(budget).await;
+            if claim.job.action_type == ActionType::AgentSpawn
+                && matches!(result, Err(ExchangeError::Unknown | ExchangeError::Closed))
+            {
+                // Keep the row out of the orphan sweep until the old worker can no longer spawn.
+                actions.wait_for_replacement(worker.generation()).await;
+            }
             let (outcome, reported_child) = match result {
                 Ok(result) if result.awaiting_feedback() => (
                     self.domain_recovery(run_id, claim, &ExchangeError::Unknown)
@@ -367,7 +379,7 @@ impl CronLease {
                 error: None,
             })));
         }
-        // The lease's restart recovery owns unresolved child starts. Never send a second start.
+        // The scheduler reconciles any durable child before it sweeps an untracked run.
         Ok(None)
     }
 

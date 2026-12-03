@@ -445,9 +445,11 @@ async def test_execute_agent_spawn_with_mock_runner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True])
 async def test_execute_agent_spawn_default_overlap_skips_active_child(
     cron_storage: CronJobStorage,
     temp_db: HubDatabase,
+    held: bool,
 ) -> None:
     """agent_spawn skips before creating cron lineage when a child remains active."""
     job = _make_job(cron_storage, "agent_spawn", {"prompt": "say hello"})
@@ -470,8 +472,9 @@ async def test_execute_agent_spawn_default_overlap_skips_active_child(
     assert agent_runs.start(active.id) is not None
     cron_storage.update_run(
         previous.id,
-        status="dispatched",
-        agent_run_id=active.id,
+        status="failed" if held else "dispatched",
+        agent_run_id=None if held else active.id,
+        error=f"cron_spawn_identity_held:no_terminal:{active.id}" if held else None,
         completed_at="2026-09-09T00:00:00+00:00",
     )
     run = _create_run(cron_storage, job)
@@ -1061,6 +1064,53 @@ async def test_worker_actions_make_independent_progress_and_release_cancels_owne
             cron_actions.action_release(claim=slow)
         with pytest.raises(asyncio.CancelledError):
             await slow_task
+
+
+@pytest.mark.asyncio
+async def test_worker_agent_spawn_persists_its_child_link(
+    cron_storage: CronJobStorage, temp_db: HubDatabase
+) -> None:
+    sessions = SessionManager(temp_db)
+    agents = LocalAgentRunManager(temp_db)
+    executor = CronExecutor(
+        storage=cron_storage,
+        agent_runner=MagicMock(),
+        services=_agent_spawn_services(session_manager=sessions),
+    )
+    scheduler = CronScheduler(cron_storage, executor, static_cron_capture(CronConfig()))
+    job = _make_job(cron_storage, "agent_spawn", {"prompt": "fixture"})
+    run = cron_storage.create_run(job.id, scheduler_owner=scheduler._scheduler_owner)
+    assert run is not None
+    claim = cron_actions.NativeCronClaim(
+        run.id, job.project_id, run.machine_id, scheduler._scheduler_owner
+    )
+
+    async def spawn_agent(*, parent_session_id: str, **_kwargs: object) -> dict[str, object]:
+        child = agents.create(
+            parent_session_id=parent_session_id, provider="claude", prompt="fixture"
+        )
+        return {"success": True, "run_id": child.id}
+
+    with (
+        owner_scope(SimpleNamespace(cron_scheduler=scheduler)),
+        patch(
+            "gobby.mcp_proxy.tools.spawn_agent._implementation.spawn_agent_impl",
+            new=spawn_agent,
+        ),
+    ):
+        cron_actions.agent_spawn(claim=claim)
+        work = cron_actions._work(executor, claim)
+        assert work.task is not None
+        try:
+            await work.task
+            result = cron_actions.action_poll(claim=claim)
+            persisted = cron_storage.get_run(run.id)
+            assert persisted is not None and persisted.agent_run_id is not None
+            assert result["status"] == "dispatched"
+            assert result["output"] == f"Agent dispatched: run_id={persisted.agent_run_id}"
+            assert persisted.output == result["output"]
+        finally:
+            cron_actions.action_release(claim=claim)
 
 
 @pytest.mark.asyncio

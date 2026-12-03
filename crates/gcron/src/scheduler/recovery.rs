@@ -32,28 +32,7 @@ pub(super) async fn reconcile(
     )
     .await
     .map_err(storage_error)?;
-    let held = reconcile_spawn_identities(&tx, machine_id, now).await?;
-    let dispatched = tx
-        .execute(
-            "UPDATE cron_runs r
-         SET status = 'dispatched', completed_at = COALESCE(r.completed_at, $2), error = NULL
-         FROM cron_jobs j
-         WHERE j.id = r.cron_job_id AND r.machine_id = $1 AND r.status IN ('pending', 'running')
-           AND ((j.action_type = 'pipeline' AND r.agent_run_id IS NULL AND EXISTS (
-                     SELECT 1 FROM pipeline_executions p WHERE p.id = r.pipeline_execution_id
-                       AND p.project_id = j.project_id
-                       AND p.status IN ('pending', 'running', 'waiting_approval', 'interrupted')
-                 )) OR (j.action_type = 'agent_spawn' AND r.pipeline_execution_id IS NULL AND EXISTS (
-                     SELECT 1 FROM agent_runs a JOIN sessions s ON s.id = a.parent_session_id
-                     WHERE a.id = r.agent_run_id AND s.project_id = j.project_id
-                       AND s.machine_id = r.machine_id AND s.source = 'cron'
-                       AND s.external_id = 'cron-' || j.id::text || '-' || r.id::text || '-agent-spawn'
-                       AND a.status IN ('queued', 'pending', 'running')
-                 )))",
-            &[&machine_id, &now],
-        )
-        .await
-        .map_err(storage_error)?;
+    let (dispatched, held) = reconcile_children(&tx, machine_id, now, None).await?;
     let interrupted = tx
         .query(
             "UPDATE cron_runs r
@@ -135,10 +114,43 @@ async fn inspect_captures(
     Ok(staged)
 }
 
+pub(super) async fn reconcile_children(
+    tx: &Transaction<'_>,
+    machine_id: Uuid,
+    now: DateTime<Utc>,
+    run_ids: Option<&[Uuid]>,
+) -> Result<(u64, Vec<HeldRun>), DomainError> {
+    let held = reconcile_spawn_identities(tx, machine_id, now, run_ids).await?;
+    let dispatched = tx
+        .execute(
+            "UPDATE cron_runs r
+         SET status = 'dispatched', completed_at = COALESCE(r.completed_at, $2), error = NULL
+         FROM cron_jobs j
+         WHERE j.id = r.cron_job_id AND r.machine_id = $1 AND r.status IN ('pending', 'running')
+           AND ($3::uuid[] IS NULL OR r.id = ANY($3))
+           AND ((j.action_type = 'pipeline' AND r.agent_run_id IS NULL AND EXISTS (
+                     SELECT 1 FROM pipeline_executions p WHERE p.id = r.pipeline_execution_id
+                       AND p.project_id = j.project_id
+                       AND p.status IN ('pending', 'running', 'waiting_approval', 'interrupted')
+                 )) OR (j.action_type = 'agent_spawn' AND r.pipeline_execution_id IS NULL AND EXISTS (
+                     SELECT 1 FROM agent_runs a JOIN sessions s ON s.id = a.parent_session_id
+                     WHERE a.id = r.agent_run_id AND s.project_id = j.project_id
+                       AND s.machine_id = r.machine_id AND s.source = 'cron'
+                       AND s.external_id = 'cron-' || j.id::text || '-' || r.id::text || '-agent-spawn'
+                       AND a.status IN ('queued', 'pending', 'running')
+                 )))",
+            &[&machine_id, &now, &run_ids],
+        )
+        .await
+        .map_err(storage_error)?;
+    Ok((dispatched, held))
+}
+
 async fn reconcile_spawn_identities(
     tx: &Transaction<'_>,
     machine_id: Uuid,
     now: DateTime<Utc>,
+    run_ids: Option<&[Uuid]>,
 ) -> Result<Vec<HeldRun>, DomainError> {
     let candidates = tx.query(
         "WITH candidates AS (
@@ -163,12 +175,13 @@ async fn reconcile_spawn_identities(
                 AND a.status IN ('queued', 'pending', 'running')
                LEFT JOIN terminals t ON t.id = a.terminal_id
               WHERE r.machine_id = $1 AND r.status IN ('pending', 'running')
+                AND ($2::uuid[] IS NULL OR r.id = ANY($2))
                 AND r.agent_run_id IS NULL AND r.pipeline_execution_id IS NULL
                 AND j.action_type = 'agent_spawn'
          ) SELECT run_id, array_agg(agent_id ORDER BY agent_id),
                   CASE WHEN count(*) > 1 THEN 'ambiguous' ELSE min(reason) END
              FROM candidates GROUP BY run_id ORDER BY run_id",
-        &[&machine_id],
+        &[&machine_id, &run_ids],
     ).await.map_err(storage_error)?;
 
     let mut held = Vec::new();

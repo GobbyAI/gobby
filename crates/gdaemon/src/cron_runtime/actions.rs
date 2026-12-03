@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gobby_cron::executor::{ActionResult, action_timeout};
+use gobby_cron::executor::ActionResult;
 use gobby_cron::model::{ActionType, CronJob, RunStatus};
 use gobby_cron::scheduler::ClaimedRun;
 use gobby_cron::system_jobs::SystemJobAction;
@@ -21,6 +21,22 @@ pub(super) struct DomainActions {
 impl DomainActions {
     pub(super) fn new(exchange: watch::Receiver<Option<ExchangeClient>>) -> Self {
         Self { exchange }
+    }
+
+    pub(super) async fn wait_for_replacement(&self, generation: u64) {
+        let mut exchange = self.exchange.clone();
+        if exchange
+            .wait_for(|worker| {
+                worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.generation() > generation)
+            })
+            .await
+            .is_err()
+        {
+            // The lease stop signal releases the tracked run if no worker can return.
+            std::future::pending::<()>().await;
+        }
     }
 
     pub(super) fn claim(&self, claimed: &ClaimedRun) -> Result<WorkerAction, String> {
@@ -121,13 +137,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerAction<C> {
         invoke(&self.exchange, op, self.claim.clone(), not_after).await
     }
 
-    pub(super) async fn initial(
-        &self,
-        job: &CronJob,
-        default_timeout: Duration,
-    ) -> Result<WorkerResult, ExchangeError> {
-        let budget = action_timeout(job.action_config.get("timeout_seconds"), default_timeout)
-            .map_err(|error| ExchangeError::Unsendable(error.to_string()))?;
+    pub(super) fn generation(&self) -> u64 {
+        self.exchange.generation()
+    }
+
+    pub(super) async fn initial(&self, budget: Duration) -> Result<WorkerResult, ExchangeError> {
         let deadline = Instant::now()
             .checked_add(budget)
             .ok_or(ExchangeError::Expired)?;
