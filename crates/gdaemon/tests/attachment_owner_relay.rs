@@ -31,6 +31,49 @@ const FIRST: &str =
     "--attachment\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\n";
 const LAST: &str = "hello\r\n--attachment--\r\n";
 
+#[tokio::test]
+async fn dormant_attachment_routes_use_the_unmodified_node_relay() {
+    let hub = Router::new().fallback(|request: Request<Body>| async move {
+        let (parts, body) = request.into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        let hop = parts.headers.get(HOP).map(|value| value.to_str().unwrap());
+        (
+            [(header::CONTENT_TYPE, "application/json")],
+            json!([
+                parts.method.as_str(),
+                parts.uri.path(),
+                hop,
+                std::str::from_utf8(&body).unwrap(),
+            ])
+            .to_string(),
+        )
+    });
+    let fixture = RelayFixture::start(hub, "proxy").await;
+    for (method, path) in [
+        (Method::POST, UPLOAD),
+        (Method::GET, CONTENT),
+        (Method::DELETE, ITEM),
+    ] {
+        for hop in [None, Some("previous-hop")] {
+            let mut request = Request::builder().method(method.clone()).uri(path);
+            if let Some(hop) = hop {
+                request = request.header(HOP, hop);
+            }
+            let body = if method == Method::POST {
+                "original upload bytes"
+            } else {
+                ""
+            };
+            let response = fixture.send(request.body(Body::from(body)).unwrap()).await;
+            assert_eq!(
+                json_answer(response).await,
+                (StatusCode::OK, json!([method.as_str(), path, hop, body])),
+                "dormant {method} {path}, incoming hop {hop:?}",
+            );
+        }
+    }
+}
+
 struct RelayFixture {
     door: FrontDoor,
     hub: JoinHandle<()>,
@@ -39,14 +82,17 @@ struct RelayFixture {
 }
 
 impl RelayFixture {
-    async fn start(hub: Router) -> Self {
+    async fn start(hub: Router, projects_backend: &str) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let home = tempfile::tempdir().unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let path = channel::write_bootstrap(home.path(), &origin, None, None);
-        let bootstrap = parse_hub_database_bootstrap(&std::fs::read_to_string(&path).unwrap())
-            .unwrap()
-            .unwrap();
+        let mut contents = std::fs::read_to_string(&path).unwrap();
+        contents.push_str(&format!(
+            "front_door:\n  routes:\n    projects: {projects_backend}\n"
+        ));
+        std::fs::write(&path, &contents).unwrap();
+        let bootstrap = parse_hub_database_bootstrap(&contents).unwrap().unwrap();
         let (node, claim) = NodeServices::prepare(&bootstrap, &path, home.path())
             .unwrap()
             .unwrap();
@@ -184,7 +230,7 @@ async fn remote_upload_preserves_stream_and_requires_object() {
                 .unwrap()
         }
     });
-    let fixture = RelayFixture::start(hub).await;
+    let fixture = RelayFixture::start(hub, "native").await;
     let chunks = stream::iter([Ok::<_, Infallible>(Bytes::from_static(FIRST.as_bytes()))]).chain(
         stream::once(async move {
             hub_read.notified().await;
@@ -269,7 +315,7 @@ async fn remote_content_preserves_status_range_and_hop_refusal() {
             }
         }
     });
-    let fixture = RelayFixture::start(hub).await;
+    let fixture = RelayFixture::start(hub, "native").await;
     let full = fixture
         .send(Request::get(CONTENT).body(Body::empty()).unwrap())
         .await;
@@ -331,7 +377,7 @@ async fn remote_delete_relays_with_object_and_hop_checks() {
             ([(header::CONTENT_TYPE, "application/json")], body)
         }
     });
-    let fixture = RelayFixture::start(hub).await;
+    let fixture = RelayFixture::start(hub, "native").await;
     let request = Request::delete(ITEM).body(Body::empty()).unwrap();
     assert_eq!(
         json_answer(fixture.send(request).await).await,
