@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result, ensure};
 use gobby_runtime::json::{self, Json};
+use gobby_runtime::validation::candidate::{TreeError, document_candidate};
 use gobby_runtime::yaml::{self, YamlError};
 
 const VECTORS: &str = include_str!("fixtures/yaml12_vectors.json");
@@ -158,6 +159,27 @@ fn an_anchor_after_a_redefined_one_takes_its_aliases() {
         outcome("a: &x 1\nb: &x 2\nc: &y 3\nd: *x\n"),
         r#"{"a": 1, "b": 2, "c": 3, "d": 3}"#
     );
+}
+
+/// The library reads a whole number too large for a float as text, so no digit is lost and
+/// a number field refuses it.
+#[test]
+fn a_whole_number_past_every_float_stays_text() -> Result<()> {
+    const KEY: &str = "daemon_health_check_interval";
+    let digits = "9".repeat(400);
+    for number in [digits.clone(), format!("-{digits}")] {
+        let Json::Object(values) = yaml::load(&format!("{KEY}: {number}\n"))? else {
+            anyhow::bail!("the document is not an object");
+        };
+        assert_eq!(values, [(KEY.to_string(), Json::Str(number))]);
+        let answer = document_candidate(&values);
+        ensure!(
+            matches!(&answer, Err(TreeError::Invalid(detail))
+                if *detail == format!("{KEY}: Input should be a valid number")),
+            "{answer:?}"
+        );
+    }
+    Ok(())
 }
 
 /// The coordinator approved the library's two limits as recorded differences: each

@@ -86,6 +86,20 @@
       "replacement": "A typed 400 for a document past either limit. Both limits are the YAML library's own."
     },
     {
+      "id": "a1-config.template-put.yaml-large-numbers",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python keeps every digit of a large whole number, and accepts a decimal such as 1.0e+40.",
+      "decision": "#25968",
+      "replacement": "The invalid YAML 422 for a whole number below -2^127 or above 2^128 - 1, and for a finite decimal at or below -2^127 or at or above 2^128. The YAML library rounds such a whole number to a decimal, so the two cannot be told apart. A whole number too large for a decimal is read as text."
+    },
+    {
+      "id": "a1-config.import.yaml-large-numbers",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python keeps every digit of a large whole number, and accepts a decimal such as 1.0e+40.",
+      "decision": "#25968",
+      "replacement": "The invalid YAML 422 for a whole number below -2^127 or above 2^128 - 1, and for a finite decimal at or below -2^127 or at or above 2^128. The YAML library rounds such a whole number to a decimal, so the two cannot be told apart. A whole number too large for a decimal is read as text."
+    },
+    {
       "id": "a1-config.patch.body-limit-413",
       "surface": "HTTP PATCH /api/config/values",
       "behaviour": "Python reads a body of any size.",
