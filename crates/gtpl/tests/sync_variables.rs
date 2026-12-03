@@ -444,9 +444,11 @@ fn variable_restore_collision_reports_python_conflict_and_preserves_rows() {
     };
     let mut fixture = Fixture::new(&db);
     let path = "shared/workflows/variables/fixture.yaml".to_owned();
+    let name = "synth_'quoted\\path";
     let initial = BTreeMap::from([(
         path.clone(),
-        "variables: {synth_collision: {value: 1}, synth_other: {value: 4}}".to_owned(),
+        json!({ "variables": { (name): { "value": 1 }, "synth_other": { "value": 4 } } })
+            .to_string(),
     )]);
     assert_eq!(fixture.sync(&initial)["synced"], 2);
     let without_collision = BTreeMap::from([(
@@ -455,7 +457,7 @@ fn variable_restore_collision_reports_python_conflict_and_preserves_rows() {
     )]);
     assert_eq!(fixture.sync(&without_collision)["orphaned"], 1);
     fixture.seed(&json!({ "method": "create", "kwargs": {
-        "name": "synth_collision", "source": "custom", "default_value": 2, "tags": [],
+        "name": name, "source": "custom", "default_value": 2, "tags": [],
     }}));
     let before = fixture.rows();
     let revision = fixture.revision();
@@ -464,12 +466,15 @@ fn variable_restore_collision_reports_python_conflict_and_preserves_rows() {
         ["variables:1", "variables:2", "variables:3"]
     );
 
-    let candidate = BTreeMap::from([(path, "variables: {synth_collision: {value: 3}}".to_owned())]);
+    let candidate = BTreeMap::from([(
+        path,
+        json!({ "variables": { (name): { "value": 3 } } }).to_string(),
+    )]);
     assert_eq!(
         fixture.sync(&candidate),
         json!({
             "success": false, "synced": 0, "updated": 0, "skipped": 0, "orphaned": 0,
-            "errors": ["Failed to sync variable 'synth_collision' from fixture.yaml: Session variable default 'synth_collision' already exists in global"],
+            "errors": [r#"Failed to sync variable 'synth_'quoted\path' from fixture.yaml: Session variable default "synth_'quoted\\path" already exists in global"#],
         })
     );
     assert_eq!(fixture.rows(), before);

@@ -8,6 +8,7 @@ use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value};
 use tokio_postgres::error::SqlState;
 
+use crate::agent_model::python::repr;
 use crate::rule_normalization::truthy;
 use crate::yaml;
 
@@ -207,7 +208,10 @@ fn publication_error(name: &str, error: &tokio_postgres::Error) -> String {
         error.code() == &SqlState::UNIQUE_VIOLATION
             && error.constraint() == Some("uq_session_var_defs_live_name")
     }) {
-        return format!("Session variable default '{name}' already exists in global");
+        return format!(
+            "Session variable default {} already exists in global",
+            repr(name)
+        );
     }
     database_error(error)
 }
