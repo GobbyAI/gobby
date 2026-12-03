@@ -66,16 +66,41 @@ impl Terminal {
             self.wait().await;
         }
     }
+}
 
-    async fn join_reader(&mut self) {
-        if let Some(mut reader) = self.reader.take()
-            && tokio::time::timeout(READER_JOIN, &mut reader)
-                .await
-                .is_err()
-        {
-            reader.abort();
-        }
+async fn join_reader(reader: &mut Option<JoinHandle<()>>) {
+    if let Some(mut reader) = reader.take()
+        && tokio::time::timeout(READER_JOIN, &mut reader)
+            .await
+            .is_err()
+    {
+        reader.abort();
     }
+}
+
+fn start_output_reader(
+    mut reader: std::io::PipeReader,
+    sink: Arc<std::sync::Mutex<Output>>,
+    limit: usize,
+) -> JoinHandle<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut chunk = vec![0_u8; READ_CHUNK];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(count) => {
+                    let mut output = sink.lock().unwrap_or_else(|poison| poison.into_inner());
+                    output.data.extend_from_slice(&chunk[..count]);
+                    trim_output(&mut output, limit);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    log::debug!("ACP terminal reader failed: {error}");
+                    return;
+                }
+            }
+        }
+    })
 }
 
 /// Owns ACP terminal IDs and their child processes.
@@ -329,26 +354,7 @@ impl TerminalManager {
         drop(process);
 
         let output = Arc::new(std::sync::Mutex::new(Output::default()));
-        let sink = output.clone();
-        let reader = tokio::task::spawn_blocking(move || {
-            let mut reader = reader;
-            let mut chunk = vec![0_u8; READ_CHUNK];
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) => return,
-                    Ok(count) => {
-                        let mut output = sink.lock().unwrap_or_else(|poison| poison.into_inner());
-                        output.data.extend_from_slice(&chunk[..count]);
-                        trim_output(&mut output, limit);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(error) => {
-                        log::debug!("ACP terminal reader failed: {error}");
-                        return;
-                    }
-                }
-            }
-        });
+        let reader = start_output_reader(reader, output.clone(), limit);
         let id = format!("term_{}", uuid::Uuid::new_v4().simple());
         let terminal = Terminal {
             child,
@@ -390,7 +396,7 @@ impl TerminalManager {
         let terminal = self.get(id).await?;
         let mut terminal = terminal.lock().await;
         let status = terminal.wait().await;
-        terminal.join_reader().await;
+        join_reader(&mut terminal.reader).await;
         let status = exit_status(status);
         Ok(if status.is_null() {
             json!({"exitCode": null, "signal": null})
@@ -403,7 +409,7 @@ impl TerminalManager {
         let terminal = self.get(id).await?;
         let mut terminal = terminal.lock().await;
         terminal.kill().await;
-        terminal.join_reader().await;
+        join_reader(&mut terminal.reader).await;
         Ok(json!({}))
     }
 
@@ -420,5 +426,115 @@ impl TerminalManager {
                 log::debug!("Failed to release ACP terminal {id}: {message}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn join_closes_a_started_output_reader_with_a_live_writer() {
+        use std::future::{Future, poll_fn};
+        use std::io::Write;
+        use std::task::Poll;
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let output = Arc::new(std::sync::Mutex::new(Output::default()));
+        let mut reader = Some(start_output_reader(reader, output.clone(), READ_CHUNK));
+        writer.write_all(b"ready").unwrap();
+        while output.lock().unwrap().data != b"ready" {
+            tokio::task::yield_now().await;
+        }
+
+        let mut join = std::pin::pin!(join_reader(&mut reader));
+        assert!(poll_fn(|cx| Poll::Ready(join.as_mut().poll(cx).is_pending())).await);
+        tokio::time::advance(READER_JOIN).await;
+        join.await;
+
+        let result = writer.write_all(b"late");
+        drop(writer);
+        assert_eq!(
+            result
+                .expect_err("joined reader still owns the pipe")
+                .kind(),
+            std::io::ErrorKind::BrokenPipe,
+        );
+    }
+
+    #[tokio::test]
+    async fn release_all_refuses_a_create_while_draining() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let manager = TerminalManager::default();
+        let scratch = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let params = serde_json::Map::from_iter([("args".into(), serde_json::json!(["--list"]))]);
+        let base_env = ChildEnvironment::default();
+        let create = || {
+            manager.create(
+                executable.to_str().unwrap(),
+                &params,
+                Some(scratch.path()),
+                &base_env,
+            )
+        };
+
+        let first = create().await.unwrap();
+        let first_id = first["terminalId"].as_str().unwrap();
+        let terminal = manager.get(first_id).await.unwrap();
+        let held = terminal.lock().await;
+        let mut drain = std::pin::pin!(manager.release_all());
+        let draining = poll_fn(|cx| Poll::Ready(drain.as_mut().poll(cx).is_pending())).await;
+        assert!(
+            draining,
+            "the existing terminal must keep the drain pending"
+        );
+
+        let created = create().await;
+        drop(held);
+        drain.await;
+        if let Ok(terminal) = &created {
+            manager
+                .release(terminal["terminalId"].as_str().unwrap())
+                .await
+                .unwrap();
+        }
+
+        assert!(created.is_err(), "the drain admitted a new terminal");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_batch_rejects_an_argument_with_a_line_break() {
+        let scratch = tempfile::tempdir().unwrap();
+        let script = scratch.path().join("inert-fixture.cmd");
+        std::fs::write(&script, "@exit /b 0\r\n").unwrap();
+        let argument = "first line\nsecond line";
+        let native = tokio::process::Command::new(&script)
+            .arg(argument)
+            .spawn()
+            .unwrap_err();
+        assert_eq!(native.kind(), std::io::ErrorKind::InvalidInput);
+
+        let manager = TerminalManager::default();
+        let params = serde_json::Map::from_iter([("args".into(), serde_json::json!([argument]))]);
+        let result = manager
+            .create(
+                script.to_str().unwrap(),
+                &params,
+                Some(scratch.path()),
+                &ChildEnvironment::default(),
+            )
+            .await;
+        if let Ok(terminal) = &result {
+            manager
+                .release(terminal["terminalId"].as_str().unwrap())
+                .await
+                .unwrap();
+        }
+        assert_eq!(result.unwrap_err(), (-32000, native.to_string()));
     }
 }

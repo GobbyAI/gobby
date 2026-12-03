@@ -255,6 +255,175 @@ if sys.stdin.readline():
 }
 
 #[tokio::test]
+async fn acp_stop_resumes_after_the_first_caller_is_cancelled() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let options = crate::protocol::scripted_options(
+        &fixture,
+        r#"
+import json
+import sys
+import threading
+
+for result in ({"protocolVersion": 1}, {"sessionId": "stop-retry"}):
+    request = json.loads(sys.stdin.readline())
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+threading.Event().wait()
+"#,
+    );
+    let mut client = AcpClient::start(options, AcpCallbacks::default())
+        .await
+        .unwrap();
+    assert!(client.session_id().is_some());
+
+    let pending = {
+        let mut stop = std::pin::pin!(client.stop());
+        poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx).is_pending())).await
+    };
+    assert!(
+        pending,
+        "the live provider must keep the first stop pending"
+    );
+
+    client.stop().await;
+    assert!(
+        client.session_id().is_none(),
+        "retry left the session active"
+    );
+}
+
+#[tokio::test]
+async fn acp_sandbox_overlay_cannot_replace_forced_child_markers() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let mut options = crate::protocol::scripted_options(
+        &fixture,
+        r#"
+import json
+import os
+import sys
+request = json.loads(sys.stdin.readline())
+assert os.environ.get("GOBBY_HOOKS_DISABLED") == "1"
+assert os.environ.get("GOBBY_ACP_CHILD") == "1"
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}}))
+sys.stdin.read()
+"#,
+    );
+    options.auto_session = false;
+    options.sandbox = Some(SandboxOptions {
+        policy: json!({"enabled": true}),
+        run_id: None,
+    });
+    let callbacks = AcpCallbacks {
+        sandbox_prepare: Some(Arc::new(|request| {
+            Box::pin(async move {
+                Ok(SandboxLaunch {
+                    argv: request.argv,
+                    environment_overlay: [
+                        ("GOBBY_HOOKS_DISABLED".into(), "0".into()),
+                        ("GOBBY_ACP_CHILD".into(), "0".into()),
+                    ]
+                    .into(),
+                    cleanup: Box::new(|| {}),
+                })
+            })
+        })),
+        ..AcpCallbacks::default()
+    };
+    let started = AcpClient::start(options, callbacks).await;
+    assert!(
+        started.is_ok(),
+        "sandbox provider must initialize with both forced child markers: {:?}",
+        started.as_ref().err()
+    );
+    started.unwrap().stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn filesystem_keeps_a_verified_link_inside_its_admitted_root() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let note = fixture.cwd.join("notes.txt");
+    let alias = fixture.cwd.join("notes-link.txt");
+    fs::write(&note, "ordinary scratch text").unwrap();
+    symlink("notes.txt", &alias).unwrap();
+    with_requests(
+        &fixture,
+        &[
+            (
+                709,
+                "fs/read_text_file",
+                json!({"sessionId":"session-1","path":alias}),
+            ),
+            (
+                710,
+                "fs/write_text_file",
+                json!({"sessionId":"session-1","path":alias,"content":"updated scratch text"}),
+            ),
+        ],
+    );
+
+    let (capture, _) = run_requests(
+        &fixture,
+        AcpCallbacks {
+            pre_tool: Some(allow()),
+            ..AcpCallbacks::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        response(&capture, 709)["result"]["content"],
+        "ordinary scratch text"
+    );
+    assert_eq!(response(&capture, 710).get("result"), Some(&Value::Null));
+    assert_eq!(fs::read_to_string(note).unwrap(), "updated scratch text");
+    assert_eq!(
+        fs::read_link(alias).unwrap(),
+        std::path::Path::new("notes.txt")
+    );
+}
+
+#[tokio::test]
+async fn filesystem_root_missing_at_start_requires_new_admission() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let root = fixture.root.join("late-root");
+    let note = root.join("notes.txt");
+    with_requests(
+        &fixture,
+        &[(
+            708,
+            "fs/read_text_file",
+            json!({"sessionId":"session-1","path":note}),
+        )],
+    );
+    let mut options = fixture.options();
+    options.roots = vec![root.clone()];
+    let mut client = AcpClient::start(options, AcpCallbacks::default())
+        .await
+        .unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(&note, "ordinary scratch text").unwrap();
+    let events = prompt(&mut client).await;
+    client.stop().await;
+    events.unwrap();
+    assert_eq!(response(&fixture.capture(), 708)["error"]["code"], -32602);
+
+    let mut new_options = fixture.options();
+    new_options.roots = vec![root];
+    let mut readmitted = AcpClient::start(new_options, AcpCallbacks::default())
+        .await
+        .unwrap();
+    let events = prompt(&mut readmitted).await;
+    readmitted.stop().await;
+    events.unwrap();
+    assert_eq!(
+        response(&fixture.capture(), 708)["result"]["content"],
+        "ordinary scratch text"
+    );
+}
+
+#[tokio::test]
 async fn terminal_tool_event_masks_only_env_value_bytes() {
     for (private, public) in [
         (

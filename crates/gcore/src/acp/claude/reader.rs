@@ -760,6 +760,39 @@ mod tests {
         assert_eq!(error_result_text(&json!({})), "unknown error");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_control_error_masks_credentials_before_json_escaping() {
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let secret = "synthetic\"control-secret";
+        let shared = Shared::new(
+            Writer::new(child.stdin.take().unwrap()),
+            None,
+            None,
+            None,
+            vec![secret.into()],
+        );
+        let (reply, received) = oneshot::channel();
+        lock(&shared.pending)
+            .as_mut()
+            .unwrap()
+            .insert("fixture".into(), reply);
+        shared.resolve(&json!({
+            "request_id": "fixture",
+            "subtype": "error",
+            "error": { (secret): [secret] }
+        }));
+        let error = received.await.unwrap().unwrap_err().to_string();
+        child.kill().await.unwrap();
+        assert!(error.contains("[REDACTED]"));
+        assert!(!error.contains("control-secret"));
+    }
+
     #[test]
     fn decode_failure_redacts_before_truncating() {
         let secret = "synthetic-credential-value".to_owned();

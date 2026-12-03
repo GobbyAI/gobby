@@ -88,6 +88,49 @@ pub(crate) fn resolve_executable(program: &OsStr, cwd: &Path, path: Option<&OsSt
     program.to_owned()
 }
 
+#[cfg(all(test, unix))]
+mod path_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn relative_path_hit_is_returned_as_the_absolute_executable_checked() {
+        let lookup_cwd = std::env::current_dir().unwrap();
+        let located = tempfile::tempdir_in(&lookup_cwd).unwrap();
+        let child_cwd = tempfile::tempdir().unwrap();
+        let program = OsStr::new("fixture-acp-program");
+        let executable = located.path().join(program);
+        std::fs::write(&executable, b"").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let relative_path = located.path().strip_prefix(&lookup_cwd).unwrap();
+
+        assert_eq!(
+            resolve_executable(program, child_cwd.path(), Some(relative_path.as_os_str())),
+            executable.into_os_string()
+        );
+    }
+
+    #[test]
+    fn empty_path_entry_resolves_against_the_lookup_directory() {
+        let lookup_cwd = std::env::current_dir().unwrap();
+        let executable = tempfile::NamedTempFile::new_in(&lookup_cwd).unwrap();
+        executable
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let child_cwd = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            resolve_executable(
+                executable.path().file_name().unwrap(),
+                child_cwd.path(),
+                Some(OsStr::new("")),
+            ),
+            executable.path().as_os_str(),
+        );
+    }
+}
+
 fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;

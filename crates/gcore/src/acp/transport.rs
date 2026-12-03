@@ -133,6 +133,28 @@ impl StderrDrain {
     }
 }
 
+#[cfg(test)]
+mod stderr_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compact_diagnostics_mask_credentials_clipped_by_the_stderr_ring() {
+        let prefix = "synthetic-prefix-";
+        let suffix = "sensitive-fragment";
+        let credential = format!("{prefix}{suffix}");
+        let ordinary = "ordinary stderr line";
+        let padding = "\n".repeat(STDERR_RING - suffix.len() - ordinary.len());
+        let input = format!("{credential}{padding}{ordinary}");
+        let mut drain = StderrDrain::from_reader(std::io::Cursor::new(input.into_bytes()));
+        drain.finished.wait_for(|finished| *finished).await.unwrap();
+
+        let shown = super::super::diagnostics::compact_stderr(&drain.snapshot(), &[credential])
+            .expect("ordinary stderr remains visible");
+        assert!(shown.contains(ordinary));
+        assert!(!shown.contains(suffix));
+    }
+}
+
 /// Serialized writes to the provider's stdin.
 pub(crate) struct Writer {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,

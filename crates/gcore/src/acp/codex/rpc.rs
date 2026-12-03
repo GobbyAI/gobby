@@ -496,8 +496,11 @@ mod tests {
             remover.remove_notification_handler(subscription);
             returned.send(started.load(Ordering::SeqCst)).unwrap();
         });
+        while client.shared.subscribed(subscription.0) {
+            tokio::task::yield_now().await;
+        }
         let early = removed.recv_timeout(Duration::from_millis(50));
-        release.send(()).unwrap();
+        drop(release);
         assert!(early.is_err(), "removal overtook the callback");
         assert!(removed.recv().unwrap());
         removal.join().unwrap();

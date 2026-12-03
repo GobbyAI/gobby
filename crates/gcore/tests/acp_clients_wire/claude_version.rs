@@ -155,6 +155,25 @@ async fn claude_version_probe_ignores_missing_output_and_failure() {
 }
 
 #[tokio::test]
+async fn claude_version_warning_masks_admitted_values_in_version_and_path() {
+    let version = "1.9.8";
+    let path_segment = "version-probe-claude";
+    let (fixture, mut options) = probe_fixture(version);
+    options.env_overrides.extend([
+        ("SYNTHETIC_VERSION_TOKEN".into(), version.into()),
+        ("SYNTHETIC_PATH_SECRET".into(), path_segment.into()),
+    ]);
+    complete_session(options).await;
+
+    let warnings = warning_for(&fixture.root);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("version [REDACTED] at "));
+    assert!(warnings[0].contains("[REDACTED] is unsupported"));
+    assert!(!warnings[0].contains(version));
+    assert!(!warnings[0].contains(path_segment));
+}
+
+#[tokio::test]
 async fn claude_version_probe_can_be_skipped_from_launch_environment() {
     for (parent, child_override, order) in [
         (Some("1"), None, "session\n"),
