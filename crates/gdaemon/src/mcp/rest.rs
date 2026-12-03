@@ -11,7 +11,10 @@
 //!    as Python does: one that is not a JSON object, or that names a server by id.
 //! 1. The route's own checks: the inbound bound, Python's refusals, a stale wrapper's
 //!    wait-tool result, and the outbound bound.
-//! 2. Whether the policy pass runs: for a wrapper or a session-bound credential.
+//! 2. Whether the policy pass runs: for a wrapper or a session-bound credential. Then a
+//!    call whose id the caller's cancel namespace (its verified bound session) already
+//!    tombstoned answers `CANCELLED`, before any context request; the same check runs again
+//!    once the context is resolved, before the call entry.
 //! 3. The caller context from the endpoint, on every Native or Compare call and on a Proxy
 //!    call whose pass runs. Python's refusal of it answers verbatim, and a pass with no
 //!    caller session relays whole. A Native or Compare call with no pass takes the context's
@@ -33,7 +36,7 @@ use gobby_core::route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRu
 use serde_json::{Map, Value, json};
 
 use super::authority::{AuthorizedScope, EffectAuthority};
-use super::cancel::{CALL_ID_HEADER, CallEntry, Registry, RestEntryCall, Upstream};
+use super::cancel::{CALL_ID_HEADER, CallEntry, Refused, Registry, RestEntryCall, Scope, Upstream};
 use super::compare;
 use super::compat_client::{
     CallReq, CompatClient, CompatError, ContextReply, ContextReq, REQUEST_MAX_BYTES,
@@ -630,6 +633,17 @@ async fn call(
         return Outcome::Answer(too_large(state, &answer));
     }
     drop(encoded);
+    // The caller's cancel namespace, its verified bound session, and the call's own id. A
+    // live tombstone for the id answers before any context request, and again once the
+    // context is resolved and before the pass; the call entry's admit stays authoritative.
+    let scope = Scope::of(parts.extensions.get::<Admission>());
+    let call_id = parts
+        .headers
+        .get(CALL_ID_HEADER)
+        .and_then(|value| value.to_str().ok());
+    if tombstoned(ready.cancel, scope.as_ref(), call_id) {
+        return cancelled(state, &rest.server, &rest.tool);
+    }
     // A Native registry server is the gateway's own, which Python's checks never cover. For
     // any other, the call route asks even for an unmarked Proxy call, for Python's server
     // checks alone (staging); the name they resolve, maybe a Native entry, is classified anew.
@@ -689,6 +703,10 @@ async fn call(
             .with_authority(authority)
             .with_cli_internal(cli_internal)
     };
+    // A cancel that landed while the context was resolved: the last point before the pass.
+    if tombstoned(ready.cancel, scope.as_ref(), call_id) {
+        return cancelled(state, &rest.server, &rest.tool);
+    }
     rest_shapes::count(&state.context, Counter::Total);
     let entry = CallEntry::new(
         Arc::clone(ready.tools),
@@ -696,14 +714,10 @@ async fn call(
         Arc::new(NoUpstream),
     )
     .with_metrics_pool(Arc::clone(ready.pool));
-    let call_id = parts
-        .headers
-        .get(CALL_ID_HEADER)
-        .and_then(|value| value.to_str().ok());
     let answer = entry
         .call_rest(RestEntryCall {
             inbound: parts,
-            scope: None,
+            scope: scope.as_ref(),
             call_id,
             context,
             served,
@@ -732,6 +746,24 @@ async fn call(
         }
     };
     Outcome::Answer(rest_shapes::ok(&shaped))
+}
+
+/// Whether `scope` holds a live tombstone for `call_id`, read without registering or
+/// consuming anything. A call with no namespace or no id has none.
+fn tombstoned(registry: &Registry, scope: Option<&Scope>, call_id: Option<&str>) -> bool {
+    call_id.is_some_and(|call_id| registry.is_tombstoned(scope, call_id))
+}
+
+/// The answer to a call to `server:tool` whose id its namespace already cancelled, as the
+/// call entry's admit answers it, with nothing sent.
+fn cancelled(state: &FrontDoorState, server: &str, tool: &str) -> Outcome {
+    rest_shapes::count(&state.context, Counter::Total);
+    let payload = Refused::Cancelled.payload(server, tool);
+    Outcome::Answer(rest_shapes::ok(&rest_shapes::shaped(
+        &state.context,
+        payload,
+        false,
+    )))
 }
 
 /// The too-large `answer` to a request over the outbound bound, before the pass or after
