@@ -8,7 +8,7 @@ pub mod challenge;
 pub mod claims;
 pub mod compare;
 pub mod cors;
-mod files_owner;
+pub(crate) mod files_owner;
 pub mod health;
 pub mod internal_call;
 pub mod proxy;
@@ -280,7 +280,9 @@ impl FrontDoor {
                 }
                 return if ws::is_upgrade(request.headers()) {
                     node.relay.splice(request, *ws_listener).await
-                } else if let Some(route) = AttachmentRoute::of(request.method(), path) {
+                } else if node.serves_attachments
+                    && let Some(route) = AttachmentRoute::of(request.method(), path)
+                {
                     gobby_projects::files_owner::relay(&node.relay, route, request).await
                 } else {
                     node.relay.forward(request).await
