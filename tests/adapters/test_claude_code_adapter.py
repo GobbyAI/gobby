@@ -1213,9 +1213,14 @@ class TestTranslateFromHookResponse:
             {"type": "setMode", "mode": "acceptEdits", "destination": "session"}
         ]
 
-    def test_permission_request_block_sets_interrupt(self) -> None:
+    @pytest.mark.parametrize("permission", [None, "allow"])
+    def test_permission_request_block_sets_interrupt(
+        self, permission: Literal["allow"] | None
+    ) -> None:
         adapter = ClaudeCodeAdapter()
-        response = HookResponse(decision="block", reason="Needs human review")
+        response = HookResponse(
+            decision="block", reason="Needs human review", permission_decision=permission
+        )
         result = adapter.translate_from_hook_response(response, hook_type="permission-request")
         decision = result["hookSpecificOutput"]["decision"]
         assert result["continue"] is True

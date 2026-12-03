@@ -159,6 +159,34 @@ class TestHookReceiptLifecycle:
 
 
 class TestReleaseAndReprepareForSession:
+    @pytest.mark.parametrize(
+        ("first", "following"),
+        [
+            ("live-first", "passive-next"),
+            ("passive-first", "live-next"),
+            ("live-first", "live-next"),
+        ],
+    )
+    def test_live_receipt_is_bound_to_one_response(
+        self, receipts_db: HubDatabase, first: str, following: str
+    ) -> None:
+        receipts = _receipts()
+        session_id = str(uuid4())
+        receipt = receipts.prepare_receipt(
+            receipts_db, session_id=session_id, envelope_id=first, staged_payload={"context": first}
+        )
+        receipts.release_receipt(
+            receipts_db,
+            receipt_id=receipt.receipt_id,
+            delivery_generation=receipt.delivery_generation,
+        )
+        assert (
+            receipts.release_and_reprepare_for_session(
+                receipts_db, session_id=session_id, envelope_id=following
+            )
+            is None
+        )
+
     def test_carries_newest_prepared_row_onto_the_new_envelope(
         self, receipts_db: HubDatabase
     ) -> None:
@@ -645,6 +673,21 @@ def _receipt_count(db: HubDatabase) -> int:
 
 
 class TestHookReceiptRetention:
+    def test_lost_live_receipt_expires_after_idempotency_window(
+        self, receipts_db: HubDatabase
+    ) -> None:
+        receipts = _receipts()
+        now = utc_now()
+        receipt = receipts.prepare_receipt(
+            receipts_db, session_id=str(uuid4()), envelope_id="live-lost"
+        )
+        cutoff = now - receipts.HOOK_RECEIPT_IDEMPOTENCY_WINDOW
+        _set_transition(receipts_db, receipt.receipt_id, cutoff)
+        assert receipts.prune_hook_receipts(receipts_db, now=now).deleted == 0
+        assert (
+            receipts.prune_hook_receipts(receipts_db, now=now + timedelta(seconds=1)).deleted == 1
+        )
+
     def test_prune_constant_is_a_fixed_positive_int(self) -> None:
         receipts = _receipts()
         max_entries = getattr(receipts, "HOOK_RECEIPT_PRUNE_MAX_ENTRIES", None)

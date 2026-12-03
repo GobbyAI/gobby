@@ -21,7 +21,10 @@ from gobby.storage.hub.protocol import (
     SessionVariableMutation,
 )
 from gobby.storage.sessions import startup_claim as _startup_claim
-from gobby.storage.sessions._contested_expiry import read_session_variables_row
+from gobby.storage.sessions._contested_expiry import (
+    PROJECT_SESSION_VARIABLES_SQL,
+    read_session_variables_row,
+)
 from gobby.storage.sessions.startup_claim import StartupClaimState, StartupContextClaim
 from gobby.workflows.checkout_fingerprint import path_fingerprints
 from gobby.workflows.git_operation_ownership import GitOperationRegistry
@@ -51,10 +54,8 @@ _STORED_VARIABLES_OBJECT = (
     "CASE WHEN jsonb_typeof(variables) = 'object' THEN variables ELSE '{}'::jsonb END"
 )
 _SELECT_SCOPED_VARIABLES_TEXT = (
-    "SELECT (SELECT COALESCE(jsonb_object_agg(key, stored -> key), '{}'::jsonb) "
-    "FROM unnest(%s::text[]) AS requested(key) WHERE stored ? key)::text AS variables "
-    f"FROM (SELECT {_STORED_VARIABLES_OBJECT} AS stored FROM session_variables "
-    "WHERE session_id = %s) AS session_state"
+    f"SELECT {PROJECT_SESSION_VARIABLES_SQL} AS variables FROM session_variables sv "
+    "WHERE sv.session_id = %s"
 )
 _UPDATE_SCOPED_VARIABLES = (
     "UPDATE session_variables SET variables = "

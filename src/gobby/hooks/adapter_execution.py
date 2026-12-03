@@ -20,6 +20,7 @@ from gobby.hooks.envelope_dedupe import (
     release_envelope_processing_claim,
     renew_envelope_processing_lease,
 )
+from gobby.hooks.events import TOOL_DECISION_EVENTS, HookEvent
 from gobby.hooks.fifo_lock import CrossLoopFifoLock
 from gobby.hooks.receipt_effects import (
     STAGED_EFFECTS_FIELD,
@@ -29,6 +30,29 @@ from gobby.hooks.receipt_effects import (
 from gobby.workflows.evaluation_runtime import WorkflowEvaluationTimeout
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ToolDecisionDelivery:
+    carrier: str | None
+    settle_receipts: Callable[[str], None]
+    session_id: str | None = None
+    evaluated: bool = False
+
+
+_decision: ContextVar[ToolDecisionDelivery | None] = ContextVar("tool_decision", default=None)
+
+
+def decision_delivery(event: HookEvent) -> ToolDecisionDelivery | None:
+    current = _decision.get()
+    if (
+        current
+        and event.event_type in TOOL_DECISION_EVENTS
+        and event.data.get("source_event_id") == current.carrier
+    ):
+        return current
+    return None
+
 
 # Each worker blocks for the whole rule pass (including the bridged memory recall),
 # so this matches the 16-thread rule-loop pool it waits on; 8 queued fanout wakes (#23063).
@@ -286,6 +310,7 @@ async def run_adapter_hook(
     hook_manager: Any,
     *,
     timeout_seconds: float | None,
+    decision: ToolDecisionDelivery | None = None,
 ) -> dict[str, Any]:
     """Run blocking hook work in the bounded adapter executor.
 
@@ -335,6 +360,7 @@ async def run_adapter_hook(
         # that lands on those shared threads (#21427).
         release_token = _current_session_admission_release.set(end_worker_admission)
         input_data = payload.get("input_data") or {}
+        decision_token = _decision.set(decision)
         with (
             worker_staging_scope(),
             delivery_scope(input_data.get("machine_id"), loop, input_data.get("cwd") or ""),
@@ -348,6 +374,7 @@ async def run_adapter_hook(
                 attached[STAGED_EFFECTS_FIELD] = staged
                 return attached
             finally:
+                _decision.reset(decision_token)
                 _current_session_admission_release.reset(release_token)
                 finished_at = time.perf_counter()
 

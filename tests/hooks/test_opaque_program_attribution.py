@@ -1667,6 +1667,21 @@ def _assert_refused_for_overlap(checkout: Checkout, rel_path: str) -> None:
         assert re.search(r"\boverlap(?:ped|ping)?\b", reason, re.IGNORECASE), reason
 
 
+def test_read_only_shell_cannot_adopt_a_concurrent_outside_edit(
+    mock_dependencies: dict[str, Any], task_worktree: Checkout
+) -> None:
+    checkout = task_worktree
+    original = _blob_hash(checkout.repo / "owned.txt")
+    checkout.run(
+        _handlers(mock_dependencies, checkout.db),
+        "git status --short",
+        lambda: checkout.write("owned.txt", "changed by another process\n"),
+    )
+    variables = SessionVariableManager(checkout.db).get_variables(checkout.session_id)
+    recorded = variables["task_edited_checkout_hashes"][checkout.task_id][str(checkout.repo)]
+    assert recorded["owned.txt"] == original
+
+
 def test_overlapping_read_only_call_leaves_the_writer_unmarked(
     mock_dependencies: dict[str, Any], task_worktree: Checkout
 ) -> None:

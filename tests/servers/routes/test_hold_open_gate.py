@@ -75,22 +75,41 @@ def _make_session(session_id: str = "sess-1", session_type: str = "terminal") ->
 
 
 @pytest.mark.parametrize(
-    "denial",
+    ("hook_type", "denial"),
     [
-        {
-            "hookSpecificOutput": {
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "blocked by rule",
-            }
-        },
-        {"permissionDecision": "deny", "reason": "blocked by rule"},
-        {"continue": True, "decision": "block", "reason": "blocked by rule"},
-        {"continue": False, "decision": "approve", "reason": "blocked by rule"},
+        (
+            "PermissionRequest",
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {"behavior": "deny"},
+                }
+            },
+        ),
+        (
+            "PreToolUse",
+            {
+                "hookSpecificOutput": {
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "blocked by rule",
+                }
+            },
+        ),
+        ("PreToolUse", {"permissionDecision": "deny", "reason": "blocked by rule"}),
+        ("PreToolUse", {"continue": True, "decision": "block", "reason": "blocked by rule"}),
+        ("PreToolUse", {"continue": False, "decision": "approve", "reason": "blocked by rule"}),
     ],
-    ids=["nested-permission-deny", "permission-deny", "decision-block", "continue-false"],
+    ids=[
+        "permission-request-deny",
+        "nested-permission-deny",
+        "permission-deny",
+        "decision-block",
+        "continue-false",
+    ],
 )
 def test_rule_denial_short_circuits_before_web_chat_auto_approval(
     session_storage: SessionManager,
+    hook_type: str,
     denial: dict[str, Any],
 ) -> None:
     """A rule deny wins even when hold-open would auto-approve the tool."""
@@ -124,7 +143,7 @@ def test_rule_denial_short_circuits_before_web_chat_auto_approval(
             "/api/hooks/execute",
             headers={"X-Gobby-Session-Id": "web-chat-session"},
             json=_hook_envelope(
-                hook_type="PreToolUse",
+                hook_type=hook_type,
                 source="claude",
                 input_data={"tool_name": "Read", "arguments": {"path": "/tmp/file"}},
             ),

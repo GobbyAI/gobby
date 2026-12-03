@@ -22,7 +22,7 @@ from typing import Any
 from gobby.hooks.checkout_reads import event_machine_id
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions._constants import LIVE_SESSION_STATUS_ORDER
-from gobby.workflows.checkout_fingerprint import file_fingerprint, path_fingerprints
+from gobby.workflows.checkout_fingerprint import file_fingerprint
 from gobby.workflows.state_manager import SessionVariableManager
 from gobby.workflows.task_claim_state import (
     active_task_id_for_edit,
@@ -59,12 +59,10 @@ def claimed_task_owned_paths(
     if root is None or not own_tasks:
         return {}
     ledger = claimed_task_ledger_paths(db, task_ids=own_tasks, checkout_root=root)
-    owners = checkout_path_owners(
+    owners = _checkout_path_ownership(
         db, checkout_root=root, paths={path for paths in ledger.values() for path in paths}
     )
-    owned = sorted(path for path, task_id in owners.items() if task_id in own_tasks)
-    digests = path_fingerprints(Path(root), owned)
-    return {path: (owners[path], digests[path]) for path in owned if path in digests}
+    return {path: owner for path, owner in owners.items() if owner[0] in own_tasks}
 
 
 def _claimed_task_ids(db: HubDatabase, session_id: str) -> frozenset[str]:
@@ -102,6 +100,14 @@ def claimed_task_ledger_paths(
 def checkout_path_owners(
     db: HubDatabase, *, checkout_root: str, paths: Iterable[str]
 ) -> dict[str, str]:
+    """Map owned paths to the task that owns their current content."""
+    owners = _checkout_path_ownership(db, checkout_root=checkout_root, paths=paths)
+    return {path: task_id for path, (task_id, _) in owners.items()}
+
+
+def _checkout_path_ownership(
+    db: HubDatabase, *, checkout_root: str, paths: Iterable[str]
+) -> dict[str, tuple[str, str | None]]:
     """Map each ledger path among ``paths`` to the task whose recorded content it still holds.
 
     A record counts while the path's current content matches the hash it had after that
@@ -134,12 +140,12 @@ def checkout_path_owners(
                     continue
                 if entry not in current:
                     current[entry] = _current_digest(root, entry)
-                if digest != current[entry]:
+                if current[entry] == _UNREADABLE or digest != current[entry]:
                     continue
                 candidate = (stamps.get(entry, 0.0), task_id)
                 if entry not in newest or candidate > newest[entry]:
                     newest[entry] = candidate
-    return {entry: task_id for entry, (_, task_id) in newest.items()}
+    return {entry: (task_id, current[entry]) for entry, (_, task_id) in newest.items()}
 
 
 def content_recorded_paths(

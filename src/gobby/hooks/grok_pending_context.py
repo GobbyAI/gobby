@@ -539,15 +539,28 @@ def _flush_plan(
     # Grok reads only the top-level decision; a bare permission_decision is not a gate.
     real_gate = response.decision in {"block", "deny"}
     envelope_id = _source_envelope_id(event)
-    marker_absent = bool(envelope_id and envelope_terminal_response(envelope_id) is None)
-
     if is_pretool:
         # Grok clips a denied call's reason to ~256 characters and drops its
         # additionalContext, so pending text waits for an allowed call.
         denied = real_gate or response.permission_decision == "deny"
         if denied or not (briefing or turn_context):
             return None, changed
-        if not marker_absent or envelope_id is None:
+        if envelope_id and envelope_id.startswith("live-"):
+            components = [*briefing, *turn_context]
+            staged["grok_context_ids"] = [item["id"] for item in components]
+            messages = [mid for item in briefing for mid in item["message_ids"]]
+            if messages:
+                staged = merge_staged_payloads(
+                    staged,
+                    {
+                        "pending_message_ids": messages,
+                        "pending_message_session_id": _platform_session_id(event),
+                    },
+                )
+            return _FlushPlan(
+                "pretool_context", context_parts=_component_parts(components), staged_effects=staged
+            ), changed
+        if envelope_id is None or envelope_terminal_response(envelope_id) is not None:
             return None, changed
         if briefing:
             variables[DELIVERY_VARIABLE] = {
@@ -566,7 +579,7 @@ def _flush_plan(
         )
 
     if briefing:
-        if not marker_absent or envelope_id is None:
+        if envelope_id is None or envelope_terminal_response(envelope_id) is not None:
             return None, changed
         variables[DELIVERY_VARIABLE] = {
             "envelope_id": envelope_id,
@@ -589,6 +602,24 @@ def _flush_plan(
     if real_gate:
         return _FlushPlan("stop_turn", context_parts=_component_parts(turn_context)), True
     return _FlushPlan("drop"), True
+
+
+def acknowledge_context(
+    manager: SessionVariableManager, session_id: str, component_ids: set[str]
+) -> None:
+    """Remove only the Grok components represented in this acknowledged response."""
+
+    def mutate(variables: dict[str, Any]) -> tuple[None, bool]:
+        changed = False
+        for key in (BRIEFING_VARIABLE, TURN_CONTEXT_VARIABLE):
+            queued = _components(variables.get(key))
+            retained = [item for item in queued if item["id"] not in component_ids]
+            if len(retained) != len(queued):
+                variables[key] = retained
+                changed = True
+        return None, changed
+
+    manager._mutate_variables(session_id, mutate, keys=(BRIEFING_VARIABLE, TURN_CONTEXT_VARIABLE))
 
 
 def flush_response(

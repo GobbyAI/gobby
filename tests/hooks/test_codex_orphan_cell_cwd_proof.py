@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -878,3 +880,93 @@ def test_refused_cwd_proof_logs_only_redacted_command_head(
     assert "argc=" in message
     for secret in ("gobby_test", "127.0.0.1", "tests/", "not e2e", str(tmp_path)):
         assert secret not in message
+
+
+def test_append_parses_only_new_shell_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gobby.sessions.transcripts.codex import CodexTranscriptParser
+
+    transcript = tmp_path / "rollout.jsonl"
+    parsed_calls: list[str] = []
+    remember = CodexTranscriptParser._remember_nested_exec_call
+
+    def track(parser: CodexTranscriptParser, payload: dict[str, Any]) -> None:
+        parsed_calls.append(payload["call_id"])
+        remember(parser, payload)
+
+    monkeypatch.setattr(CodexTranscriptParser, "_remember_nested_exec_call", track)
+    first = _call("first", _literal("pwd", tmp_path))
+    second = _call("second", _literal("git status", tmp_path))
+    transcript.write_text(json.dumps(first) + "\n")
+    assert _pending_shell_lookup(str(transcript), "pwd").outer_call_id == "first"
+    parsed_calls.clear()
+    with transcript.open("a") as handle:
+        for record in [_output("first", "done"), second]:
+            handle.write(json.dumps(record) + "\n")
+    assert _pending_shell_lookup(str(transcript), "git status").outer_call_id == "second"
+    assert _pending_shell_lookup(str(transcript), "pwd").workdir is None
+    assert parsed_calls == ["second"]
+
+
+def test_same_size_rewrite_and_partial_tail_cannot_reuse_stale_cwd(tmp_path: Path) -> None:
+    transcript = tmp_path / "rollout.jsonl"
+    old = _call("first", _literal("pwd", tmp_path / "old"))
+    new = _call("first", _literal("pwd", tmp_path / "new"))
+    transcript.write_text(json.dumps(old) + "\n")
+    assert _pending_shell_lookup(str(transcript), "pwd").workdir == str(tmp_path / "old")
+    stamp = transcript.stat()
+    transcript.write_text(json.dumps(new) + "\n")
+    os.utime(transcript, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert _pending_shell_lookup(str(transcript), "pwd").workdir == str(tmp_path / "new")
+    with transcript.open("a") as handle:
+        handle.write("{")
+    assert _pending_shell_lookup(str(transcript), "pwd").workdir is None
+    with transcript.open("a") as handle:
+        handle.write("malformed}\n")
+    assert _pending_shell_lookup(str(transcript), "pwd").workdir is None
+    transcript.write_bytes(b"")
+    assert _pending_shell_lookup(str(transcript), "pwd").workdir is None
+    transcript.unlink()
+    assert _pending_shell_lookup(str(transcript), "pwd").workdir is None
+
+
+def test_readers_see_new_competing_call_after_append(tmp_path: Path) -> None:
+    transcript = tmp_path / "rollout.jsonl"
+    first = _call("first", _literal("pwd", tmp_path / "one"))
+    second = _call("second", _literal("pwd", tmp_path / "two"))
+    transcript.write_text(json.dumps(first) + "\n")
+    assert _pending_shell_lookup(str(transcript), "pwd").outer_call_id == "first"
+    with transcript.open("a") as handle:
+        handle.write(json.dumps(second) + "\n")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(_pending_shell_lookup, str(transcript), "pwd") for _ in (1, 2)]
+        assert [call.result().refusal for call in calls] == [
+            "2 pending calls match the command"
+        ] * 2
+    with transcript.open("a") as handle:
+        handle.write(json.dumps(_output("second", "done")) + "\n")
+    assert _pending_shell_lookup(str(transcript), "pwd").outer_call_id == "first"
+
+
+def test_replacement_during_read_refuses_old_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gobby.sessions.transcripts.codex import CodexTranscriptParser
+
+    transcript = tmp_path / "rollout.jsonl"
+    replacement = tmp_path / "replacement.jsonl"
+    transcript.write_text(json.dumps(_call("old", _literal("pwd", tmp_path / "one"))) + "\n")
+    replacement.write_text(json.dumps(_call("new", _literal("pwd", tmp_path / "two"))) + "\n")
+    remember = CodexTranscriptParser._remember_nested_exec_call
+
+    def replace_during_parse(parser: CodexTranscriptParser, payload: dict[str, Any]) -> None:
+        remember(parser, payload)
+        replacement.replace(transcript)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexTranscriptParser, "_remember_nested_exec_call", replace_during_parse)
+        observed = _pending_shell_lookup(str(transcript), "pwd")
+    assert observed.workdir is None
+    assert observed.retryable
+    assert _pending_shell_lookup(str(transcript), "pwd").outer_call_id == "new"

@@ -345,13 +345,11 @@ async def foreign_dirty_edit_conflict(
             rels = await asyncio.to_thread(_git_backed_targets, root, rels)
             if not rels:
                 continue
-            # Only dirt whose current content this session's own ledger recorded counts as its own.
-            own = await asyncio.to_thread(
-                content_recorded_paths,
-                variables,
-                root,
-                session_dirty_file_set_for_checkout(variables, root),
+            # A directory write needs its dirty children, and a file can have a ledger ancestor.
+            recorded_targets = overlapping_task_edit_paths(
+                session_dirty_file_set_for_checkout(variables, root), rels
             )
+            own = await asyncio.to_thread(content_recorded_paths, variables, root, recorded_targets)
             owners = await asyncio.to_thread(
                 _live_path_owners,
                 db,
@@ -364,10 +362,7 @@ async def foreign_dirty_edit_conflict(
             own |= {
                 path
                 for path in await asyncio.to_thread(
-                    unclaimed_content_paths,
-                    variables,
-                    root,
-                    session_dirty_file_set_for_checkout(variables, root),
+                    unclaimed_content_paths, variables, root, recorded_targets
                 )
                 if not _covered_by_holder(path, owners)
             }
