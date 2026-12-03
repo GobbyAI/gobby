@@ -4,7 +4,7 @@ use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{Method, StatusCode, request::Parts};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use gobby_core::admission::{self, CallerClass};
+use gobby_core::admission::{self, Admission, BrowserScope, CallerClass, ObjectScope};
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::{
     Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -24,6 +24,21 @@ const FILE_PATH: &str = "/api/code-index/graph/file";
 const SYMBOL_PATH: &str = "/api/code-index/graph/symbol";
 const BLAST_PATH: &str = "/api/code-index/graph/blast-radius";
 const SYMBOL_PAIR_PATH: &str = "/api/code-index/graph/path";
+const PRUNE_PATH: &str = "/api/code-index/prune";
+
+/// The caller classes served the reads the web UI makes.
+const READ_CALLERS: &[CallerClass] = &[
+    CallerClass::ApiKey,
+    CallerClass::BreakGlass,
+    CallerClass::Browser,
+    CallerClass::BrowserConfined,
+];
+/// The caller classes served a global prune, which reaches every project.
+const PRUNE_CALLERS: &[CallerClass] = &[
+    CallerClass::ApiKey,
+    CallerClass::BreakGlass,
+    CallerClass::Browser,
+];
 
 const FILE_CLAIM: RouteClaim = graph_claim(PathMatch::Segment(FILE_PATH));
 const SYMBOL_CLAIM: RouteClaim = graph_claim(PathMatch::Segment(SYMBOL_PATH));
@@ -36,6 +51,31 @@ const fn graph_claim(path: PathMatch) -> RouteClaim {
         credential: Credential::AfterAuthenticate,
         peer: PeerRule::Any,
         kind: Kind::Any,
+    }
+}
+
+/// True for the reads the web UI makes. The symbol path read is not one of them.
+fn is_ui_read(method: &Method, path: &str) -> bool {
+    method == Method::GET
+        && (matches!(path, SEARCH_PATH | GRAPH_PATH | BLAST_PATH)
+            || (FILE_CLAIM.matches(method, path, false)
+                && path
+                    .strip_prefix("/api/code-index/graph/file/")
+                    .is_some_and(|rest| !rest.is_empty()))
+            || (SYMBOL_CLAIM.matches(method, path, false)
+                && path
+                    .strip_prefix("/api/code-index/graph/symbol/")
+                    .and_then(|rest| rest.strip_suffix("/neighbors"))
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))))
+}
+
+/// Serves a caller confined to one project the web UI's reads, scoped by the project
+/// selector each one carries.
+struct ReadScope;
+
+impl BrowserScope for ReadScope {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        is_ui_read(method, path).then_some(ObjectScope::ProjectSelector)
     }
 }
 
@@ -156,7 +196,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
                 }),
             )
             .route(
-                "/api/code-index/prune",
+                PRUNE_PATH,
                 post(move |State(state): State<S>, request: Request| async move {
                     prune::serve(context(&state), request).await
                 }),
@@ -164,21 +204,26 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        let path = parts.uri.path();
-        parts.method == Method::GET
-            && admission::of(parts).class() == Some(CallerClass::ApiKey)
-            && (matches!(
-                path,
-                SEARCH_PATH | GRAPH_PATH | BLAST_PATH | SYMBOL_PAIR_PATH
-            ) || (FILE_CLAIM.matches(&parts.method, path, false)
-                && path
-                    .strip_prefix("/api/code-index/graph/file/")
-                    .is_some_and(|rest| !rest.is_empty()))
-                || (SYMBOL_CLAIM.matches(&parts.method, path, false)
-                    && path
-                        .strip_prefix("/api/code-index/graph/symbol/")
-                        .and_then(|rest| rest.strip_suffix("/neighbors"))
-                        .is_some_and(|id| !id.is_empty() && !id.contains('/'))))
+        let (method, path) = (&parts.method, parts.uri.path());
+        let admission = admission::of(parts);
+        let served = if is_ui_read(method, path) {
+            READ_CALLERS
+        } else if method == Method::POST && path == PRUNE_PATH {
+            PRUNE_CALLERS
+        } else {
+            return method == Method::GET
+                && path == SYMBOL_PAIR_PATH
+                && admission.class() == Some(CallerClass::ApiKey);
+        };
+        // The front door answers a refusal only on a claimed request and forwards the rest.
+        matches!(admission, Admission::Rejected(_))
+            || admission
+                .class()
+                .is_some_and(|class| served.contains(&class))
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&ReadScope)
     }
 }
 
