@@ -1,6 +1,7 @@
-//! Web UI serving: the settings every UI path reads.
+//! Web UI serving: the settings every UI path reads, and the HMR socket of the dev server.
 
 pub mod config;
+pub mod hmr;
 
 #[cfg(test)]
 mod tests;
