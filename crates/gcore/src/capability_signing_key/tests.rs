@@ -519,20 +519,43 @@ fn a_restrictive_umask_leaves_no_unusable_key_or_staging_directory() {
 
     let staged = home();
     private_dir(&staging_path(staged.path()));
-    let fresh = home();
+    // A new staging directory cannot be opened, written to or searched, in that order.
+    let fresh = [0o777, 0o277, 0o177].map(|mask| (mask, home()));
     // SAFETY: `umask` cannot fail, and this process runs only this test.
     let normal = unsafe { libc::umask(0o777) };
     let created = ensure_bytes(staged.path());
-    let _ = ensure_bytes(fresh.path());
+    for (mask, home) in &fresh {
+        // SAFETY: as above.
+        unsafe { libc::umask(*mask) };
+        let _ = ensure_bytes(home.path());
+    }
     // SAFETY: as above.
     unsafe { libc::umask(normal) };
 
     assert!(created.is_some(), "the created key is readable");
     assert_eq!(mode(&key_path(staged.path())), 0o600, "the key is 0600");
-    assert!(
-        ensure_bytes(fresh.path()).is_some(),
-        "a home first tried under the restrictive umask still gets its key"
-    );
+    for (mask, home) in &fresh {
+        assert!(
+            ensure_bytes(home.path()).is_some(),
+            "a home first tried under umask {mask:o} still gets its key"
+        );
+    }
+}
+
+/// A creator that stopped right after creating the directory under a restrictive umask.
+#[test]
+fn an_unusable_staging_directory_left_by_an_earlier_call_is_recovered() {
+    for mode in [0o000, 0o500, 0o600] {
+        let home = home();
+        let staging = staging_path(home.path());
+        private_dir(&staging);
+        fs::set_permissions(&staging, fs::Permissions::from_mode(mode)).expect("set mode");
+        let _ = ensure_bytes(home.path());
+        assert!(
+            ensure_bytes(home.path()).is_some(),
+            "staging mode {mode:o}: the next call gets the key"
+        );
+    }
 }
 
 /// Whoever can write to a directory on the way to Gobby home can move the home, and the key with
@@ -578,4 +601,33 @@ fn a_symlink_that_another_user_owns_in_a_sticky_directory_is_refused() {
         refuse_movable(place.path(), uid + 1).is_err(),
         "another user's link"
     );
+}
+
+/// The sandbox policy removes `..` from a path before it resolves symlinks, and leaves a relative
+/// path relative, so it could deny another directory than the one the key is in.
+#[test]
+fn a_gobby_home_path_that_the_sandbox_policy_may_read_differently_is_refused() {
+    let root = home();
+    let away = root.path().join("away");
+    private_dir(&away);
+    private_dir(&away.join("inner"));
+    private_dir(&away.join("home"));
+    std::os::unix::fs::symlink(away.join("inner"), root.path().join("link")).expect("link");
+    let through_parent = root.path().join("link/../home");
+
+    let here = tempfile::tempdir_in(".").expect("home in the current directory");
+    let relative = std::path::PathBuf::from(here.path().file_name().expect("home name"));
+
+    for gobby_home in [&through_parent, &relative] {
+        assert_eq!(
+            (ensure_bytes(gobby_home).is_some(), entries(gobby_home)),
+            (false, 0),
+            "{gobby_home:?}: no key is created"
+        );
+        write_key(&key_path(gobby_home), &KEY_A, 0o600);
+        assert!(
+            ensure_bytes(gobby_home).is_none(),
+            "{gobby_home:?}: an existing key is refused"
+        );
+    }
 }
