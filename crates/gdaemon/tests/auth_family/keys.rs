@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 
+use super::sessions::waiting_an_hour;
 use crate::fixture_database::ready_database;
 
 const USER: &str = "57000000-0000-4000-8000-000000000001";
@@ -86,7 +87,7 @@ struct Fixture {
     pool: Arc<Pool>,
     client: postgres::Client,
     runtime: Runtime,
-    _run: RunDatabase,
+    run: RunDatabase,
 }
 
 impl Fixture {
@@ -129,7 +130,7 @@ impl Fixture {
             pool: Arc::new(pool),
             client,
             runtime,
-            _run: run,
+            run,
         })
     }
 
@@ -229,15 +230,7 @@ impl Fixture {
         body: &str,
         key_id: &str,
     ) -> Answer {
-        self.on(async {
-            let request = KeyRequest { headers, stamp };
-            let response = match route {
-                Route::List => routes.list(request).await,
-                Route::Mint => routes.mint(request, Body::from(body.to_owned())).await,
-                Route::Revoke => routes.revoke(request, key_id).await,
-            };
-            answer(response).await
-        })
+        self.on(send(routes, route, headers, stamp, body, key_id))
     }
 
     /// One answer from `route` over this database, with a valid mint body and an absent key.
@@ -404,6 +397,24 @@ impl Answer {
         serde_json::from_str(&self.body)
             .unwrap_or_else(|error| panic!("a JSON body ({error}): {:?}", self.body))
     }
+}
+
+/// One answer from `route` through `routes`: mint sends `body`, revoke names `key_id`.
+async fn send(
+    routes: &KeyRoutes,
+    route: Route,
+    headers: &HeaderMap,
+    stamp: Option<&KeyIdentity>,
+    body: &str,
+    key_id: &str,
+) -> Answer {
+    let request = KeyRequest { headers, stamp };
+    let response = match route {
+        Route::List => routes.list(request).await,
+        Route::Mint => routes.mint(request, Body::from(body.to_owned())).await,
+        Route::Revoke => routes.revoke(request, key_id).await,
+    };
+    answer(response).await
 }
 
 async fn answer(response: Response<Body>) -> Answer {
@@ -999,4 +1010,43 @@ fn schema_422_after_principal() {
         "a live cookie"
     );
     assert_eq!(fx.key_count(), 0, "no key was minted");
+}
+
+/// The key routes run ordinary hub operations (`src/gobby/servers/routes/api_keys.py:155-187`).
+/// The hub bounds a statement only under an active operation deadline
+/// (`src/gobby/storage/hub/postgres_pool.py:405-425`), and no key route opens one, so each
+/// statement that waits for a lock waits as long as the lock is held, then the route succeeds.
+#[test]
+fn statements_wait_for_locks_without_a_bound() {
+    const API_KEYS: &str = "LOCK TABLE api_keys IN ACCESS EXCLUSIVE MODE";
+    const MACHINES: &str = "LOCK TABLE machines IN ACCESS EXCLUSIVE MODE";
+    let Some(mut fx) = Fixture::open() else {
+        return;
+    };
+    fx.plant_key(live_key(LIVE_KEY, USER, LOCAL_MACHINE));
+    let routes = fx.routes();
+    let no_credential = json_headers(&headers(&[]));
+    let principal = stamp(USER, LOCAL_MACHINE);
+    for (route, lock) in [
+        (Route::List, API_KEYS),
+        (Route::Mint, MACHINES),
+        (Route::Mint, API_KEYS),
+        (Route::Revoke, API_KEYS),
+    ] {
+        let reply = fx.on(waiting_an_hour(
+            fx.run.url(),
+            lock,
+            send(
+                &routes,
+                route,
+                &no_credential,
+                Some(&principal),
+                r#"{"label":"waiting"}"#,
+                LIVE_KEY,
+            ),
+        ));
+        assert_eq!(reply.status, 200, "{route:?}, {lock}: {}", reply.body);
+    }
+    assert_eq!(fx.key_count(), 3, "both mints stored a key");
+    assert!(fx.revoked_at(LIVE_KEY).is_some(), "the key is revoked");
 }

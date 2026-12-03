@@ -299,12 +299,13 @@ fn delete_by_hash() {
 }
 
 /// Run `statement` while `lock` is held by another connection of the database at `url`, let
-/// an hour pass on the store's clock once the statement waits for that lock, then release the
-/// lock and answer what `statement` gave.
+/// an hour pass on the statement's clock once it waits for that lock, then release the lock and
+/// answer what `statement` gave.
 ///
 /// The clock is tokio's paused one. It stands still while a blocking task runs, so the pool's
-/// acquisition is not cut short before the statement is sent.
-async fn waiting_an_hour<T>(
+/// acquisition is not cut short before the statement is sent. It runs again before the lock is
+/// released, so neither is an acquisition that follows the wait.
+pub(super) async fn waiting_an_hour<T>(
     url: &str,
     lock: &'static str,
     statement: impl Future<Output = T>,
@@ -353,10 +354,10 @@ async fn waiting_an_hour<T>(
         futures_util::poll!(&mut statement).is_pending(),
         "the statement was given up while {lock} was held"
     );
+    tokio::time::resume();
     release.send(()).expect("the holder waits for its release");
     let answer = statement.await;
     holder.await.expect("the lock holder");
-    tokio::time::resume();
     answer
 }
 

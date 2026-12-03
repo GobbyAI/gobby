@@ -11,11 +11,14 @@
 //! (`src/gobby/storage/hub/postgres.py:358-367`), so a later failure leaves the earlier
 //! commits in place. No database error is caught: Python's global handler answers it
 //! (`src/gobby/servers/exception_handlers.py:74-145`).
+//!
+//! No statement here has a time bound. Python's hub bounds one only under an active operation
+//! deadline (`src/gobby/storage/hub/postgres_pool.py:405-425`), and bootstrap opens none.
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
@@ -42,9 +45,6 @@ const INVALID_CREDENTIALS_BODY: &str = r#"{"ok":false,"error":"Invalid email or 
 /// The 403 for a machine another user owns (`src/gobby/servers/routes/api_keys.py:144-152`).
 const NOT_OWNED_BODY: &str =
     r#"{"ok":false,"error":"Machine is owned by another user","code":"machine_not_owned"}"#;
-
-/// The deadline on each statement.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `upsert_seen`'s one statement (`src/gobby/storage/machines.py:133-171`): insert the machine
 /// for its owner, or refresh it when the owner matches and something changed; otherwise return
@@ -219,9 +219,8 @@ async fn upsert_seen(
     let hostname = hostname.map(PyStr::encode).transpose()?;
     let os = os.map(PyStr::encode).transpose()?;
     let no_text: Option<&str> = None;
-    let row = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        client.query_opt(
+    let row = client
+        .query_opt(
             UPSERT_SEEN,
             &[
                 &machine,
@@ -232,9 +231,8 @@ async fn upsert_seen(
                 &owner,
                 &now,
             ],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     let claimed = match row {
         Some(row) if row.try_get::<_, Option<i32>>(0)?.is_none() => {
             allocate_node_ref(client, &machine, &owner).await?
@@ -246,14 +244,12 @@ async fn upsert_seen(
         return Ok(true);
     }
     // `LocalMachineManager.get` (`src/gobby/storage/machines.py:255-262`).
-    let existing = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        client.query_opt(
+    let existing = client
+        .query_opt(
             "SELECT owner_user_id::text FROM machines WHERE id = $1::text::uuid",
             &[&machine],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     match existing {
         Some(_) => Ok(false),
         None => anyhow::bail!("Machine upsert returned no row: {machine}"),
@@ -272,16 +268,12 @@ async fn allocate_node_ref(
     let transaction = client.transaction().await?;
     match allocate_in(&transaction, machine, owner).await {
         Ok(found) => {
-            tokio::time::timeout(STATEMENT_TIMEOUT, transaction.commit()).await??;
+            transaction.commit().await?;
             Ok(found)
         }
         Err(error) => {
-            match tokio::time::timeout(STATEMENT_TIMEOUT, transaction.rollback()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(rollback)) => {
-                    tracing::warn!(error = %rollback, "node ref allocation rollback failed");
-                }
-                Err(_) => tracing::warn!("node ref allocation rollback timed out"),
+            if let Err(rollback) = transaction.rollback().await {
+                tracing::warn!(error = %rollback, "node ref allocation rollback failed");
             }
             Err(error)
         }
@@ -294,45 +286,37 @@ async fn allocate_in(
     machine: &str,
     owner: &str,
 ) -> anyhow::Result<bool> {
-    tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        transaction.execute(
+    transaction
+        .execute(
             "SELECT id FROM users WHERE id = $1::text::uuid FOR UPDATE",
             &[&owner],
-        ),
-    )
-    .await??;
-    let taken = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        transaction.query(
+        )
+        .await?;
+    let taken = transaction
+        .query(
             "SELECT ref FROM machines WHERE owner_user_id = $1::text::uuid AND ref IS NOT NULL",
             &[&owner],
-        ),
-    )
-    .await??
-    .iter()
-    .map(|row| row.try_get::<_, i32>(0))
-    .collect::<Result<HashSet<i32>, _>>()?;
-    let updated = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        transaction.query_opt(
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get::<_, i32>(0))
+        .collect::<Result<HashSet<i32>, _>>()?;
+    let updated = transaction
+        .query_opt(
             "UPDATE machines SET ref = $1 WHERE id = $2::text::uuid AND ref IS NULL RETURNING ref",
             &[&lowest_free_ref(&taken), &machine],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     if updated.is_some() {
         return Ok(true);
     }
     // A concurrent upsert assigned the ref first; its commit is visible now.
-    let current = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        transaction.query_opt(
+    let current = transaction
+        .query_opt(
             "SELECT ref FROM machines WHERE id = $1::text::uuid",
             &[&machine],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     Ok(current.is_some())
 }
 

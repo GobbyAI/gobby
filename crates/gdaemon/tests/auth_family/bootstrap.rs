@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
+use super::sessions::waiting_an_hour;
 use crate::fixture_database::ready_database;
 
 const USER: &str = "58000000-0000-4000-8000-000000000001";
@@ -161,7 +162,7 @@ struct Fixture {
     verifications: Arc<Semaphore>,
     client: postgres::Client,
     runtime: Runtime,
-    _run: RunDatabase,
+    run: RunDatabase,
 }
 
 impl Fixture {
@@ -199,7 +200,7 @@ impl Fixture {
             verifications: Arc::new(Semaphore::new(MIN_EXECUTOR_WORKERS as usize)),
             client,
             runtime,
-            _run: run,
+            run,
         })
     }
 
@@ -948,5 +949,45 @@ fn bootstrap_db_error_500() {
             reply.status, 401,
             "failure {attempt} after the upsert error"
         );
+    }
+}
+
+/// Bootstrap's database work is ordinary hub operations
+/// (`src/gobby/servers/routes/api_keys.py:127-141`). The hub bounds a statement only under an
+/// active operation deadline (`src/gobby/storage/hub/postgres_pool.py:405-425`), and bootstrap
+/// opens none. The user lookup, the upsert, the node-ref allocation's owner lock and the mint
+/// each wait for a lock as long as it is held, then the machine is claimed and its key issued.
+#[test]
+fn statements_wait_for_locks_without_a_bound() {
+    let Some(mut fx) = Fixture::open() else {
+        return;
+    };
+    let kdf = Arc::new(StandInKdf::default());
+    let limiter = new_limiter(&TestClock::new());
+    let bootstrap = fx.bootstrap(&kdf, &limiter);
+    for (node_ref, lock) in [
+        "LOCK TABLE users IN ACCESS EXCLUSIVE MODE",
+        "LOCK TABLE machines IN ACCESS EXCLUSIVE MODE",
+        // Conflicts with the allocation's `FOR UPDATE`, not with the upsert's foreign-key check.
+        "SELECT id FROM users FOR NO KEY UPDATE",
+        "LOCK TABLE api_keys IN ACCESS EXCLUSIVE MODE",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let machine = format!("58300000-0000-4000-8000-{node_ref:012}");
+        let body = claim(EMAIL, PASSWORD, &machine);
+        let reply = fx.on(waiting_an_hour(
+            fx.run.url(),
+            lock,
+            post(&bootstrap, PEER, &body),
+        ));
+        assert_eq!(reply.status, 200, "{lock}: {}", reply.body);
+        assert_eq!(
+            fx.machine(&machine).map(|row| (row.owner, row.node_ref)),
+            Some((USER.to_owned(), i32::try_from(node_ref).ok())),
+            "{lock}"
+        );
+        assert_eq!(fx.keys_for(&machine).len(), 1, "{lock}");
     }
 }

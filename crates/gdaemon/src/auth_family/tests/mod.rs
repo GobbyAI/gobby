@@ -2,5 +2,6 @@
 
 mod body;
 mod limiter;
+mod login;
 mod password;
 mod verification;

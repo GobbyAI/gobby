@@ -9,7 +9,6 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
@@ -27,8 +26,11 @@ use super::password::{
     Argon2idKdf, DUMMY_PASSWORD_HASH, PasswordKdf, is_canonical_hash, verify_password_hash_with,
 };
 use super::sessions::AuthSessions;
-use super::status::global_handler_answer;
+use super::status::{global_handler_answer, log_uncaught};
 use crate::front_door::admission::cookie::SESSION_COOKIE;
+
+const METHOD: &str = "POST";
+const PATH: &str = "/api/auth/login";
 
 /// The 401 for a failed verification (`src/gobby/servers/routes/auth.py:149-152`).
 const INVALID_CREDENTIALS_BODY: &str = r#"{"ok":false,"error":"Invalid email or password"}"#;
@@ -36,8 +38,6 @@ const INVALID_CREDENTIALS_BODY: &str = r#"{"ok":false,"error":"Invalid email or 
 const SUCCESS_BODY: &str = r#"{"ok":true}"#;
 /// The cookie's `Max-Age` with remember-me: 30 days (`src/gobby/servers/routes/auth.py:172`).
 const REMEMBER_ME_MAX_AGE: u64 = 30 * 24 * 60 * 60;
-/// The deadline on the user lookup.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest email `normalize_user_email` accepts (`src/gobby/identity.py:44`).
 const MAX_EMAIL_LEN: usize = 254;
 
@@ -114,12 +114,9 @@ where
                 return json_response(StatusCode::UNAUTHORIZED, INVALID_CREDENTIALS_BODY);
             }
             Err(error) if error.is::<UnicodeEncodeError>() => {
-                return global_handler_answer("POST", "/api/auth/login", &error);
+                return global_handler_answer(METHOD, PATH, &error);
             }
-            Err(error) => {
-                tracing::warn!(client_id = %client_id, error = %error, "login user lookup failed");
-                return unavailable();
-            }
+            Err(error) => return unavailable(&error),
         };
         self.limiter.reset(&client_id);
         let session = match AuthSessions::new(Arc::clone(&self.pool))
@@ -127,10 +124,7 @@ where
             .await
         {
             Ok(session) => session,
-            Err(error) => {
-                tracing::warn!(client_id = %client_id, error = %error, "login session insert failed");
-                return unavailable();
-            }
+            Err(error) => return unavailable(&error),
         };
         let mut response = json_response(StatusCode::OK, SUCCESS_BODY);
         match HeaderValue::from_str(&session_cookie(&session.token, request.remember_me)) {
@@ -138,7 +132,7 @@ where
                 response.headers_mut().insert(SET_COOKIE, cookie);
             }
             // The token is 64 hex digits, always a valid header value.
-            Err(_) => return unavailable(),
+            Err(error) => return unavailable(&error.into()),
         }
         tracing::info!(
             client_id = %client_id,
@@ -217,17 +211,16 @@ pub fn verification_permits(budget: &PoolBudget) -> Arc<Semaphore> {
 }
 
 /// `LocalUserManager.get_by_email` after normalization: the id and stored hash of the user
-/// whose email matches case-insensitively (`src/gobby/storage/users.py:113-119`).
+/// whose email matches case-insensitively (`src/gobby/storage/users.py:113-119`). The statement
+/// has no time bound, as Python's has none outside an operation deadline.
 async fn user_by_email(pool: &Pool, email: &str) -> anyhow::Result<Option<(String, String)>> {
     let client = pool.get().await?;
-    let row = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        client.query_opt(
+    let row = client
+        .query_opt(
             "SELECT id::text, password_hash FROM users WHERE lower(email) = lower($1) LIMIT 1",
             &[&email],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -299,8 +292,10 @@ fn json_response(status: StatusCode, body: &'static str) -> Response<Body> {
     response
 }
 
-/// The 503 for a database error, in the front door's form for an unavailable hub.
-fn unavailable() -> Response<Body> {
+/// The 503 for a database error, in the front door's form for an unavailable hub. The error is
+/// logged as Python's global handler, which answers it there, logs it.
+fn unavailable(error: &anyhow::Error) -> Response<Body> {
+    log_uncaught(METHOD, PATH, error);
     Refusal {
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: Some("key_resolver_unavailable"),

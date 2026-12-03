@@ -166,18 +166,29 @@ pub(crate) fn global_handler_answer(
     path: &str,
     error: &anyhow::Error,
 ) -> Response<Body> {
-    if pool_unavailable(error) {
+    if log_uncaught(method, path, error) {
+        json_response(StatusCode::SERVICE_UNAVAILABLE, HUB_UNAVAILABLE_BODY)
+    } else {
+        json_response(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
+    }
+}
+
+/// Log an uncaught error on `method path` as Python's global handler does: a warning for a hub
+/// pool outage, an error record for anything else
+/// (`src/gobby/servers/exception_handlers.py:107-132`). Says whether it was an outage.
+pub(super) fn log_uncaught(method: &str, path: &str, error: &anyhow::Error) -> bool {
+    let outage = pool_unavailable(error);
+    if outage {
         tracing::warn!(
             method,
             path,
             error = %error,
             "Hub temporarily unavailable for HTTP request"
         );
-        json_response(StatusCode::SERVICE_UNAVAILABLE, HUB_UNAVAILABLE_BODY)
     } else {
         tracing::error!(method, path, error = ?error, "Unhandled exception in HTTP server");
-        json_response(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY)
     }
+    outage
 }
 
 /// `is_pool_unavailable` (`src/gobby/storage/hub/postgres_pool.py:114-142`) over the error

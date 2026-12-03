@@ -10,9 +10,11 @@
 //! (`src/gobby/servers/exception_handlers.py:74-145`), 503 for a hub pool outage and 500 for
 //! anything else. With no hub database at all every route answers `require_hub_database`'s
 //! 503 (`src/gobby/servers/routes/_database.py:20-26`) before its principal is read.
+//!
+//! No statement here has a time bound. Python's hub bounds one only under an active operation
+//! deadline (`src/gobby/storage/hub/postgres_pool.py:405-425`), and no key route opens one.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::body::Body;
@@ -46,9 +48,6 @@ const NOT_OWNED_BODY: &str =
 
 const KEYS_PATH: &str = "/api/auth/keys";
 const KEY_PATH: &str = "/api/auth/keys/{key_id}";
-
-/// The deadline on each statement.
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Python's `isoformat()` of a column's UTC value, rendered by the hub with six fractional
 /// digits, which [`isoformat`] drops when they are all zero.
@@ -266,9 +265,8 @@ fn isoformat(rendered: Option<String>) -> Option<String> {
 async fn list_for_user(pool: &Pool, user_id: &str) -> anyhow::Result<String> {
     let user = canonical_uuid(user_id)?;
     let client = pool.get().await?;
-    let rows = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        client.query(
+    let rows = client
+        .query(
             concat!(
                 "SELECT id::text, key_hint, label, machine_id::text, ",
                 iso_column!("created_at"),
@@ -279,9 +277,8 @@ async fn list_for_user(pool: &Pool, user_id: &str) -> anyhow::Result<String> {
                 " FROM api_keys WHERE user_id = $1::text::uuid ORDER BY created_at, id"
             ),
             &[&user],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     let keys = rows
         .iter()
         .map(|row| {
@@ -306,14 +303,12 @@ async fn mint_owned(pool: &Pool, principal: &Principal, label: &str) -> anyhow::
     // `LocalMachineManager.get` (`src/gobby/storage/machines.py:255-262`).
     let machine = canonical_uuid(&principal.machine_id)?;
     let client = pool.get().await?;
-    let row = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        client.query_opt(
+    let row = client
+        .query_opt(
             "SELECT owner_user_id::text FROM machines WHERE id = $1::text::uuid",
             &[&machine],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     let Some(row) = row else {
         return Ok(Minted::NotOwned);
     };
@@ -345,9 +340,8 @@ pub(super) async fn mint_key(
     let id = Uuid::new_v4().to_string();
     let user = canonical_uuid(user_id)?;
     let machine = canonical_uuid(machine_id)?;
-    let row = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        client.query_one(
+    let row = client
+        .query_one(
             "INSERT INTO api_keys (id, user_id, machine_id, key_hash, key_hint, label) \
              VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4, $5, $6) \
              RETURNING id::text, key_hint, user_id::text, machine_id::text",
@@ -359,9 +353,8 @@ pub(super) async fn mint_key(
                 &api_key_format::hint(&plaintext),
                 &label,
             ],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     Ok(Issued {
         key: plaintext,
         key_id: row.try_get(0)?,
@@ -390,15 +383,13 @@ pub(super) fn issued_response(issued: &Issued) -> anyhow::Result<Response<Body>>
 async fn revoke_owned(pool: &Pool, key_id: &str, user_id: &str) -> anyhow::Result<bool> {
     let user = canonical_uuid(user_id)?;
     let client = pool.get().await?;
-    let row = tokio::time::timeout(
-        STATEMENT_TIMEOUT,
-        client.query_opt(
+    let row = client
+        .query_opt(
             "UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) \
              WHERE id = $1::text::uuid AND user_id = $2::text::uuid RETURNING id",
             &[&key_id, &user],
-        ),
-    )
-    .await??;
+        )
+        .await?;
     Ok(row.is_some())
 }
 

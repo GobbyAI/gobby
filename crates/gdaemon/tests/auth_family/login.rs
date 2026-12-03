@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
+use super::sessions::waiting_an_hour;
 use crate::fixture_database::ready_database;
 
 const USER: &str = "53000000-0000-4000-8000-000000000001";
@@ -114,7 +115,7 @@ struct Fixture {
     pool: Arc<Pool>,
     client: postgres::Client,
     runtime: Runtime,
-    _run: RunDatabase,
+    run: RunDatabase,
 }
 
 impl Fixture {
@@ -134,22 +135,12 @@ impl Fixture {
             .enable_all()
             .build()
             .expect("a tokio runtime");
-        let pool = runtime.block_on(async {
-            Pool::build(
-                run.url(),
-                PoolSettings {
-                    max_size: 2,
-                    application_name: "gobby-gdaemon-auth-login-test".into(),
-                    acquire_timeout: Duration::from_secs(5),
-                },
-            )
-            .expect("a run database pool")
-        });
+        let pool = runtime.block_on(async { pool_for(run.url()) });
         Some(Self {
             pool: Arc::new(pool),
             client,
             runtime,
-            _run: run,
+            run,
         })
     }
 
@@ -194,6 +185,49 @@ impl Fixture {
 
     fn execute(&mut self, statement: &str) {
         self.client.execute(statement, &[]).expect(statement);
+    }
+}
+
+fn pool_for(url: &str) -> Pool {
+    Pool::build(
+        url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-auth-login-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("a pool")
+}
+
+/// Collects formatted log output.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("logs").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    /// The auth family's records since the last call, each cut before its `error` field.
+    fn take(&self) -> Vec<String> {
+        let bytes = std::mem::take(&mut *self.0.lock().expect("logs"));
+        String::from_utf8(bytes)
+            .expect("UTF-8 logs")
+            .lines()
+            .filter(|line| line.contains(" gobby_daemon::auth_family::"))
+            .map(|line| {
+                let record = line.split(" error=").next().unwrap_or(line);
+                record.trim_start().to_owned()
+            })
+            .collect()
     }
 }
 
@@ -566,4 +600,65 @@ fn db_error_503() {
             "failure {attempt} after the insert error"
         );
     }
+}
+
+/// Login catches no database error in Python, so the global handler logs it once: an error
+/// record for a failed statement, a warning for a hub pool outage
+/// (`src/gobby/servers/routes/auth.py:145-160`, `src/gobby/servers/exception_handlers.py:107-132`).
+/// Only the answer is the front door's 503.
+#[test]
+fn db_errors_are_logged_as_the_global_handler_logs_them() {
+    const UNHANDLED: &str = "ERROR gobby_daemon::auth_family::status: \
+         Unhandled exception in HTTP server method=\"POST\" path=\"/api/auth/login\"";
+    const OUTAGE: &str = "WARN gobby_daemon::auth_family::status: \
+         Hub temporarily unavailable for HTTP request method=\"POST\" path=\"/api/auth/login\"";
+    let Some(mut fx) = Fixture::open(&stand_in_hash(PASSWORD)) else {
+        return;
+    };
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+
+    let login = fx.login(Arc::new(StandInKdf::default()), TestClock::new());
+    for table in ["users", "auth_sessions"] {
+        fx.execute(&format!("ALTER TABLE {table} RENAME TO {table}_moved"));
+        let reply = fx.on(post(&login, credentials(EMAIL, PASSWORD, false)));
+        fx.execute(&format!("ALTER TABLE {table}_moved RENAME TO {table}"));
+        assert_eq!(reply.status, 503, "no {table}: {}", reply.body);
+        assert_eq!(logs.take(), [UNHANDLED], "no {table}");
+    }
+
+    // Nothing listens on this port.
+    let url = "postgresql://gobby_test:gobby_test@127.0.0.1:9/gobby_test";
+    fx.pool = Arc::new(fx.on(async { pool_for(url) }));
+    let login = fx.login(Arc::new(StandInKdf::default()), TestClock::new());
+    let reply = fx.on(post(&login, credentials(EMAIL, PASSWORD, false)));
+    assert_eq!(reply.status, 503, "no hub: {}", reply.body);
+    assert_eq!(logs.take(), [OUTAGE], "no hub");
+}
+
+/// The user lookup is an ordinary `fetchone` (`src/gobby/servers/auth_service.py:739-747`,
+/// `src/gobby/storage/users.py:113-119`). The hub bounds a statement only under an active
+/// operation deadline (`src/gobby/storage/hub/postgres_pool.py:405-425`), and login opens none
+/// (`src/gobby/servers/routes/auth.py:137-179`), so a lookup that waits for a lock waits as long
+/// as the lock is held, then the login succeeds.
+#[test]
+fn user_lookup_waits_for_a_lock_without_a_bound() {
+    let Some(mut fx) = Fixture::open(&stand_in_hash(PASSWORD)) else {
+        return;
+    };
+    let login = fx.login(Arc::new(StandInKdf::default()), TestClock::new());
+    let reply = fx.on(waiting_an_hour(
+        fx.run.url(),
+        "LOCK TABLE users IN ACCESS EXCLUSIVE MODE",
+        post(&login, credentials(EMAIL, PASSWORD, false)),
+    ));
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(fx.total_rows(), 1);
 }
