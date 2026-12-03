@@ -7,6 +7,7 @@ use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -18,6 +19,9 @@ use super::super::ClientError;
 use super::super::diagnostics::redact;
 use super::super::transport::Writer;
 use super::{ClaudeControlCallback, ClaudeControlRequest, ClaudeEvent};
+
+/// `_send_control_request`'s default `timeout` (`query.py:599`).
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) type EventSender = mpsc::UnboundedSender<Result<ClaudeEvent, ClientError>>;
 type Waiter = oneshot::Sender<Result<Value, ClientError>>;
@@ -257,13 +261,18 @@ impl Shared {
         }
     }
 
-    /// `_send_control_request` (`query.py:598-643`) without a wait deadline: the
-    /// reader or `disconnect` retires every waiter.
+    /// `_send_control_request` (`query.py:598-643`). A reply, the reader, `disconnect`
+    /// or the SDK deadline ends every wait; a failed wait leaves no waiter behind.
     pub(super) async fn request(
         &self,
         request: Value,
         initialize_override: Option<&OsStr>,
     ) -> Result<Value, ClientError> {
+        let subtype = request.get("subtype").and_then(Value::as_str).unwrap_or("");
+        if subtype == "initialize" {
+            // `client.py:166` parses the setting before anything is sent.
+            initialize_deadline(initialize_override)?;
+        }
         let counter = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
         let random = uuid::Uuid::new_v4().simple().to_string();
         let request_id = format!("req_{counter}_{}", &random[..8]);
@@ -280,13 +289,19 @@ impl Shared {
             }
             return Err(ClientError::Io(error));
         }
-        let subtype = request.get("subtype").and_then(Value::as_str).unwrap_or("");
         let response = await_control_response(
             async { receiver.await.unwrap_or_else(|_| Err(closed())) },
             subtype,
             initialize_override,
         )
-        .await?;
+        .await;
+        // `query.py:640-642`: a timed-out request stops listening for its reply.
+        if response.is_err()
+            && let Some(pending) = lock(&self.pending).as_mut()
+        {
+            pending.remove(&request_id);
+        }
+        let response = response?;
         Ok(match response {
             Value::Object(_) => response,
             _ => json!({}),
@@ -431,12 +446,58 @@ fn handler_key(request_id: &Value) -> String {
         .map_or_else(|| request_id.to_string(), str::to_owned)
 }
 
+/// The SDK's control deadline (`query.py:599,628-643`). Initialize waits
+/// `max(CLAUDE_CODE_STREAM_CLOSE_TIMEOUT ms / 1000, 60)` s (`client.py:164-169`).
 pub(super) async fn await_control_response(
     reply: impl Future<Output = Result<Value, ClientError>>,
-    _subtype: &str,
-    _initialize_override: Option<&OsStr>,
+    subtype: &str,
+    initialize_override: Option<&OsStr>,
 ) -> Result<Value, ClientError> {
-    reply.await
+    let deadline = if subtype == "initialize" {
+        initialize_deadline(initialize_override)?
+    } else {
+        Some(CONTROL_TIMEOUT)
+    };
+    let Some(deadline) = deadline else {
+        return reply.await;
+    };
+    tokio::time::timeout(deadline, reply)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ClientError::Timeout(format!(
+                "Control request timeout: {subtype}"
+            )))
+        })
+}
+
+/// `None` only when the configured deadline is too large to represent.
+fn initialize_deadline(value: Option<&OsStr>) -> Result<Option<Duration>, ClientError> {
+    let Some(value) = value else {
+        return Ok(Some(CONTROL_TIMEOUT));
+    };
+    let millis = python_int(&value.to_string_lossy()).ok_or_else(|| {
+        ClientError::Launch("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT is not an integer".into())
+    })?;
+    let seconds = (millis / 1000.0).max(CONTROL_TIMEOUT.as_secs_f64());
+    Ok(Duration::try_from_secs_f64(seconds).ok())
+}
+
+/// Python `int(text)` for base-10 ASCII text: surrounding whitespace, an optional
+/// sign, and single underscores between digits.
+fn python_int(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let valid = digits
+        .split('_')
+        .all(|group| !group.is_empty() && group.bytes().all(|byte| byte.is_ascii_digit()));
+    if !valid {
+        return None;
+    }
+    let magnitude: f64 = digits.replace('_', "").parse().ok()?;
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 fn closed() -> ClientError {
@@ -563,6 +624,20 @@ fn exit_code(status: std::process::ExitStatus) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_deadline_follows_python_int_parsing() {
+        let deadline = |text: &str| initialize_deadline(Some(OsStr::new(text)));
+        assert_eq!(deadline(" 90_000 ").unwrap(), Some(Duration::from_secs(90)));
+        assert_eq!(deadline("-5").unwrap(), Some(CONTROL_TIMEOUT));
+        assert_eq!(deadline(&"9".repeat(400)).unwrap(), None);
+        for invalid in ["", "1.5", "_1", "1__0", "ten"] {
+            assert!(
+                matches!(deadline(invalid), Err(ClientError::Launch(_))),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn error_result_text_prefers_errors_then_result_then_subtype() {

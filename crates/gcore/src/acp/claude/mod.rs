@@ -1,11 +1,11 @@
 //! Claude Code stream-json session client: the pinned Claude Agent SDK 0.2.144
 //! transport and control protocol, driven without the SDK.
 
-use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::process::Child;
@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::diagnostics::credential_values;
-use super::launch::SandboxCleanup;
-use super::transport::{ShutdownStep, StderrDrain, Writer, stop_ladder};
+use super::launch::{SandboxCleanup, env_get};
+use super::transport::{ShutdownStep, StderrDrain, Writer};
 use super::{CallbackFuture, ChildEnvironment, ClientError, PromptInput, SandboxLaunch, SessionId};
 
 #[cfg(test)]
@@ -24,6 +24,8 @@ mod reader;
 
 /// `_DEFAULT_MAX_BUFFER_SIZE` (`subprocess_cli.py:35`).
 const DEFAULT_MAX_BUFFER_SIZE: usize = 1024 * 1024;
+/// Each wait in `SubprocessCLITransport.close` (`subprocess_cli.py:1012,1019,1025`).
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct ClaudeLaunchOptions {
@@ -149,10 +151,7 @@ impl ClaudeClient {
             .hooks
             .filter(|hooks| hooks.as_object().is_some_and(|hooks| !hooks.is_empty()));
         let initialize = json!({"subtype": "initialize", "hooks": hooks});
-        let initialize_override = options
-            .parent_env
-            .get(OsStr::new("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"))
-            .map(OsString::as_os_str);
+        let initialize_override = env_get(&options.parent_env, "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT");
         if let Err(error) = client.shared.request(initialize, initialize_override).await {
             let _ = client.disconnect().await;
             return Err(error);
@@ -307,6 +306,23 @@ fn terminate(child: &mut Child) {
     let _ = child.start_kill();
 }
 
-async fn stop_claude(advance: impl AsyncFnMut(ShutdownStep) -> bool) {
-    stop_ladder(advance).await;
+/// `SubprocessCLITransport.close` (`subprocess_cli.py:1004-1026`): stdin EOF, wait
+/// 5 s, terminate, wait 5 s, kill, wait 5 s. Python may then leave the child
+/// unreaped; the native client still reaps it. `advance` performs one step and
+/// returns true once the process has exited.
+async fn stop_claude(mut advance: impl AsyncFnMut(ShutdownStep) -> bool) {
+    use ShutdownStep::{CloseStdin, Kill, Terminate, Wait};
+    for step in [
+        CloseStdin,
+        Wait(Some(CLOSE_GRACE)),
+        Terminate,
+        Wait(Some(CLOSE_GRACE)),
+        Kill,
+        Wait(Some(CLOSE_GRACE)),
+        Wait(None),
+    ] {
+        if advance(step).await {
+            return;
+        }
+    }
 }
