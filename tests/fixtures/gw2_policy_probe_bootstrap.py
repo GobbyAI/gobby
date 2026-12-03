@@ -14,7 +14,10 @@ and the compatibility endpoint's dispatch project, and appends one JSON line per
   compatibility endpoint runs) is visible as ``in_op`` false;
 - ``{"event": "dispatch", "server_id", "tool_name"}`` when an external tool is called;
 - ``{"event": "endpoint_project", "project_id"}`` when the compatibility endpoint derives the
-  project a call dispatches in.
+  project a call dispatches in;
+- ``{"event": "context_request"}`` when a caller-context request reaches the compatibility
+  endpoint's gate, before Python authenticates it, so a refused one is recorded too. It holds
+  nothing of the request.
 
 It also gives the tests what they need to drive the backend directly and to observe it:
 
@@ -247,6 +250,17 @@ def install(home: Path) -> None:
         return project
 
     patch.object(compat, "_dispatch_project", recorded_project).start()
+
+    original_gate = compat.CompatGate.__call__
+    context_path = f"{compat.COMPAT_PREFIX}/tools/context"
+
+    @functools.wraps(original_gate)
+    async def recorded_gate(self: Any, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope["path"] == context_path:
+            _append(home, {"event": "context_request"})
+        await original_gate(self, scope, receive, send)
+
+    patch.object(compat.CompatGate, "__call__", recorded_gate).start()
 
     original_setup = registries.setup_internal_registries
 
