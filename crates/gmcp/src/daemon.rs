@@ -516,11 +516,15 @@ impl Dialer {
         let (reply, recovered) = if managed
             && matches!(&first, Ok(response) if response.status() == 401)
         {
+            // A cancelled call neither rereads the credential nor publishes it to other calls.
+            if options.dispatch.is_some_and(CallDispatch::is_cancelled) {
+                return Ok(Answer::Final(cancelled_call()));
+            }
             auth = auth_headers()?;
-            self.cached()?.auth = auth.clone();
             if !admit(&auth) {
                 return Ok(Answer::Final(cancelled_call()));
             }
+            self.cached()?.auth = auth.clone();
             match attempt(&auth)? {
                 // An expired capability gets one re-handshake and one resend.
                 Ok((_, text)) if error_code(&text).as_deref() == Some(CAPABILITY_EXPIRED) => {
