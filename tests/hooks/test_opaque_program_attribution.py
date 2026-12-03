@@ -468,11 +468,13 @@ def test_leading_cd_script_owns_only_its_task_worktree_changes(
     normalize_tool_fields(event.data)
     handlers = _handlers(mock_dependencies, checkout.db)
     assert not _shell_write_refused(handlers, event)
-    snapshots = (
-        SessionVariableManager(checkout.db)
-        .get_variables(checkout.session_id)
-        .get("claimed_shell_snapshots", {})
+    pending = SessionVariableManager(checkout.db).get_variable_subset(
+        checkout.session_id, ("worktree_shell_calls", "claimed_shell_snapshots")
     )
+    assert not pending.get("claimed_shell_snapshots"), "the task checkout already tracks this call"
+    assert {call["root"] for call in pending["worktree_shell_calls"].values()} == {
+        str(task_worktree.repo)
+    }
     result = subprocess.run(command, shell=True, cwd=checkout.repo, check=False)
     assert result.returncode == int(failed)
     handlers.handle_after_tool(
@@ -491,9 +493,6 @@ def test_leading_cd_script_owns_only_its_task_worktree_changes(
         assert path not in checkout.ledger()
     assert "stale.txt" not in task_worktree.ledger()
     assert UNOWNED in task_worktree.rule_3_reason("stale.txt")
-    assert {snapshot["checkout_root"] for snapshot in snapshots.values()} == {
-        str(task_worktree.repo)
-    }
 
 
 @pytest.mark.parametrize("operation", ["format", "check --fix"])
@@ -2107,3 +2106,44 @@ def test_git_mutations_in_two_checkouts_leave_the_call_without_a_root(
         for command in (single, split)
     ]
     assert roots == [str(task_worktree.repo), None]
+
+
+def test_task_clone_uses_its_checkout_to_attribute_shell_changes(
+    checkout: Checkout, mock_dependencies: dict[str, Any]
+) -> None:
+    from gobby.storage.clones import LocalCloneManager
+
+    root = checkout.repo.parent / "task-clone"
+    _git(checkout.repo, "clone", "-q", str(checkout.repo), str(root))
+    write_project_marker(root, project_id=checkout.project_id, name="opaque-writes")
+    LocalCloneManager(checkout.db).create(
+        project_id=checkout.project_id,
+        branch_name=None,
+        clone_path=str(root),
+        task_id=checkout.task_id,
+        agent_session_id=checkout.session_id,
+    )
+    SessionManager(checkout.db).update(checkout.session_id, workspace_path=str(root))
+    clone = replace(checkout, repo=root)
+    manager = SessionVariableManager(checkout.db)
+    clone.write("stale.txt", "pre-existing dirt\n")
+    manager.merge_variables(
+        checkout.session_id,
+        {
+            "task_edited_checkout_hashes": {
+                checkout.task_id: {str(root): {"base.txt": _blob_hash(root / "base.txt")}}
+            }
+        },
+    )
+
+    def write() -> None:
+        pending = manager.get_variable_subset(
+            clone.session_id, ("worktree_shell_calls", "claimed_shell_snapshots")
+        )
+        assert not pending.get("claimed_shell_snapshots")
+        assert {call["root"] for call in pending["worktree_shell_calls"].values()} == {str(root)}
+        clone.write("generated.txt", "generated\n")
+
+    clone.run(_handlers(mock_dependencies, clone.db), "uv run python generate.py", write)
+    assert "generated.txt" in clone.task_ledger()
+    assert "stale.txt" not in clone.ledger()

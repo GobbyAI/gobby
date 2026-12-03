@@ -104,6 +104,7 @@ pub fn decode_records(value: &Value) -> Result<StepRecords, ProtocolViolation> {
 pub enum CallClass {
     /// The slot failed, and the order continues.
     SlotFailed,
+    Fenced,
     /// The worker's start failed, and it is replaced.
     Crash,
 }
@@ -114,6 +115,7 @@ pub enum CallClass {
 pub fn classify(error: &WorkerCallError) -> CallClass {
     match error {
         WorkerCallError::OpFailed(_) | WorkerCallError::Refused(_) => CallClass::SlotFailed,
+        WorkerCallError::Fenced(_) => CallClass::Fenced,
         WorkerCallError::CredentialMissing
         | WorkerCallError::RequestTooLarge { .. }
         | WorkerCallError::Unknown(_)

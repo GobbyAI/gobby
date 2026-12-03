@@ -35,6 +35,7 @@ from gobby.adapters.codex_impl.execution_chain import (
 from gobby.adapters.codex_impl.lifecycle_events import annotate_codex_hook_event
 from gobby.adapters.codex_impl.literal_shell_calls import literal_exec_calls, literal_shell_calls
 from gobby.adapters.codex_impl.native_exec_failures import is_simple_native_exec_cell
+from gobby.adapters.codex_impl.rollout_prefix import TRANSCRIPT_READ_CHUNK_BYTES, RolloutPrefix
 from gobby.adapters.codex_impl.shared import (
     TOOL_MAP as SHARED_TOOL_MAP,
 )
@@ -59,8 +60,6 @@ if TYPE_CHECKING:
     from gobby.hooks.hook_manager import HookManager
 
 logger = logging.getLogger(__name__)
-
-_TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024
 
 
 def _node_shell_workdir(input_data: dict[str, Any]) -> str | None:
@@ -107,12 +106,10 @@ def _held_cell_refusal(chain: dict[str, Any]) -> str | None:
 
 
 @dataclass
-class _ShellProofPrefix:
+class _ShellProofPrefix(RolloutPrefix):
     parser: CodexTranscriptParser = field(default_factory=CodexTranscriptParser)
     calls: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
-    size: int = 0
     lines: int = 0
-    digest: bytes = b""
 
 
 @dataclass
@@ -133,21 +130,19 @@ def _read_shell_proof(
     prefix = reader.prefix or _ShellProofPrefix()
     # Publish only after the whole read succeeds, including if the parser raises.
     reader.prefix = None
-    digest = hashlib.sha256()
-    remaining = prefix.size
-    while remaining and (chunk := transcript.read(min(remaining, _TRANSCRIPT_READ_CHUNK_BYTES))):
-        digest.update(chunk)
-        remaining -= len(chunk)
-    if prefix.size and (remaining or digest.digest() != prefix.digest):
-        transcript.seek(0)
+    digest = prefix.verified_hash(transcript)
+    if digest is None:
         prefix = _ShellProofPrefix()
         digest = hashlib.sha256()
 
     incomplete = False
-    for line in transcript:
+    remaining = before.st_size - prefix.size
+    while remaining > 0:
+        line = transcript.readline(remaining)
         if not line.endswith(b"\n"):
             incomplete = True
             break
+        remaining -= len(line)
         record = json.loads(line.decode("utf-8"))
         if not isinstance(record, dict):
             raise ValueError(f"non-object provider record at line {prefix.lines}")
@@ -177,6 +172,9 @@ def _read_shell_proof(
         after.st_size,
         after.st_ctime_ns,
     ):
+        if os.path.samestat(before, after) and after.st_size > before.st_size:
+            # A retry verifies these exact bytes before reusing the parser state.
+            reader.prefix = prefix
         return _PendingLookup(None, "rollout changed during lookup", retryable=True)
     reader.prefix = prefix
     if incomplete:
@@ -346,7 +344,7 @@ def _command_execution_result(input_data: dict[str, Any]) -> dict[str, Any] | No
             position = transcript.tell()
             pending = b""
             while position > 0:
-                read_size = min(_TRANSCRIPT_READ_CHUNK_BYTES, position)
+                read_size = min(TRANSCRIPT_READ_CHUNK_BYTES, position)
                 position -= read_size
                 transcript.seek(position)
                 records = (transcript.read(read_size) + pending).split(b"\n")

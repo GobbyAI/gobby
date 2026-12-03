@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "admin_shutdown_handoff_pending",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/admin/shutdown",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/shutdown",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "fixture": "handoff_pending"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "handoff_pending",
+      "message": "Unresolved set_handoff in session(s) 00000000-0000-4000-8000-00000000a0f1 (corpus-attempt). Wait for delivery and get_handoff acknowledgment before stopping the daemon."
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

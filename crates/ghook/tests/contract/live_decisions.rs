@@ -71,11 +71,32 @@ fn grok_nested_only_deny_is_converted_to_native_refusal() -> TestResult {
 }
 
 #[test]
+fn codex_pre_tool_rule_denial_reaches_host_with_its_reason() -> TestResult {
+    let denial = serde_json::json!({
+        "decision": "block",
+        "reason": "Rule requires a task before editing",
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "Rule requires a task before editing"
+        }
+    });
+    let (url, daemon) = start_daemon(http_ok_json(&denial.to_string()))?;
+    let output = run_temp_ghook("codex", "PreToolUse", &url, VALID_STDIN, &[])?;
+    join_daemon(daemon)?;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout)?, denial);
+    Ok(())
+}
+
+#[test]
 fn malformed_marked_verdict_uses_a_native_denial() -> TestResult {
     for body in [
         r#"{"unknown":true}"#,
         r#"{"continue":"yes"}"#,
         r#"{"decision":"deny","reason":"not a native Codex tool decision"}"#,
+        r#"{"decision":"block","reason":"missing native denial"}"#,
+        r#"{"decision":"block","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#,
         r#"{"continue":true,"hookSpecificOutput":{"hookEventName":"Stop","permissionDecision":"deny"}}"#,
         r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"invalid"}}"#,
     ] {
