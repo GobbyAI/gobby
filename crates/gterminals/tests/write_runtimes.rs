@@ -14,10 +14,12 @@ use gobby_terminals::control::{MAX_CONTROL_LINE, PROTOCOL_VERSION};
 use gobby_terminals::host::{
     EpochAuthority, EpochBinding, HostFailure, HostOptions, HostSupervisor,
 };
+use gobby_terminals::leases::Registry;
 use gobby_terminals::native_write::NativeWrite;
-use gobby_terminals::repository::Terminal;
+use gobby_terminals::repository::{State, Terminal};
 use gobby_terminals::write::{
-    BatchOp, BatchTarget, Delivery, Kind, Runtime, Stage, Step, WriteFailure,
+    BatchOp, BatchTarget, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, Refusal,
+    Runtime, Runtimes, Stage, Step, WriteFailure, WriteRequest,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -25,10 +27,124 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 const EPOCH: &str = "epoch-E";
 const TOKEN: &str = "fixture-token";
 const MACHINE: &str = "10000000-0000-4000-8000-000000000001";
+
+#[derive(Default)]
+struct NodeWriteProbe(Mutex<Vec<(Uuid, Uuid, Step)>>);
+
+impl Runtime for NodeWriteProbe {
+    fn write<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async move {
+            self.0.lock().expect("node writes").push((
+                terminal.machine_id,
+                terminal.id,
+                step.clone(),
+            ));
+            match step.payload.as_str() {
+                "offline" => Err(WriteFailure {
+                    stage: Stage::None,
+                    code: "node_offline".into(),
+                    detail: "node offline".into(),
+                }),
+                "partial" => Err(WriteFailure {
+                    stage: Stage::Partial,
+                    code: "write_partial".into(),
+                    detail: "node write partial".into(),
+                }),
+                "lost" => Ok(Delivery::Uncertain {
+                    detail: "channel_closed".into(),
+                }),
+                _ => Ok(Delivery::Delivered),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow::Result<()> {
+    let hub = common::Hub::new().await?;
+    let host = FakeHost::new(|_| ok());
+    let node = Arc::new(NodeWriteProbe::default());
+    let (leases, _events) = Registry::new(16);
+    let mut local = row(Some("local"), Some(EPOCH));
+    local.machine_id = MACHINE.parse()?;
+    local.state = State::Live;
+    local.locator_key = Some(format!("native:{EPOCH}:local"));
+    local.unresolved_writes = json!({});
+    let remote = Terminal {
+        state: State::Live,
+        locator_key: Some(format!("native:{EPOCH}:remote")),
+        unresolved_writes: json!({}),
+        ..row(Some("remote"), Some(EPOCH))
+    };
+    hub.insert(&local).await?;
+    hub.insert(&remote).await?;
+
+    let coordinator = Coordinator::new(
+        hub.coordinator_pool()?,
+        Arc::new(leases),
+        Runtimes {
+            native: Some(Arc::new(NativeWrite::new(host.options()))),
+        },
+    )
+    .with_node_runtime(local.machine_id, node.clone());
+    let request = |terminal_id, payload: &str| WriteRequest {
+        terminal_id,
+        action_key: format!("fixture:{payload}"),
+        origin: Origin::Daemon,
+        step: step(Kind::Text, payload, true),
+        lease: None,
+        idempotency_key: None,
+        fence: None,
+    };
+    assert_eq!(
+        coordinator.write(request(remote.id, "remote")).await?,
+        Outcome::Delivered
+    );
+    assert!(
+        host.logged("write").is_empty(),
+        "no remote write reaches the local host"
+    );
+    assert!(matches!(
+        coordinator.write(request(remote.id, "offline")).await,
+        Err(Refusal::Write(WriteFailure { stage: Stage::None, code, .. })) if code == "node_offline"
+    ));
+    assert!(matches!(
+        coordinator.write(request(remote.id, "partial")).await,
+        Err(Refusal::Write(WriteFailure { stage: Stage::Partial, code, .. })) if code == "write_partial"
+    ));
+    assert_eq!(
+        coordinator.write(request(remote.id, "lost")).await?,
+        Outcome::Uncertain {
+            detail: "channel_closed".into()
+        }
+    );
+    assert_eq!(
+        *node.0.lock().expect("node writes"),
+        ["remote", "offline", "partial", "lost"].map(|payload| (
+            remote.machine_id,
+            remote.id,
+            step(Kind::Text, payload, true)
+        ))
+    );
+    assert!(host.logged("write").is_empty());
+
+    assert_eq!(
+        coordinator.write(request(local.id, "local")).await?,
+        Outcome::Delivered
+    );
+    assert_eq!(host.writes_to("local").len(), 1);
+    assert_eq!(node.0.lock().expect("node writes").len(), 4);
+    Ok(())
+}
 
 /// What the fixture host does with one request other than hello and ping.
 enum Answer {

@@ -6,19 +6,177 @@ import asyncio
 import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from gobby.hub import remote_terminal
 from gobby.terminals import termination, web_spawn
+from gobby.terminals.composer_ledger import LedgerRead
 from gobby.terminals.host_client import HostCommandError
+from gobby.terminals.leases import TerminalLeaseRegistry
+from gobby.terminals.runtime import TerminalWriteError
 from gobby.terminals.web_spawn import WebSpawnResult
+from gobby.terminals.write_coordinator import WriteCoordinator
 from gobby.worker.decode import DecodeError
+from gobby.worker.encode import encode_value
 from gobby.worker.gate import owner_scope
 from gobby.worker.ops import OPS, resolve
+from tests.terminals.fakes import (
+    FakeRuntime,
+    MemoryTerminalStore,
+    make_memory_terminal,
+    runtime_registry,
+)
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome", "reason"),
+    [
+        pytest.param(None, "delivered", None, id="delivered"),
+        pytest.param(TerminalWriteError(stage="none"), "refused", "held", id="no-bytes"),
+        pytest.param(
+            TerminalWriteError(stage="partial", delivered_bytes=2),
+            "indeterminate",
+            "indeterminate_partial_delivered:2",
+            id="partial",
+        ),
+        pytest.param(ConnectionError(), "indeterminate", "indeterminate_backend", id="lost"),
+    ],
+)
+def test_operator_write_preserves_human_provenance_under_the_worker_lock(
+    error: BaseException | None,
+    outcome: str,
+    reason: str | None,
+) -> None:
+    terminal = make_memory_terminal()
+    store = MemoryTerminalStore(terminal)
+    runtime = FakeRuntime(raise_on_write=error)
+    coordinator = WriteCoordinator(
+        store,
+        runtime_registry(runtime),
+        lease_registry=TerminalLeaseRegistry(daemon_epoch="test-epoch"),
+    )
+    coordinator.composer_ledger.release(terminal.id)
+    coordinator.quarantine(terminal.id, "wake:lost")
+    calls: list[str] = []
+
+    def check_dispatch() -> None:
+        calls.append(terminal.id)
+        assert coordinator.lock_held(terminal.id)
+        assert terminal.unresolved_writes == {}
+        assert coordinator.composer_ledger.read(terminal.id) == LedgerRead("draft")
+
+    runtime.gate = check_dispatch
+    attachment_id = "00000000000000000000000000000002"
+    result = _call(
+        SimpleNamespace(
+            write_coordinator=coordinator, terminal_manager=SimpleNamespace(store=store)
+        ),
+        "terminal_operator_write",
+        {
+            "terminal_id": terminal.id,
+            "attachment_id": attachment_id,
+            "action_key": f"ws:{attachment_id}:1",
+            "kind": "input",
+            "payload": "éx",
+            "terminal": encode_value(terminal),
+        },
+    )
+
+    assert result == {"outcome": outcome, "reason": reason}
+    assert calls == [terminal.id]
+    expected_writes = [("input", "éx".encode())] if error is None else []
+    assert runtime.write_log == expected_writes
+    assert terminal.unresolved_writes == {}
+    assert (terminal.automatic_write_quarantined_at is None) == (outcome == "delivered")
+
+
+def test_operator_write_proxy_host_dispatches_node_terminals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    machine = "30000000-0000-4000-8000-000000000003"
+    terminal = make_memory_terminal(machine_id=machine)
+    store = MemoryTerminalStore(terminal)
+    runtime = FakeRuntime()
+    coordinator = WriteCoordinator(
+        store,
+        runtime_registry(runtime),
+        lease_registry=TerminalLeaseRegistry(daemon_epoch="test-epoch"),
+    )
+    calls: list[tuple[str, str, dict[str, object]]] = []
+
+    async def send(target: str, command: str, payload: dict[str, object]) -> None:
+        assert coordinator.lock_held(terminal.id)
+        calls.append((target, command, payload))
+
+    monkeypatch.setattr(remote_terminal, "node_command_client", lambda: SimpleNamespace(send=send))
+    attachment_id = "00000000000000000000000000000002"
+    result = _call(
+        SimpleNamespace(
+            write_coordinator=coordinator, terminal_manager=SimpleNamespace(store=store)
+        ),
+        "terminal_operator_write",
+        {
+            "terminal_id": terminal.id,
+            "attachment_id": attachment_id,
+            "action_key": f"ws:{attachment_id}:1",
+            "kind": "paste",
+            "payload": "remote paste",
+            "terminal": encode_value(terminal),
+        },
+    )
+
+    assert result == {"outcome": "delivered", "reason": None}
+    assert calls == [
+        (
+            machine,
+            "terminal.write",
+            {
+                "terminal_id": terminal.id,
+                "kind": "paste",
+                "data": "remote paste",
+                "submit": False,
+            },
+        ),
+    ]
+    assert runtime.write_log == []
+    assert terminal.unresolved_writes == {}
+
+
+def test_operator_write_refuses_mismatched_snapshot_before_dispatch() -> None:
+    terminal = make_memory_terminal()
+    store = MemoryTerminalStore(terminal)
+    runtime = FakeRuntime()
+    coordinator = WriteCoordinator(
+        store,
+        runtime_registry(runtime),
+        lease_registry=TerminalLeaseRegistry(daemon_epoch="test-epoch"),
+    )
+    other_terminal = replace(terminal, id="00000000-0000-4000-8000-000000000099")
+    attachment_id = "00000000000000000000000000000002"
+    result = _call(
+        SimpleNamespace(
+            write_coordinator=coordinator, terminal_manager=SimpleNamespace(store=store)
+        ),
+        "terminal_operator_write",
+        {
+            "terminal_id": terminal.id,
+            "attachment_id": attachment_id,
+            "action_key": f"ws:{attachment_id}:1",
+            "kind": "input",
+            "payload": "mismatched write",
+            "terminal": encode_value(other_terminal),
+        },
+    )
+
+    assert result == {"outcome": "refused", "reason": "terminal_mismatch"}
+    assert runtime.write_log == []
+    assert terminal.unresolved_writes == {}
 
 
 def _owner(*, row: object = None, runtime: object = None) -> SimpleNamespace:

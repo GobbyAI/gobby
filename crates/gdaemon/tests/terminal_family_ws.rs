@@ -21,6 +21,8 @@ const TERMINAL_FAMILY: &str = "terminal_ws";
 
 const OFF_LOOP_CLAIMS: &[&str] = &[
     "terminal_attach",
+    "terminal_input",
+    "terminal_paste",
     "terminal_detach",
     "terminal_focus",
     "terminal_release_control",
@@ -159,7 +161,7 @@ impl KeyResolver for FixtureKey {
     }
 }
 
-async fn terminal_bridge(context: Arc<FamilyContext>) -> (SeamBridge, String) {
+pub(super) async fn terminal_bridge(context: Arc<FamilyContext>) -> (SeamBridge, String) {
     terminal_bridge_with(context, |state| state).await
 }
 

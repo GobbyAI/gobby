@@ -215,6 +215,7 @@ mod startup_readiness_config;
 mod startup_sequence;
 
 mod terminal_family_inventory;
+mod terminal_family_writes;
 mod terminal_family_ws;
 
 #[path = "waivers.rs"]

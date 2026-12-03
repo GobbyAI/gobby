@@ -22,15 +22,15 @@ use gobby_terminals::frames::{
 };
 use gobby_terminals::inventory::InventoryQuery;
 use gobby_terminals::repository::{self, State, Terminal};
-use gobby_terminals::turn_observer::TerminalTurnObserver;
-use gobby_terminals::write::BoxFuture;
+use gobby_terminals::turn_observer::{OperatorWriteOutcome, TerminalTurnObserver};
+use gobby_terminals::write::{BoxFuture, Kind};
 use gobby_terminals::ws::{
     AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameControl, FrameStream,
-    HOST_UPGRADE_BUDGET, HostFrame, Locator, TerminalEffects, TerminalHandle, TerminalLease,
-    TerminalWs,
+    HOST_UPGRADE_BUDGET, HostFrame, Locator, OperatorWrite, TerminalEffects, TerminalHandle,
+    TerminalLease, TerminalWs,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 use super::common::{Hub, terminal};
@@ -153,6 +153,20 @@ struct Effects {
     streams: Mutex<VecDeque<Stream>>,
     window: Duration,
     sizing: Option<Arc<SizingProbe>>,
+    writing: Option<Arc<WriteProbe>>,
+}
+
+#[derive(Default)]
+struct WriteProbe {
+    calls: Mutex<Vec<(Uuid, OperatorWrite)>>,
+    answers: Mutex<VecDeque<OperatorWriteOutcome>>,
+    gate: Option<WriteGate>,
+}
+
+#[derive(Default)]
+struct WriteGate {
+    started: Notify,
+    finish: Notify,
 }
 
 impl Effects {
@@ -172,6 +186,7 @@ impl Effects {
             streams: Mutex::new(receivers),
             window: HOST_UPGRADE_BUDGET,
             sizing: None,
+            writing: None,
         };
         (effects, senders)
     }
@@ -191,6 +206,27 @@ impl Effects {
 }
 
 impl TerminalEffects for Effects {
+    fn operator_write<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        request: &'a OperatorWrite,
+    ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {
+        Box::pin(async move {
+            let probe = self.writing.as_ref().ok_or(EffectUnavailable)?;
+            let first = {
+                let mut calls = probe.calls.lock().expect("operator calls");
+                calls.push((terminal.id, request.clone()));
+                calls.len() == 1
+            };
+            if first && let Some(gate) = &probe.gate {
+                gate.started.notify_one();
+                gate.finish.notified().await;
+            }
+            let answer = probe.answers.lock().expect("operator replies").pop_front();
+            Ok(answer.unwrap_or(OperatorWriteOutcome::Delivered))
+        })
+    }
+
     fn terminal(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
         Box::pin(async move {
             Ok((id == TERMINAL).then(|| {
@@ -837,4 +873,206 @@ async fn the_turn_observer_sees_the_relayed_output_in_order() {
         assert_eq!(observed.recv().await, Some((TERMINAL, id, sent)));
     }
     assert!(observed.try_recv().is_err(), "history is not output");
+}
+
+async fn writing_attachment(fixture: &Fixture, client: &mut Client, delivery: &str) -> Value {
+    let id = fixture.attach(client, delivery).await["attachment_id"].clone();
+    if delivery == "proxy" {
+        assert_eq!(
+            client.next("terminal_attach_history").await["attachment_id"],
+            id
+        );
+    }
+    fixture
+        .send(
+            client,
+            "terminal_take_control",
+            json!({"attachment_id": id}),
+        )
+        .await;
+    assert_eq!(
+        client.next("terminal_control_result").await["granted"],
+        true
+    );
+    id
+}
+
+fn input(attachment: &Value, sequence: u64, payload: &str) -> Value {
+    json!({"attachment_id": attachment, "client_write_seq": sequence, "data": payload})
+}
+
+fn write_answer(client: &mut Client, seq: u64, outcome: &str, reason: Option<&str>) {
+    let result = client
+        .frames
+        .try_recv()
+        .expect("native terminal write outcome");
+    assert_eq!(result["type"], "terminal_write_outcome");
+    assert_eq!(result["terminal_id"], json!(TERMINAL));
+    assert_eq!(result["client_write_seq"], seq);
+    assert_eq!(result["outcome"], outcome);
+    assert_eq!(result["reason"], json!(reason));
+}
+
+#[tokio::test]
+async fn terminal_operator_write_fences_uncertainty() {
+    let (mut effects, _) = Effects::new([Ok(locator(EPOCH, 1))], 0);
+    let probe = Arc::new(WriteProbe {
+        answers: Mutex::new(VecDeque::from([
+            OperatorWriteOutcome::Indeterminate {
+                reason: "indeterminate_partial_delivered:2".into(),
+            },
+            OperatorWriteOutcome::Indeterminate {
+                reason: "indeterminate_backend".into(),
+            },
+        ])),
+        ..WriteProbe::default()
+    });
+    effects.writing = Some(Arc::clone(&probe));
+    let fixture = Fixture::new(effects);
+    let mut writer = Client::new(1);
+    let mut foreign = Client::new(2);
+    let id = writing_attachment(&fixture, &mut writer, "direct").await;
+    let first = input(&id, 1, "éx");
+
+    fixture
+        .send(&foreign, "terminal_input", first.clone())
+        .await;
+    write_answer(&mut foreign, 1, "refused", Some("stale_attachment"));
+    assert!(probe.calls.lock().expect("write calls").is_empty());
+
+    for message in [first.clone(), first] {
+        fixture.send(&writer, "terminal_input", message).await;
+        write_answer(
+            &mut writer,
+            1,
+            "indeterminate",
+            Some("indeterminate_partial_delivered:2"),
+        );
+    }
+    fixture
+        .send(&writer, "terminal_input", input(&id, 1, "changed"))
+        .await;
+    write_answer(&mut writer, 1, "refused", Some("write_seq_conflict"));
+
+    let second = json!({"attachment_id": id, "client_write_seq": 2, "text": "pasted"});
+    for message in [second.clone(), second] {
+        fixture.send(&writer, "terminal_paste", message).await;
+        write_answer(
+            &mut writer,
+            2,
+            "indeterminate",
+            Some("indeterminate_backend"),
+        );
+    }
+
+    let calls = probe.calls.lock().expect("write calls");
+    assert_eq!(calls.len(), 2);
+    let attachment = id.as_str().expect("attachment id");
+    for ((terminal, request), (seq, kind, payload)) in calls
+        .iter()
+        .zip([(1, Kind::Input, "éx"), (2, Kind::Paste, "pasted")])
+    {
+        assert_eq!(*terminal, TERMINAL);
+        assert_eq!(
+            request.lease.attachment_id,
+            Uuid::parse_str(attachment).unwrap()
+        );
+        assert_eq!(request.action_key, format!("ws:{attachment}:{seq}"));
+        assert_eq!(request.kind, kind);
+        assert_eq!(request.payload, payload);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TurnEvent {
+    Write(Uuid, Uuid, u64, OperatorWriteOutcome),
+    Frame(Uuid, Uuid, String),
+}
+
+struct WriteObserver(mpsc::UnboundedSender<TurnEvent>);
+
+impl TerminalTurnObserver for WriteObserver {
+    fn admitted_write(
+        &self,
+        terminal: Uuid,
+        attachment: Uuid,
+        seq: u64,
+        outcome: &OperatorWriteOutcome,
+    ) {
+        self.0
+            .send(TurnEvent::Write(terminal, attachment, seq, outcome.clone()))
+            .expect("write observer");
+    }
+
+    fn output_frame(&self, terminal: Uuid, attachment: Uuid, frame: &WsFrame) {
+        let WsFrame::Text(text) = frame else {
+            panic!("expected ANSI text")
+        };
+        let payload: Value = serde_json::from_str(text).expect("frame payload");
+        self.0
+            .send(TurnEvent::Frame(
+                terminal,
+                attachment,
+                payload["data"].as_str().unwrap().into(),
+            ))
+            .expect("frame observer");
+    }
+}
+
+#[tokio::test]
+async fn terminal_turn_observer_receives_one_write_then_ordered_relay_frames() {
+    let (seen, mut observed) = mpsc::unbounded_channel();
+    let observer: Arc<dyn TerminalTurnObserver> = Arc::new(WriteObserver(seen));
+    let mut extensions = Extensions::new();
+    extensions.insert(observer);
+    let (mut effects, streams) = Effects::new([Ok(locator(EPOCH, 1))], 1);
+    let probe = Arc::new(WriteProbe {
+        gate: Some(WriteGate::default()),
+        ..WriteProbe::default()
+    });
+    effects.writing = Some(Arc::clone(&probe));
+    let fixture = Fixture::with(effects, extensions);
+    let mut client = Client::new(1);
+    let id = writing_attachment(&fixture, &mut client, "proxy").await;
+    let id_uuid = Uuid::parse_str(id.as_str().unwrap()).unwrap();
+    let message = input(&id, 7, "input");
+    let gate = probe.gate.as_ref().unwrap();
+
+    tokio::join!(
+        fixture.send(&client, "terminal_input", message.clone()),
+        async {
+            gate.started.notified().await;
+            let mut duplicate = std::pin::pin!(fixture.send(&client, "terminal_input", message));
+            tokio::select! {
+                biased;
+                () = duplicate.as_mut() => panic!("duplicate finished before the admitted write"),
+                () = tokio::task::yield_now() => {}
+            }
+            gate.finish.notify_one();
+            duplicate.await;
+        }
+    );
+
+    write_answer(&mut client, 7, "delivered", None);
+    write_answer(&mut client, 7, "delivered", None);
+    assert_eq!(probe.calls.lock().expect("write calls").len(), 1);
+    assert_eq!(
+        observed.try_recv().expect("one observed write"),
+        TurnEvent::Write(TERMINAL, id_uuid, 7, OperatorWriteOutcome::Delivered)
+    );
+    assert!(
+        observed.try_recv().is_err(),
+        "joined write is not observed again"
+    );
+
+    for frame in ["first", "second"] {
+        streams[0].send(output(frame)).expect("open relay");
+    }
+    for frame in ["first", "second"] {
+        assert_eq!(client.next("terminal_output").await["data"], frame);
+        assert_eq!(
+            observed.recv().await,
+            Some(TurnEvent::Frame(TERMINAL, id_uuid, frame.into()))
+        );
+    }
 }
