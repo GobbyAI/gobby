@@ -504,6 +504,7 @@ async def test_replay_attaches_operator_token(monkeypatch: pytest.MonkeyPatch) -
     headers = client.post.await_args.kwargs["headers"]
     assert headers == {
         "X-Gobby-Project-Id": "project-123",
+        "X-Gobby-Hook-Replay": "1",
         "Authorization": "Bearer fresh-operator-token",
     }
 
@@ -768,6 +769,7 @@ async def test_drain_hook_inbox_replays_full_envelope_with_promoted_headers(tmp_
         headers={
             "X-Gobby-Project-Id": "proj-123",
             ENVELOPE_ID_HEADER: "n-0000000000001-abcd",
+            "X-Gobby-Hook-Replay": "1",
             "Authorization": "Bearer test-operator-token",
         },
     )
