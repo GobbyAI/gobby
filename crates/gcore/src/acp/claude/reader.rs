@@ -1,0 +1,592 @@
+//! Claude stream-json reading, control correlation and inbound control answers,
+//! ported from SDK 0.2.144 `query.py:297-643` and `subprocess_cli.py:191-213,1081-1142`.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Child;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
+
+use super::super::ClientError;
+use super::super::diagnostics::redact;
+use super::super::transport::Writer;
+use super::{ClaudeControlCallback, ClaudeControlRequest, ClaudeEvent};
+
+pub(super) type EventSender = mpsc::UnboundedSender<Result<ClaudeEvent, ClientError>>;
+type Waiter = oneshot::Sender<Result<Value, ClientError>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Newline framing bounded per message, counted in decoded characters as the SDK's
+/// `guard` counts `len(line)` and the pending partial line (`:1090-1107`).
+pub(super) struct FrameReader<R> {
+    inner: BufReader<R>,
+    line: Vec<u8>,
+    chars: usize,
+    limit: usize,
+}
+
+pub(super) struct Line {
+    bytes: Vec<u8>,
+    complete: bool,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub(super) fn new(reader: R, limit: usize) -> Self {
+        Self {
+            inner: BufReader::new(reader),
+            line: Vec::new(),
+            chars: 0,
+            limit,
+        }
+    }
+
+    async fn read_line(&mut self) -> io::Result<Option<Line>> {
+        loop {
+            let buffer = self.inner.fill_buf().await?;
+            if buffer.is_empty() {
+                self.chars = 0;
+                return Ok((!self.line.is_empty()).then(|| Line {
+                    bytes: std::mem::take(&mut self.line),
+                    complete: false,
+                }));
+            }
+            let newline = buffer.iter().position(|&byte| byte == b'\n');
+            let chunk = &buffer[..newline.unwrap_or(buffer.len())];
+            self.chars += chunk.iter().filter(|&&byte| byte & 0xC0 != 0x80).count();
+            self.line.extend_from_slice(chunk);
+            let consumed = newline.map_or(chunk.len(), |at| at + 1);
+            self.inner.consume(consumed);
+            if self.chars > self.limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "JSON message exceeded maximum buffer size of {} bytes",
+                        self.limit
+                    ),
+                ));
+            }
+            if newline.is_some() {
+                self.chars = 0;
+                return Ok(Some(Line {
+                    bytes: std::mem::take(&mut self.line),
+                    complete: true,
+                }));
+            }
+        }
+    }
+}
+
+/// Why the reader stopped; each pending waiter and the event stream get one copy.
+enum Failure {
+    Decode(String),
+    Read(String),
+    Exit(String),
+}
+
+impl Failure {
+    fn error(&self) -> ClientError {
+        match self {
+            Self::Decode(text) => {
+                ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, text.clone()))
+            }
+            Self::Read(text) => ClientError::Io(io::Error::other(text.clone())),
+            Self::Exit(text) => ClientError::UnexpectedEof(text.clone()),
+        }
+    }
+}
+
+/// `CLIJSONDecodeError` text: the first 100 characters of the redacted line.
+fn decode_failure(line: &str, credentials: &[String]) -> Failure {
+    let excerpt: String = redact(line, credentials).chars().take(100).collect();
+    Failure::Decode(format!("Failed to decode JSON: {excerpt}..."))
+}
+
+/// `_parse_stdout_line`: blank and non-`{` lines carry no message; a `{` line that
+/// does not parse is fatal.
+fn parse_line(bytes: &[u8], credentials: &[String]) -> Result<Option<Value>, Failure> {
+    let text = std::str::from_utf8(bytes).map_err(|error| Failure::Read(error.to_string()))?;
+    let line = text.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if !line.starts_with('{') {
+        log::debug!(
+            "Skipping non-JSON Claude stdout line ({} bytes)",
+            line.len()
+        );
+        return Ok(None);
+    }
+    serde_json::from_str(line)
+        .map(Some)
+        .map_err(|_| decode_failure(line, credentials))
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+/// `_error_result_text` (`query.py:55-80`).
+fn error_result_text(result: &Value) -> String {
+    let errors: Vec<&str> = match result.get("errors") {
+        Some(Value::String(text)) => vec![text.as_str()],
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let errors: Vec<&str> = errors
+        .into_iter()
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+        .collect();
+    if !errors.is_empty() {
+        return errors.join("; ");
+    }
+    if let Some(text) = result.get("result").and_then(Value::as_str).map(str::trim)
+        && !text.is_empty()
+    {
+        return text.to_owned();
+    }
+    if let Some(subtype) = result.get("subtype").and_then(Value::as_str)
+        && !subtype.is_empty()
+        && subtype != "success"
+    {
+        return subtype.to_owned();
+    }
+    match result.get("api_error_status") {
+        Some(Value::Null) | None => "unknown error".into(),
+        Some(status) => format!("API error (HTTP {})", python_str(status)),
+    }
+}
+
+/// Python `str()` of a JSON value for the messages the SDK formats with f-strings.
+fn python_str(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        other => other.to_string(),
+    }
+}
+
+fn event(message: Value) -> ClaudeEvent {
+    let kind = message
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    match kind.as_str() {
+        "system" => ClaudeEvent::System(message),
+        "assistant" => ClaudeEvent::Assistant(message),
+        "user" => ClaudeEvent::User(message),
+        "stream_event" => ClaudeEvent::Partial(message),
+        "result" => ClaudeEvent::Result(message),
+        _ => ClaudeEvent::Provider {
+            kind,
+            data: message,
+        },
+    }
+}
+
+/// Correlation state shared by the client, the reader and control handlers.
+pub(super) struct Shared {
+    pub(super) writer: Writer,
+    /// `None` once retired: new requests fail at once instead of waiting forever.
+    pending: Mutex<Option<HashMap<String, Waiter>>>,
+    handlers: Mutex<HashMap<String, AbortHandle>>,
+    counter: AtomicU64,
+    control: Option<ClaudeControlCallback>,
+    hook_ids: HashSet<String>,
+    sdk_servers: HashSet<String>,
+    credentials: Vec<String>,
+}
+
+impl Shared {
+    pub(super) fn new(
+        writer: Writer,
+        control: Option<ClaudeControlCallback>,
+        hooks: Option<&Value>,
+        mcp_servers: Option<&Value>,
+        credentials: Vec<String>,
+    ) -> Self {
+        // The CLI calls back only with ids from the initialize `hooks` registration.
+        let hook_ids = hooks
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|events| events.values())
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|matcher| matcher.get("hookCallbackIds")?.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        // Only `type: "sdk"` servers are answered in process (`query.py:657`).
+        let sdk_servers = mcp_servers
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, config)| config.get("type").and_then(Value::as_str) == Some("sdk"))
+            .map(|(name, _)| name.clone())
+            .collect();
+        Self {
+            writer,
+            pending: Mutex::new(Some(HashMap::new())),
+            handlers: Mutex::new(HashMap::new()),
+            counter: AtomicU64::new(0),
+            control,
+            hook_ids,
+            sdk_servers,
+            credentials,
+        }
+    }
+
+    /// `_send_control_request` (`query.py:598-643`) without a wait deadline: the
+    /// reader or `disconnect` retires every waiter.
+    pub(super) async fn request(&self, request: Value) -> Result<Value, ClientError> {
+        let counter = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let random = uuid::Uuid::new_v4().simple().to_string();
+        let request_id = format!("req_{counter}_{}", &random[..8]);
+        let (sender, receiver) = oneshot::channel();
+        match lock(&self.pending).as_mut() {
+            Some(pending) => pending.insert(request_id.clone(), sender),
+            None => return Err(closed()),
+        };
+        let frame =
+            json!({"type": "control_request", "request_id": request_id, "request": request});
+        if let Err(error) = self.writer.write_message(&frame).await {
+            if let Some(pending) = lock(&self.pending).as_mut() {
+                pending.remove(&request_id);
+            }
+            return Err(ClientError::Io(error));
+        }
+        let response = receiver.await.unwrap_or_else(|_| Err(closed()))?;
+        Ok(match response {
+            Value::Object(_) => response,
+            _ => json!({}),
+        })
+    }
+
+    pub(super) fn retire(&self, error: impl Fn() -> ClientError) {
+        let waiters = lock(&self.pending).take();
+        for (_, waiter) in waiters.into_iter().flatten() {
+            let _ = waiter.send(Err(error()));
+        }
+    }
+
+    pub(super) fn abort_handlers(&self) {
+        for (_, handler) in lock(&self.handlers).drain() {
+            handler.abort();
+        }
+    }
+
+    fn resolve(&self, response: &Value) {
+        let Some(request_id) = response.get("request_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(waiter) = lock(&self.pending)
+            .as_mut()
+            .and_then(|pending| pending.remove(request_id))
+        else {
+            return;
+        };
+        let result = if response.get("subtype").and_then(Value::as_str) == Some("error") {
+            let error = match response.get("error") {
+                None => "Unknown error".to_owned(),
+                Some(error) => python_str(error),
+            };
+            Err(ClientError::Refused(redact(&error, &self.credentials)))
+        } else {
+            Ok(response
+                .get("response")
+                .cloned()
+                .unwrap_or_else(|| json!({})))
+        };
+        let _ = waiter.send(result);
+    }
+
+    fn spawn_handler(self: &Arc<Self>, request_id: Value, request: Value) {
+        let key = handler_key(&request_id);
+        let mut handlers = lock(&self.handlers);
+        let shared = self.clone();
+        let owned_key = key.clone();
+        let task = tokio::spawn(async move {
+            shared.answer(request_id, &request).await;
+            lock(&shared.handlers).remove(&owned_key);
+        });
+        handlers.insert(key, task.abort_handle());
+    }
+
+    fn cancel_handler(&self, request_id: &Value) {
+        if let Some(handler) = lock(&self.handlers).remove(&handler_key(request_id)) {
+            handler.abort();
+        }
+    }
+
+    /// `_handle_control_request` (`query.py:469-596`); a closed pipe drops the reply.
+    async fn answer(&self, request_id: Value, request: &Value) {
+        let response = match self.dispatch(request).await {
+            Ok(data) => json!({"subtype": "success", "request_id": request_id, "response": data}),
+            Err(error) => json!({"subtype": "error", "request_id": request_id, "error": error}),
+        };
+        let reply = json!({"type": "control_response", "response": response});
+        if self.writer.write_message(&reply).await.is_err() {
+            log::debug!("Claude control reply dropped: provider stdin closed");
+        }
+    }
+
+    async fn dispatch(&self, request: &Value) -> Result<Value, String> {
+        let subtype = request.get("subtype");
+        match subtype.and_then(Value::as_str) {
+            Some("can_use_tool") => {
+                let control = self
+                    .control
+                    .as_ref()
+                    .ok_or("canUseTool callback is not provided")?;
+                control(ClaudeControlRequest::Permission(request.clone()))
+                    .await
+                    .map_err(|error| error.0)
+            }
+            Some("hook_callback") => {
+                let callback_id = request.get("callback_id");
+                match (&self.control, callback_id.and_then(Value::as_str)) {
+                    (Some(control), Some(id)) if self.hook_ids.contains(id) => {
+                        control(ClaudeControlRequest::Hook(request.clone()))
+                            .await
+                            .map_err(|error| error.0)
+                    }
+                    _ => Err(format!(
+                        "No hook callback found for ID: {}",
+                        callback_id.map_or_else(|| "None".into(), python_str)
+                    )),
+                }
+            }
+            Some("mcp_message") => {
+                let server = request
+                    .get("server_name")
+                    .and_then(Value::as_str)
+                    .filter(|server| !server.is_empty());
+                let message = request
+                    .get("message")
+                    .filter(|message| message.as_object().is_some_and(|fields| !fields.is_empty()));
+                let (Some(server), Some(message)) = (server, message) else {
+                    return Err("Missing server_name or message for MCP request".into());
+                };
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                let response = match &self.control {
+                    Some(control) if self.sdk_servers.contains(server) => {
+                        match control(ClaudeControlRequest::Mcp(request.clone())).await {
+                            Ok(Value::Null) => json!({"jsonrpc": "2.0", "result": {}}),
+                            Ok(response) => response,
+                            Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": {
+                                "code": -32603,
+                                "message": if error.0.is_empty() { "CallbackError".into() } else { error.0 },
+                            }}),
+                        }
+                    }
+                    _ => json!({"jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32601,
+                        "message": format!("Server '{server}' not found"),
+                    }}),
+                };
+                Ok(json!({"mcp_response": response}))
+            }
+            _ => Err(format!(
+                "Unsupported control request subtype: {}",
+                subtype.map_or_else(|| "None".into(), python_str)
+            )),
+        }
+    }
+}
+
+fn handler_key(request_id: &Value) -> String {
+    request_id
+        .as_str()
+        .map_or_else(|| request_id.to_string(), str::to_owned)
+}
+
+fn closed() -> ClientError {
+    ClientError::UnexpectedEof("Claude client disconnected".into())
+}
+
+/// `_read_messages` (`query.py:308-467`) over `_read_messages_impl`. On a fatal
+/// error or a failed exit, every waiter and the event stream receive the error. A
+/// clean EOF retires waiters too, since no request deadline would otherwise end them.
+pub(super) async fn run<R: AsyncRead + Unpin>(
+    shared: Arc<Shared>,
+    mut frames: FrameReader<R>,
+    child: Arc<tokio::sync::Mutex<Child>>,
+    events: EventSender,
+) {
+    let mut last_error_result: Option<Value> = None;
+    let failure = loop {
+        let line = match frames.read_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break None,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                break Some(decode_failure(&error.to_string(), &shared.credentials));
+            }
+            Err(error) => break Some(Failure::Read(error.to_string())),
+        };
+        let message = match parse_line(&line.bytes, &shared.credentials) {
+            Ok(Some(message)) => message,
+            Ok(None) => continue,
+            Err(failure) if line.complete => break Some(failure),
+            Err(_) => {
+                log::debug!("Dropping truncated JSON at end of Claude stdout");
+                continue;
+            }
+        };
+        let kind = message.get("type").and_then(Value::as_str);
+        match kind {
+            Some("control_response") => {
+                shared.resolve(message.get("response").unwrap_or(&Value::Null));
+                continue;
+            }
+            Some("control_request") => {
+                let Some(request_id) = message.get("request_id") else {
+                    break Some(Failure::Read(
+                        "Claude control request without request_id".into(),
+                    ));
+                };
+                let request = message.get("request").cloned().unwrap_or(Value::Null);
+                shared.spawn_handler(request_id.clone(), request);
+                continue;
+            }
+            Some("control_cancel_request") => {
+                if let Some(request_id) = message.get("request_id").filter(|id| truthy(id)) {
+                    shared.cancel_handler(request_id);
+                }
+                continue;
+            }
+            Some("transcript_mirror") => continue,
+            Some("result") => {
+                last_error_result = message
+                    .get("is_error")
+                    .is_some_and(truthy)
+                    .then(|| message.clone());
+            }
+            Some("system")
+                if message.get("subtype").and_then(Value::as_str)
+                    == Some("session_state_changed") => {}
+            _ => last_error_result = None,
+        }
+        let _ = events.send(Ok(event(message)));
+    };
+    let failure = match failure {
+        Some(failure) => Some(failure),
+        None => exit_failure(&child, last_error_result.as_ref(), &shared.credentials).await,
+    };
+    match failure {
+        Some(failure) => {
+            shared.retire(|| failure.error());
+            let _ = events.send(Err(failure.error()));
+        }
+        None => shared.retire(|| ClientError::UnexpectedEof("Claude CLI closed its output".into())),
+    }
+}
+
+/// `ProcessError`, or the `ResultError` that replaces it after an error result
+/// (`subprocess_cli.py:1129-1142`, `query.py:405-431`).
+async fn exit_failure(
+    child: &tokio::sync::Mutex<Child>,
+    last_error_result: Option<&Value>,
+    credentials: &[String],
+) -> Option<Failure> {
+    let code = match child.lock().await.wait().await {
+        Ok(status) => exit_code(status),
+        Err(_) => -1,
+    };
+    if code == 0 {
+        return None;
+    }
+    Some(Failure::Exit(match last_error_result {
+        Some(result) => redact(
+            &format!(
+                "Claude Code returned an error result: {} (exit code: {code})",
+                error_result_text(result)
+            ),
+            credentials,
+        ),
+        None => format!(
+            "Command failed with exit code {code} (exit code: {code})\nError output: Check stderr output for details"
+        ),
+    }))
+}
+
+/// asyncio's `returncode`: the exit status, or the negated signal number.
+fn exit_code(status: std::process::ExitStatus) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return -i64::from(signal);
+        }
+    }
+    status.code().map_or(-1, i64::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_result_text_prefers_errors_then_result_then_subtype() {
+        assert_eq!(
+            error_result_text(&json!({"errors": [" a ", 1, "", "b"], "result": "r"})),
+            "a; b"
+        );
+        assert_eq!(
+            error_result_text(&json!({"errors": [], "result": " api ", "subtype": "success"})),
+            "api"
+        );
+        assert_eq!(
+            error_result_text(&json!({"subtype": "error_max_turns"})),
+            "error_max_turns"
+        );
+        assert_eq!(
+            error_result_text(&json!({"subtype": "success", "api_error_status": 529})),
+            "API error (HTTP 529)"
+        );
+        assert_eq!(error_result_text(&json!({})), "unknown error");
+    }
+
+    #[test]
+    fn decode_failure_redacts_before_truncating() {
+        let secret = "synthetic-credential-value".to_owned();
+        let line = format!("{{\"token\": \"{secret}\"");
+        let Failure::Decode(text) = decode_failure(&line, std::slice::from_ref(&secret)) else {
+            panic!("decode failure");
+        };
+        assert!(!text.contains(&secret));
+        assert!(text.starts_with("Failed to decode JSON: {\"token\": \"[REDACTED]\""));
+    }
+
+    #[tokio::test]
+    async fn frame_limit_counts_characters_and_the_pending_tail() {
+        let text = format!("{}\n", "\u{e9}".repeat(4));
+        let mut frames = FrameReader::new(text.as_bytes(), 4);
+        let line = frames.read_line().await.unwrap().unwrap();
+        assert!(line.complete);
+        let mut frames = FrameReader::new("abcde".as_bytes(), 4);
+        let error = frames.read_line().await.err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "JSON message exceeded maximum buffer size of 4 bytes"
+        );
+    }
+}

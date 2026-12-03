@@ -1,11 +1,26 @@
-//! Claude stream-json client contract.
+//! Claude Code stream-json session client: the pinned Claude Agent SDK 0.2.144
+//! transport and control protocol, driven without the SDK.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::process::Child;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
+use super::diagnostics::credential_values;
+use super::launch::SandboxCleanup;
+use super::transport::{ShutdownStep, StderrDrain, Writer, stop_ladder};
 use super::{CallbackFuture, ChildEnvironment, ClientError, PromptInput, SandboxLaunch, SessionId};
+
+mod launch;
+mod reader;
+
+/// `_DEFAULT_MAX_BUFFER_SIZE` (`subprocess_cli.py:35`).
+const DEFAULT_MAX_BUFFER_SIZE: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub struct ClaudeLaunchOptions {
@@ -55,41 +70,227 @@ pub enum ClaudeEvent {
     Provider { kind: String, data: Value },
 }
 
-pub struct ClaudeClient;
+/// A connected Claude Code CLI in stream-json mode.
+pub struct ClaudeClient {
+    shared: Arc<reader::Shared>,
+    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<ClaudeEvent, ClientError>>>,
+    child: Arc<tokio::sync::Mutex<Child>>,
+    stderr: StderrDrain,
+    reader: Mutex<Option<JoinHandle<()>>>,
+    cleanup: Mutex<SandboxCleanup>,
+    disconnected: AtomicBool,
+}
 
 impl ClaudeClient {
+    /// Spawn the CLI and complete the `initialize` control exchange. A prepared
+    /// launch's cleanup runs once on every failure after it was handed over.
     pub async fn connect(
-        _options: ClaudeLaunchOptions,
-        _callbacks: ClaudeCallbacks,
+        mut options: ClaudeLaunchOptions,
+        callbacks: ClaudeCallbacks,
     ) -> Result<Self, ClientError> {
-        Err(unimplemented_client())
+        let mut cleanup = SandboxCleanup::default();
+        let prepared = options.prepared_launch.take().map(|launch| {
+            cleanup = SandboxCleanup(Some(launch.cleanup));
+            (launch.argv, launch.environment_overlay)
+        });
+        let (prepared_argv, overlay) = prepared.unzip();
+        let env = launch::compose_env(&options, overlay.as_ref());
+        let flags = launch::build_flags(&options, callbacks.control.is_some())?;
+        let argv = launch::command(&options, prepared_argv, &env, flags)?;
+        let mut command = tokio::process::Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .env_clear()
+            .envs(&env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if !options.cwd.as_os_str().is_empty() {
+            command.current_dir(&options.cwd);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|error| spawn_error(&options, &argv, error))?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(ClientError::Launch(
+                "Claude Code stdio was not piped".into(),
+            ));
+        };
+        let shared = Arc::new(reader::Shared::new(
+            Writer::new(stdin),
+            callbacks.control,
+            options.hooks.as_ref(),
+            options.mcp_servers.as_ref(),
+            credential_values(&env),
+        ));
+        let child = Arc::new(tokio::sync::Mutex::new(child));
+        let (sender, events) = mpsc::unbounded_channel();
+        let frames = reader::FrameReader::new(
+            stdout,
+            options.max_buffer_size.unwrap_or(DEFAULT_MAX_BUFFER_SIZE),
+        );
+        let reader = tokio::spawn(reader::run(shared.clone(), frames, child.clone(), sender));
+        let client = Self {
+            shared,
+            events: tokio::sync::Mutex::new(events),
+            child,
+            stderr: StderrDrain::start(stderr),
+            reader: Mutex::new(Some(reader)),
+            cleanup: Mutex::new(cleanup),
+            disconnected: AtomicBool::new(false),
+        };
+        let hooks = options
+            .hooks
+            .filter(|hooks| hooks.as_object().is_some_and(|hooks| !hooks.is_empty()));
+        let initialize = json!({"subtype": "initialize", "hooks": hooks});
+        if let Err(error) = client.shared.request(initialize).await {
+            let _ = client.disconnect().await;
+            return Err(error);
+        }
+        Ok(client)
     }
 
-    pub async fn query(&mut self, _prompt: PromptInput) -> Result<(), ClientError> {
-        Err(unimplemented_client())
+    /// Send one user turn (`ClaudeSDKClient.query`, default `session_id`).
+    pub async fn query(&mut self, prompt: PromptInput) -> Result<(), ClientError> {
+        let content = match prompt {
+            PromptInput::Text(text) => Value::String(text),
+            PromptInput::Blocks(blocks) => Value::Array(blocks),
+        };
+        let message = json!({
+            "type": "user",
+            "message": {"role": "user", "content": content},
+            "parent_tool_use_id": null,
+            "session_id": "default",
+        });
+        Ok(self.shared.writer.write_message(&message).await?)
     }
 
+    /// The next provider message; an `Err` ends the stream, and `None` follows EOF.
     pub async fn receive(&self) -> Option<Result<ClaudeEvent, ClientError>> {
-        None
+        self.events.lock().await.recv().await
     }
 
     pub async fn interrupt(&self) -> Result<(), ClientError> {
-        Err(unimplemented_client())
+        self.shared.request(json!({"subtype": "interrupt"})).await?;
+        Ok(())
     }
 
-    pub async fn set_model(&self, _model: Option<&str>) -> Result<(), ClientError> {
-        Err(unimplemented_client())
+    pub async fn set_model(&self, model: Option<&str>) -> Result<(), ClientError> {
+        self.shared
+            .request(json!({"subtype": "set_model", "model": model}))
+            .await?;
+        Ok(())
     }
 
-    pub async fn set_permission_mode(&self, _mode: &str) -> Result<(), ClientError> {
-        Err(unimplemented_client())
+    pub async fn set_permission_mode(&self, mode: &str) -> Result<(), ClientError> {
+        self.shared
+            .request(json!({"subtype": "set_permission_mode", "mode": mode}))
+            .await?;
+        Ok(())
     }
 
+    /// Retire waiters, stop the reader and handlers, run the EOF, terminate and
+    /// kill ladder, then clean up a prepared launch. Repeated calls return `Ok`.
     pub async fn disconnect(&self) -> Result<(), ClientError> {
-        Err(unimplemented_client())
+        if self.disconnected.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.shared
+            .retire(|| ClientError::UnexpectedEof("Claude client disconnected".into()));
+        self.shared.abort_handlers();
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(reader) = reader {
+            reader.abort();
+            let _ = reader.await;
+        }
+        self.stderr.stop();
+        let writer = &self.shared.writer;
+        let mut child = self.child.lock().await;
+        if matches!(child.try_wait(), Ok(None)) {
+            stop_ladder(async |step| match step {
+                ShutdownStep::CloseStdin => {
+                    writer.close().await;
+                    false
+                }
+                ShutdownStep::Wait(Some(limit)) => {
+                    tokio::time::timeout(limit, child.wait()).await.is_ok()
+                }
+                ShutdownStep::Wait(None) => {
+                    let _ = child.wait().await;
+                    true
+                }
+                ShutdownStep::Terminate => {
+                    terminate(&mut child);
+                    false
+                }
+                ShutdownStep::Kill => {
+                    let _ = child.start_kill();
+                    false
+                }
+            })
+            .await;
+        } else {
+            writer.close().await;
+        }
+        drop(child);
+        self.cleanup
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .run();
+        Ok(())
     }
 }
 
-fn unimplemented_client() -> ClientError {
-    ClientError::Unsupported("Claude stream-json client".into())
+impl Drop for ClaudeClient {
+    fn drop(&mut self) {
+        self.shared.abort_handlers();
+        if let Some(reader) = self
+            .reader
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            reader.abort();
+        }
+        self.stderr.stop();
+    }
+}
+
+/// `connect`'s `FileNotFoundError` split (`subprocess_cli.py:881-895`).
+fn spawn_error(
+    options: &ClaudeLaunchOptions,
+    argv: &[std::ffi::OsString],
+    error: std::io::Error,
+) -> ClientError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        if !options.cwd.as_os_str().is_empty() && !options.cwd.exists() {
+            return ClientError::Launch(format!(
+                "Working directory does not exist: {}",
+                options.cwd.display()
+            ));
+        }
+        return ClientError::Launch(format!(
+            "Claude Code not found at: {}",
+            argv[0].to_string_lossy()
+        ));
+    }
+    ClientError::Launch(format!("Failed to start Claude Code: {error}"))
+}
+
+/// asyncio `Process.terminate`: SIGTERM on POSIX, `TerminateProcess` on Windows.
+fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+        // SAFETY: `pid` is this unreaped child, so the signal reaches only it.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        return;
+    }
+    let _ = child.start_kill();
 }

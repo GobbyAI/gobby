@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use super::filesystem::lexical_normalize;
 use super::{AcpCallbacks, AcpLaunchOptions, ChildEnvironment, ClientError, SandboxRequest};
 
-const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
+pub(crate) const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
 /// Pane identity the daemon's own environment may carry (`agents/constants.py:39-47`).
-const IDENTITY_KEYS: [&str; 7] = [
+pub(crate) const IDENTITY_KEYS: [&str; 7] = [
     "GOBBY_TERMINAL_ID",
     "GOBBY_NODE_ID",
     "GOBBY_NODE_REF",
@@ -30,11 +30,11 @@ pub(crate) fn env_key_eq(left: &OsStr, right: &OsStr) -> bool {
     }
 }
 
-fn remove_key(env: &mut ChildEnvironment, key: &str) {
+pub(crate) fn remove_key(env: &mut ChildEnvironment, key: &str) {
     env.retain(|name, _| !env_key_eq(name, OsStr::new(key)));
 }
 
-fn set_key(env: &mut ChildEnvironment, key: OsString, value: OsString) {
+pub(crate) fn set_key(env: &mut ChildEnvironment, key: OsString, value: OsString) {
     env.retain(|name, _| !env_key_eq(name, &key));
     env.insert(key, value);
 }
@@ -152,7 +152,7 @@ pub(crate) fn build_argv(options: &AcpLaunchOptions) -> Result<Vec<OsString>, Cl
 /// The sandbox cleanup handle. It runs at most once: when called, or on drop, so
 /// every early return and cancelled start between preparation and stop cleans up.
 #[derive(Default)]
-pub(crate) struct SandboxCleanup(Option<Box<dyn FnOnce() + Send>>);
+pub(crate) struct SandboxCleanup(pub(crate) Option<Box<dyn FnOnce() + Send>>);
 
 impl SandboxCleanup {
     pub(crate) fn run(&mut self) {
