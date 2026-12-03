@@ -411,3 +411,278 @@ fn a_session_reference_with_no_project_resolves_across_projects() {
         .collect();
     assert_eq!(resolved, rows);
 }
+
+/// Sessions sharing an external id across projects.
+const CROSS_TWIN_A: &str = "4c000000-0000-4000-8000-0000000000a1";
+const CROSS_TWIN_B: &str = "4c000000-0000-4000-8000-0000000000a2";
+const CROSS_TWIN_EXTERNAL: &str = "4d000000-0000-4000-8000-000000000001";
+/// Sessions sharing an external id inside [`PROJECT`].
+const LOCAL_TWIN_A: &str = "4c000000-0000-4000-8000-0000000000c3";
+const LOCAL_TWIN_B: &str = "4c000000-0000-4000-8000-0000000000c4";
+const LOCAL_TWIN_EXTERNAL: &str = "4d000000-0000-4000-8000-000000000002";
+/// Four sessions in [`PROJECT`] whose external ids share the prefix `quad-`.
+const QUAD: [&str; 4] = [
+    "4e000000-0000-4000-8000-000000000001",
+    "4e000000-0000-4000-8000-000000000002",
+    "4e000000-0000-4000-8000-000000000003",
+    "4e000000-0000-4000-8000-000000000004",
+];
+
+/// Python's text for an ambiguous reference, with its ids in any order: the resolver's
+/// queries carry no ordering, in Python and here alike. `shown` distinct ids from `among`
+/// sit between `before` and `after`.
+struct Unordered<'a> {
+    before: String,
+    among: &'a [&'a str],
+    shown: usize,
+    after: &'a str,
+}
+
+impl Unordered<'_> {
+    fn matches(&self, text: &str) -> bool {
+        let Some(middle) = text
+            .strip_prefix(self.before.as_str())
+            .and_then(|rest| rest.strip_suffix(self.after))
+        else {
+            return false;
+        };
+        let mut ids: Vec<&str> = middle.split(", ").collect();
+        let shown = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        shown == self.shown && ids.len() == shown && ids.iter().all(|id| self.among.contains(id))
+    }
+}
+
+#[test]
+fn a_session_reference_that_names_no_session_carries_pythons_text() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    let quad_rows: Vec<String> = QUAD
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            format!(
+                "('{id}', 'quad-{index}', '{MACHINE}', 'test', '{PROJECT}', 'active', {})",
+                60 + index
+            )
+        })
+        .collect();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, \
+                                   seq_num) VALUES \
+                 ('{CROSS_TWIN_A}', '{CROSS_TWIN_EXTERNAL}', '{MACHINE}', 'test', '{PROJECT}', \
+                  'active', 50), \
+                 ('{CROSS_TWIN_B}', '{CROSS_TWIN_EXTERNAL}', '{MACHINE}', 'test', \
+                  '{OTHER_PROJECT}', 'active', 50), \
+                 ('{LOCAL_TWIN_A}', '{LOCAL_TWIN_EXTERNAL}', '{MACHINE}', 'test', '{PROJECT}', \
+                  'active', 51), \
+                 ('{LOCAL_TWIN_B}', '{LOCAL_TWIN_EXTERNAL}', '{MACHINE}', 'other', '{PROJECT}', \
+                  'active', 52), \
+                 {};",
+            quad_rows.join(", ")
+        ))
+        .expect("insert the ambiguity rows");
+    let runtime = runtime();
+    let pool = Pool::build(run.url(), pool_settings(Duration::from_secs(5))).expect("a pool");
+    let pooled = runtime.block_on(pool.get()).expect("a pooled connection");
+    let resolve = |reference: &str, project: Option<&str>| {
+        runtime
+            .block_on(session_ref::resolve_reference(&pooled, reference, project))
+            .map_err(|error| error.to_string())
+    };
+
+    // A sequence number is read as Python's `int()` reads it: any script's decimal digits,
+    // mixed or zero-padded.
+    let resolved = [
+        ("#\u{664}\u{662}", Some(PROJECT)),
+        ("\u{664}\u{662}", Some(PROJECT)),
+        ("#4\u{662}", Some(PROJECT)),
+        ("#0042", Some(PROJECT)),
+        ("agent-other#0042", None),
+        (CROSS_TWIN_EXTERNAL, Some(PROJECT)),
+    ]
+    .map(|(reference, project)| resolve(reference, project));
+    let id = |id: &str| Ok(id.to_owned());
+    assert_eq!(
+        resolved,
+        [
+            id(SEQ_SESSION),
+            id(SEQ_SESSION),
+            id(SEQ_SESSION),
+            id(SEQ_SESSION),
+            id(FOREIGN_SESSION),
+            id(CROSS_TWIN_A),
+        ]
+    );
+
+    let not_in_project = |seq: &str| {
+        format!(
+            "Session #{seq} not found in project. #N refs are project-scoped; address a \
+             session in another project as '<project>#N' (project name or UUID) or by its \
+             full session UUID."
+        )
+    };
+    let project_required = "Cannot resolve session #42: project context is required for #N \
+                            lookups. Pass a full UUID or ensure project context is set.";
+    let too_many = "Exceeds the limit (4300 digits) for integer string conversion: value has \
+                    4301 digits; use sys.set_int_max_str_digits() to increase the limit";
+    let long_number = "1".repeat(4301);
+    let hashed_long = format!("#{long_number}");
+    let qualified_long = format!("agent-other#{long_number}");
+    let superscripts = format!("#{}", "\u{b2}".repeat(300));
+    let missing_uuid = "4a000000-0000-4000-8000-000000000999";
+    let refused = [
+        ("", None, "Empty session reference".to_owned()),
+        (
+            "nowhere#42",
+            None,
+            "Cannot resolve session 'nowhere#42': project 'nowhere' not found".to_owned(),
+        ),
+        (
+            "agent-other#0099",
+            None,
+            "Session #99 not found in project 'agent-other'".to_owned(),
+        ),
+        ("#42", None, project_required.to_owned()),
+        ("#\u{664}\u{662}", None, project_required.to_owned()),
+        ("#0099", Some(PROJECT), not_in_project("99")),
+        (
+            "#99999999999999999999",
+            Some(PROJECT),
+            not_in_project("99999999999999999999"),
+        ),
+        // `isdigit` takes superscript and circled digits; `int()` refuses them before any
+        // project is needed, quoting at most 200 characters of the literal's repr.
+        (
+            "#\u{b2}",
+            Some(PROJECT),
+            "invalid literal for int() with base 10: '\u{b2}'".to_owned(),
+        ),
+        (
+            "\u{2460}",
+            None,
+            "invalid literal for int() with base 10: '\u{2460}'".to_owned(),
+        ),
+        (
+            superscripts.as_str(),
+            Some(PROJECT),
+            format!(
+                "invalid literal for int() with base 10: '{}",
+                "\u{b2}".repeat(199)
+            ),
+        ),
+        (hashed_long.as_str(), Some(PROJECT), too_many.to_owned()),
+        (qualified_long.as_str(), None, too_many.to_owned()),
+        (
+            missing_uuid,
+            Some(PROJECT),
+            format!("Session '{missing_uuid}' not found"),
+        ),
+        (
+            "zz-nothing",
+            Some(PROJECT),
+            "Session 'zz-nothing' not found".to_owned(),
+        ),
+    ];
+    let answers: Vec<_> = refused
+        .iter()
+        .map(|(reference, project, _)| resolve(reference, *project))
+        .collect();
+    let expected: Vec<_> = refused
+        .iter()
+        .map(|(_, _, text)| Err(text.clone()))
+        .collect();
+    assert_eq!(answers, expected);
+
+    let disambiguate = "). Pass the primary-key UUID to disambiguate.";
+    let quad_after = format!("...{disambiguate}");
+    let ext_ids = [EXTERNAL_SESSION, TWIN_EXTERNAL_SESSION];
+    let ext_prefix_ids = [SESSION, PARENT_SESSION, SEQ_SESSION];
+    let ambiguous = [
+        (
+            CROSS_TWIN_EXTERNAL,
+            None,
+            Unordered {
+                before: format!(
+                    "Ambiguous session reference '{CROSS_TWIN_EXTERNAL}' \u{2014} external_id \
+                     matches 2 sessions in database (ids: "
+                ),
+                among: &[CROSS_TWIN_A, CROSS_TWIN_B],
+                shown: 2,
+                after: disambiguate,
+            },
+        ),
+        (
+            LOCAL_TWIN_EXTERNAL,
+            Some(PROJECT),
+            Unordered {
+                before: format!(
+                    "Ambiguous session reference '{LOCAL_TWIN_EXTERNAL}' \u{2014} external_id \
+                     matches 2 sessions in project {PROJECT} (ids: "
+                ),
+                among: &[LOCAL_TWIN_A, LOCAL_TWIN_B],
+                shown: 2,
+                after: disambiguate,
+            },
+        ),
+        (
+            "4c000000-0000-4000-8000-0000000000a",
+            None,
+            Unordered {
+                before: "Ambiguous session '4c000000-0000-4000-8000-0000000000a' matches: "
+                    .to_owned(),
+                among: &[CROSS_TWIN_A, CROSS_TWIN_B],
+                shown: 2,
+                after: "...",
+            },
+        ),
+        (
+            "provider-native",
+            None,
+            Unordered {
+                before: "Ambiguous session prefix 'provider-native' \u{2014} external_id \
+                         prefix matches 2 sessions in database (ids: "
+                    .to_owned(),
+                among: &ext_ids,
+                shown: 2,
+                after: disambiguate,
+            },
+        ),
+        (
+            "ext-",
+            Some(PROJECT),
+            Unordered {
+                before: format!(
+                    "Ambiguous session prefix 'ext-' \u{2014} external_id prefix matches 3 \
+                     sessions in project {PROJECT} (ids: "
+                ),
+                among: &ext_prefix_ids,
+                shown: 3,
+                after: disambiguate,
+            },
+        ),
+        (
+            "quad-",
+            Some(PROJECT),
+            Unordered {
+                before: format!(
+                    "Ambiguous session prefix 'quad-' \u{2014} external_id prefix matches 4 \
+                     sessions in project {PROJECT} (ids: "
+                ),
+                among: &QUAD,
+                shown: 3,
+                after: &quad_after,
+            },
+        ),
+    ];
+    for (reference, project, text) in &ambiguous {
+        let answer = resolve(reference, *project);
+        assert!(
+            answer.as_ref().is_err_and(|error| text.matches(error)),
+            "{reference:?} in {project:?}: {answer:?}"
+        );
+    }
+}

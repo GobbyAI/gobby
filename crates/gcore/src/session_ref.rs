@@ -17,6 +17,119 @@ use tokio_postgres::{Client, Error, Row};
 
 use crate::admission::{is_py_space, py_strip};
 
+/// Why a reference names no single session. Each refusal displays the text of the
+/// `ValueError` Python's `resolve_session_reference` raises for it, verbatim; a failing query
+/// displays the hub's error.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionRefError {
+    #[error("Empty session reference")]
+    Empty,
+    /// A `<project>#N` reference whose project part names no active project.
+    #[error("Cannot resolve session '{reference}': project '{project}' not found")]
+    ProjectNotFound { reference: String, project: String },
+    /// A `<project>#N` reference whose project has no session `seq` (`int()`'s decimal text).
+    #[error("Session #{seq} not found in project '{project}'")]
+    NotInNamedProject { seq: String, project: String },
+    /// A `#N` or `N` reference with no project to look it up in.
+    #[error(
+        "Cannot resolve session #{seq}: project context is required for #N lookups. Pass a \
+         full UUID or ensure project context is set."
+    )]
+    ProjectRequired { seq: String },
+    /// A `#N` or `N` reference whose project has no session `seq`.
+    #[error(
+        "Session #{seq} not found in project. #N refs are project-scoped; address a session in \
+         another project as '<project>#N' (project name or UUID) or by its full session UUID."
+    )]
+    NotInProject { seq: String },
+    /// Digits `str.isdigit` accepts and `int()` refuses. Python's message quotes at most 200
+    /// characters of the literal's repr (`%.200R`).
+    #[error("invalid literal for int() with base 10: {}", py_repr_200(literal))]
+    InvalidLiteral { literal: String },
+    /// More decimal digits than Python's default integer string conversion limit.
+    #[error(
+        "Exceeds the limit ({PY_INT_MAX_STR_DIGITS} digits) for integer string conversion: \
+         value has {digits} digits; use sys.set_int_max_str_digits() to increase the limit"
+    )]
+    TooManyDigits { digits: usize },
+    #[error("Session '{reference}' not found")]
+    NotFound { reference: String },
+    /// A UUID that names no session id and more than one external id. `ids` holds every row
+    /// the lookup returned (at most five).
+    #[error(
+        "Ambiguous session reference '{reference}' \u{2014} external_id matches {} sessions in \
+         {} (ids: {}). Pass the primary-key UUID to disambiguate.",
+        ids.len(),
+        scope(project.as_deref()),
+        shown(ids)
+    )]
+    AmbiguousExternalId {
+        reference: String,
+        project: Option<String>,
+        ids: Vec<String>,
+    },
+    /// A prefix of more than one session id.
+    #[error(
+        "Ambiguous session '{reference}' matches: {}...",
+        ids.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(", ")
+    )]
+    AmbiguousPrefix { reference: String, ids: Vec<String> },
+    /// A prefix of no session id and of more than one external id.
+    #[error(
+        "Ambiguous session prefix '{reference}' \u{2014} external_id prefix matches {} sessions \
+         in {} (ids: {}). Pass the primary-key UUID to disambiguate.",
+        ids.len(),
+        scope(project.as_deref()),
+        shown(ids)
+    )]
+    AmbiguousExternalPrefix {
+        reference: String,
+        project: Option<String>,
+        ids: Vec<String>,
+    },
+    #[error(transparent)]
+    Query(#[from] Error),
+}
+
+/// CPython's default `sys.get_int_max_str_digits()`, which `int()` enforces on a decimal
+/// string (`Include/internal/pycore_long.h`, `_PY_LONG_DEFAULT_MAX_STR_DIGITS`).
+const PY_INT_MAX_STR_DIGITS: usize = 4300;
+
+/// Python's `%.200R` of a string of digits: its single-quoted repr cut to 200 characters.
+/// Digits need no escape and hold no quote (`session_ref/gen_digits.py` checks every one).
+fn py_repr_200(literal: &str) -> String {
+    format!("'{literal}'").chars().take(200).collect()
+}
+
+/// Where an external-id lookup ran, as Python names it.
+fn scope(project: Option<&str>) -> String {
+    project.map_or_else(
+        || "database".to_owned(),
+        |project| format!("project {project}"),
+    )
+}
+
+/// The first three ids, then `...` when more matched.
+fn shown(ids: &[String]) -> String {
+    let first: Vec<&str> = ids.iter().take(3).map(String::as_str).collect();
+    let more = if ids.len() > 3 { "..." } else { "" };
+    format!("{}{more}", first.join(", "))
+}
+
+/// The session id `reference` names, with `project` scoping the sequence-number and
+/// external-id lookups, or why it names none or more than one.
+pub async fn resolve_reference(
+    client: &Client,
+    reference: &str,
+    project: Option<&str>,
+) -> Result<String, SessionRefError> {
+    resolve(client, reference, project)
+        .await?
+        .ok_or_else(|| SessionRefError::NotFound {
+            reference: reference.to_owned(),
+        })
+}
+
 /// The session id `reference` names, with `project` scoping the sequence-number and
 /// external-id lookups, or `None` when it names none or more than one. A failing query is
 /// an error, which the caller reads as unresolved.
