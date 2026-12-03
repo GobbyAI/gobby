@@ -104,7 +104,7 @@ impl Fixture {
             .join(format!("{name}.json"));
         let mut expected = document(path);
         assert_eq!(expected["session"], name);
-        assert_eq!(expected["client"], "grok");
+        let provider = expected["client"].as_str().expect("fixture provider");
 
         let scratch = tempdir().expect("fixture scratch");
         let root = scratch
@@ -170,7 +170,7 @@ impl Fixture {
         );
         let script = expected.clone();
         fs::write(
-            bin.join("grok.script.json"),
+            bin.join(format!("{provider}.script.json")),
             serde_json::to_vec(&script).expect("serialize replay script"),
         )
         .expect("write cfg for landed fake");
@@ -230,7 +230,8 @@ impl Fixture {
     }
 
     pub fn capture(&self) -> Value {
-        document(self.bin.join("grok.capture.json"))
+        let provider = self.expected["client"].as_str().expect("fixture provider");
+        document(self.bin.join(format!("{provider}.capture.json")))
     }
 
     pub fn write_script(&self, script: &Value) {
@@ -250,6 +251,10 @@ impl Fixture {
                 .remove("complete"),
             Some(Value::Bool(true))
         );
+        if expected["client"] != "grok" {
+            assert_eq!(capture, expected, "normalized provider wire capture");
+            return;
+        }
         for fixture in [&mut expected, &mut capture] {
             let env = fixture["env"].as_object_mut().expect("fixture env map");
             for name in ["PWD", "OLDPWD", "SHLVL"] {

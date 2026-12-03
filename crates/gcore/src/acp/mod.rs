@@ -128,6 +128,8 @@ pub enum AcpEvent {
     Provider { event_type: String, data: Value },
 }
 
+pub mod claude;
+
 mod client;
 mod content;
 #[cfg(test)]
