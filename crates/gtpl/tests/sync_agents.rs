@@ -425,3 +425,80 @@ fn agent_sync_preserves_the_custom_tombstone_selected_for_restore() {
     assert_eq!(fixture.revisions(), revisions);
     assert!(fixture.notifications().is_empty());
 }
+
+#[test]
+fn agent_sync_checks_retired_terminal_backend_before_parent_drift() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let name = "synth-legacy";
+    let path = format!("shared/workflows/agents/{name}.yaml");
+    let body = format!(
+        "name: {name}\nprompts: {{agent: synthetic prompt}}\nworkflows: {{rule_selectors: {{}}}}\n"
+    );
+    let tree = BTreeMap::from([(path, body.clone())]);
+    let mut observations = Vec::new();
+    for state in ["live", "deleted", "swept"] {
+        fixture
+            .client
+            .execute("DELETE FROM agent_definitions", &[])
+            .unwrap();
+        let initial = BTreeMap::from([
+            (format!("shared/workflows/agents/{name}.yaml"), body.clone()),
+            (
+                "shared/workflows/agents/other.yaml".to_owned(),
+                body.replace(name, "synth-other"),
+            ),
+        ]);
+        assert_eq!(fixture.sync(&initial)["synced"], 2);
+        if state == "deleted" {
+            fixture.seed(&json!({"method": "delete", "row": name}));
+        } else if state == "swept" {
+            let remaining = BTreeMap::from([(
+                "shared/workflows/agents/other.yaml".to_owned(),
+                body.replace(name, "synth-other"),
+            )]);
+            assert_eq!(fixture.sync(&remaining)["orphaned"], 1);
+        }
+        assert_eq!(fixture.client.execute(
+            "UPDATE agent_definitions SET definition_json = definition_json || '{\"terminal_backend\":null}'::jsonb
+             WHERE name = $1",
+            &[&name],
+        ).unwrap(), 1);
+        let before = fixture.rows();
+        let revisions = fixture.revisions();
+        fixture.notifications();
+        let report = fixture.sync(&tree);
+        let after = fixture.rows();
+        if state == "swept" {
+            assert_eq!(report["updated"], 1);
+            assert_eq!(report["orphaned"], 1);
+            assert_eq!(after[AGENTS][0]["id"], before[AGENTS][0]["id"]);
+            assert!(after[AGENTS][0]["deleted_at"].is_null());
+            assert!(
+                after[AGENTS][0]["definition_json"]
+                    .get("terminal_backend")
+                    .is_none()
+            );
+        } else {
+            observations.push((
+                state,
+                report,
+                after == before,
+                fixture.revisions() == revisions,
+                fixture.notifications().is_empty(),
+            ));
+        }
+    }
+    let error = "Failed to sync agent definition 'workflows/agents/synth-legacy.yaml': terminal_backend is not accepted: terminal backends are not selectable; remove it from the agent definition";
+    let refused = json!({"success": false, "synced": 0, "updated": 0, "skipped": 0,
+        "shadowed": 0, "orphaned": 0, "errors": [error]});
+    assert_eq!(
+        observations,
+        [
+            ("live", refused.clone(), true, true, true),
+            ("deleted", refused, true, true, true),
+        ]
+    );
+}

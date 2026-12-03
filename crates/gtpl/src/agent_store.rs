@@ -35,6 +35,7 @@ pub(crate) enum Publication {
 pub(crate) enum StoreError {
     Database(tokio_postgres::Error),
     Json(serde_json::Error),
+    RetiredTerminalBackend,
 }
 
 impl From<tokio_postgres::Error> for StoreError {
@@ -54,6 +55,9 @@ impl fmt::Display for StoreError {
         match self {
             Self::Database(error) => formatter.write_str(&database_error(error)),
             Self::Json(error) => write!(formatter, "Invalid agent registry JSON: {error}"),
+            Self::RetiredTerminalBackend => formatter.write_str(
+                "terminal_backend is not accepted: terminal backends are not selectable; remove it from the agent definition",
+            ),
         }
     }
 }
@@ -194,9 +198,15 @@ async fn reconcile(
         if !current.managed() {
             return Ok(current.shadow(template.name));
         }
-        let drift = parent_drift(&current.parent, &template.parent);
+        // A swept row is restored directly from the template, without comparing
+        // its retired stored keys. Other managed rows must pass the parent check.
+        let swept = current.deleted && has_tag(&current.tags, ORPHAN_TAG);
+        if !swept && current.parent.contains_key("terminal_backend") {
+            return Err(StoreError::RetiredTerminalBackend);
+        }
+        let drift = !swept && parent_drift(&current.parent, &template.parent);
         if current.deleted {
-            if !drift && !has_tag(&current.tags, ORPHAN_TAG) {
+            if !drift && !swept {
                 return Ok(Publication::Skipped);
             }
             existing = lock_global(txn, template.name, true).await?;
