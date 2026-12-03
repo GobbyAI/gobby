@@ -381,6 +381,7 @@ where
                 browser_testing.clone(),
             ),
         );
+        extensions.insert(supervisor.worker_ops());
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
