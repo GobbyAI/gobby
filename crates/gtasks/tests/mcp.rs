@@ -1,11 +1,12 @@
 //! Parity tests for the Tasks family's MCP read surface: the 15 read descriptors and their
-//! handlers' wire payloads against recorded Python cases, the ordered composition of
+//! handlers' results against recorded Python cases, the ordered composition of
 //! fragments into the three public servers, and the 14000-byte compact page.
 //!
 //! Oracles: descriptors, briefs and listing order come from the recorded
 //! `tasks_mcp_schema_<tool>` and `tasks_mcp_list_tools_<server>` discovery cases; handler
-//! output from the recorded REST cases, whose response is the full wire payload the native
-//! handler returns (`crates/gdaemon/src/mcp/intercept.rs:700`); the compact page from
+//! output from the recorded REST cases. A handler returns the tool's bare result, which Python's
+//! `/mcp` answers as it is, so the test wraps it as the REST route does ([`rest_payload`]) and
+//! compares the whole recorded response; the compact page from
 //! `fixtures/compact_vectors.json`, which Python's own `compact_tasks` printed
 //! (`B0-READ/evidence/compact_oracle.py`). Server descriptions have no recorded oracle and
 //! cite their Python declarations.
@@ -20,6 +21,7 @@ use gobby_core::mcp::{
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_tasks::mcp::{CompactRow, Fragment, Slot, compact_page, compose, read_fragments};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -340,7 +342,23 @@ fn call_cases() -> Vec<Case> {
     ]
 }
 
-/// Call the case's tool as recorded and compare the whole wire payload.
+/// The answer of Python's REST tool route to a tool's bare `result`: a failed mapping is
+/// flattened with `success: false`, and a success is wrapped unless it already reports
+/// `success: true` (`servers/routes/mcp/endpoints/execution.py:79-92`, `:141-193`).
+fn rest_payload(result: Value) -> Value {
+    let failed = classify_raw_tool_result(&result).status == ToolOutcomeStatus::Failed;
+    match result {
+        Value::Object(mut map) if failed => {
+            map.insert("success".to_owned(), Value::Bool(false));
+            Value::Object(map)
+        }
+        result if failed => panic!("a failed result that is no mapping: {result}"),
+        result if result.get("success") == Some(&Value::Bool(true)) => result,
+        result => serde_json::json!({"success": true, "result": result}),
+    }
+}
+
+/// Call the case's tool as recorded and compare the whole recorded response.
 async fn call(registry: &ToolRegistry, case: &Case, context: ToolContext) -> Result<()> {
     let recorded = parsed(case.json);
     let invocation = &recorded["invocation"];
@@ -350,7 +368,7 @@ async fn call(registry: &ToolRegistry, case: &Case, context: ToolContext) -> Res
         .call(server, tool, context, invocation["arguments"].clone())
         .await
         .map_err(|error| anyhow::anyhow!("{}: {error}", case.name))?;
-    assert_eq!(output, recorded["response"], "{}", case.name);
+    assert_eq!(rest_payload(output), recorded["response"], "{}", case.name);
     Ok(())
 }
 

@@ -72,6 +72,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::fixture_database::migrated_database;
+use crate::http_replay::normalize::{document_rules, sort_collections};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 /// The `front_door.routes` key of the native Tasks family. Commit 6 registers a family of this
@@ -290,6 +291,8 @@ struct Exchange {
     status: u16,
     response_headers: Vec<(String, String)>,
     response_body: Value,
+    /// The collections the recording declares `unordered`, with the field each is sorted by.
+    unordered: Vec<(String, String)>,
 }
 
 impl Exchange {
@@ -302,6 +305,12 @@ impl Exchange {
             recorded["mask"],
             json!([]),
             "{case} is compared whole, so it carries no mask"
+        );
+        let declared = recorded["normalizers"].as_object().into_iter().flatten();
+        let (unordered, fields) = document_rules(declared).expect("the recording's normalizers");
+        assert!(
+            fields.is_empty(),
+            "{case} is compared whole, so it normalizes no field"
         );
         let mut target = request["path"]
             .as_str()
@@ -332,6 +341,7 @@ impl Exchange {
                 .expect("a status code"),
             response_headers: pairs(&response["headers"]),
             response_body: response["body"].clone(),
+            unordered,
         }
     }
 
@@ -346,7 +356,17 @@ impl Exchange {
             status,
             response_headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             response_body: body,
+            unordered: Vec::new(),
         }
+    }
+
+    /// `body` with the collections the recording declares `unordered` sorted by their key, as the
+    /// recorder sorted them: Python reads them without an ORDER BY
+    /// (`storage/task_dependencies.py:107-121`).
+    fn normalized(&self, body: &Value) -> Result<Value, String> {
+        let mut document = json!({"response": {"body": body}});
+        sort_collections(&mut document, &self.unordered).map_err(|error| error.to_string())?;
+        Ok(document["response"]["body"].take())
     }
 
     /// The same exchange sent with `headers` in place of the recorded request headers.
@@ -1113,8 +1133,8 @@ impl TaskDoor {
 }
 
 /// How `answer` differs from the exchange's Python answer: status, content type, the
-/// `access-control-` headers when the recording carries any, and the body (JSON-equal, or
-/// byte-equal text).
+/// `access-control-` headers when the recording carries any, and the body (JSON-equal under the
+/// normalizers the recording declares, or byte-equal text).
 fn answers_exchange(answer: &Answer, exchange: &Exchange) -> Result<(), String> {
     if answer.status != exchange.status {
         return Err(format!(
@@ -1167,7 +1187,10 @@ fn answers_exchange(answer: &Answer, exchange: &Exchange) -> Result<(), String> 
     }
     let same_body = match &exchange.response_body {
         Value::String(text) => answer.body == text.as_bytes(),
-        expected => answer.json().as_ref() == Some(expected),
+        expected => match answer.json() {
+            Some(body) => exchange.normalized(&body)? == exchange.normalized(expected)?,
+            None => false,
+        },
     };
     if !same_body {
         return Err(format!(
@@ -1321,6 +1344,10 @@ const COMPARED_GETS: &[&str] = &[
 
 /// Under Compare the caller receives Python's answer, Python is reached once, and the native
 /// read leg runs and matches it, as one compare record of the `tasks` family.
+///
+/// The compare log matches bodies in order, and Python has no order of its own for a collection
+/// the recording declares `unordered`. So the fake Python answers such a collection in the order
+/// the seeded database gives the native read, once that read matched the recording.
 #[test]
 fn tasks_compare_serves_proxy_and_runs_read_legs() {
     let mut failures = Vec::new();
@@ -1328,9 +1355,18 @@ fn tasks_compare_serves_proxy_and_runs_read_legs() {
         let run = seeded(&[case]);
         runtime().block_on(async {
             let harness = Harness::new(&run).await;
-            let exchange = Exchange::recorded(case);
-            harness.python.answer_exchange(&exchange);
+            let mut exchange = Exchange::recorded(case);
             let operator = harness.operator();
+            if !exchange.unordered.is_empty() {
+                let native = harness
+                    .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+                    .await;
+                match native_leg(&harness, &native, &exchange, &operator).await {
+                    Ok(answer) => exchange.response_body = answer.json().expect("a JSON body"),
+                    Err(error) => failures.push(format!("{case}: the native order: {error}")),
+                }
+            }
+            harness.python.answer_exchange(&exchange);
 
             let compare = harness
                 .door(Some(RouteBackend::Compare), GatewayMount::Proxy)
@@ -1678,9 +1714,12 @@ fn tasks_browser_uses_shared_admission() {
     run.teardown().expect("drop the run database");
 }
 
-/// A valid agent token keeps Python's unconfined reads: a task of another project by UUID and an
-/// explicit foreign project selector answer as Python recorded them, and Python's credential
-/// refusal still stops a bad bearer before any handler.
+/// Python refuses a valid agent token on `GET /api/tasks`: no row of its agent route table covers
+/// the path (`servers/auth_service.py:112-163`), so the answer is the 401 recorded in
+/// `gateway_mcp_agent_run_rejected`, and no native read runs. The operator's key, with which both
+/// cross-project reads were recorded, keeps them: a task of another project by UUID and an
+/// explicit foreign project selector. Python's credential refusal still stops a bad bearer before
+/// any handler.
 ///
 /// No all-project HTTP vector exists: Python's list resolves an omitted selector to one project,
 /// the request's project context or the daemon checkout's (tasks.py:127-132,
@@ -1696,26 +1735,46 @@ fn agent_token_cross_project_reads_match_python() {
         let harness = Harness::new(&run).await;
         let (agent_project, _) = case_projects("tasks_http_authority_foreign_project_get");
         let agent = harness.agent(agent_project);
+        let operator = harness.operator();
         let mut failures = Vec::new();
 
-        // A task of the peer project, addressed by UUID from the agent's project.
+        // The agent token on the list route, in its own project.
+        let refusal = recording("gateway_mcp_agent_run_rejected")["response"].clone();
+        let refused = Exchange::cited(
+            "agent_token_list_refused",
+            Method::GET,
+            TASKS_PREFIX,
+            u16::try_from(refusal["status"].as_u64().expect("a recorded status"))
+                .expect("a status code"),
+            refusal["body"].clone(),
+        );
+        let native = harness
+            .door(Some(RouteBackend::Native), GatewayMount::Proxy)
+            .await;
+        check(
+            &mut failures,
+            &refused.case,
+            refused_leg(&harness, &native, &refused, &agent).await,
+        );
+
+        // A task of the peer project, addressed by UUID.
         let foreign_get =
             Exchange::recorded("tasks_http_authority_foreign_project_get").with_headers(Vec::new());
-        // Another project's list, selected explicitly by a caller bound to the agent's project.
+        // Another project's list, selected explicitly.
         let foreign_list = Exchange::recorded("tasks_http_list_default").with_headers(Vec::new());
         for exchange in [&foreign_get, &foreign_list] {
             harness.python.answer_exchange(exchange);
             let proxy = harness
                 .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
                 .await;
-            proxy_leg(&harness, &proxy, exchange, &agent).await;
+            proxy_leg(&harness, &proxy, exchange, &operator).await;
             let native = harness
                 .door(Some(RouteBackend::Native), GatewayMount::Proxy)
                 .await;
             check(
                 &mut failures,
                 &exchange.case,
-                native_leg(&harness, &native, exchange, &agent)
+                native_leg(&harness, &native, exchange, &operator)
                     .await
                     .map(drop),
             );
@@ -1740,7 +1799,7 @@ fn agent_token_cross_project_reads_match_python() {
 
         report(
             &failures,
-            "a valid agent token reads across projects as Python does",
+            "an agent token is refused and the operator reads across projects, as in Python",
         );
     });
     run.teardown().expect("drop the run database");
