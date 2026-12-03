@@ -140,7 +140,7 @@ fn integers_stop_at_python_digit_limit() {
 }
 
 /// Values nested as deep as the save route's 2 MiB body allows read, sort, render,
-/// store and drop on a thread with a 256 KiB stack.
+/// check, store and drop on a thread with a 256 KiB stack.
 #[test]
 fn nesting_has_no_depth_limit() -> std::thread::Result<()> {
     std::thread::Builder::new()
@@ -178,10 +178,14 @@ fn nesting_has_no_depth_limit() -> std::thread::Result<()> {
 
             let body = format!(r#"{{"content": "Body", "variables": {spec}}}"#);
             let saved = match loads_body(body.as_bytes()).map(|body| body.member("variables")) {
-                Ok(Member::Object(variables)) => stored(Some(&variables)).ok().flatten(),
+                Ok(Member::Object(variables)) if variables.storable() => {
+                    stored(Some(&variables)).ok().flatten()
+                }
                 _ => None,
             };
             assert_eq!(saved, Some(spec));
+            let refused = format!("{}NaN{}", "[".repeat(1_000_000), "]".repeat(1_000_000));
+            assert!(loads(refused.as_bytes()).is_ok_and(|value| !value.storable()));
         })
         .expect("a test thread starts")
         .join()

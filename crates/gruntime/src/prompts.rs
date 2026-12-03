@@ -3,7 +3,10 @@
 //! (`src/gobby/servers/routes/configuration_prompts.py` over
 //! `src/gobby/storage/prompts.py`), with the queries ported as written, except that a
 //! save takes a JSON body: omitted fields inherit from the existing override, else the
-//! effective record, and content that opens with a frontmatter block is refused.
+//! effective record, and content that opens with a frontmatter block is refused. The
+//! body's `description`, `version` and `variables` are stored, so one that holds a
+//! non-finite number, a lone surrogate or U+0000, which PostgreSQL refuses, makes the body
+//! invalid.
 //!
 //! The save body is bounded by axum's default extractor limit of 2 MiB: a larger body
 //! answers 413, where Python has no bound.
@@ -478,7 +481,7 @@ async fn detail_body(state: &RuntimeState, name: &str) -> Result<Option<String>,
 }
 
 /// The JSON save body. An absent member is `None`; `variables: Some(None)` is an
-/// explicit null, which clears. `unencodable` marks a text member that held a lone
+/// explicit null, which clears. `unencodable` marks a `content` that held a lone
 /// surrogate, kept with U+FFFD in its place, which UTF-8 cannot store.
 struct SaveRequest {
     content: String,
@@ -501,10 +504,21 @@ enum SaveRefusal {
     Unrenderable,
 }
 
+/// Refuses a body whose member `name` holds a non-finite number, a lone surrogate or
+/// U+0000. The log names the member, never its value.
+fn refuse_unstorable(name: &str) -> SaveRefusal {
+    log::warn!(
+        "gdaemon runtime: refused a prompt save: `{name}` holds a value PostgreSQL cannot store"
+    );
+    SaveRefusal::Invalid
+}
+
 /// Reads the body as FastAPI's `json.loads` of the request bytes does, nested to any
 /// depth: `content` a string, `description` and `version` strings when present,
-/// `variables` an object or null when present, unknown members ignored. A string that
-/// holds a lone surrogate is read, and its save fails when stored.
+/// `variables` an object or null when present, unknown members ignored. A `content`
+/// that holds a lone surrogate or U+0000 is read, and its save fails when stored, as
+/// Python's does. Python reads no other member; here one that the save would store is
+/// refused when it holds a non-finite number, a lone surrogate or U+0000.
 fn parse_save(body: &[u8]) -> Result<SaveRequest, SaveRefusal> {
     let body = prompt_variables::loads_body(body).map_err(|refusal| match refusal {
         BodyRefusal::Unreadable => SaveRefusal::Unreadable,
@@ -532,13 +546,10 @@ fn parse_save(body: &[u8]) -> Result<SaveRequest, SaveRefusal> {
         Member::Absent => return Err(refuse_input(body.renders())),
         _ => return Err(refuse_input(body.member_renders("content"))),
     };
-    let mut text_member = |key: &str| match body.member(key) {
+    let text_member = |key: &str| match body.member(key) {
         Member::Absent => Ok(None),
-        Member::Text(text) => Ok(Some(text)),
-        Member::UnencodableText(text) => {
-            unencodable = true;
-            Ok(Some(text))
-        }
+        Member::Text(text) if !text.contains('\0') => Ok(Some(text)),
+        Member::Text(_) | Member::UnencodableText(_) => Err(refuse_unstorable(key)),
         _ => Err(SaveRefusal::Invalid),
     };
     let description = text_member("description")?;
@@ -546,7 +557,8 @@ fn parse_save(body: &[u8]) -> Result<SaveRequest, SaveRefusal> {
     let variables = match body.member("variables") {
         Member::Absent => None,
         Member::Null => Some(None),
-        Member::Object(object) => Some(Some(object)),
+        Member::Object(object) if object.storable() => Some(Some(object)),
+        Member::Object(_) => return Err(refuse_unstorable("variables")),
         _ => return Err(SaveRefusal::Invalid),
     };
     Ok(SaveRequest {
@@ -697,7 +709,7 @@ async fn store(
     })?;
     // Python reads the override, then its write fails encoding the text to UTF-8.
     if request.unencodable {
-        return Err("a prompt field holds a lone surrogate, which UTF-8 cannot encode".into());
+        return Err("the content holds a lone surrogate, which UTF-8 cannot encode".into());
     }
 
     match existing {

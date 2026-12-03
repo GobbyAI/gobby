@@ -172,7 +172,7 @@ async fn list_query_refusals_are_fastapi_lists() {
 }
 
 /// What a save reads from a body, or why it refuses it, as one line: the content's
-/// length in code points and whether a text member cannot be stored.
+/// length in code points and whether it holds a lone surrogate.
 fn read_save(body: &[u8]) -> String {
     match parse_save(body) {
         Ok(request) => format!(
@@ -186,9 +186,9 @@ fn read_save(body: &[u8]) -> String {
 
 /// Each body's answer is FastAPI's on Python 3.14 with the real request model and
 /// exception handlers: a read body is Python's 200 (its route then fails storing a
-/// lone surrogate), `Unreadable` its 400, `Invalid` its 422 and `Unrenderable` its
-/// global 500, where the 422 cannot render the refused input. The last four bodies
-/// refuse members only the native contract reads.
+/// lone surrogate in `content`), `Unreadable` its 400, `Invalid` its 422 and
+/// `Unrenderable` its global 500, where the 422 cannot render the refused input. The last
+/// four bodies refuse members only the native contract reads.
 #[test]
 fn save_bodies_read_as_fastapi_reads_them() {
     let digits = |count: usize| format!("1{}", "0".repeat(count - 1));

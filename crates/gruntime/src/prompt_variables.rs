@@ -168,6 +168,36 @@ impl PyJson {
         write(self, at, Style::Http, &mut String::new()).is_ok()
     }
 
+    /// Whether every number and string in this value, object keys included, has a jsonb
+    /// form: no non-finite float, no lone surrogate and no U+0000.
+    pub(crate) fn storable(&self) -> bool {
+        let takes = |points: &[u32]| {
+            points
+                .iter()
+                .all(|&point| point != 0 && char::from_u32(point).is_some())
+        };
+        let mut pending = vec![self.root];
+        while let Some(at) = pending.pop() {
+            let taken = match self.node(at) {
+                Node::Null | Node::Bool(_) | Node::Int(_) => true,
+                Node::Float(number) => number.is_finite(),
+                Node::Str(points) => takes(points),
+                Node::Array(items) => {
+                    pending.extend(items);
+                    true
+                }
+                Node::Object(members) => {
+                    pending.extend(members.iter().map(|(_, item)| *item));
+                    members.iter().all(|(key, _)| takes(key))
+                }
+            };
+            if !taken {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The loader's `json.dumps(sort_keys=True)` read back: every object's members in
     /// code point order of their keys.
     fn sort_objects(&mut self) {
@@ -393,8 +423,9 @@ pub(crate) fn detail_member(variables: Option<&PyJson>) -> Result<String, Failur
 }
 
 /// A save's `json.dumps(variables) if variables else None`, as Python writes it. The
-/// text keeps what jsonb refuses, a non-finite float or a lone surrogate escape, so
-/// the save fails in PostgreSQL where Python's does.
+/// text of a stored row's variables keeps what jsonb refuses (a non-finite float, a lone
+/// surrogate or U+0000 escape), so a save that inherits them fails in PostgreSQL. A
+/// body's variables are checked with [`PyJson::storable`] before they get here.
 pub(crate) fn stored(variables: Option<&PyJson>) -> Result<Option<String>, Failure> {
     let Some(variables) = variables.filter(|variables| variables.truthy()) else {
         return Ok(None);
