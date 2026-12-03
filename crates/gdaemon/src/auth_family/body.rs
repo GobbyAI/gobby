@@ -7,18 +7,50 @@
 //! 413. FastAPI reads and decodes the body before any dependency runs, so a read or decode
 //! failure answers before any credential check, while a schema failure answers after it.
 
+mod decode;
+mod fields;
+mod scan;
+mod value;
+
 use axum::body::Body;
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use gobby_core::admission::json_media_type;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use uuid::Uuid;
+
+pub use fields::{Fields, Issue};
+pub use value::{PyStr, PyValue};
+
+use scan::ScanError;
 
 /// The most bytes an auth JSON body may hold: 2 MiB, axum's default body limit.
 pub const AUTH_JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+/// FastAPI's answer to a body it read but could not decode (`fastapi/routing.py:445-449`).
+const PARSE_ERROR_BODY: &str = r#"{"detail":"There was an error parsing the body"}"#;
+
+/// gobby's global handler's answer to an unhandled exception
+/// (`src/gobby/servers/exception_handlers.py:135-145`), which is what Python answers when
+/// a validation error's input cannot be rendered.
+const SERVER_ERROR_BODY: &str =
+    r#"{"status":"error","message":"Internal server error","error_logged":true}"#;
+
 /// A body as FastAPI hands it to validation once it is read and decoded.
 #[derive(Debug)]
 pub struct RequestBody {
-    _unread: (),
+    content: Content,
+}
+
+#[derive(Debug)]
+enum Content {
+    /// An empty body, or JSON `null`: FastAPI passes `None`.
+    Absent,
+    /// A body FastAPI does not decode as JSON for its content type: the raw bytes.
+    Raw(Vec<u8>),
+    /// The decoded JSON value.
+    Json(PyValue),
 }
 
 /// Read `body` under [`AUTH_JSON_BODY_LIMIT`] and decode it as FastAPI decodes it for the
@@ -32,8 +64,95 @@ pub async fn read_request_body(
     headers: &HeaderMap,
     body: Body,
 ) -> Result<RequestBody, Box<Response>> {
-    let _ = (headers, body);
-    unimplemented!("auth request bodies are not read yet")
+    let bytes = match Limited::new(body, AUTH_JSON_BODY_LIMIT).collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => return Err(Box::new(buffer_refusal(error.as_ref()))),
+    };
+    if bytes.is_empty() {
+        return Ok(RequestBody {
+            content: Content::Absent,
+        });
+    }
+    // FastAPI decodes JSON only for an application `json` or `+json` media type; with
+    // no content type it keeps the bytes, as its strict content type default does.
+    let is_json = headers
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| !value.is_empty() && json_media_type(value.as_bytes()));
+    if !is_json {
+        return Ok(RequestBody {
+            content: Content::Raw(bytes.to_vec()),
+        });
+    }
+    let Some(text) = decode::code_points(&bytes) else {
+        return Err(Box::new(json_answer(
+            StatusCode::BAD_REQUEST,
+            PARSE_ERROR_BODY.to_owned(),
+        )));
+    };
+    match scan::loads(&text) {
+        Ok(PyValue::None) => Ok(RequestBody {
+            content: Content::Absent,
+        }),
+        Ok(value) => Ok(RequestBody {
+            content: Content::Json(value),
+        }),
+        Err(ScanError::Decode { msg, pos }) => Err(Box::new(json_invalid(msg, pos))),
+        Err(ScanError::Other) => Err(Box::new(json_answer(
+            StatusCode::BAD_REQUEST,
+            PARSE_ERROR_BODY.to_owned(),
+        ))),
+    }
+}
+
+/// axum's buffering rejection for `error`: 413 when the limit stopped the read, 400
+/// otherwise, each with `Failed to buffer the request body: <error>` as plain text.
+fn buffer_refusal(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Response {
+    let status = if error.is::<LengthLimitError>() {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (
+        status,
+        format!("Failed to buffer the request body: {error}"),
+    )
+        .into_response()
+}
+
+/// FastAPI's 422 for a `JSONDecodeError` (`fastapi/routing.py:427-441`).
+fn json_invalid(msg: &str, pos: usize) -> Response {
+    let mut out = String::from(r#"{"detail":[{"type":"json_invalid","loc":["body","#);
+    out.push_str(&pos.to_string());
+    out.push_str(r#"],"msg":"JSON decode error","input":{},"ctx":{"error":"#);
+    value::render_str(msg, &mut out);
+    out.push_str("}}]}");
+    json_answer(StatusCode::UNPROCESSABLE_ENTITY, out)
+}
+
+fn json_answer(status: StatusCode, body: String) -> Response {
+    let mut response = (status, body).into_response();
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+/// FastAPI's 422 listing `issues`, or the server error when Python could not render it.
+fn validation_failure(issues: &[Issue]) -> Response {
+    let mut out = String::from(r#"{"detail":["#);
+    for (index, issue) in issues.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        if issue.render(&mut out).is_err() {
+            return json_answer(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                SERVER_ERROR_BODY.to_owned(),
+            );
+        }
+    }
+    out.push_str("]}");
+    json_answer(StatusCode::UNPROCESSABLE_ENTITY, out)
 }
 
 impl RequestBody {
@@ -43,12 +162,41 @@ impl RequestBody {
     ///
     /// FastAPI's 422 `{"detail":[...]}` answer listing every failed field.
     pub fn validate<M: RequestModel>(&self) -> Result<M, Box<Response>> {
-        unimplemented!("auth request bodies are not validated yet")
+        let fail = |issue: Issue| Box::new(validation_failure(&[issue]));
+        let input = match &self.content {
+            Content::Absent => return Err(fail(Issue::missing_body())),
+            // `jsonable_encoder` decodes the bytes it echoes as strict UTF-8.
+            Content::Raw(bytes) => {
+                let echoed = match String::from_utf8(bytes.clone()) {
+                    Ok(text) => PyValue::Str(PyStr::from_text(text)),
+                    Err(_) => {
+                        return Err(Box::new(json_answer(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            SERVER_ERROR_BODY.to_owned(),
+                        )));
+                    }
+                };
+                return Err(fail(Issue::not_a_mapping(echoed)));
+            }
+            Content::Json(value) => value,
+        };
+        let PyValue::Dict(entries) = input else {
+            return Err(fail(Issue::not_a_mapping(input.clone())));
+        };
+        let mut fields = Fields::new(input, entries);
+        match M::from_fields(&mut fields) {
+            Some(model) if fields.issues.is_empty() => Ok(model),
+            _ => Err(Box::new(validation_failure(&fields.issues))),
+        }
     }
 }
 
 /// A request model with Python's pydantic fields.
-pub trait RequestModel: Sized {}
+pub trait RequestModel: Sized {
+    /// The model from `fields`, read in the Python model's field order, or `None` once
+    /// any field has recorded its error.
+    fn from_fields(fields: &mut Fields<'_>) -> Option<Self>;
+}
 
 /// `LoginRequest` (`src/gobby/servers/routes/auth.py:86-91`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +223,41 @@ pub struct BootstrapKeyRequest {
     pub label: String,
 }
 
-impl RequestModel for LoginRequest {}
-impl RequestModel for MintKeyRequest {}
-impl RequestModel for BootstrapKeyRequest {}
+impl RequestModel for LoginRequest {
+    fn from_fields(fields: &mut Fields<'_>) -> Option<Self> {
+        let email = fields.string("email", 0);
+        let password = fields.string("password", 0);
+        let remember_me = fields.boolean("remember_me", false);
+        Some(Self {
+            email: email?,
+            password: password?,
+            remember_me: remember_me?,
+        })
+    }
+}
+
+impl RequestModel for MintKeyRequest {
+    fn from_fields(fields: &mut Fields<'_>) -> Option<Self> {
+        let label = fields.string("label", 1);
+        Some(Self { label: label? })
+    }
+}
+
+impl RequestModel for BootstrapKeyRequest {
+    fn from_fields(fields: &mut Fields<'_>) -> Option<Self> {
+        let email = fields.string("email", 0);
+        let password = fields.string("password", 0);
+        let machine_id = fields.uuid("machine_id");
+        let hostname = fields.optional_string("hostname");
+        let os = fields.optional_string("os");
+        let label = fields.string("label", 1);
+        Some(Self {
+            email: email?,
+            password: password?,
+            machine_id: machine_id?,
+            hostname: hostname?,
+            os: os?,
+            label: label?,
+        })
+    }
+}

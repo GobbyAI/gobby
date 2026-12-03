@@ -2,17 +2,29 @@
 //! status, read by the keys routes and removed at logout.
 //!
 //! A port of `AuthStore` (`src/gobby/storage/auth.py:14-96`). A row stores the sha256 hex of
-//! its token, never the token.
+//! its token, never the token. Expiry is judged on this process's clock, as Python judges
+//! it with `utc_now()`.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context as _;
+use gobby_core::admission::py_strip;
 use gobby_core::postgres_pool::Pool;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use uuid::Uuid;
+
+use crate::front_door::admission::cookie::token_hash;
+use crate::front_door::admission::session_ref::python_uuid;
 
 /// A session's lifetime without remember-me (`SESSION_DURATION`).
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// A session's lifetime with remember-me (`REMEMBER_ME_DURATION`).
 pub const REMEMBER_ME_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The deadline on each statement, as the front door's session cookie lookup uses.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A session just created: the token for the cookie and when its row expires.
 #[derive(Clone, Debug)]
@@ -33,13 +45,46 @@ impl AuthSessions {
     }
 
     /// `AuthStore.create_session`: insert a row for `user_id`, then remove expired rows.
+    /// The two statements commit separately, as Python's do.
     ///
     /// # Errors
     ///
     /// A `user_id` that is not a UUID, or a statement that fails.
     pub async fn create(&self, user_id: &str, remember_me: bool) -> anyhow::Result<NewSession> {
-        let _ = (&self.pool, user_id, remember_me);
-        unimplemented!("auth sessions are not created yet")
+        // `os.urandom(32).hex()`.
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let token: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+        let id = Uuid::new_v4().to_string();
+        // `str(uuid.UUID(user_id.strip()))`, before any statement.
+        let user =
+            python_uuid(py_strip(user_id)).context("badly formed hexadecimal UUID string")?;
+        let ttl = if remember_me {
+            REMEMBER_ME_TTL
+        } else {
+            SESSION_TTL
+        };
+        // The column keeps microseconds, so the returned expiry is the stored one.
+        let expires_at = whole_micros(SystemTime::now() + ttl)?;
+        let hash = token_hash(&token);
+        let client = self.pool.get().await?;
+        tokio::time::timeout(
+            STATEMENT_TIMEOUT,
+            client.execute(
+                "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5)",
+                &[&id, &user, &hash, &expires_at, &remember_me],
+            ),
+        )
+        .await??;
+        // `_cleanup_expired`.
+        let now = SystemTime::now();
+        tokio::time::timeout(
+            STATEMENT_TIMEOUT,
+            client.execute("DELETE FROM auth_sessions WHERE expires_at < $1", &[&now]),
+        )
+        .await??;
+        Ok(NewSession { token, expires_at })
     }
 
     /// `AuthStore.validate_session`: whether `token` names a live row. An expired row is
@@ -49,8 +94,17 @@ impl AuthSessions {
     ///
     /// A statement that fails.
     pub async fn validate(&self, token: &str) -> anyhow::Result<bool> {
-        let _ = (&self.pool, token);
-        unimplemented!("auth sessions are not validated yet")
+        if token.is_empty() {
+            return Ok(false);
+        }
+        let Some((_, expires_at)) = self.row(token).await? else {
+            return Ok(false);
+        };
+        if SystemTime::now() > expires_at {
+            self.delete(token).await?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// `AuthStore.session_user_id`: the user of the live row `token` names. Nothing is
@@ -60,8 +114,14 @@ impl AuthSessions {
     ///
     /// A statement that fails.
     pub async fn session_user_id(&self, token: &str) -> anyhow::Result<Option<String>> {
-        let _ = (&self.pool, token);
-        unimplemented!("auth session users are not read yet")
+        if token.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .row(token)
+            .await?
+            .filter(|(_, expires_at)| SystemTime::now() <= *expires_at)
+            .map(|(user_id, _)| user_id))
     }
 
     /// `AuthStore.delete_session`: remove the row `token` names, whatever its expiry, and
@@ -71,7 +131,37 @@ impl AuthSessions {
     ///
     /// A statement that fails.
     pub async fn delete(&self, token: &str) -> anyhow::Result<bool> {
-        let _ = (&self.pool, token);
-        unimplemented!("auth sessions are not deleted yet")
+        let client = self.pool.get().await?;
+        let removed = tokio::time::timeout(
+            STATEMENT_TIMEOUT,
+            client.execute(
+                "DELETE FROM auth_sessions WHERE token_hash = $1",
+                &[&token_hash(token)],
+            ),
+        )
+        .await??;
+        Ok(removed > 0)
     }
+
+    /// The user and expiry of the row `token` names.
+    async fn row(&self, token: &str) -> anyhow::Result<Option<(String, SystemTime)>> {
+        let client = self.pool.get().await?;
+        let row = tokio::time::timeout(
+            STATEMENT_TIMEOUT,
+            client.query_opt(
+                "SELECT user_id::text, expires_at FROM auth_sessions WHERE token_hash = $1",
+                &[&token_hash(token)],
+            ),
+        )
+        .await??;
+        row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .transpose()
+    }
+}
+
+/// `time` cut to whole microseconds.
+fn whole_micros(time: SystemTime) -> anyhow::Result<SystemTime> {
+    let since = time.duration_since(UNIX_EPOCH)?;
+    let micros = u64::try_from(since.as_micros())?;
+    Ok(UNIX_EPOCH + Duration::from_micros(micros))
 }
