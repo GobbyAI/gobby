@@ -1,9 +1,8 @@
 //! The lease's periodic command loop and the request surface it drives the worker through.
 //!
-//! The command loop owns the lease: it runs the native-only groups from start, attaches and
-//! detaches generations, and spawns each generation's admission task and, once admitted, one
-//! task per op group. It never awaits a worker reply itself. Each group task holds that
-//! group's cursor: the attempt, the segment plan, the poll timer, and the next start.
+//! The command loop holds the native-only groups for the lease and attaches and detaches
+//! worker generations. Each generation admits groups gated on recovery and runs the groups
+//! that need worker segments. The command loop never awaits a worker reply itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -20,7 +19,9 @@ use tokio::time::{Instant, sleep_until, timeout};
 use crate::front_door::worker_admission::AdmissionHandle;
 use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::periodic::AdmissionDeps;
-use crate::periodic::admission::{Admission, AdmittedGroup, PlanSegment, admit_generation};
+use crate::periodic::admission::{
+    Admission, AdmittedGroup, PlanSegment, admit_generation, missing_slot,
+};
 use crate::periodic::registry::{
     GroupSpec, LastResult, NativeFuture, NativeOutcome, NativeStop, Registry, SegmentSpec,
 };
@@ -223,8 +224,17 @@ struct Lease {
     mode: watch::Sender<Mode>,
     native_stop: watch::Sender<bool>,
     natives: JoinSet<()>,
+    native_started: BTreeSet<usize>,
     current: Option<Generation>,
-    admitted: mpsc::UnboundedSender<Admission>,
+    admitted: mpsc::UnboundedSender<Admitted>,
+}
+
+enum Admitted {
+    Native {
+        generation: u64,
+        succeeded: BTreeSet<RecoverySlot>,
+    },
+    Worker(Admission),
 }
 
 async fn command_loop(
@@ -239,10 +249,11 @@ async fn command_loop(
         mode: watch::channel(Mode::Run).0,
         native_stop: watch::channel(false).0,
         natives: JoinSet::new(),
+        native_started: BTreeSet::new(),
         current: None,
         admitted,
     };
-    lease.start_natives();
+    lease.start_natives(&BTreeSet::new());
     let end = loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -251,7 +262,14 @@ async fn command_loop(
                 Some(Command::Drain) => break Mode::Drain,
                 Some(Command::LeaseLost) | None => break Mode::LeaseLost,
             },
-            Some(admission) = admissions.recv() => lease.admit(admission),
+            Some(admission) = admissions.recv() => match admission {
+                Admitted::Native { generation, succeeded } => {
+                    if lease.current.as_ref().is_some_and(|current| current.id == generation) {
+                        lease.start_natives(&succeeded);
+                    }
+                }
+                Admitted::Worker(admission) => lease.admit(admission),
+            },
         }
     };
     lease.stop(end).await;
@@ -269,14 +287,24 @@ impl Lease {
         })
     }
 
-    /// Starts every native-only group whose steps are bound, on its own cadence.
-    fn start_natives(&mut self) {
+    /// Starts each bound native-only group once its recovery prerequisites have succeeded.
+    fn start_natives(&mut self, succeeded: &BTreeSet<RecoverySlot>) {
         for index in 0..self.registry.groups().len() {
             let Some(task) = self.group_task(index) else {
                 continue;
             };
-            if !task.spec.is_native_only() || (task.spec.hub_only && !self.deps.hub) {
+            if !task.spec.is_native_only() || self.native_started.contains(&index) {
                 continue;
+            }
+            match missing_slot(&task.spec, succeeded, self.deps) {
+                None => {}
+                Some(Some(slot)) => {
+                    self.registry.update(index, None, |status| {
+                        status.withheld = Some(format!("withheld:{slot:?}"));
+                    });
+                    continue;
+                }
+                Some(None) => continue,
             }
             let mut plan = Vec::new();
             for segment in &task.spec.segments {
@@ -300,8 +328,11 @@ impl Lease {
             if !bound {
                 continue;
             }
-            self.registry
-                .update(index, None, |status| status.enabled = true);
+            self.native_started.insert(index);
+            self.registry.update(index, None, |status| {
+                status.enabled = true;
+                status.withheld = None;
+            });
             let first_run = task.spec.cadence.first_run;
             self.natives.spawn(task.run(None, first_run, plan));
         }
@@ -324,17 +355,26 @@ impl Lease {
         let admitted = self.admitted.clone();
         let admission_port = Arc::clone(&port);
         let admission = tokio::spawn(async move {
-            let admission = admit_generation(
-                generation,
-                &*admission_port,
-                &succeeded,
-                &registry,
-                deps,
-                gate,
-            )
-            .await;
+            if let Some((admission, round)) = gate
+                && admission.wait_open(round).await.is_err()
+            {
+                return;
+            }
+            // The native plan is local. Its startup needs the recovery result, even when the
+            // attached worker stalls before replying to periodic.schedule.
+            if admitted
+                .send(Admitted::Native {
+                    generation,
+                    succeeded: succeeded.clone(),
+                })
+                .is_err()
+            {
+                return;
+            }
+            let admission =
+                admit_generation(generation, &*admission_port, &succeeded, &registry, deps).await;
             if let Some(admission) = admission {
-                let _ = admitted.send(admission);
+                let _ = admitted.send(Admitted::Worker(admission));
             }
         });
         self.current = Some(Generation {
@@ -853,10 +893,7 @@ impl GroupTask {
             return Err(Halt::Exit);
         }
         let stop = NativeStop(self.native_stop.clone());
-        let mut run = match worker {
-            Some(worker) => native.run_for_worker(stop, worker),
-            None => native.run(stop),
-        };
+        let mut run = native.run_iteration(stop, worker);
         let expiry = async move {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,
@@ -874,7 +911,7 @@ impl GroupTask {
             }
             _ = stopping(&mut self.mode) => None,
         };
-        let Some(outcome) = outcome else {
+        let Some((outcome, next_delay)) = outcome else {
             // The step was told to stop with the lease; it gets a bounded time to do so.
             let _ = timeout(NATIVE_STOP_BOUND, run).await;
             return Err(Halt::Exit);
@@ -885,7 +922,7 @@ impl GroupTask {
             error: outcome.error,
             timed_out: false,
             end: Instant::now(),
-            next_delay: None,
+            next_delay,
         })
     }
 }

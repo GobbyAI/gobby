@@ -9,7 +9,10 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::periodic::{AdmissionDeps, GroupSpec, steps};
+use crate::periodic::{AdmissionDeps, GroupSpec, SegmentSpec, steps};
+
+const TICK_GROUP: &str = "cron-tick";
+const CLEANUP_GROUP: &str = "cron-cleanup";
 
 pub struct CronRuntime {
     scheduler: Scheduler,
@@ -29,8 +32,20 @@ impl CronRuntime {
         })
     }
 
-    pub fn groups(_native: Option<&Self>) -> Vec<GroupSpec> {
-        steps::groups()
+    pub fn groups(native: Option<&Self>) -> Vec<GroupSpec> {
+        let mut groups = steps::groups();
+        if native.is_some() {
+            for group in &mut groups {
+                if matches!(group.group.as_str(), TICK_GROUP | CLEANUP_GROUP) {
+                    group.segments = vec![SegmentSpec::Native {
+                        step: group.group.clone(),
+                        skip_rest_on_error: false,
+                        error_scope: group.group.clone(),
+                    }];
+                }
+            }
+        }
+        groups
     }
 
     pub async fn recover(

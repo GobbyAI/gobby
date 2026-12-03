@@ -6670,6 +6670,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### CRON
 
 <!-- gport:kept found:CRON -->
+- R4's native periodic driver ignored the recovery prerequisites of native-only groups and always used the fixed cadence. CRON adds a per-iteration delay and starts the opt-in native cron tick and cleanup groups only after their shared `CronScheduler` slot succeeds. The lease retains their timers and held-run status across worker replacement. Python supplies the default cron groups, and native steps default to their configured cadence. The port coordinator approved this as a separate commit on December 2.
 <!-- gport:end found:CRON -->
 
 ### AI-1A
