@@ -159,6 +159,7 @@ fn unknown_key() -> String {
 
 #[tokio::test]
 async fn partial_signed_header_with_an_unknown_api_key_takes_the_signed_path() {
+    // test-quality: allow NO_ASSERTION -- Ingress::assert_signed_rejected asserts each 401 and that no port ran
     let mut ingress = Ingress::new(Script::default(), Resolver::Fixture);
     let builder =
         || request(RESTART_PATH).header(AUTHORIZATION, format!("Bearer {}", unknown_key()));
@@ -169,6 +170,7 @@ async fn partial_signed_header_with_an_unknown_api_key_takes_the_signed_path() {
 
 #[tokio::test]
 async fn partial_signed_header_with_a_malformed_authorization_takes_the_signed_path() {
+    // test-quality: allow NO_ASSERTION -- Ingress::assert_signed_rejected asserts each 401 and that no port ran
     let mut ingress = Ingress::new(Script::default(), Resolver::Fixture);
     for request in partial(|| request(RESTART_PATH).header(AUTHORIZATION, "malformed")) {
         ingress.assert_signed_rejected(request).await;
@@ -177,6 +179,7 @@ async fn partial_signed_header_with_a_malformed_authorization_takes_the_signed_p
 
 #[tokio::test]
 async fn partial_signed_header_during_a_resolver_outage_takes_the_signed_path() {
+    // test-quality: allow NO_ASSERTION -- Ingress::assert_signed_rejected asserts each 401 and that no port ran
     for resolver in [Resolver::Outage, Resolver::Absent] {
         let mut ingress = Ingress::new(Script::default(), resolver);
         let builder = || request(RESTART_PATH).header(AUTHORIZATION, format!("Bearer {}", key()));
@@ -188,6 +191,7 @@ async fn partial_signed_header_during_a_resolver_outage_takes_the_signed_path() 
 
 #[tokio::test]
 async fn signed_restart_during_a_resolver_outage_reaches_the_signed_verifier() {
+    // test-quality: allow NO_ASSERTION -- Ingress::assert_signed_restart asserts the 200, the managed call and the stop
     for resolver in [Resolver::Outage, Resolver::Absent] {
         let mut ingress = Ingress::new(Script::default(), resolver);
         let request = signed(request(RESTART_PATH))
@@ -200,6 +204,7 @@ async fn signed_restart_during_a_resolver_outage_reaches_the_signed_verifier() {
 
 #[tokio::test]
 async fn signed_restart_with_a_machine_selector_reaches_the_signed_verifier() {
+    // test-quality: allow NO_ASSERTION -- Ingress::assert_signed_restart asserts the 200, the managed call and the stop
     let mut ingress = Ingress::new(Script::default(), Resolver::Fixture);
     let key_and_selector = signed(request(RESTART_PATH))
         .header(AUTHORIZATION, format!("Bearer {}", key()))
@@ -248,6 +253,7 @@ async fn partial_signed_header_with_a_machine_selector_takes_the_signed_path() {
 
 #[tokio::test]
 async fn signed_restart_with_mixed_credentials_reaches_the_signed_verifier() {
+    // test-quality: allow NO_ASSERTION -- Ingress::assert_signed_restart asserts the 200, the managed call and the stop
     let mixed: [fn() -> Builder; 4] = [
         // An agent bearer beside a second Authorization value.
         || {
@@ -319,6 +325,7 @@ async fn signed_restart_with_a_browser_testing_cookie_never_reaches_the_signed_v
 /// occurrence, so a repeated flag the restart handler reads is refused before any action.
 #[tokio::test]
 async fn signed_restart_refuses_a_repeated_restart_flag_before_any_action() {
+    // test-quality: allow NO_ASSERTION -- Ingress::assert_signed_rejected and assert_signed_restart assert each outcome
     let protected = Script {
         protected: Ok(vec![
             json!({"job_name": "run in progress", "elapsed_seconds": 1.0}),

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use futures_util::FutureExt;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_daemon::lifecycle::shutdown_intent::{ExitReadHold, Intent, IntentMarker};
 use gobby_daemon::{
     lease::{ActiveDaemonLease, LeaseMode, NamedLock},
@@ -41,6 +41,7 @@ use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
 use gobby_core::family::lifecycle::{Activation, HookError, StopFailure, StopMode};
 use gobby_core::family::{ConfigEpoch, Extensions, FramePublisher, PublishRefused};
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::write_fence::StaleAuthority;
 use gobby_daemon::family_start::{ConfigEpochSource, PrepareInputs, prepare};
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::routes::terminal_route_latch;
@@ -102,16 +103,19 @@ struct TestDb {
 }
 
 impl TestDb {
-    fn lease(&self, machine: &str) -> Result<ActiveDaemonLease> {
-        let pool = Pool::build(
+    fn pool(&self) -> Result<Arc<Pool>> {
+        Ok(Arc::new(Pool::build(
             &self.url,
             PoolSettings {
                 max_size: 2,
                 application_name: "gobby-gdaemon-lifecycle-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
-        )?;
-        ActiveDaemonLease::new(Arc::new(pool), machine, "lifecycle-test", LeaseMode::Hub)
+        )?))
+    }
+
+    fn lease(&self, machine: &str) -> Result<ActiveDaemonLease> {
+        ActiveDaemonLease::new(self.pool()?, machine, "lifecycle-test", LeaseMode::Hub)
     }
 
     async fn supervisor(&self, home: &Path, script: &str) -> Result<BackendSupervisor> {
@@ -1652,6 +1656,33 @@ async fn start_runtime(
     tune: impl FnOnce(&mut BackendConfig),
     family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
 ) -> Result<Runtime> {
+    start_runtime_serving(db, machine, script, None, tune, family).await
+}
+
+fn hub_bootstrap() -> HubDatabaseBootstrap {
+    HubDatabaseBootstrap {
+        mode: RunMode::Hub,
+        hub_daemon_url: None,
+        hub_cert: None,
+        database_url: None,
+        api_key: None,
+        daemon_url: None,
+        bind_host: "127.0.0.1".into(),
+        daemon_port: 0,
+        websocket_port: 0,
+        front_door: Default::default(),
+    }
+}
+
+/// [`start_runtime`] with the families' serve pool.
+async fn start_runtime_serving(
+    db: &TestDb,
+    machine: &str,
+    script: &str,
+    serve_pool: Option<Arc<Pool>>,
+    tune: impl FnOnce(&mut BackendConfig),
+    family: impl FnOnce(watch::Receiver<LeaseState>) -> &'static dyn RouteFamily<FrontDoorState>,
+) -> Result<Runtime> {
     let home = TempDir::new()?;
     let lease = db.lease(machine)?;
     let application = lease.application_name().to_owned();
@@ -1680,7 +1711,7 @@ async fn start_runtime(
     });
     let family = family(observer.clone());
     let families = prepare(PrepareInputs {
-        serve_pool: None,
+        serve_pool,
         home: home.path().to_owned(),
         routes: BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]),
         publisher: Arc::new(NoFrames),
@@ -1694,18 +1725,7 @@ async fn start_runtime(
     })
     .await
     .map_err(|failure| anyhow::anyhow!("{}: {}", failure.family, failure.message))?;
-    let bootstrap = HubDatabaseBootstrap {
-        mode: RunMode::Hub,
-        hub_daemon_url: None,
-        hub_cert: None,
-        database_url: None,
-        api_key: None,
-        daemon_url: None,
-        bind_host: "127.0.0.1".into(),
-        daemon_port: 0,
-        websocket_port: 0,
-        front_door: Default::default(),
-    };
+    let bootstrap = hub_bootstrap();
     let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
     let owner_home = home.path().to_owned();
     let (stop, shutdown) = watch::channel(false);
@@ -1870,6 +1890,125 @@ async fn a_promote_after_the_lease_is_released_and_before_the_services_stop_is_r
             db.epoch().await?,
             1,
             "a daemon that has stopped installed an epoch"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Opens one guarded transaction; `Some` is the authority it was refused for.
+async fn refusal(pool: &Pool) -> Result<Option<StaleAuthority>> {
+    let outcome: Result<u64, TransactionError> = pool
+        .transaction(None, async |txn| txn.execute("SELECT 1", &[]).await)
+        .await;
+    match outcome {
+        Ok(_) => Ok(None),
+        Err(TransactionError::Stale(stale)) => Ok(Some(stale)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Waits until the pool refuses as revoked. The bound is a hang guard.
+async fn wait_until_revoked(pool: &Pool) -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        while refusal(pool).await? != Some(StaleAuthority::revoked()) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("the serve pool was not revoked after its services stopped")?
+}
+
+#[tokio::test]
+async fn the_serve_pool_writes_only_inside_an_admitted_lifetime() -> Result<()> {
+    database_case(async |db| {
+        db.admin
+            .batch_execute(&format!(
+                "GRANT USAGE ON SCHEMA {0} TO gobby_daemon_runtime; \
+                 GRANT SELECT ON {0}.deployment_runtime TO gobby_daemon_runtime",
+                db.schema
+            ))
+            .await?;
+        let pool = db.pool()?;
+        let prepared = TempDir::new()?;
+        fs::write(prepared.path().join("machine_id"), "serve-pool-owner")?;
+        RuntimeState::prepare(
+            &hub_bootstrap(),
+            prepared.path(),
+            "secret",
+            Some(Arc::clone(&pool)),
+        )?
+        .context("PID claim")?;
+        assert_eq!(
+            refusal(&pool).await?,
+            Some(StaleAuthority::revoked()),
+            "a prepared runtime's serve pool wrote before any lifetime"
+        );
+
+        let (activating, deactivating, resume) = (
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        let hooks = (
+            Arc::clone(&activating),
+            Arc::clone(&deactivating),
+            Arc::clone(&resume),
+        );
+        let runtime = start_runtime_serving(
+            db,
+            "serve-pool-owner",
+            READY_UNTIL_EOF,
+            Some(Arc::clone(&pool)),
+            |_| {},
+            move |lease| {
+                Box::leak(Box::new(PausesHooks {
+                    activating: hooks.0,
+                    deactivating: hooks.1,
+                    resume: Some(hooks.2),
+                    ..PausesHooks::new(lease)
+                }))
+            },
+        )
+        .await?;
+        let _abort = AbortOnDrop(runtime.task.abort_handle());
+        timeout(Duration::from_secs(30), activating.notified())
+            .await
+            .context("the first lifetime was never admitted")?;
+        assert_eq!(refusal(&pool).await?, None, "the first lifetime's write");
+
+        // A peer holds the lease from here, so the runtime stays between lifetimes.
+        terminate_lease_session(db, &runtime.application).await?;
+        let mut peer = take_freed_lease(db, "serve-pool-peer").await?;
+        timeout(Duration::from_secs(30), deactivating.notified())
+            .await
+            .context("the lost lifetime's services were never stopped")?;
+        assert_eq!(
+            refusal(&pool).await?,
+            Some(StaleAuthority {
+                expected: Some(1),
+                found: Some(2)
+            }),
+            "a stopping service keeps the epoch it was admitted under"
+        );
+        resume.notify_one();
+        wait_until_revoked(&pool).await?;
+
+        peer.release().await?;
+        timeout(Duration::from_secs(30), activating.notified())
+            .await
+            .context("the second lifetime was never admitted")?;
+        assert_eq!(db.epoch().await?, 3);
+        assert_eq!(refusal(&pool).await?, None, "the second lifetime's write");
+
+        resume.notify_one();
+        runtime.stop.send(true)?;
+        timeout(Duration::from_secs(30), runtime.task).await???;
+        assert_eq!(
+            refusal(&pool).await?,
+            Some(StaleAuthority::revoked()),
+            "the serve pool wrote after the runtime stopped"
         );
         Ok(())
     })

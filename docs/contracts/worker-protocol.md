@@ -25,19 +25,21 @@ This contract is private to the daemon and its worker. It is not a public API.
   is no listener, socket path or port, so the connection is bound to that one child and is private
   to this machine. The supervisor that spawns workers is built for Unix only, and a marked start
   refuses on Windows.
-- Three variables mark a start that serves the channel. Only gdaemon sets them, and only in Rust
+- Four variables mark a start that serves the channel. Only gdaemon sets them, and only in Rust
   mode, in the same step that creates the descriptors, so a child never sees the marker without
   them:
   - `GOBBY_WORKER_MARKER` is `1`.
   - `GOBBY_WORKER_CHANNEL_FD` names the child end of the connection.
   - `GOBBY_WORKER_CREDENTIAL_FD` names the read end of the credential pipe.
+  - `GOBBY_WORKER_FENCING_EPOCH` is the fencing epoch of the lease gdaemon held at the spawn,
+    in plain decimal digits.
   The Python default spawn sets none of them. Its argv, environment and inherited descriptors are
   unchanged.
 - The credential is drawn per spawn: 32 random bytes, encoded as URL-safe base64 without padding
   (43 characters). gdaemon writes it into a pipe and closes the write end before the spawn. The
   read end is inherited and named by `GOBBY_WORKER_CREDENTIAL_FD`. The credential is never in argv
   or in any environment value.
-- Python's `take_worker_boot` consumes all three variables before the inherited descriptors are
+- Python's `take_worker_boot` consumes all four variables before the inherited descriptors are
   sealed:
   - With no marker, the start is an ordinary start and takes no boot.
   - A marker other than `1` refuses the start. So does a marker on Windows.
@@ -45,6 +47,9 @@ This contract is private to the daemon and its worker. It is not a public API.
     inherited descriptor above stderr refuses the start, and the message names the variable.
   - A channel descriptor that is closed, or is open but is not a socket, refuses the start before
     the channel is used, and the message names the channel variable.
+  - An epoch that is missing, is not plain decimal digits or is over 2^63 - 1 refuses the start,
+    and the message names the epoch variable. Such a worker could not fence its own writes. The
+    epoch is bound once and is never read from the database instead.
   - Otherwise the credential is read to end of stream and its descriptor is closed. The channel
     descriptor stays open for the worker.
   A refusal exits with status 78, and the supervisor treats that exit as sticky.

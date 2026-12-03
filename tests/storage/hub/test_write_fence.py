@@ -12,19 +12,26 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx2
 import psycopg
 import pytest
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from psycopg.conninfo import conninfo_to_dict
+from pydantic import AnyUrl
 
 from gobby.code_index import bm25_health
 from gobby.config.postgres_pool import PostgresPoolConfig
 from gobby.deployment import deployment_token
 from gobby.llm.model_registry import ModelInfo
+from gobby.mcp_proxy import oauth_keepalive
+from gobby.mcp_proxy.models import MCPServerConfig
+from gobby.mcp_proxy.oauth import MCPOAuthStorage
 from gobby.mcp_proxy.oauth_keepalive import conninfo_for_store
 from gobby.memory.services import secondary_reconciliation as recon
 from gobby.memory.services.secondary_reconciliation import _run_sql_slice, memory_row_session
@@ -42,7 +49,11 @@ from gobby.storage.hub.write_fence import (
 )
 from gobby.storage.memories import LocalMemoryManager
 from gobby.storage.memories_models import Memory
+from gobby.storage.projects import GLOBAL_PROJECT_ID
+from gobby.storage.secrets import SecretStore
 from gobby.storage.tasks import LocalTaskManager
+from gobby.tasks import land_commit
+from tests.fixtures.landing_case import make_landing_case
 
 pytestmark = pytest.mark.integration
 
@@ -686,3 +697,78 @@ async def test_a_hidden_purge_deletes_nothing_after_a_bump(
     # The purge logs and swallows its failure, so the refusal shows as nothing deleted.
     await recon.purge_secondary_indices(host, second.id, require_hidden=True)
     assert deleted == [first.id]
+
+
+# Effects outside the database. A re-read just before one narrows the window in which a
+# replaced worker can still run it. It does not close the window.
+
+
+async def test_a_landing_moves_no_ref_after_a_bump(
+    armed: PostgresHubDatabase,
+    owner: PostgresHubDatabase,
+    sample_project: dict[str, Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = make_landing_case(owner, sample_project, tmp_path)
+    sha = case.candidate("lane", {"docs/change.md": "land me"})
+    task = case.reviewed(sha)
+    lander = case.manager_for(task)
+    case.db = armed
+    frozen = land_commit._landing_frozen
+
+    def bump_then_read(*args: Any) -> bool:
+        # The landing's last step before its git work that can touch the hub.
+        _bump(owner)
+        return frozen(*args)
+
+    monkeypatch.setattr(land_commit, "_landing_frozen", bump_then_read)
+
+    with pytest.raises(StaleDeploymentAuthority):
+        await case.land(task, sha, caller=lander)
+    assert case.git("rev-parse", "trunk") == case.base
+
+
+async def test_an_oauth_refresh_posts_no_token_request_after_a_bump(
+    armed: PostgresHubDatabase,
+    owner: PostgresHubDatabase,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = MCPServerConfig(
+        name="fenced",
+        project_id=GLOBAL_PROJECT_ID,
+        url="https://fenced.example/mcp",
+        transport="http",
+    )
+    now = time.time()
+    store = SecretStore(armed, gobby_home=tmp_path)
+    seeded = MCPOAuthStorage(store, config)
+    seeded.state.tokens = OAuthToken(
+        access_token="old-access", token_type="Bearer", refresh_token="old-refresh"
+    )
+    seeded.state.client = OAuthClientInformationFull(
+        client_id="client", redirect_uris=[AnyUrl("http://127.0.0.1:9/callback")]
+    )
+    seeded.state.expires_at = now + 300
+    await seeded.save()
+    lock = oauth_keepalive.oauth_server_lock
+    requests: list[str] = []
+
+    @asynccontextmanager
+    async def bump_under_lock(name: str, conninfo: str) -> AsyncIterator[None]:
+        async with lock(name, conninfo):
+            _bump(owner)
+            yield
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(str(request.url))
+        return httpx2.Response(500)
+
+    monkeypatch.setattr(oauth_keepalive, "oauth_server_lock", bump_under_lock)
+
+    with pytest.raises(StaleDeploymentAuthority):
+        await oauth_keepalive.refresh_server_if_due(
+            config, store, now=now, transport=httpx2.MockTransport(respond)
+        )
+    assert requests == []

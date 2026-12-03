@@ -414,6 +414,17 @@ async fn restart_detaches_only_the_generation_and_the_handle_serves_the_respawn(
     );
 }
 
+/// A drain that drops the step inline blocks the case's thread with it, so only another
+/// thread can open the gate, well past `ceiling`; the case then fails, not hangs.
+fn open_late(probe: &Arc<Probe>, ceiling: Instant) {
+    let watchdog = Arc::clone(probe);
+    let wake = std_at(ceiling) + Duration::from_secs(10);
+    std::thread::spawn(move || {
+        std::thread::sleep(wake.saturating_duration_since(std::time::Instant::now()));
+        watchdog.gate.open();
+    });
+}
+
 /// J9/J10 hold on the worker-less path too: a Stop committed in the crash backoff fences and
 /// cuts the lease's periodic work at W0, and T1 goes on without a native whose drop blocks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -437,14 +448,7 @@ async fn stop_in_the_crash_backoff_cuts_and_detaches_a_held_native() {
             let crashed = ready_ran(home, 1).await && backoff_entered(&mut status).await;
             let t0 = commit(&control, http_stop()).t0;
             let ceiling = cut_at(t0) + MARGIN + Duration::from_secs(5);
-            // An unbounded join on the blocked drop holds the lifetime, so only another thread
-            // can open the gate; the test then fails, not hangs.
-            let watchdog = Arc::clone(&probe);
-            let wake = std_at(ceiling) + Duration::from_secs(10);
-            std::thread::spawn(move || {
-                std::thread::sleep(wake.saturating_duration_since(std::time::Instant::now()));
-                watchdog.gate.open();
-            });
+            open_late(&probe, ceiling);
             let ended = wait_until(ceiling - Instant::now(), || life.exited()).await;
             let ended_at = std::time::Instant::now();
             probe.gate.open();
@@ -573,17 +577,6 @@ mod detach {
             sigterm_errno: None,
         };
         held_case(hold, setup, assert_detached).await
-    }
-
-    /// A drain that drops the step inline blocks the case's thread with it, so only another
-    /// thread can open the gate, well past `ceiling`; the case then fails, not hangs.
-    fn open_late(probe: &Arc<Probe>, ceiling: Instant) {
-        let watchdog = Arc::clone(probe);
-        let wake = std_at(ceiling) + Duration::from_secs(10);
-        std::thread::spawn(move || {
-            std::thread::sleep(wake.saturating_duration_since(std::time::Instant::now()));
-            watchdog.gate.open();
-        });
     }
 
     /// Runs `setup`'s stop against a held lease with `hold`'s native running, then `check`s
@@ -721,11 +714,13 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_blocked_inside_its_poll_is_detached_after_deadline_plus_250ms()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- detach_case runs assert_detached on the cut, the release and the exit
         detach_case(Hold::BlockPoll).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_whose_cancellation_cleanup_blocks_is_detached() -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- detach_case runs assert_detached on the cut, the release and the exit
         detach_case(Hold::BlockDrop).await
     }
 
@@ -801,6 +796,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_stopped_by_a_stalled_marker_at_w5_cuts_and_detaches_a_held_native()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_stalled_restart_detached
         held_case(
             Hold::BlockDrop,
             stalled_restart(false),
@@ -812,6 +808,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_in_the_backoff_stopped_by_a_stalled_marker_cuts_and_detaches_a_held_native()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_stalled_restart_detached
         held_case(
             Hold::BlockDrop,
             stalled_restart(true),
@@ -839,6 +836,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_stopped_by_a_stalled_marker_at_w5_joins_a_healthy_native_inside_t1()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_late_cut_joined
         held_case(
             Hold::Linger(Duration::ZERO),
             stalled_restart(false),
@@ -852,6 +850,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_in_a_childless_lifetime_cuts_and_detaches_a_held_native() -> anyhow::Result<()>
     {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_detached
         let setup = Setup {
             script: free_script(),
             request: http_restart(false),
@@ -983,6 +982,7 @@ mod detach {
     /// periodic work is cut under the stop's budget, and T2 releases the lease.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_whose_sigterm_fails_cuts_and_detaches_a_held_native() -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- held_case runs assert_sigterm_error_detached
         let setup = Setup {
             script: free_script(),
             request: http_restart(false),
@@ -1170,6 +1170,7 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn signal_without_a_committed_stop_detaches_a_held_native_past_the_drain_bound()
     -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- uncut_case runs assert_uncut_detached
         uncut_case(Uncut::Signal).await
     }
 
@@ -1177,6 +1178,7 @@ mod detach {
     /// native whose abort blocks is detached 250 ms past it, and the successor keeps its lease.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lease_taken_over_detaches_a_held_native_past_the_loss_bound() -> anyhow::Result<()> {
+        // test-quality: allow NO_ASSERTION -- uncut_case runs assert_uncut_detached
         uncut_case(Uncut::TakeOver).await
     }
 }
