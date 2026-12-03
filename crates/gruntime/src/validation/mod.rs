@@ -5,6 +5,7 @@
 //! Validator functions run as hand ports (`ports`). A validation that executes a
 //! function with no port yet is refused as [`ValueError::Unported`].
 
+pub mod candidate;
 mod interpret;
 mod messages;
 mod ports;
@@ -41,8 +42,23 @@ pub struct Spec {
     pattern: bool,
     visibility: String,
     activation: String,
+    secrecy: String,
+    /// The dotted `DaemonConfig` path, for keys that feed it.
+    source_path: Option<String>,
+    /// The placeholders appended to `source_path`, in order.
+    placeholders: Vec<String>,
+    /// The fields of a list-valued key's items that hold secret references.
+    reference_fields: Vec<String>,
     schema: Schema,
-    fields: Vec<(String, Schema)>,
+    fields: Vec<FieldSpec>,
+}
+
+/// One field a `{field}` pattern or a structured key declares.
+#[derive(Debug)]
+struct FieldSpec {
+    name: String,
+    secrecy: String,
+    schema: Schema,
 }
 
 impl Spec {
@@ -84,12 +100,25 @@ impl Spec {
             }
         }
         if !self.fields.is_empty() {
-            let field = matched.get("field")?;
-            if !self.fields.iter().any(|(name, _)| name == field) {
-                return None;
-            }
+            self.field(&matched)?;
         }
         Some(matched)
+    }
+
+    /// The field spec the `{field}` placeholder names.
+    fn field(&self, matched: &HashMap<&str, String>) -> Option<&FieldSpec> {
+        let name = matched.get("field")?;
+        self.fields.iter().find(|field| field.name == *name)
+    }
+
+    /// `config_key_secrecy(...) is ConfigSecrecy.REFERENCE`: a pattern with no secrecy
+    /// of its own takes its field's.
+    fn is_reference(&self, matched: &HashMap<&str, String>) -> bool {
+        let secrecy = match self.field(matched) {
+            Some(field) if self.pattern && self.secrecy == "none" => &field.secrecy,
+            _ => &self.secrecy,
+        };
+        secrecy == "reference"
     }
 
     /// The schema `_validate_value` applies to `key`.
@@ -101,10 +130,8 @@ impl Spec {
         if !self.pattern || self.fields.is_empty() {
             return Ok(&self.schema);
         }
-        matched
-            .get("field")
-            .and_then(|field| self.fields.iter().find(|(name, _)| name == field))
-            .map(|(_, schema)| schema)
+        self.field(matched)
+            .map(|field| &field.schema)
             .ok_or_else(|| ValueError::UnsupportedField(key.to_string()))
     }
 }
@@ -121,14 +148,22 @@ impl Carrier {
                     pattern: matches!(member(entry, "pattern"), Some(Json::Bool(true))),
                     visibility: text(entry, "visibility")?.to_string(),
                     activation: text(entry, "activation")?.to_string(),
+                    secrecy: text(entry, "secrecy")?.to_string(),
+                    source_path: match schema::required(entry, "sourcePath")? {
+                        Json::Null => None,
+                        _ => Some(text(entry, "sourcePath")?.to_string()),
+                    },
+                    placeholders: strings(entry, "placeholders")?,
+                    reference_fields: strings(entry, "referenceFields")?,
                     schema: Schema::parse(schema::required(entry, "schema")?)?,
                     fields: items(entry, "fields")?
                         .iter()
                         .map(|field| {
-                            Ok((
-                                text(field, "name")?.to_string(),
-                                Schema::parse(schema::required(field, "schema")?)?,
-                            ))
+                            Ok(FieldSpec {
+                                name: text(field, "name")?.to_string(),
+                                secrecy: text(field, "secrecy")?.to_string(),
+                                schema: Schema::parse(schema::required(field, "schema")?)?,
+                            })
                         })
                         .collect::<Result<_, SchemaError>>()?,
                 })
@@ -140,13 +175,7 @@ impl Carrier {
             .filter(|(_, spec)| !spec.pattern)
             .map(|(index, spec)| (spec.key.clone(), index))
             .collect();
-        let functions = items(&document, "functions")?
-            .iter()
-            .map(|name| match name {
-                Json::Str(name) => Ok(name.clone()),
-                _ => Err(schema_error("a function name is not a string")),
-            })
-            .collect::<Result<_, SchemaError>>()?;
+        let functions = strings(&document, "functions")?;
         Ok(Carrier {
             pydantic: text(&document, "pydantic")?.to_string(),
             pydantic_core: text(&document, "pydanticCore")?.to_string(),
@@ -185,8 +214,8 @@ impl Carrier {
         let mut functions = BTreeSet::new();
         for spec in &self.specs {
             if spec.pattern && !spec.fields.is_empty() {
-                for (_, schema) in &spec.fields {
-                    functions.extend(schema.functions.iter().cloned());
+                for field in &spec.fields {
+                    functions.extend(field.schema.functions.iter().cloned());
                 }
             } else {
                 functions.extend(spec.schema.functions.iter().cloned());
@@ -218,6 +247,16 @@ impl Carrier {
 
 fn schema_error(message: impl Into<String>) -> SchemaError {
     SchemaError::new(message)
+}
+
+fn strings(object: &Json, name: &str) -> Result<Vec<String>, SchemaError> {
+    items(object, name)?
+        .iter()
+        .map(|item| match item {
+            Json::Str(item) => Ok(item.clone()),
+            _ => Err(schema_error(format!("{name:?} holds a non-string"))),
+        })
+        .collect()
 }
 
 /// The embedded carrier, parsed on first use.
