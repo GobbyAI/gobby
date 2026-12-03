@@ -6623,6 +6623,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### B0-READ
 
 <!-- gport:kept found:B0-READ -->
+- `suggest_next_task` `recommended_skills` (#26146, ruling 39): Python's per-category table of bundled references in `HookSkillManager.recommend_skills` is deleted, so Python and Rust both return only the installed always-apply skills. The per-category references move to the default rule `skill-discovery/recommend-category-references.yaml`. Josh, 2026-12-02: "If the behavior was default in gobby parity means a default rule yaml giving the same effect when we port to rust." Two visible differences from before: the agent gets a load directive in hook context after the call instead of a list in the response body, and references the context already loaded are left out. Python's rule engine evaluates the rule until the rules family cuts over; the rule and the Python deletion go live together at the first restart after the B0-READ merge.
 <!-- gport:end found:B0-READ -->
 
 ### B0-WRITE

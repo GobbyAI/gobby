@@ -430,8 +430,8 @@ async fn batch_payload(
 }
 
 /// The installed, enabled skills visible to `project` that always apply
-/// (`HookSkillManager.recommend_skills`, `ParsedSkill.is_always_apply`). Python also adds
-/// a category table of bundled skill references; Rust names no bundled item.
+/// (`HookSkillManager.recommend_skills`, `ParsedSkill.is_always_apply`). Per-category
+/// references come from an installed rule, never from code.
 async fn always_apply_skills(client: &Client, project: &str) -> Result<Vec<String>, Error> {
     let rows = client
         .query(

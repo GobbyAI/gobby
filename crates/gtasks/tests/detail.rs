@@ -743,17 +743,8 @@ fn suggestion_matches_python() -> Result<()> {
         let suggest_ok = case!("tasks_mcp_suggest_next_task_ok");
         let case_project = "da5768aa-fdab-52ab-83a0-a11818c9e9d9";
         replay(&client, suggest_ok, case_project).await?;
-        let mut actual =
-            suggest_next_task(&client, case_project, &SuggestOptions::default()).await?;
-        let mut expected = recorded(suggest_ok.1)["result"].clone();
-        // Recommended skills come from installed definitions; check only their type.
-        assert!(actual["recommended_skills"].is_array(), "{actual}");
-        for payload in [&mut actual, &mut expected] {
-            payload
-                .as_object_mut()
-                .map(|map| map.remove("recommended_skills"));
-        }
-        assert_eq!(actual, expected);
+        let actual = suggest_next_task(&client, case_project, &SuggestOptions::default()).await?;
+        assert_eq!(actual, recorded(suggest_ok.1)["result"]);
 
         // Score is (4 - priority) * 110, +25 leaf, +10 category, + proximity; there is no
         // complexity bonus (task_readiness.py:353-398, 714-745).
@@ -855,6 +846,55 @@ fn suggestion_matches_python() -> Result<()> {
         )
         .await?;
         assert_eq!(scoped["suggestion"], Value::Null, "{scoped}");
+
+        // Recommended skills are exactly the installed, enabled, undeleted always-apply
+        // skills visible to the project, in name order; a project row shadows a global one
+        // (skill_manager.py recommend_skills, ParsedSkill.is_always_apply).
+        for (name, metadata, enabled, deleted, project) in [
+            ("syn-b", r#"{"alwaysApply": true}"#, true, false, None),
+            (
+                "syn-a",
+                r#"{"skillport": {"alwaysApply": true}}"#,
+                true,
+                false,
+                None,
+            ),
+            ("syn-c", r#"{"alwaysApply": false}"#, true, false, None),
+            ("syn-d", r#"{"alwaysApply": true}"#, false, false, None),
+            ("syn-e", r#"{"alwaysApply": true}"#, true, true, None),
+            (
+                "syn-f",
+                r#"{"alwaysApply": true}"#,
+                true,
+                false,
+                Some(case_project),
+            ),
+            ("syn-g", r#"{"alwaysApply": true}"#, true, false, None),
+            (
+                "syn-g",
+                r#"{"alwaysApply": false}"#,
+                true,
+                false,
+                Some(PROJECT),
+            ),
+        ] {
+            client
+                .execute(
+                    "INSERT INTO skills (id, name, description, content, metadata, source_type,
+                         enabled, always_apply, injection_format, project_id, source, deleted_at)
+                     VALUES (gen_random_uuid(), $1, 'Synthetic skill.', '# Synthetic',
+                         $2::text::jsonb, 'local', $3, false, 'summary', $4::text::uuid,
+                         'installed', CASE WHEN $5 THEN now() END)",
+                    &[&name, &metadata, &enabled, &project, &deleted],
+                )
+                .await?;
+        }
+        let best = suggest_next_task(&client, PROJECT, &SuggestOptions::default()).await?;
+        assert_eq!(
+            best["recommended_skills"],
+            json!(["syn-a", "syn-b"]),
+            "{best}"
+        );
         Ok(())
     })
 }
