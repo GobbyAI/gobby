@@ -84,6 +84,43 @@ fn managed_kind(claims: &AgentClaims) -> &str {
     }
 }
 
+/// The managed principal a capability's verified claims name.
+pub(crate) struct ManagedIdentity<'a> {
+    pub(crate) kind: PrincipalKind,
+    /// `None` for maintenance.
+    owner_kind: Option<OwnerKind>,
+    pub(crate) execution: &'a str,
+}
+
+/// The checks `issue_for_agent` makes of the claims and the body alone (handshake.py:161-178),
+/// or the `claims_mismatch` message.
+pub(crate) fn managed_identity<'a>(
+    claims: &'a AgentClaims,
+    request: &HandshakeRequest,
+) -> Result<ManagedIdentity<'a>, &'static str> {
+    if claims.machine_id != request.machine_id || claims.project_id != request.project_id {
+        return Err("body machine_id/project_id must equal verified claims");
+    }
+    let (kind, owner_kind) = match managed_kind(claims) {
+        "agent_run" => (PrincipalKind::AgentRun, Some(OwnerKind::AgentRun)),
+        "tool_chat" => (PrincipalKind::ToolChat, Some(OwnerKind::ToolChat)),
+        "maintenance" => (PrincipalKind::Maintenance, None),
+        _ => return Err("capability token kind is not managed"),
+    };
+    // `claims.agent_run_id or claims.managed_execution_id`.
+    let execution = claims
+        .agent_run_id
+        .as_deref()
+        .filter(|run| !run.is_empty())
+        .or(claims.managed_execution_id.as_deref())
+        .ok_or("managed grant requires execution and session identity")?;
+    Ok(ManagedIdentity {
+        kind,
+        owner_kind,
+        execution,
+    })
+}
+
 /// The route (runtime_handshake.py:180-244) after admission: the body, the service
 /// (`{"detail": "handshake service unavailable"}` without one), the factory, then the
 /// caller's branch.
@@ -307,35 +344,12 @@ async fn issue_for_agent(
     request: &HandshakeRequest,
     token_exp: Option<i64>,
 ) -> Result<Response<Body>, Box<Response<Body>>> {
-    if claims.machine_id != request.machine_id || claims.project_id != request.project_id {
-        return Err(Box::new(rejection(
-            "claims_mismatch",
-            "body machine_id/project_id must equal verified claims",
-        )));
-    }
-    let (kind, owner_kind) = match managed_kind(claims) {
-        "agent_run" => (PrincipalKind::AgentRun, Some(OwnerKind::AgentRun)),
-        "tool_chat" => (PrincipalKind::ToolChat, Some(OwnerKind::ToolChat)),
-        "maintenance" => (PrincipalKind::Maintenance, None),
-        _ => {
-            return Err(Box::new(rejection(
-                "claims_mismatch",
-                "capability token kind is not managed",
-            )));
-        }
-    };
-    // `claims.agent_run_id or claims.managed_execution_id`.
-    let Some(execution) = claims
-        .agent_run_id
-        .as_deref()
-        .filter(|run| !run.is_empty())
-        .or(claims.managed_execution_id.as_deref())
-    else {
-        return Err(Box::new(rejection(
-            "claims_mismatch",
-            "managed grant requires execution and session identity",
-        )));
-    };
+    let ManagedIdentity {
+        kind,
+        owner_kind,
+        execution,
+    } = managed_identity(claims, request)
+        .map_err(|message| Box::new(rejection("claims_mismatch", message)))?;
 
     let (published, hub) = published(state, pool, signing.token).await?;
     let (_, daemon_machine) = local_machine(&state.home)?;

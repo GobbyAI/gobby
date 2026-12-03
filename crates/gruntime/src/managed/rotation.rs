@@ -39,6 +39,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
+use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -241,6 +242,72 @@ impl BindingState {
 /// The hub failure Python lets escape as the driver's error; an outage stays an outage.
 fn hub_failure(failure: impl Into<Failure>) -> RotationError {
     RotationError::Credential(failure.into().into_issuance())
+}
+
+/// The machine's `managed_binding_states` rows for the execution, in the function's order.
+async fn binding_states(
+    pool: &Pool,
+    machine_id: Uuid,
+    managed_execution_id: Uuid,
+) -> Result<Vec<BindingState>, RotationError> {
+    let client = pool.get().await.map_err(hub_failure)?;
+    let auth = auth_schema(&client).await.map_err(hub_failure)?;
+    let rows = client
+        .query(
+            &format!(
+                "SELECT managed_execution_id, role_name::text, credential_generation, \
+                 owner_kind, agent_run_id, session_id, project_id, issuing_machine_id, \
+                 expires_at, revocation_requested_at, predecessor_drain_deadline, \
+                 login_capable, code_overlay_project_id \
+                 FROM {auth}.managed_binding_states($1) WHERE managed_execution_id = $2"
+            ),
+            &[&machine_id, &managed_execution_id],
+        )
+        .await
+        .map_err(hub_failure)?;
+    rows.iter()
+        .map(|row| {
+            Ok(BindingState {
+                managed_execution_id: row.try_get(0)?,
+                role_name: row.try_get(1)?,
+                credential_generation: row.try_get(2)?,
+                owner_kind: row.try_get(3)?,
+                agent_run_id: row.try_get(4)?,
+                session_id: row.try_get(5)?,
+                project_id: row.try_get(6)?,
+                issuing_machine_id: row.try_get(7)?,
+                expires_at: row.try_get(8)?,
+                revocation_requested_at: row.try_get(9)?,
+                predecessor_drain_deadline: row.try_get(10)?,
+                login_capable: row.try_get(11)?,
+                code_overlay_project_id: row.try_get(12)?,
+            })
+        })
+        .collect::<Result<_, tokio_postgres::Error>>()
+        .map_err(hub_failure)
+}
+
+/// What a grant takes from its execution's current binding.
+pub(crate) struct CurrentBinding {
+    pub(crate) credential_generation: i32,
+    pub(crate) code_overlay_project_id: Option<Uuid>,
+}
+
+/// The execution's one current binding, or `None` when it has none or several. Reads only.
+pub(crate) async fn current_binding(
+    pool: &Pool,
+    machine_id: Uuid,
+    managed_execution_id: Uuid,
+) -> Result<Option<CurrentBinding>, RotationError> {
+    let bindings = binding_states(pool, machine_id, managed_execution_id).await?;
+    let mut current = bindings.iter().filter(|binding| binding.is_current());
+    Ok(match (current.next(), current.next()) {
+        (Some(binding), None) => Some(CurrentBinding {
+            credential_generation: binding.credential_generation,
+            code_overlay_project_id: binding.code_overlay_project_id,
+        }),
+        _ => None,
+    })
 }
 
 fn owner_kind_text(kind: OwnerKind) -> &'static str {
@@ -629,46 +696,12 @@ impl ManagedCredentials {
         self.rotate(execution, expires_at, context).await
     }
 
-    /// This machine's `managed_binding_states` rows for the execution, in the function's order.
+    /// [`binding_states`] of this machine.
     pub(super) async fn binding_states(
         &self,
         managed_execution_id: Uuid,
     ) -> Result<Vec<BindingState>, RotationError> {
-        let client = self.pool.get().await.map_err(hub_failure)?;
-        let auth = auth_schema(&client).await.map_err(hub_failure)?;
-        let rows = client
-            .query(
-                &format!(
-                    "SELECT managed_execution_id, role_name::text, credential_generation, \
-                     owner_kind, agent_run_id, session_id, project_id, issuing_machine_id, \
-                     expires_at, revocation_requested_at, predecessor_drain_deadline, \
-                     login_capable, code_overlay_project_id \
-                     FROM {auth}.managed_binding_states($1) WHERE managed_execution_id = $2"
-                ),
-                &[&self.machine_id, &managed_execution_id],
-            )
-            .await
-            .map_err(hub_failure)?;
-        rows.iter()
-            .map(|row| {
-                Ok(BindingState {
-                    managed_execution_id: row.try_get(0)?,
-                    role_name: row.try_get(1)?,
-                    credential_generation: row.try_get(2)?,
-                    owner_kind: row.try_get(3)?,
-                    agent_run_id: row.try_get(4)?,
-                    session_id: row.try_get(5)?,
-                    project_id: row.try_get(6)?,
-                    issuing_machine_id: row.try_get(7)?,
-                    expires_at: row.try_get(8)?,
-                    revocation_requested_at: row.try_get(9)?,
-                    predecessor_drain_deadline: row.try_get(10)?,
-                    login_capable: row.try_get(11)?,
-                    code_overlay_project_id: row.try_get(12)?,
-                })
-            })
-            .collect::<Result<_, tokio_postgres::Error>>()
-            .map_err(hub_failure)
+        binding_states(&self.pool, self.machine_id, managed_execution_id).await
     }
 
     /// `_rotation_owner_is_live` (:691-759): exactly one current binding among at most two with

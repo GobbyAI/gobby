@@ -22,6 +22,7 @@ pub use launch::{
 };
 pub use maintenance::{MaintenanceRenewal, renew_maintenance};
 pub use retry::{OwnedGrantSigning, ROTATION_RETRY_DELAYS, issue_managed_with_retry};
+pub(crate) use rotation::{CurrentBinding, current_binding};
 pub use rotation::{
     GrantSigning, NoProbe, ProbeFuture, ReuseRequest, RotationContext, RotationError,
     RotationPoint, RotationProbe,
