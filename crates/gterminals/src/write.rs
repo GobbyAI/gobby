@@ -340,6 +340,7 @@ pub struct Coordinator {
     pool: Arc<Pool>,
     leases: Arc<Registry>,
     runtimes: Runtimes,
+    node: Option<(Uuid, Arc<dyn Runtime>)>,
 }
 
 impl Coordinator {
@@ -348,7 +349,18 @@ impl Coordinator {
             pool,
             leases,
             runtimes,
+            node: None,
         }
+    }
+
+    /// Configure the local machine identity and the runtime for node destinations.
+    pub fn with_node_runtime(mut self, local_machine: Uuid, runtime: Arc<dyn Runtime>) -> Self {
+        self.node = Some((local_machine, runtime));
+        self
+    }
+
+    pub fn node_runtime(&self) -> Option<(Uuid, &Arc<dyn Runtime>)> {
+        self.node.as_ref().map(|(local, runtime)| (*local, runtime))
     }
 
     /// One logical write. Clears its latch only on a delivered outcome or a
