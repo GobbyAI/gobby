@@ -1,6 +1,6 @@
 """Python-generated vectors for the native managed-credential writers (A1-RUNTIME, R3 and R20).
 
-Three documents are written under ``tests/runtime_grants/vectors/``:
+Four documents are written under ``tests/runtime_grants/vectors/``:
 
 - ``bootstrap_json.json``: the scoped DSN ``ManagedCredentialManager._scoped_dsn`` builds, and the
   bytes and modes ``ManagedCredentialManager._materialize_bootstrap`` writes;
@@ -8,7 +8,9 @@ Three documents are written under ``tests/runtime_grants/vectors/``:
   ``rewrite_managed_grant_file`` writes for its successor, and the rewrite's refusals;
 - ``capability_expiry_notice.json``: the ``inter_session_messages`` rows
   ``_report_capability_expiry`` leaves on an isolated migrated hub after each call: the calls
-  that add no row, the first report, and the repeat for the same expiry that adds no second row.
+  that add no row, the first report, and the repeat for the same expiry that adds no second row;
+- ``signed_request_mac.json``: the MAC ``signed_request_mac`` makes for each signed route, under
+  the key ``derive_signed_request_key`` derives from a capability payload's signature.
 
 Every key, password, signing secret and token is a fixed synthetic test value. Clocks are fixed,
 so each document is identical on every run; ``test_a1_vectors.py`` regenerates and compares.
@@ -39,14 +41,28 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+from starlette.datastructures import QueryParams
+
 from gobby.runtime_grants.launch import rewrite_managed_grant_file, write_grant_file
 from gobby.runtime_grants.schema import GrantBundle
+from gobby.runtime_grants.signed_request import (
+    PROTECTED_RUNS_OPERATION,
+    PROTECTED_RUNS_PATH,
+    RESTART_OPERATION,
+    RESTART_PATH,
+    derive_signed_request_key,
+    signed_request_mac,
+)
 from gobby.runtime_grants.signing import sign_grant
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.hub.protocol import Row, Transaction
 from gobby.storage.managed_credentials import ManagedCredentialManager
 from gobby.utils import local_token
-from gobby.utils.local_token import AgentApiTokenClaims, issue_agent_api_token
+from gobby.utils.local_token import (
+    AgentApiTokenClaims,
+    issue_agent_api_token,
+    managed_capability_signature,
+)
 
 VECTORS_DIR = Path(__file__).resolve().parent / "vectors"
 GOLDEN_GRANT = Path(__file__).resolve().parent / "golden" / "direct_datastores.json"
@@ -54,6 +70,7 @@ GOLDEN_GRANT = Path(__file__).resolve().parent / "golden" / "direct_datastores.j
 BOOTSTRAP_FILE = "bootstrap_json.json"
 GRANT_REWRITE_FILE = "grant_rewrite.json"
 NOTICE_FILE = "capability_expiry_notice.json"
+SIGNED_REQUEST_FILE = "signed_request_mac.json"
 
 # Synthetic test material. None of it is a credential anything accepts outside these vectors.
 SIGNING_KEY = bytes([0x5A]) * 32
@@ -470,6 +487,51 @@ def build_notice_vector(database_url: str) -> dict[str, Any]:
     }
 
 
+def build_signed_request_vector() -> dict[str, Any]:
+    """The MAC of one request for each signed route, and of the queries that need decoding."""
+    payload = "eyJzeW50aGV0aWMiOiJwYXlsb2FkIn0"
+    nonce = "synthetic-nonce"
+    key = derive_signed_request_key(managed_capability_signature(SIGNING_KEY, payload))
+    restart = ("POST", RESTART_PATH, RESTART_OPERATION)
+    protected_runs = ("GET", PROTECTED_RUNS_PATH, PROTECTED_RUNS_OPERATION)
+    cases = []
+    for name, (method, path, operation), query, body in (
+        ("restart_with_body", restart, "", '{"reason":"caf\u00e9"}'),
+        ("protected_runs", protected_runs, "", ""),
+        ("repeated_and_unsorted_query", protected_runs, "b=2&a=2&a=1", ""),
+        ("decoded_query", protected_runs, "name=a+b%20%C3%A9%F0%9F%99%82&del=%7F", ""),
+        ("blank_and_bare_query", protected_runs, "blank=&&bare&=unnamed", ""),
+        ("invalid_utf8_query", protected_runs, "bad=%FF%C3", ""),
+    ):
+        mac = signed_request_mac(
+            key,
+            operation=operation,
+            method=method,
+            path=path,
+            query=QueryParams(query).multi_items(),
+            body=body.encode(),
+            nonce=nonce,
+            encoded_payload=payload,
+        )
+        cases.append(
+            {
+                "name": name,
+                "operation": operation,
+                "method": method,
+                "path": path,
+                "query": query,
+                "body": body,
+                "mac": mac,
+            }
+        )
+    return {
+        "signing_key_hex": SIGNING_KEY.hex(),
+        "encoded_payload": payload,
+        "nonce": nonce,
+        "cases": cases,
+    }
+
+
 def build_documents(database_url: str) -> dict[str, dict[str, Any]]:
     """Every vector document by file name, built in a private temporary directory."""
     with tempfile.TemporaryDirectory(prefix="a1-vectors-") as directory:
@@ -478,6 +540,7 @@ def build_documents(database_url: str) -> dict[str, dict[str, Any]]:
             BOOTSTRAP_FILE: build_bootstrap_vector(work / "bootstrap"),
             GRANT_REWRITE_FILE: build_grant_rewrite_vector(work / "grant"),
             NOTICE_FILE: build_notice_vector(database_url),
+            SIGNED_REQUEST_FILE: build_signed_request_vector(),
         }
 
 

@@ -54,6 +54,10 @@ mod renewal;
 #[path = "secrets.rs"]
 mod secrets;
 
+#[path = "signed.rs"]
+#[cfg(unix)]
+mod signed;
+
 #[path = "vectors_a1.rs"]
 #[cfg(unix)]
 mod vectors_a1;

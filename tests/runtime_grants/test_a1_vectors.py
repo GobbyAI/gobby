@@ -30,7 +30,12 @@ def _committed(name: str) -> dict[str, Any]:
 def test_regenerated_vectors_equal_the_committed_files(postgres_database_url: str) -> None:
     documents = vectors.build_documents(postgres_database_url)
     assert sorted(documents) == sorted(
-        [vectors.BOOTSTRAP_FILE, vectors.GRANT_REWRITE_FILE, vectors.NOTICE_FILE]
+        [
+            vectors.BOOTSTRAP_FILE,
+            vectors.GRANT_REWRITE_FILE,
+            vectors.NOTICE_FILE,
+            vectors.SIGNED_REQUEST_FILE,
+        ]
     )
     for name, document in documents.items():
         committed = (vectors.VECTORS_DIR / name).read_text(encoding="utf-8")

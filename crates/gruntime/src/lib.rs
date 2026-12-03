@@ -12,6 +12,7 @@ pub mod managed;
 pub mod notice;
 mod presentation;
 pub mod secrets;
+pub mod signed;
 mod verify;
 
 use std::future::Future;
