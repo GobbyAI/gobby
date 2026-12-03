@@ -428,11 +428,51 @@ fn prompt_frontmatter_refuses_ambiguous_keys_and_preserves_body_fallback() {
 }
 
 #[test]
+fn prompt_frontmatter_refuses_native_only_yaml_limits() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let previous = "shared/prompts/synth/previous.md";
+    assert_eq!(
+        fixture.sync(&Tree::from([(previous.to_owned(), "previous".to_owned())]))["synced"],
+        1
+    );
+    let before = fixture.rows();
+    let path = "shared/prompts/synth/new.md";
+    for (frontmatter, reason) in [
+        (
+            "version: 18446744073709551616",
+            "YAML integer outside native range",
+        ),
+        ("limit: .inf", "non-finite YAML number"),
+        ("limit: .nan", "non-finite YAML number"),
+        ("description: ! 5", "unsupported YAML tag !!"),
+        ("description: !!null ''", "unsupported YAML null scalar"),
+    ] {
+        let source = format!("---\n{frontmatter}\n---\nbody");
+        let report = fixture.sync(&Tree::from([(path.to_owned(), source)]));
+        let error =
+            format!("Failed to sync prompt '<tree>/{path}': {reason} in prompt frontmatter");
+        assert_eq!(report["errors"], json!([error]), "{frontmatter}");
+        assert_eq!(report["synced"], 0, "{frontmatter}");
+        assert_eq!(report["orphaned"], 0, "{frontmatter}");
+        assert_eq!(fixture.rows(), before, "{frontmatter}");
+    }
+
+    let local_tag = "---\ndescription: !local 5\n---\nbody";
+    let report = fixture.sync(&Tree::from([(previous.to_owned(), local_tag.to_owned())]));
+    assert_eq!(report["errors"], json!([]));
+    assert_eq!(report["updated"], 1);
+    assert_eq!(fixture.rows()[0]["content"], local_tag);
+}
+
+#[test]
 fn bundled_prompt_frontmatter_uses_supported_keys() {
     let Some(db) = isolated_database() else {
         return;
     };
-    let fixture = Fixture::new(&db);
+    let mut fixture = Fixture::new(&db);
     let tree: Tree = BUNDLED
         .under("prompts")
         .filter(|(path, _)| path.ends_with(".md"))
@@ -447,6 +487,18 @@ fn bundled_prompt_frontmatter_uses_supported_keys() {
     let report = fixture.sync(&tree);
     assert_eq!(report["errors"], json!([]));
     assert_eq!(report["synced"], tree.len());
+    for row in fixture.rows() {
+        let path = fixture.normalize_path(text(&row["source_path"]));
+        let source = &tree[path.strip_prefix("<tree>/").unwrap()];
+        let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+        let mut lines = normalized.split_inclusive('\n');
+        if lines.next().is_some_and(|line| line.trim() == "---")
+            && lines.by_ref().any(|line| line.trim() == "---")
+        {
+            let body = lines.collect::<String>();
+            assert_eq!(row["content"], body.trim(), "{path}");
+        }
+    }
 }
 
 #[test]

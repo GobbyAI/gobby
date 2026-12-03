@@ -20,6 +20,32 @@ pub(crate) fn is_duplicate_key_error(reason: &str) -> bool {
     reason.starts_with("duplicate entry ") || reason.contains(": duplicate entry ")
 }
 
+/// Native reader limits that are accepted by the Python prompt parser.
+pub(crate) fn python_accepted_refusal(reason: &str) -> Option<&str> {
+    // yaml_serde displays the non-specific ! tag as !!. Named local tags
+    // remain parse failures in PyYAML and keep the normal body fallback.
+    if matches!(reason, "non-finite YAML number" | "unsupported YAML tag !!") {
+        return Some(reason);
+    }
+    // yaml_serde only exposes the wide-integer and null-scalar errors as text.
+    // Remove the location suffix before matching the parser's expected type.
+    let (message, _) = reason.rsplit_once(" at line ")?;
+    if message.contains("invalid type: integer `")
+        && [
+            "` as u128, expected any YAML value",
+            "` as i128, expected any YAML value",
+        ]
+        .into_iter()
+        .any(|suffix| message.ends_with(suffix))
+    {
+        return Some("YAML integer outside native range");
+    }
+    if message.contains("invalid value: string ") && message.ends_with(", expected null") {
+        return Some("unsupported YAML null scalar");
+    }
+    None
+}
+
 pub(crate) fn decode(text: &str) -> Result<Value, String> {
     let document: Yaml = serde_yaml::from_str(text).map_err(|error| error.to_string())?;
     json(document)
