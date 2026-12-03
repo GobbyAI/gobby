@@ -117,7 +117,7 @@ impl Leg {
     async fn welcome(&mut self, public: &mut Public) {
         let welcome = Message::text(r#"{"type": "connection_established"}"#);
         self.send(welcome.clone()).await;
-        assert_eq!(public.next("browser welcome").await, welcome);
+        assert_eq!(public.next("bridge welcome").await, welcome);
     }
 
     pub(super) async fn next(&mut self, context: &str) -> Message {
@@ -577,9 +577,7 @@ impl Harness {
         let first = Message::text(ready_frame(&self.generation));
         let (stream, head, rest, mut leg) = self.open(path, extra, Some(first)).await;
         let mut public = Public::upgraded(stream, head, rest).await;
-        if path == BROWSER {
-            leg.welcome(&mut public).await;
-        }
+        leg.welcome(&mut public).await;
         (public, leg)
     }
 
@@ -790,18 +788,17 @@ async fn native_leg_relays_frames_and_consumes_controls() {
     );
 }
 
-#[tokio::test]
-async fn raw_browser_bridge_writes_welcome_before_subscription_reply() {
+async fn assert_raw_welcome_precedes_subscription_reply(path: &str) {
     let mut h = Harness::start().await;
     let generation = h.bind().await;
     let ready = Message::text(ready_frame(&generation));
-    let (stream, head, rest, mut leg) = h.open(BROWSER, &[], Some(ready)).await;
+    let (stream, head, rest, mut leg) = h.open(path, &[], Some(ready)).await;
     let mut public = Public::upgraded(stream, head, rest).await;
 
     public.send(Message::text(SUBSCRIBE_SESSION)).await;
     // The pong confirms the bridge has read the preceding subscription.
     public.send(Message::Ping("before welcome".into())).await;
-    let frame = within("pong before browser welcome", public.ws.next())
+    let frame = within("pong before bridge welcome", public.ws.next())
         .await
         .expect("public frame")
         .expect("read public frame");
@@ -811,8 +808,18 @@ async fn raw_browser_bridge_writes_welcome_before_subscription_reply() {
     assert_reply(
         &public.text("subscription reply after welcome").await,
         &json!({"ack": {"type": "subscribe_success", "events": ["session_event"]}}),
-        "browser subscription",
+        "bridge subscription",
     );
+}
+
+#[tokio::test]
+async fn raw_browser_bridge_writes_welcome_before_subscription_reply() {
+    assert_raw_welcome_precedes_subscription_reply(BROWSER).await;
+}
+
+#[tokio::test]
+async fn raw_direct_bridge_writes_welcome_before_subscription_reply() {
+    assert_raw_welcome_precedes_subscription_reply(DIRECT).await;
 }
 
 #[tokio::test]
@@ -1723,7 +1730,9 @@ async fn admit_at(h: &mut Harness, address: SocketAddr, path: &str) -> (Public, 
         .await
         .expect("handshake task");
     assert_eq!(status(&head), 101, "{head}");
-    (Public::upgraded(stream, head, rest).await, leg)
+    let mut public = Public::upgraded(stream, head, rest).await;
+    leg.welcome(&mut public).await;
+    (public, leg)
 }
 
 /// A plain (non-upgrade) request on a front-door listener, answered in full.
