@@ -553,7 +553,7 @@ pub(super) fn latches_schema_lease(result: &Value) -> bool {
 
 /// The session and project a Native handler is given: the authorized scope's session and
 /// dispatch project when the policy authorized one, else the caller context's pair.
-fn handler_pair(context: &CallContext) -> (Option<String>, Option<String>) {
+pub(super) fn handler_pair(context: &CallContext) -> (Option<String>, Option<String>) {
     match context.authorized_scope.get() {
         Some(scope) => (
             scope.session_id().map(str::to_owned),
@@ -563,12 +563,12 @@ fn handler_pair(context: &CallContext) -> (Option<String>, Option<String>) {
     }
 }
 
-/// The principal a Native handler is given, from the authority of the authorized scope when
-/// the policy authorized one, else the caller context's: the operator for an API key or a
-/// class A browser session, the two callers Python's request principal reads as the
-/// operator (`servers/auth_service.py:578-595`); none for any other authority, or when the
-/// call carries none.
-fn handler_principal(context: &CallContext) -> Option<String> {
+/// The principal a Native handler is given, on `/mcp`, REST and in process alike, from the
+/// authority of the authorized scope when the policy authorized one, else the caller
+/// context's: the operator for an API key or a class A browser session, the two callers
+/// Python's request principal reads as the operator (`servers/auth_service.py:578-595`);
+/// none for any other authority, or when the call carries none.
+pub(super) fn handler_principal(context: &CallContext) -> Option<String> {
     let authority = match context.authorized_scope.get() {
         Some(scope) => scope.authority(),
         None => context.effect_authority.as_ref()?,
