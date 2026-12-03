@@ -20,8 +20,9 @@ schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["process", "rt", "time"] }
 tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]

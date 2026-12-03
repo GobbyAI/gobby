@@ -431,7 +431,11 @@ async fn native_schemas_match_the_recorded_hashes() {
             .expect("recorded schema hashes"),
     )
     .expect("valid schema hashes");
-    for name in ["get_session", "get_current_session"] {
+    for (name, read_only) in [
+        ("get_session", true),
+        ("get_current_session", true),
+        ("register_session", false),
+    ] {
         let tool = registry.tool(MCP_SERVER, name).expect("registered tool");
         let definition = json!({
             "name": tool.name(),
@@ -448,8 +452,25 @@ async fn native_schemas_match_the_recorded_hashes() {
             .find(|entry| entry["tool"] == key)
             .expect("recorded tool hash");
         assert_eq!(expected["sha256"], hash, "{name}");
-        assert!(tool.read_only(), "{name}");
+        assert_eq!(tool.read_only(), read_only, "{name}");
     }
+    // Python's description gained a sentence after this recording, so only the schema is
+    // compared.
+    let status_line = registry
+        .tool(MCP_SERVER, "set_status_line")
+        .expect("registered tool");
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(format!(
+            "{RECORDINGS}sessions_mcp_schema_set_status_line.json"
+        ))
+        .expect("recorded schema"),
+    )
+    .expect("valid recording");
+    assert_eq!(
+        status_line.input_schema(),
+        &recorded["response"]["result"]["structuredContent"]["tool"]["inputSchema"]
+    );
+    assert!(!status_line.read_only());
 }
 
 #[cfg(unix)]

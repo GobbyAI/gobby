@@ -76,12 +76,14 @@ hmac = { version = "0.13", optional = true }
 urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
 
-# The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
+# The project metadata guard's Windows leg (LockFileEx and handle-validated no-follow opens)
+# and the process birth identity probe.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]

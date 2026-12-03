@@ -1,8 +1,45 @@
+//! Session registration, ported from Python's `SessionManager.register`.
+
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::hub_identity::{system_session_external_id, system_session_id};
+use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
+use gobby_core::process_identity::recorded_process_is_alive;
+use gobby_core::project::PERSONAL_PROJECT_ID;
+use gobby_core::session_variables::SessionVariableMutation;
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::model::SessionRow;
+use crate::events::StatusEffects;
+use crate::http::truthy;
+use crate::model::{SessionRow, terminal_context};
+use crate::mutate::{
+    CONTESTED_TERMINAL_EXPIRY, SessionLock, StatusSink, allocate_sequence, move_to_project,
+    status_transition,
+};
+use crate::ports::TerminalBinding;
+use crate::store::{SELECT_SESSIONS, session_row};
+
+/// Registration serves terminal sessions; web chat creates its own rows.
+const TERMINAL: &str = "terminal";
+const MAX_PARENT_CHAIN_DEPTH: usize = 1000;
+
+/// The variable that keeps a parked seat's claims for an operator.
+const OPERATOR_CLAIM_HOLD: &str = "operator_claim_hold";
+
+/// Python's `LIVE_SESSION_STATUSES`.
+const LIVE_STATUSES: [&str; 8] = [
+    "active",
+    "paused",
+    "waiting",
+    "idle",
+    "interrupted",
+    "awaiting_input",
+    "awaiting_approval",
+    "awaiting_handoff",
+];
 
 pub struct Registration<'a> {
     pub external_id: &'a str,
@@ -18,16 +55,520 @@ pub struct Registration<'a> {
     pub sandbox_policy_hash: Option<&'a str>,
 }
 
+/// What a missing transcript path does to an existing row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingTranscript {
+    /// HTTP always sends the field, so a missing value clears it.
+    Clear,
+    /// MCP and child registration have no such field, so the stored path stays.
+    Keep,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RegisterError {
+    #[error("Machine {0} is not registered; run authenticated enrollment first")]
+    MachineNotRegistered(Uuid),
+    #[error("Session {session_id} belongs to machine {owner}, not current machine {current}")]
+    MachineOwnership {
+        session_id: Uuid,
+        owner: Uuid,
+        current: Uuid,
+    },
+    #[error("the session row disappeared during registration")]
+    Disappeared,
+    #[error(transparent)]
+    Storage(#[from] TransactionError),
+}
+
+impl RegisterError {
+    /// Python's `MachineOwnershipMismatchError.to_dict()`, for that error only.
+    pub(crate) fn ownership_envelope(&self) -> Option<Value> {
+        let Self::MachineOwnership {
+            session_id,
+            owner,
+            current,
+        } = self
+        else {
+            return None;
+        };
+        Some(json!({
+            "success": false,
+            "error": self.to_string(),
+            "error_code": "machine_ownership_mismatch",
+            "resource_kind": "session",
+            "resource_id": session_id,
+            "owner_machine_id": owner,
+            "current_machine_id": current,
+        }))
+    }
+}
+
+impl From<RegisterError> for DomainError {
+    fn from(error: RegisterError) -> Self {
+        match error {
+            RegisterError::MachineNotRegistered(_) | RegisterError::MachineOwnership { .. } => {
+                DomainError::new(DomainErrorClass::Conflict, error.to_string())
+            }
+            error => DomainError::internal(error),
+        }
+    }
+}
+
+pub(crate) struct Registered {
+    pub row: SessionRow,
+    /// The session change event Python publishes for this outcome.
+    pub event: &'static str,
+}
+
 /// Register a resolved session in the caller's transaction.
 ///
 /// HTTP and MCP resolve their own caller and project rules before reaching this
 /// storage interface. A caller creating a sandboxed child can supply its policy hash.
 pub async fn register_session_in(
-    _transaction: &Transaction<'_>,
-    _registration: &Registration<'_>,
+    transaction: &Transaction<'_>,
+    registration: &Registration<'_>,
 ) -> Result<SessionRow, DomainError> {
-    Err(DomainError::new(
-        DomainErrorClass::Unavailable,
-        "Session registration is unavailable",
-    ))
+    Ok(
+        register_in(transaction, registration, MissingTranscript::Keep)
+            .await?
+            .row,
+    )
+}
+
+/// Create the session, or reuse the row that already holds its external identity. A row
+/// found in another project moves to the requested one and keeps its ID.
+pub(crate) async fn register_in(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    missing_transcript: MissingTranscript,
+) -> Result<Registered, RegisterError> {
+    let now = Utc::now();
+    let known = tx
+        .query_opt(
+            "SELECT 1 FROM machines WHERE id = $1",
+            &[&registration.machine_id],
+        )
+        .await?;
+    if known.is_none() {
+        return Err(RegisterError::MachineNotRegistered(registration.machine_id));
+    }
+    tx.execute(
+        "UPDATE machines SET last_seen = $2
+         WHERE id = $1 AND $2 >= last_seen + INTERVAL '5 minutes'",
+        &[&registration.machine_id, &now],
+    )
+    .await?;
+    if registration.parent_session_id == Some(system_session_id(registration.machine_id)) {
+        restore_system_session(tx, registration.machine_id).await?;
+    }
+    tx.acquire_lock(&SessionLock::Registration {
+        external_id: registration.external_id,
+        source: registration.source,
+        session_type: TERMINAL,
+    })
+    .await?;
+    refuse_foreign_owner(tx, registration).await?;
+
+    let mut existing = find(tx, registration, Some(registration.project_id)).await?;
+    if existing.is_none() {
+        tx.acquire_lock(&SessionLock::Recovery(registration.project_id))
+            .await?;
+        if let Some(elsewhere) = find(tx, registration, None).await? {
+            existing = move_to_project(tx, elsewhere.id, registration.project_id).await?;
+            if existing.is_none() {
+                return Err(RegisterError::Disappeared);
+            }
+        }
+    }
+    if let Some(existing) = existing {
+        return reuse(tx, registration, existing, missing_transcript, now).await;
+    }
+
+    let id = Uuid::new_v4();
+    let parent = sanitized_parent(tx, id, registration.parent_session_id).await?;
+    let sequence = allocate_sequence(tx, registration.project_id).await?;
+    // A writer outside the registration lock can take the identity first. The insert then
+    // writes nothing and the winning row is reused.
+    let inserted = tx
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id,
+                 transcript_path, git_branch, parent_session_id, agent_run_id, agent_depth,
+                 session_type, is_local, sandbox_enabled, sandbox_policy_hash,
+                 workspace_generation, status, seq_num, had_edits, message_count, turn_count,
+                 tool_call_count)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, $12, $13,
+                 0, 'active', $14, FALSE, 0, 0, 0)
+             ON CONFLICT DO NOTHING",
+            &[
+                &id,
+                &registration.external_id,
+                &registration.machine_id,
+                &registration.source,
+                &registration.project_id,
+                &registration.transcript_path,
+                &registration.git_branch,
+                &parent,
+                &registration.agent_run_id,
+                &registration.agent_depth,
+                &TERMINAL,
+                &registration.sandbox_enabled,
+                &registration.sandbox_policy_hash,
+                &sequence,
+            ],
+        )
+        .await?;
+    if inserted == 0 {
+        let winner = find(tx, registration, Some(registration.project_id))
+            .await?
+            .ok_or(RegisterError::Disappeared)?;
+        return reuse(tx, registration, winner, missing_transcript, now).await;
+    }
+    Ok(Registered {
+        row: session_row(tx, id)
+            .await?
+            .ok_or(RegisterError::Disappeared)?,
+        event: "session_created",
+    })
+}
+
+/// Recreate this machine's system session when a child names it and its row is gone. The
+/// daemon's start creates it, so this normally writes nothing.
+async fn restore_system_session(
+    tx: &Transaction<'_>,
+    machine_id: Uuid,
+) -> Result<(), TransactionError> {
+    tx.execute(
+        "INSERT INTO sessions
+             (id, external_id, machine_id, source, project_id, status, agent_depth)
+         VALUES ($1, $2, $3, 'system', $4::text::uuid, 'active', 0)
+         ON CONFLICT (id) DO NOTHING",
+        &[
+            &system_session_id(machine_id),
+            &system_session_external_id(machine_id),
+            &machine_id,
+            &PERSONAL_PROJECT_ID,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Refuse an identity that another machine holds in any project.
+async fn refuse_foreign_owner(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+) -> Result<(), RegisterError> {
+    let foreign = tx
+        .query_opt(
+            "SELECT id, machine_id FROM sessions
+             WHERE external_id = $1 AND source = $2 AND session_type = $3
+               AND status <> 'deleted' AND machine_id <> $4
+             LIMIT 1",
+            &[
+                &registration.external_id,
+                &registration.source,
+                &TERMINAL,
+                &registration.machine_id,
+            ],
+        )
+        .await?;
+    match foreign {
+        Some(row) => Err(RegisterError::MachineOwnership {
+            session_id: row.try_get(0).map_err(storage)?,
+            owner: row.try_get(1).map_err(storage)?,
+            current: registration.machine_id,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The row holding this external identity in `project`, or the most recently updated one
+/// in any project.
+async fn find(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    project: Option<Uuid>,
+) -> Result<Option<SessionRow>, TransactionError> {
+    let statement = format!(
+        "{SELECT_SESSIONS} WHERE s.external_id = $1 AND s.source = $2 AND s.session_type = $3
+         AND ($4::uuid IS NULL OR s.project_id = $4) ORDER BY s.updated_at DESC LIMIT 1"
+    );
+    tx.query_opt_as(
+        &statement,
+        &[
+            &registration.external_id,
+            &registration.source,
+            &TERMINAL,
+            &project,
+        ],
+    )
+    .await
+}
+
+/// Python's `update_existing_session`. An expired terminal session is returned untouched,
+/// because only its own caller may revive it.
+async fn reuse(
+    tx: &Transaction<'_>,
+    registration: &Registration<'_>,
+    existing: SessionRow,
+    missing_transcript: MissingTranscript,
+    now: DateTime<Utc>,
+) -> Result<Registered, RegisterError> {
+    let event = "session_updated";
+    if existing.machine_id != registration.machine_id {
+        return Err(RegisterError::MachineOwnership {
+            session_id: existing.id,
+            owner: existing.machine_id,
+            current: registration.machine_id,
+        });
+    }
+    if existing.parent_session_id == Some(existing.id) {
+        tx.execute(
+            "UPDATE sessions SET parent_session_id = NULL, updated_at = $2
+             WHERE id = $1 AND parent_session_id = id",
+            &[&existing.id, &now],
+        )
+        .await?;
+    }
+    if existing.status.as_deref() == Some("expired") {
+        let row = session_row(tx, existing.id)
+            .await?
+            .ok_or(RegisterError::Disappeared)?;
+        return Ok(Registered { row, event });
+    }
+    // A requested parent is written even when the guard turned it into none.
+    let parent = sanitized_parent(tx, existing.id, registration.parent_session_id).await?;
+    tx.execute(
+        "UPDATE sessions SET
+             transcript_path = CASE WHEN $2 THEN transcript_path ELSE $3 END,
+             git_branch = $4,
+             parent_session_id = CASE WHEN $5 THEN $6 ELSE parent_session_id END,
+             agent_run_id = COALESCE($7, agent_run_id),
+             sandbox_enabled = COALESCE($8, sandbox_enabled),
+             sandbox_policy_hash = COALESCE($9, sandbox_policy_hash),
+             status = CASE WHEN status = 'deleted' THEN status ELSE 'active' END,
+             updated_at = $10,
+             last_activity = $10
+         WHERE id = $1",
+        &[
+            &existing.id,
+            &(registration.transcript_path.is_none()
+                && missing_transcript == MissingTranscript::Keep),
+            &registration.transcript_path,
+            &registration.git_branch,
+            &registration.parent_session_id.is_some(),
+            &parent,
+            &registration.agent_run_id,
+            &registration.sandbox_enabled,
+            &registration.sandbox_policy_hash,
+            &now,
+        ],
+    )
+    .await?;
+    Ok(Registered {
+        row: session_row(tx, existing.id)
+            .await?
+            .ok_or(RegisterError::Disappeared)?,
+        event,
+    })
+}
+
+/// `parent`, or none when its chain is cyclic, too deep, or leads back to `child`.
+async fn sanitized_parent(
+    tx: &Transaction<'_>,
+    child: Uuid,
+    parent: Option<Uuid>,
+) -> Result<Option<Uuid>, TransactionError> {
+    let mut seen = HashSet::new();
+    let mut current = parent;
+    while let Some(id) = current {
+        if id == child || seen.len() >= MAX_PARENT_CHAIN_DEPTH || !seen.insert(id) {
+            return Ok(None);
+        }
+        current = match tx
+            .query_opt(
+                "SELECT parent_session_id FROM sessions WHERE id = $1",
+                &[&id],
+            )
+            .await?
+        {
+            Some(row) => row.try_get(0)?,
+            None => None,
+        };
+    }
+    Ok(parent)
+}
+
+fn storage(error: tokio_postgres::Error) -> TransactionError {
+    TransactionError::from(RowError::from(error))
+}
+
+/// Reactivate an expired terminal row that its own session registered again. A
+/// registration from another session, or from none, leaves it expired.
+///
+/// Returns the row as it stands afterwards, still expired when ownership refuses it.
+pub(crate) async fn revive_registered(
+    pool: &Pool,
+    session: SessionRow,
+    caller_session_id: Option<Uuid>,
+    terminals: &dyn TerminalBinding,
+    sink: StatusSink,
+) -> Result<SessionRow, TransactionError> {
+    if session.session_type != TERMINAL
+        || session.status.as_deref() != Some("expired")
+        || caller_session_id != Some(session.id)
+    {
+        return Ok(session);
+    }
+    let now = Utc::now();
+    let id = session.id;
+    let lock = SessionVariableMutation { session_id: id };
+    let revived = pool
+        .transaction(Some(&lock), async |tx| -> Result<_, TransactionError> {
+            tx.query_opt("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", &[&id])
+                .await?;
+            let Some(current) = session_row(tx, id).await? else {
+                return Ok(None);
+            };
+            if current.status.as_deref() != Some("expired") || refuses_revival(tx, &current).await?
+            {
+                return Ok(Some((current, false)));
+            }
+            tx.execute(
+                "UPDATE sessions SET status = 'active', transcript_processed = FALSE,
+                     updated_at = $2, last_activity = $2
+                 WHERE id = $1",
+                &[&id, &now],
+            )
+            .await?;
+            // The parked seat is back, so a guess about its expiry and an operator's hold
+            // on its claims are both settled.
+            tx.execute(
+                "UPDATE session_variables
+                 SET variables = variables - $2::text - $3::text, updated_at = $4
+                 WHERE session_id = $1 AND (jsonb_exists(variables, $2::text)
+                     OR jsonb_exists(variables, $3::text))",
+                &[&id, &CONTESTED_TERMINAL_EXPIRY, &OPERATOR_CLAIM_HOLD, &now],
+            )
+            .await?;
+            Ok(session_row(tx, id).await?.map(|row| (row, true)))
+        })
+        .await?;
+    let Some((row, changed)) = revived else {
+        return Ok(session);
+    };
+    if changed {
+        // Expiry released the pane, and a surviving CLI sends no start event to bind it
+        // again.
+        let context = terminal_context(row.terminal_context.as_ref());
+        if let Some(terminal) = context
+            .as_ref()
+            .and_then(|context| context.get("gobby_terminal_id"))
+            .and_then(Value::as_str)
+            .filter(|terminal| !terminal.is_empty())
+        {
+            terminals.bind_session(terminal, id, row.project_id).await;
+        }
+        sink(StatusEffects {
+            session_id: id,
+            project_id: row.project_id,
+            event: "session_updated",
+            transition: Some(status_transition(&row, "active", now)),
+        });
+    }
+    Ok(row)
+}
+
+/// Whether the row is finished: retired for a fresh session, succeeded through a clear, or
+/// recorded by a CLI process that exited.
+async fn refuses_revival(
+    tx: &Transaction<'_>,
+    session: &SessionRow,
+) -> Result<bool, TransactionError> {
+    let variables = tx
+        .query_opt(
+            "SELECT variables -> 'fresh_session_retired',
+                    variables -> 'clear_attempt' -> 'consumed_by'
+             FROM session_variables WHERE session_id = $1",
+            &[&session.id],
+        )
+        .await?;
+    if let Some(variables) = variables {
+        let retired: Option<Value> = variables.try_get(0)?;
+        let consumed_by: Option<Value> = variables.try_get(1)?;
+        if retired == Some(Value::Bool(true))
+            || consumed_by
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|by| !by.is_empty() && by != session.id.to_string())
+        {
+            return Ok(true);
+        }
+    }
+    let Some(Value::Object(context)) = terminal_context(session.terminal_context.as_ref()) else {
+        return Ok(false);
+    };
+    // A native clear leaves no marker: its successor is a live child row of the same CLI
+    // process.
+    let children = tx
+        .query(
+            "SELECT terminal_context FROM sessions
+             WHERE parent_session_id = $1 AND id <> $1 AND source = $2
+               AND session_type = 'terminal' AND status = ANY($3)",
+            &[&session.id, &session.source, &LIVE_STATUSES.as_slice()],
+        )
+        .await?;
+    for child in &children {
+        let stored: Option<Value> = child.try_get(0)?;
+        if let Some(Value::Object(child)) = terminal_context(stored.as_ref())
+            && same_process(&child, &context)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(recorded_process_exited(&context))
+}
+
+/// Python's `terminal_process_contexts_match`.
+fn same_process(first: &Map<String, Value>, second: &Map<String, Value>) -> bool {
+    let same_terminal = ["gobby_terminal_id", "tty", "parent_pid"]
+        .into_iter()
+        .any(|field| truthy(first.get(field)) && first.get(field) == second.get(field));
+    let same_number = |field: &str| {
+        let number = first.get(field).and_then(number_or_text);
+        number.is_some_and(|number| number > 0.0)
+            && number == second.get(field).and_then(number_or_text)
+    };
+    same_terminal && same_number("parent_pid") && same_number("parent_create_time")
+}
+
+/// Whether the context names a CLI process that no longer runs. A context without a full
+/// process identity proves nothing.
+fn recorded_process_exited(context: &Map<String, Value>) -> bool {
+    let pid = match context.get("parent_pid") {
+        Some(Value::Number(pid)) => pid.as_u64(),
+        Some(Value::String(pid)) if pid.bytes().all(|byte| byte.is_ascii_digit()) => {
+            pid.parse().ok()
+        }
+        _ => None,
+    };
+    let started = context
+        .get("parent_create_time")
+        .and_then(number_or_text)
+        .filter(|started| started.is_finite() && *started > 0.0);
+    match (pid.filter(|&pid| pid > 0), started) {
+        (Some(pid), Some(started)) => {
+            !u32::try_from(pid).is_ok_and(|pid| recorded_process_is_alive(pid, started))
+        }
+        _ => false,
+    }
+}
+
+/// A recorded number, or a string holding one.
+fn number_or_text(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
 }

@@ -363,6 +363,9 @@ where
             ),
         ));
         extensions.insert(tools);
+        extensions.insert(crate::front_door::sessions::status_worker(
+            supervisor.exchange_watch(),
+        ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());

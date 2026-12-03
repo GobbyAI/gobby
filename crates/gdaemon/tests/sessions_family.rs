@@ -448,6 +448,8 @@ fn reregistration_revives_only_the_resolved_http_caller() -> anyhow::Result<()> 
                     ('{OTHER}', 'other-terminal', '{MACHINE}', 'codex', '{PROJECT}', 2, 'terminal', 'active', false);"
         )).await?;
         drop(client);
+        // An API key is not bound to a session, so admission refuses one that names a caller.
+        let cookie = format!("gobby_session={COOKIE}");
         for (caller, expected_status, processed) in [
             (None, "expired", true),
             (Some("missing-project#999"), "expired", true),
@@ -466,7 +468,7 @@ fn reregistration_revives_only_the_resolved_http_caller() -> anyhow::Result<()> 
                 case["request"]["headers"]["X-Gobby-Session-Id"] = json!(caller);
             }
             assert_eq!(
-                elected_request(door, &case, Some(("authorization", API_KEY))).await,
+                elected_request(door, &case, Some(("cookie", cookie.as_str()))).await,
                 (
                     200,
                     json!({
@@ -864,10 +866,18 @@ async fn routes_match_session_admission_for_unbound_credentials() {
     for route in routes {
         for (variant, credential) in credentials {
             let name = format!("sessions_http_admission_{route}_{variant}");
-            let case = recording(&name);
+            let mut case = recording(&name);
             if case["response"]["status"] == 200 {
                 // The GET-stop managed cookie probes stored signal state in the Hub fixture.
                 continue;
+            }
+            if variant == "agent_token" {
+                // The recordings omit the identity headers every agent request carries.
+                case["request"]["headers"] = json!({
+                    "x-gobby-caller-project-id": PROJECT,
+                    "x-gobby-session-id": SESSION,
+                    "x-gobby-agent-run-id": RUN,
+                });
             }
             let (status, body) = elected_request(&door, &case, credential).await;
             assert_eq!(json!(status), case["response"]["status"], "{name}: {body}");
@@ -1021,6 +1031,136 @@ fn mcp_registration_preserves_ambient_identity_and_revival() -> anyhow::Result<(
                 if revived { "active" } else { "expired" }
             );
             assert_eq!(row.get::<_, bool>(3), !revived);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_caller_revives_only_a_session_its_process_still_owns() -> anyhow::Result<()> {
+    use gobby_core::mcp::ToolContext;
+    use gobby_core::process_identity::process_birth_identity;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+
+    const CHILD: &str = "32000000-0000-4000-8000-00000000000a";
+    let pid = std::process::id();
+    let started = process_birth_identity(pid)
+        .expect("this test's own process")
+        .created_at;
+    let running = json!({"parent_pid": pid, "parent_create_time": started});
+    let exited = json!({"parent_pid": pid, "parent_create_time": 1.0});
+    let none = Value::Null;
+    with_sessions_hub(async |_, pool, _, _| {
+        let client = pool.get().await?;
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        // (case, variables, the session's process, its child's status and process, revived)
+        for (case, variables, context, child, revived) in [
+            ("no markers", json!({}), &none, None, true),
+            ("its process still runs", json!({}), &running, None, true),
+            (
+                "replaced by a fresh session",
+                json!({"fresh_session_retired": true}),
+                &running,
+                None,
+                false,
+            ),
+            (
+                "cleared into another session",
+                json!({"clear_attempt": {"consumed_by": CHILD}}),
+                &running,
+                None,
+                false,
+            ),
+            (
+                "clear consumed by itself",
+                json!({"clear_attempt": {"consumed_by": SESSION}}),
+                &running,
+                None,
+                true,
+            ),
+            (
+                "a live child in the same process",
+                json!({}),
+                &running,
+                Some(("active", &running)),
+                false,
+            ),
+            (
+                "an expired child in the same process",
+                json!({}),
+                &running,
+                Some(("expired", &running)),
+                true,
+            ),
+            (
+                "a live child in another process",
+                json!({}),
+                &running,
+                Some(("active", &exited)),
+                true,
+            ),
+            ("its process exited", json!({}), &exited, None, false),
+        ] {
+            client.batch_execute("DELETE FROM sessions").await?;
+            client
+                .execute(
+                    "INSERT INTO sessions
+                         (id, external_id, machine_id, source, project_id, seq_num, session_type,
+                          status, transcript_processed, terminal_context)
+                     VALUES ($1::text::uuid, 'expired-terminal', $2::text::uuid, 'codex',
+                             $3::text::uuid, 1, 'terminal', 'expired', true, $4)",
+                    &[&SESSION, &MACHINE, &PROJECT, &context],
+                )
+                .await?;
+            client
+                .execute(
+                    "INSERT INTO session_variables (session_id, variables)
+                     VALUES ($1::text::uuid, $2)",
+                    &[&SESSION, &variables],
+                )
+                .await?;
+            if let Some((status, context)) = child {
+                client
+                    .execute(
+                        "INSERT INTO sessions
+                             (id, external_id, machine_id, source, project_id, seq_num,
+                              session_type, status, parent_session_id, terminal_context)
+                         VALUES ($1::text::uuid, 'child-terminal', $2::text::uuid, 'codex',
+                                 $3::text::uuid, 2, 'terminal', $4, $5::text::uuid, $6)",
+                        &[&CHILD, &MACHINE, &PROJECT, &status, &SESSION, &context],
+                    )
+                    .await?;
+            }
+            let result = registry
+                .call(
+                    "gobby-sessions",
+                    "register_session",
+                    ToolContext {
+                        session_id: Some(SESSION.into()),
+                        project_id: Some(PROJECT.into()),
+                        principal: Some(USER.into()),
+                        machine_id: Some(MACHINE.into()),
+                        ..ToolContext::default()
+                    },
+                    json!({"external_id": "expired-terminal", "source": "codex"}),
+                )
+                .await;
+            let expected = if revived { "active" } else { "expired" };
+            assert_eq!(
+                result.as_ref().ok().map(|reply| &reply["status"]),
+                Some(&json!(expected)),
+                "{case}: {result:?}"
+            );
+            let status: String = client
+                .query_one(
+                    "SELECT status FROM sessions WHERE id = $1::text::uuid",
+                    &[&SESSION],
+                )
+                .await?
+                .get(0);
+            assert_eq!(status, expected, "{case}");
         }
         Ok(())
     })

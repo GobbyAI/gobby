@@ -1,25 +1,83 @@
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::http::request::Parts;
-use gobby_core::family::FamilyContext;
+use chrono::Utc;
 use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use serde_json::{Value, json};
 
-/// The shared serve pool. Future session operations acquire transactions from it.
+use crate::events::StatusEffects;
+use crate::http;
+use crate::model::isoformat;
+use crate::mutate::{StatusSink, status_effect_sink};
+
+/// Hands one op and its parameters to the Python worker. The daemon inserts it as a
+/// context extension.
+pub struct StatusWorker(pub Arc<dyn Fn(&'static str, Value) + Send + Sync>);
+
+/// What every Sessions operation needs from the daemon that serves it.
+#[derive(Clone)]
 pub struct SessionServices {
     pool: Arc<Pool>,
+    home: PathBuf,
+    sink: StatusSink,
 }
 
 impl SessionServices {
     pub fn from_context(ctx: &FamilyContext) -> Option<Self> {
-        ctx.serve_pool().map(|pool| Self { pool })
+        let pool = ctx.serve_pool()?;
+        let publisher = ctx.publisher();
+        let publish: StatusSink =
+            Arc::new(move |effects| publish_session_event(publisher.as_ref(), &effects));
+        let sink = match ctx.extension::<StatusWorker>() {
+            Some(worker) => status_effect_sink(publish, move |op, params| (worker.0)(op, params)),
+            None => publish,
+        };
+        Some(Self {
+            pool,
+            home: ctx.home().to_path_buf(),
+            sink,
+        })
     }
 
     pub fn pool(&self) -> &Pool {
         &self.pool
     }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub(crate) fn sink(&self) -> StatusSink {
+        Arc::clone(&self.sink)
+    }
+}
+
+/// Python's `session_event` broadcast. A subscriber missing it reloads the row, so a
+/// refused publish is not an error.
+fn publish_session_event(publisher: &dyn FramePublisher, effects: &StatusEffects) {
+    let mut message = json!({
+        "type": "session_event",
+        "event": effects.event,
+        "session_id": effects.session_id,
+        "timestamp": isoformat(&Utc::now()),
+    });
+    // Python reads the project from the row, which a deletion has removed.
+    if effects.event != "session_deleted" {
+        message["project_id"] = json!(effects.project_id);
+    }
+    let frame = message.to_string();
+    let _ = publisher.publish_frames(&message, vec![frame]);
+}
+
+/// The daemon state the Sessions routes are mounted on.
+pub trait SessionsHost: Clone + Send + Sync + 'static {
+    /// `None` without a serve pool.
+    fn session_services(&self) -> Option<SessionServices>;
 }
 
 /// Process-local binding, initialized by the family startup hook.
@@ -38,7 +96,7 @@ impl SessionsFamily {
     }
 }
 
-impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SessionsFamily {
+impl<S: SessionsHost> RouteFamily<S> for SessionsFamily {
     fn name(&self) -> &'static str {
         "sessions"
     }
@@ -48,11 +106,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for SessionsFamily {
     }
 
     fn router(&self) -> Router<S> {
-        Router::new()
+        http::router()
     }
 
-    fn claims(&self, _parts: &Parts) -> bool {
-        false
+    fn claims(&self, parts: &Parts) -> bool {
+        http::claims(parts)
     }
 
     fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {

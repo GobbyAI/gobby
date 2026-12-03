@@ -23,6 +23,20 @@ use uuid::Uuid;
 use crate::lookup::{LookupError, find_by_terminal_context, find_current};
 use crate::model::{McpSession, SessionRow, TaskRefs};
 
+use crate::family::SessionsHost;
+
+pub(crate) mod mutations;
+
+/// The routes the family serves.
+pub(crate) fn router<S: SessionsHost>() -> Router<S> {
+    mutations::router()
+}
+
+/// Whether the family answers this request itself.
+pub(crate) fn claims(parts: &axum::http::request::Parts) -> bool {
+    mutations::claims(parts)
+}
+
 const FIND_CURRENT: &str = "/api/sessions/find_current";
 const FIND_BY_TERMINAL_CONTEXT: &str = "/api/sessions/find_by_terminal_context";
 
@@ -94,7 +108,7 @@ fn session_reply(row: Option<SessionRow>) -> Response<Body> {
 }
 
 /// Python truthiness of a JSON value.
-fn truthy(value: Option<&Value>) -> bool {
+pub(crate) fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,

@@ -15,4 +15,4 @@ pub mod status_line;
 pub mod store;
 pub mod terminal_kill;
 
-pub use family::{SESSIONS, SessionServices, SessionsFamily};
+pub use family::{SESSIONS, SessionServices, SessionsFamily, SessionsHost, StatusWorker};

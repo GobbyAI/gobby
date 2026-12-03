@@ -3,14 +3,106 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use gobby_core::domain_error::DomainError;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::process_identity::terminate_matching_process;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::model::{SessionRow, TaskRefs};
+use crate::terminal_kill::ExpiryTerminal;
 
 type Read<'a, T> = BoxFut<'a, Result<T, DomainError>>;
+
+/// Binds a CLI session to the gobby terminal it runs in.
+pub trait TerminalBinding: Send + Sync {
+    /// A refused binding leaves the terminal as it was and is not an error.
+    fn bind_session<'a>(
+        &'a self,
+        terminal_id: &'a str,
+        session_id: Uuid,
+        project_id: Uuid,
+    ) -> BoxFut<'a, ()>;
+}
+
+/// The terminal ports until the terminal owner publishes its own.
+///
+/// Nothing native can stop a gobby terminal yet, so a session that owns a live one is not
+/// expired here: the expiry would leave its CLI running. A session without one falls back
+/// to its recorded process.
+pub(crate) struct UnboundTerminals<'p> {
+    pool: &'p Pool,
+}
+
+impl<'p> UnboundTerminals<'p> {
+    pub(crate) fn new(pool: &'p Pool) -> Self {
+        Self { pool }
+    }
+}
+
+impl TerminalBinding for UnboundTerminals<'_> {
+    fn bind_session<'a>(
+        &'a self,
+        _terminal_id: &'a str,
+        _session_id: Uuid,
+        _project_id: Uuid,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+impl ExpiryTerminal for UnboundTerminals<'_> {
+    fn find_tracked(&self, session_id: Uuid) -> BoxFut<'_, Result<Option<Uuid>, DomainError>> {
+        Box::pin(async move {
+            let tracked = self
+                .pool
+                .transaction(None, async |tx| -> Result<_, TransactionError> {
+                    tx.query_opt(
+                        "SELECT 1 FROM terminals
+                         WHERE session_id = $1 AND state IN ('pending', 'live') LIMIT 1",
+                        &[&session_id],
+                    )
+                    .await
+                })
+                .await
+                .map_err(DomainError::internal)?;
+            match tracked {
+                None => Ok(None),
+                Some(_) => Err(DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "Terminal runtime not available",
+                )),
+            }
+        })
+    }
+
+    fn terminate_tracked(&self, _terminal_id: Uuid) -> BoxFut<'_, Result<bool, DomainError>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn verify_and_terminate_untracked<'a>(
+        &'a self,
+        context: &'a Map<String, Value>,
+    ) -> BoxFut<'a, bool> {
+        let pid = match context.get("parent_pid") {
+            Some(Value::Number(pid)) => pid.as_u64().and_then(|pid| u32::try_from(pid).ok()),
+            Some(Value::String(pid)) => pid.trim().parse().ok(),
+            _ => None,
+        };
+        let killed = pid.is_some_and(|pid| {
+            terminate_matching_process(
+                pid,
+                context.get("parent_create_time"),
+                context.get("parent_name").and_then(Value::as_str),
+            )
+        });
+        Box::pin(async move { killed })
+    }
+
+    /// No native activity tracker exists yet.
+    fn clear_trackers(&self, _session_id: Uuid) {}
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProjectScope {

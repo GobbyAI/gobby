@@ -49,7 +49,7 @@ impl ToolFamily for Family {
 }
 
 #[test]
-fn the_production_hook_contributes_the_sessions_reads_and_keeps_every_tool_on_proxy() {
+fn the_production_hook_contributes_the_sessions_tools_and_keeps_every_tool_on_proxy() {
     let deps = ServeDeps { pool: lazy_pool() };
     assert_eq!(production_families(&deps).len(), 1);
     let registry = production_registry(&deps).expect("registry");
@@ -62,10 +62,18 @@ fn the_production_hook_contributes_the_sessions_reads_and_keeps_every_tool_on_pr
         .collect();
     assert_eq!(
         contributed,
-        [("gobby-sessions", vec!["get_session", "get_current_session"])]
+        [(
+            "gobby-sessions",
+            vec![
+                "get_session",
+                "get_current_session",
+                "register_session",
+                "set_status_line",
+            ]
+        )]
     );
     let table = BackendTable::compiled_default(&registry);
-    assert_eq!(table.entries().count(), 2);
+    assert_eq!(table.entries().count(), 4);
     assert!(
         table
             .entries()

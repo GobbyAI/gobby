@@ -128,7 +128,7 @@ fn is_digits(text: &str) -> bool {
 
 /// Python's `uuid.UUID(str(value))`: `urn:` and `uuid:` removed, surrounding
 /// braces stripped, hyphens removed anywhere, then exactly 32 hex digits.
-fn python_uuid(reference: &str) -> Option<Uuid> {
+pub(crate) fn python_uuid(reference: &str) -> Option<Uuid> {
     let text = reference.replace("urn:", "").replace("uuid:", "");
     let hex: String = text
         .trim_matches(|c| c == '{' || c == '}')

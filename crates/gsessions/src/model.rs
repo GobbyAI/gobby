@@ -307,7 +307,7 @@ impl McpSession {
 }
 
 /// Python's `Session.ref`: `<project name or ID>#<seq>`, or the ID without a sequence.
-fn session_ref(row: &SessionRow) -> String {
+pub(crate) fn session_ref(row: &SessionRow) -> String {
     let Some(seq) = row.seq_num else {
         return row.id.to_string();
     };

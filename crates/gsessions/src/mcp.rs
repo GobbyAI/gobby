@@ -19,6 +19,8 @@ use crate::ports::{ProjectScope, TaskRead};
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::store::session_row;
 
+mod writes;
+
 pub const SERVER: &str = "gobby-sessions";
 const SERVER_DESCRIPTION: &str =
     "Session management and message querying - CRUD, retrieval, search";
@@ -69,11 +71,9 @@ impl ToolFamily for SessionsTools {
             move |ctx, args| get_current_session(Arc::clone(&pool), ctx, args),
         )
         .read_only(true);
-        ToolServer::new(
-            SERVER,
-            SERVER_DESCRIPTION,
-            vec![get_session, get_current_session],
-        )
+        let mut tools = vec![get_session, get_current_session];
+        tools.extend(writes::tools(&self.pool));
+        ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }
 

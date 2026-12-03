@@ -9,14 +9,58 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{ProjectScope, TaskRead, Worktree};
-use gobby_sessions::{SESSIONS, SessionServices};
+use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
+use tokio::sync::watch;
 use uuid::Uuid;
+
+use super::FrontDoorState;
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
+use crate::periodic::driver::Backoff;
 
 pub fn services() -> Option<&'static SessionServices> {
     SESSIONS.services()
 }
 
-/// The Sessions MCP read tools over the serve pool.
+impl SessionsHost for FrontDoorState {
+    fn session_services(&self) -> Option<SessionServices> {
+        SessionServices::from_context(&self.context)
+    }
+}
+
+/// Delivers committed status transitions to the worker published at that moment. A full
+/// queue is retried while that worker serves. A failed delivery changes no session row.
+pub fn status_worker(current: watch::Receiver<Option<ExchangeClient>>) -> StatusWorker {
+    StatusWorker(Arc::new(move |op, params| {
+        let Some(client) = current.borrow().clone() else {
+            tracing::warn!(op, "no Python worker is published for a session transition");
+            return;
+        };
+        tokio::spawn(async move {
+            let mut backoff = Backoff::new();
+            loop {
+                let queued = client.try_request(Request::Invoke {
+                    op: op.to_owned(),
+                    params: params.clone(),
+                    not_after: None,
+                });
+                let outcome = match queued {
+                    Ok(reply) => reply.await.map(|_| ()),
+                    Err(ExchangeError::Busy) => {
+                        tokio::time::sleep(backoff.next_wait()).await;
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = outcome {
+                    tracing::warn!(op, ?error, "a session transition was not delivered");
+                }
+                return;
+            }
+        });
+    }))
+}
+
+/// The Sessions MCP tools over the serve pool.
 pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
     let tasks = Arc::new(PoolTaskRead {
         pool: Arc::clone(pool),
