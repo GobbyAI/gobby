@@ -426,12 +426,17 @@ async fn an_unbound_stdio_mcp_case_replays_without_daemon_discovery() {
         Replay::Match
     );
     for (pointer, replacement) in [
-        ("/result/resultType", json!("unexpected")),
+        ("/result/resultType", json!("complete")),
         ("/result/content/0/text", json!("different wire text")),
         ("/result/structuredContent/error", json!("different error")),
     ] {
         let mut changed = observed.clone();
-        *changed.response.pointer_mut(pointer).expect("wire field") = replacement;
+        let (parent, field) = pointer.rsplit_once('/').expect("wire field pointer");
+        let parent = changed.response.pointer_mut(parent).expect("wire parent");
+        match parent {
+            Value::Object(fields) => fields.insert(field.to_owned(), replacement),
+            _ => panic!("{pointer} is not an object field"),
+        };
         assert_eq!(
             classify(&case, &no_waivers(), &changed, &window).expect("classify wire drift"),
             Replay::Diff {

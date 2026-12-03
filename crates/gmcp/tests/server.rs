@@ -383,7 +383,18 @@ fn wire_results_match_fixture() -> Result<()> {
 }
 
 #[test]
-fn result_type_is_complete_on_list_and_call_envelopes() -> Result<()> {
+fn list_and_call_results_carry_no_newer_protocol_fields() -> Result<()> {
+    let keys = |result: &Value| -> Result<Vec<String>> {
+        let mut keys: Vec<_> = result
+            .as_object()
+            .context("result object")?
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        Ok(keys)
+    };
+    let call_keys = ["content", "isError", "structuredContent"];
     let daemon = start_daemon(
         (0..8)
             .map(|_| Response::json(200, tasks_listing()))
@@ -394,17 +405,17 @@ fn result_type_is_complete_on_list_and_call_envelopes() -> Result<()> {
     daemon.wait_for_requests(1);
     reachable.initialize()?;
     let listed = reachable.call("tools/list", json!({}))?;
-    assert_eq!(listed["resultType"], "complete");
+    assert_eq!(keys(&listed)?, ["tools"]);
     let listing = reachable.call_tool("list_tools", json!({"server_name": "gobby-tasks"}))?;
-    assert_eq!(listing["resultType"], "complete");
+    assert_eq!(keys(&listing)?, call_keys);
 
     let down_home = tempfile::tempdir()?;
     let mut down = Gmcp::spawn(&closed_url()?, down_home.path())?;
     down.initialize()?;
     let unavailable = down.call_tool("list_mcp_servers", json!({}))?;
-    assert_eq!(unavailable["resultType"], "complete");
+    assert_eq!(keys(&unavailable)?, call_keys);
     let init_project = down.call_tool("init_project", json!({"name": "demo"}))?;
-    assert_eq!(init_project["resultType"], "complete");
+    assert_eq!(keys(&init_project)?, call_keys);
     Ok(())
 }
 

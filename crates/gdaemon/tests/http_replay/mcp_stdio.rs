@@ -45,19 +45,10 @@ pub(super) fn admits(case: &Case) -> bool {
         && (case.name != BOUND_CASE || cfg!(any(target_os = "linux", target_os = "macos")))
 }
 
-/// Adapt only the approved Python recording fields to the exact native wire values.
+/// Adapt only the approved Python refusal text to the exact native text.
 /// Every other recorded field, including the JSON text block, is compared as recorded.
 pub(super) fn comparison_recording(case: &Case, recording: &mut Value) {
-    if !admits(case) {
-        return;
-    }
-    if let Some(result) = recording.get_mut("result").and_then(Value::as_object_mut) {
-        // Python omits the default, while rmcp sends it explicitly.
-        result
-            .entry("resultType")
-            .or_insert_with(|| json!("complete"));
-    }
-    if case.name != UNBOUND_CASE {
+    if !admits(case) || case.name != UNBOUND_CASE {
         return;
     }
     let python = json!({
