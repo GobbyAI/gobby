@@ -20,7 +20,8 @@ use gobby_terminals::frames::{
     ClientMessage, FrameError, RenderEncoding, RgbColor, ServerMessage, TerminalFrame,
     ThemeDeclaration,
 };
-use gobby_terminals::repository::{State, Terminal};
+use gobby_terminals::inventory::InventoryQuery;
+use gobby_terminals::repository::{self, State, Terminal};
 use gobby_terminals::turn_observer::TerminalTurnObserver;
 use gobby_terminals::write::BoxFuture;
 use gobby_terminals::ws::{
@@ -32,10 +33,69 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::common::terminal;
+use super::common::{Hub, terminal};
 
 const TERMINAL: Uuid = Uuid::from_u128(3);
 const EPOCH: &str = "fixture-host-epoch";
+
+#[tokio::test]
+async fn terminal_inventory_queries_stable_pages_and_fences_dimensions() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let pool = hub.coordinator_pool()?;
+    let mut first = row();
+    first.id = Uuid::from_u128(11);
+    first.locator = Some(json!({"host_terminal_id": "slot-11"}));
+    first.locator_key = Some(format!("native:{EPOCH}:slot-11"));
+    let mut second = terminal();
+    second.id = Uuid::from_u128(12);
+    second.machine_id = first.machine_id;
+    second.project_id = first.project_id;
+    let mut other_project = terminal();
+    other_project.machine_id = first.machine_id;
+    let other_machine = terminal();
+    for row in [&second, &first, &other_project, &other_machine] {
+        hub.insert(row).await?;
+    }
+    let query = InventoryQuery {
+        machine: first.machine_id,
+        projects: Some(vec![first.project_id]),
+        states: vec![State::Pending, State::Live],
+        backend: Some(first.backend),
+        before: None,
+        limit: 1,
+    };
+    let page = pool
+        .transaction(None, async |tx| {
+            repository::inventory(tx, query.clone()).await
+        })
+        .await?;
+    assert_eq!(page.rows, [first.clone()]);
+    assert!(page.has_more);
+    let next = InventoryQuery {
+        before: Some((first.created_at, first.id)),
+        ..query
+    };
+    let page = pool
+        .transaction(None, async |tx| repository::inventory(tx, next).await)
+        .await?;
+    assert_eq!(page.rows, [second]);
+    assert!(!page.has_more);
+
+    let mut stale = first.clone();
+    stale.attempt_generation -= 1;
+    pool.transaction(None, async |tx| {
+        repository::record_dimensions(tx, &stale, 25, 80).await
+    })
+    .await?;
+    assert_eq!(hub.get(first.id).await?, first);
+    pool.transaction(None, async |tx| {
+        repository::record_dimensions(tx, &first, 25, 80).await
+    })
+    .await?;
+    let resized = hub.get(first.id).await?;
+    assert_eq!((resized.rows, resized.cols), (Some(25), Some(80)));
+    Ok(())
+}
 
 fn row() -> Terminal {
     Terminal {
@@ -402,6 +462,14 @@ async fn terminal_viewport_does_not_resize_without_sizing_ownership() {
     let mut viewer = Client::new(2);
     let holder_id = fixture.attach(&mut holder, "proxy").await["attachment_id"].clone();
     let viewer_id = fixture.attach(&mut viewer, "proxy").await["attachment_id"].clone();
+    assert_eq!(
+        holder.next("terminal_attach_history").await["attachment_id"],
+        holder_id
+    );
+    assert_eq!(
+        viewer.next("terminal_attach_history").await["attachment_id"],
+        viewer_id
+    );
 
     fixture
         .send(
@@ -517,6 +585,14 @@ async fn terminal_scroll_clamps_and_theme_follows_the_holder() {
     let mut viewer = Client::new(2);
     let holder_id = fixture.attach(&mut holder, "proxy").await["attachment_id"].clone();
     let viewer_id = fixture.attach(&mut viewer, "proxy").await["attachment_id"].clone();
+    assert_eq!(
+        holder.next("terminal_attach_history").await["attachment_id"],
+        holder_id
+    );
+    assert_eq!(
+        viewer.next("terminal_attach_history").await["attachment_id"],
+        viewer_id
+    );
     fixture
         .send(
             &holder,
@@ -564,7 +640,7 @@ async fn terminal_scroll_clamps_and_theme_follows_the_holder() {
         .send(
             &viewer,
             "terminal_set_theme",
-            json!({"attachment_id": viewer_id, "theme": theme}),
+            json!({"attachment_id": viewer_id, "theme": {"foreground": theme.foreground}}),
         )
         .await;
     assert_eq!(

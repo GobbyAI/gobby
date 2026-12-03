@@ -22,7 +22,9 @@ const GLOBAL_PROJECT: &str = "00000000-0000-0000-0000-000000000002";
 const RESULT_CODE_CHARS: usize = 128;
 
 /// The requested attachment, when this connection created it.
-fn owned<'a>(request: &Request<'a>) -> Option<(&'a Arc<TerminalLease>, Attachment, Requester)> {
+pub(super) fn owned<'a>(
+    request: &Request<'a>,
+) -> Option<(&'a Arc<TerminalLease>, Attachment, Requester)> {
     let lease = request.lease?;
     let id = request.data["attachment_id"].as_str()?;
     let (token, requester) = lease.created_by(request.connection.id, id)?;
@@ -96,6 +98,12 @@ pub(super) async fn take(request: Request<'_>) -> Result<(), WsHandlerError> {
         let clients: Vec<_> = clients.into_values().collect();
         lease.publish_to(event, &clients).await;
     }
+    if let Some(control) = &control {
+        if control.granted {
+            super::sizing::declare_holder_theme(lease, request.connection.id, token).await;
+        }
+        super::sizing::reelected(lease, token.terminal_id, control.sizing.as_ref()).await;
+    }
     let result = control_result(&request, control.as_ref());
     if !lease
         .publish_relayed(request.connection.id, result.clone())
@@ -110,7 +118,11 @@ pub(super) async fn release(request: Request<'_>) -> Result<(), WsHandlerError> 
     let control = match owned(&request) {
         Some((lease, token, requester)) => {
             match lease.registry().release_control(token, requester).await {
-                Ok(control) => Some(control),
+                Ok(control) => {
+                    super::sizing::reelected(lease, token.terminal_id, control.sizing.as_ref())
+                        .await;
+                    Some(control)
+                }
                 Err(Error::StaleAttachment) => None,
                 Err(_) => return Err(WsHandlerError),
             }

@@ -47,7 +47,7 @@ const fn claim(message_type: &'static str, schedule: fn(&Value) -> WsSchedule) -
     }
 }
 
-static CLAIMS: [WsClaim; 7] = [
+static CLAIMS: [WsClaim; 12] = [
     claim("terminal_attach", off_loop),
     claim("terminal_detach", off_loop),
     claim("terminal_focus", off_loop),
@@ -55,6 +55,11 @@ static CLAIMS: [WsClaim; 7] = [
     claim("terminal_take_control", off_loop),
     claim("terminal_create", durable),
     claim("terminal_kill", durable),
+    claim("terminal_list", off_loop),
+    claim("terminal_resize", off_loop),
+    claim("terminal_set_viewport", |_| WsSchedule::OnLoop),
+    claim("terminal_set_scroll_offset", |_| WsSchedule::OnLoop),
+    claim("terminal_set_theme", |_| WsSchedule::OnLoop),
 ];
 
 /// The terminal family's claims and attachment cleanup for one listener table.
@@ -103,6 +108,11 @@ impl WsClaimPort for TerminalWs {
                 "terminal_take_control" => control::take(request).await,
                 "terminal_create" => control::create(request).await,
                 "terminal_kill" => control::kill(request).await,
+                "terminal_list" => super::inventory::list(request).await,
+                "terminal_resize" => super::sizing::resize(request).await,
+                "terminal_set_viewport" => super::sizing::viewport(request).await,
+                "terminal_set_scroll_offset" => super::sizing::scroll(request).await,
+                "terminal_set_theme" => super::sizing::theme(request).await,
                 _ => Err(WsHandlerError),
             }
         })
@@ -184,6 +194,9 @@ pub(super) struct Held {
     /// Proxied and not yet finalized. Whoever clears it finalizes the attachment.
     pub proxied: bool,
     pub pump: Option<AbortOnDrop>,
+    pub frame: Option<Arc<dyn super::FrameControl>>,
+    pub theme_supported: bool,
+    pub theme: Option<crate::frames::ThemeDeclaration>,
 }
 
 /// The epoch and number of the last lifecycle message on the wire.
@@ -195,6 +208,13 @@ pub(super) struct Stamp {
 impl Stamp {
     pub fn new(epoch: Uuid) -> Self {
         Self { epoch, seq: 0 }
+    }
+}
+
+impl TerminalLease {
+    pub fn inventory_snapshot(&self) -> Value {
+        let stamp = locked(&self.wire);
+        json!({"daemon_epoch": stamp.epoch, "seq": stamp.seq})
     }
 }
 
@@ -281,6 +301,7 @@ impl TerminalLease {
             .filter(|held| held.proxied)
             .map(|held| {
                 held.proxied = false;
+                held.frame = None;
                 (held.token, held.requester, held.pump.take())
             });
         let Some((token, requester, pump)) = claimed else {
@@ -300,6 +321,9 @@ impl TerminalLease {
         drop(own);
         if let Some(pump) = pump {
             pump.stop().await;
+        }
+        if let Ok(Some(finalized)) = &finalized {
+            super::sizing::reelected(self, token.terminal_id, finalized.sizing.as_ref()).await;
         }
         // A closed socket has nobody left to tell.
         if reason != "ws_close"
@@ -366,10 +390,14 @@ impl TerminalLease {
             return;
         };
         for held in state.attachments.values() {
-            let _ = self
+            if let Ok(Some(finalized)) = self
                 .registry
                 .finalize(held.token, held.requester, reason)
-                .await;
+                .await
+            {
+                super::sizing::reelected(self, held.token.terminal_id, finalized.sizing.as_ref())
+                    .await;
+            }
         }
         state.stop().await;
     }

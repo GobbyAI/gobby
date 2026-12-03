@@ -48,6 +48,8 @@ pub use gobby_core::route_family::RouteFamily;
 
 pub use super::registry::FAMILIES;
 
+mod terminal_inventory;
+
 /// The lifecycle is native; terminal upgrades retain the existing proxy transport.
 pub(super) struct TerminalFamily;
 
@@ -56,10 +58,18 @@ impl RouteFamily<FrontDoorState> for TerminalFamily {
         "terminal_ws"
     }
     fn prefixes(&self) -> &'static [&'static str] {
-        &[]
+        &["/api/terminals"]
     }
     fn router(&self) -> Router<FrontDoorState> {
-        Router::new()
+        terminal_inventory::router()
+    }
+    fn claims(&self, parts: &Parts) -> bool {
+        let path = parts.uri.path();
+        parts.method == Method::GET
+            && (path == "/api/terminals"
+                || path
+                    .strip_prefix("/api/terminals/")
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/')))
     }
     fn websocket(&self, state: &FrontDoorState) -> WsFamilyPorts {
         TerminalWs::ports(Arc::clone(&state.context))

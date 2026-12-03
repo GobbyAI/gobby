@@ -289,6 +289,8 @@ def test_op_table_at_this_head() -> None:
         # The terminal lifecycle ops of the native terminal WebSocket family.
         "spawn_web_terminal",
         "terminate_terminal",
+        "resize_terminal",
+        "terminal_inventory_processes",
     }
 
 

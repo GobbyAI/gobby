@@ -1,18 +1,25 @@
 //! The gterm host behind the terminal WebSocket family: attach locators, frame
 //! streams and scrollback.
 
-use std::time::Duration;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
+use uuid::Uuid;
 
 use super::{
-    AttachFailure, EffectUnavailable, FrameStream, HOST_UPGRADE_BUDGET, HostFrame, Locator,
+    AttachFailure, EffectUnavailable, FrameControl, FrameStream, HOST_UPGRADE_BUDGET, HostFrame,
+    Locator,
 };
 use crate::control::{ControlError, Snapshot};
-use crate::frames::{ClientMessage, FrameClient, FrameError, RenderEncoding};
+use crate::frames::{
+    ClientMessage, FrameClient, FrameError, RenderEncoding, encode_frame, recv_raw,
+};
 use crate::host::{HostOptions, READY_DEADLINE, dial_control, open_control};
-use crate::repository::Terminal;
+use crate::repository::{State, Terminal};
 use crate::write::BoxFuture;
 
 /// `PROXY_FRAME_OPEN_SECONDS` in Python's `terminal_ws.py`.
@@ -134,7 +141,78 @@ impl HostAttach {
             })
             .await
             .ok()?;
-        Some(Box::new(HostStream(client)))
+        let (reader, writer) = client.into_inner().into_split();
+        Some(Box::new(HostStream {
+            reader,
+            writer: Arc::new(HostWriter(Mutex::new(Some(writer)))),
+        }))
+    }
+
+    /// Resolve inventory against one live host snapshot. Stored coordinates
+    /// and process IDs can outlive a host generation or terminal attempt.
+    pub async fn inventory_locators(
+        &self,
+        rows: &[Terminal],
+    ) -> HashMap<Uuid, (Locator, Option<i64>)> {
+        if !rows.iter().any(|row| {
+            matches!(row.state, State::Pending | State::Live) && row.host_epoch.is_some()
+        }) {
+            return HashMap::new();
+        }
+        let answer = timeout(READY_DEADLINE, async {
+            let (mut client, info) = dial_control(&self.options).await.ok()?;
+            let inventory = client.list().await.ok()?;
+            Some((info, inventory))
+        })
+        .await;
+        let Ok(Some((info, inventory))) = answer else {
+            return HashMap::new();
+        };
+        let by_id: HashMap<_, _> = inventory
+            .terminals
+            .iter()
+            .filter_map(|entry| Some((entry["host_terminal_id"].as_str()?, entry)))
+            .collect();
+        rows.iter()
+            .filter_map(|row| {
+                if !matches!(row.state, State::Pending | State::Live)
+                    || row.host_epoch.as_deref() != Some(info.epoch.as_str())
+                {
+                    return None;
+                }
+                let id = row.locator.as_ref()?["host_terminal_id"].as_str()?;
+                let entry = by_id.get(id)?;
+                if entry["terminal_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    != Some(row.id)
+                    || entry["observation_state"] != "live"
+                    || entry["commit_state"] != "committed"
+                {
+                    return None;
+                }
+                let saved_pid = row
+                    .process
+                    .as_ref()
+                    .and_then(|process| process["pgid"].as_i64());
+                let pid = entry["pgid"]
+                    .as_i64()
+                    .filter(|pid| *pid > 0 && row.state == State::Live && Some(*pid) == saved_pid);
+                Some((
+                    row.id,
+                    (
+                        Locator {
+                            host_epoch: info.epoch.clone(),
+                            generation: None,
+                            frame_socket: self.options.socket_dir.join("gterm-frames.sock"),
+                            host_terminal_id: Some(id.to_owned()),
+                            capabilities: Vec::new(),
+                        },
+                        pid,
+                    ),
+                ))
+            })
+            .collect()
     }
 
     /// The terminal's scrollback with its escape sequences. A terminal that is already
@@ -185,13 +263,39 @@ impl HostAttach {
     }
 }
 
-struct HostStream(FrameClient<UnixStream>);
+struct HostStream {
+    reader: OwnedReadHalf,
+    writer: Arc<HostWriter>,
+}
 
 impl FrameStream for HostStream {
     fn recv(&mut self) -> BoxFuture<'_, Result<HostFrame, FrameError>> {
         Box::pin(async move {
-            let (message, raw) = self.0.recv_raw().await?;
+            let (message, raw) = recv_raw(&mut self.reader).await?;
             Ok(HostFrame { message, raw })
+        })
+    }
+
+    fn control(&self) -> Option<Arc<dyn FrameControl>> {
+        Some(self.writer.clone())
+    }
+}
+
+struct HostWriter(Mutex<Option<OwnedWriteHalf>>);
+
+impl FrameControl for HostWriter {
+    fn send<'a>(&'a self, message: &'a ClientMessage) -> BoxFuture<'a, Result<(), FrameError>> {
+        Box::pin(async move {
+            let bytes = encode_frame(message)?;
+            let mut slot = self.0.lock().await;
+            // Cancellation after partial I/O drops the write half and leaves the
+            // slot empty, so another command cannot follow a truncated frame.
+            let mut writer = slot.take().ok_or(FrameError::Closed)?;
+            timeout(FRAME_START_DEADLINE, writer.write_all(&bytes))
+                .await
+                .map_err(|_| FrameError::Closed)??;
+            *slot = Some(writer);
+            Ok(())
         })
     }
 }

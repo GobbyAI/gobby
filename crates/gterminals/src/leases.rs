@@ -634,6 +634,31 @@ impl Registry {
             .is_some_and(|r| !r.finalized && r.viewer == Viewer::Gclient)
     }
 
+    pub(crate) async fn holder_info(
+        &self,
+        row: &crate::repository::Terminal,
+    ) -> Option<serde_json::Value> {
+        let state = self.state.lock().await;
+        let terminal = state.terminals.get(&row.id)?;
+        let id = terminal.view.holder?;
+        let record = terminal.records.get(&id)?;
+        let kind = match record.viewer {
+            Viewer::Web => "web",
+            Viewer::Gclient => "gclient",
+        };
+        Some(serde_json::json!({
+            "attachment_id": id.simple().to_string(),
+            "kind": kind,
+            "session_ref": row.session_id,
+        }))
+    }
+
+    pub(crate) async fn current_sizing(&self, terminal: Uuid) -> Option<Sizing> {
+        let state = self.state.lock().await;
+        let terminal = state.terminals.get(&terminal)?;
+        Some(terminal.sizing(terminal.view.sizing_owner))
+    }
+
     pub async fn snapshot(&self, terminal: Uuid) -> TerminalView {
         self.state
             .lock()

@@ -329,6 +329,98 @@ impl TerminalEffects for TerminalWsEffects {
         })
     }
 
+    fn inventory(
+        &self,
+        query: gobby_terminals::inventory::InventoryQuery,
+    ) -> BoxFuture<'_, Result<gobby_terminals::inventory::InventoryPage, EffectUnavailable>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| repository::inventory(tx, query).await)
+                .await
+                .map_err(|_| EffectUnavailable)
+        })
+    }
+
+    fn inventory_metadata<'a>(
+        &'a self,
+        rows: &'a [Terminal],
+    ) -> BoxFuture<'a, std::collections::HashMap<Uuid, gobby_terminals::inventory::InventoryMetadata>>
+    {
+        Box::pin(async move {
+            use gobby_terminals::inventory::InventoryMetadata;
+
+            let Some(host) = &self.host else {
+                return Default::default();
+            };
+            let locators = host.inventory_locators(rows).await;
+            let pids: serde_json::Map<_, _> = locators
+                .iter()
+                .filter_map(|(id, (_, pid))| Some((id.to_string(), json!((*pid)?))))
+                .collect();
+            let mut metadata: std::collections::HashMap<Uuid, InventoryMetadata> =
+                Default::default();
+            if !pids.is_empty()
+                && let Ok(reply) = self
+                    .invoke("terminal_inventory_processes", json!({"pids": pids}))
+                    .await
+            {
+                metadata = serde_json::from_value(reply).unwrap_or_default();
+            }
+            locators
+                .into_iter()
+                .map(|(id, (locator, _))| {
+                    let mut item = metadata.remove(&id).unwrap_or_default();
+                    item.locator = Some(locator);
+                    (id, item)
+                })
+                .collect()
+        })
+    }
+
+    fn resize<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        rows: u16,
+        cols: u16,
+    ) -> BoxFuture<'a, Result<(), EffectUnavailable>> {
+        Box::pin(async move {
+            let params = json!({
+                "terminal_id": terminal.id,
+                "host_epoch": terminal.host_epoch,
+                "attempt_generation": terminal.attempt_generation,
+                "rows": rows,
+                "cols": cols,
+            });
+            match self.invoke("resize_terminal", params).await {
+                Ok(reply) if reply["applied"] == true => Ok(()),
+                Ok(reply) => {
+                    tracing::warn!(terminal_id = %terminal.id, refusal = ?reply["refusal"], "terminal resize refused");
+                    Err(EffectUnavailable)
+                }
+                Err(error) => {
+                    tracing::warn!(terminal_id = %terminal.id, %error, "terminal resize worker failed");
+                    Err(EffectUnavailable)
+                }
+            }
+        })
+    }
+
+    fn record_dimensions_for<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        rows: u16,
+        cols: u16,
+    ) -> BoxFuture<'a, Result<(), EffectUnavailable>> {
+        Box::pin(async move {
+            self.pool
+                .transaction(None, async |tx| {
+                    repository::record_dimensions(tx, terminal, rows, cols).await
+                })
+                .await
+                .map_err(|_| EffectUnavailable)
+        })
+    }
+
     fn reopen_window(&self) -> Duration {
         self.host
             .as_ref()

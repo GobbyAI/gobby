@@ -1,7 +1,7 @@
-"""Terminal lifecycle ops a worker serves to the native terminal WebSocket family.
+"""Terminal ops a worker serves to the native terminal family.
 
 The native family validates the request, checks machine ownership, answers the client and
-publishes the terminal events, so neither op publishes one. Every domain module is imported
+publishes terminal events. Every domain module is imported
 at call time, so importing this module loads no other gobby module.
 """
 
@@ -14,10 +14,65 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+async def terminal_inventory_processes(pids: dict[str, object]) -> dict[str, dict[str, str]]:
+    """Resolve foreground commands and shell directories for host-verified process IDs."""
+    from gobby.terminals.foreground import foreground_commands, shell_cwds
+
+    verified = {
+        terminal_id: pid
+        for terminal_id, pid in pids.items()
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    }
+    commands = await asyncio.to_thread(foreground_commands, verified)
+    cwds = await asyncio.to_thread(shell_cwds, verified)
+    return {
+        terminal_id: {
+            **({"command": commands[terminal_id]} if terminal_id in commands else {}),
+            **({"cwd": cwds[terminal_id]} if terminal_id in cwds else {}),
+        }
+        for terminal_id in commands.keys() | cwds.keys()
+    }
+
+
 def _runner() -> Any:
     from gobby.worker.gate import current_owner
 
     return current_owner()
+
+
+async def resize_terminal(
+    terminal_id: str,
+    host_epoch: str | None,
+    attempt_generation: int,
+    rows: int,
+    cols: int,
+) -> dict[str, bool | str]:
+    """Resize the exact terminal attempt. The native family persists accepted dimensions."""
+    from gobby.terminals.host_client import HostCommandError
+    from gobby.terminals.operator_lane import run_on_operator_lane
+    from gobby.terminals.runtime import UnregisteredBackendError
+
+    runner = _runner()
+    manager = runner.terminal_manager
+    if manager is None or runner.terminal_runtime_registry is None:
+        return {"applied": False, "refusal": "runtime_unavailable"}
+    async with manager.settle_lock(terminal_id):
+        row = await run_on_operator_lane(manager.get, terminal_id)
+        if (
+            row is None
+            or row.state != "live"
+            or row.host_epoch != host_epoch
+            or row.attempt_generation != attempt_generation
+        ):
+            return {"applied": False, "refusal": "stale_terminal"}
+        try:
+            runtime = runner.terminal_runtime_registry.resolve(row.backend)
+            await runtime.resize(row, rows, cols)
+        except UnregisteredBackendError:
+            return {"applied": False, "refusal": "runtime_unavailable"}
+        except HostCommandError as exc:
+            return {"applied": False, "refusal": exc.error}
+    return {"applied": True}
 
 
 async def spawn_web_terminal(

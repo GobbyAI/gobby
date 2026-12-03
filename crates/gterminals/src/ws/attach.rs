@@ -17,7 +17,7 @@ use crate::turn_observer::TerminalTurnObserver;
 use crate::ws_protocol::is_falsy;
 
 /// The one host capability the daemon relays for a proxied pane.
-const THEME_CAPABILITY: &str = "terminal_theme";
+pub(super) const THEME_CAPABILITY: &str = "terminal_theme";
 
 pub(super) const OWNERSHIP_REASON: &str =
     "terminal machine ownership is not verified for this caller";
@@ -50,7 +50,7 @@ async fn bound_user(
 
 /// Check that the caller's user owns `machine`. The answer is the registry identity of
 /// the caller, nil for one bound to no user. The error is the refusal code.
-pub(super) async fn require_machine_owned(
+pub(crate) async fn require_machine_owned(
     effects: &dyn TerminalEffects,
     caller: &Caller,
     machine: Uuid,
@@ -189,14 +189,7 @@ pub(super) async fn attach(request: Request<'_>) -> Result<(), WsHandlerError> {
         ),
     };
     let view = lease.registry().snapshot(id).await;
-    // Only a web viewer takes the lease, and every holder attached to this row.
-    let holder = view.holder.map(|holder| {
-        json!({
-            "attachment_id": wire_id(holder),
-            "kind": "web",
-            "session_ref": row.session_id,
-        })
-    });
+    let holder = lease.registry().holder_info(&row).await;
     let accepted = json!({
         "type": "terminal_attach_result",
         "request_id": request_id,
@@ -291,6 +284,9 @@ fn hold(
             requester,
             proxied,
             pump: None,
+            frame: None,
+            theme_supported: false,
+            theme: None,
         },
     );
 }
@@ -327,6 +323,12 @@ fn start_pump(
     ) else {
         return;
     };
+    held.frame = stream.control();
+    held.theme_supported = proxied
+        .locator
+        .capabilities
+        .iter()
+        .any(|cap| cap == THEME_CAPABILITY);
     let task = pump(Arc::downgrade(lease), connection, relay, proxied, stream);
     held.pump = Some(AbortOnDrop::new(tokio::spawn(task)));
 }
@@ -361,6 +363,7 @@ pub(super) async fn detach(request: Request<'_>) -> Result<(), WsHandlerError> {
                 .await
                 .map_err(|_| WsHandlerError)?;
             if let Some(finalized) = finalized {
+                super::sizing::reelected(lease, token.terminal_id, finalized.sizing.as_ref()).await;
                 let event = finalized_event(token, "detach", &finalized);
                 lease
                     .publish_to(event, &[Arc::clone(&connection.sender)])

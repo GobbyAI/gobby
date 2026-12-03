@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from gobby.terminals import termination, web_spawn
+from gobby.terminals.host_client import HostCommandError
 from gobby.terminals.web_spawn import WebSpawnResult
 from gobby.worker.decode import DecodeError
 from gobby.worker.gate import owner_scope
@@ -130,3 +133,44 @@ def test_terminate_of_an_unknown_terminal_kills_nothing() -> None:
     answer = _call(_owner(), "terminate_terminal", {"terminal_id": "terminal"})
 
     assert answer == {"killed": False, "error": None}
+
+
+@pytest.mark.parametrize(
+    ("epoch", "failure", "expected", "calls"),
+    [
+        ("host-1", None, {"applied": True}, [(25, 90)]),
+        ("host-2", None, {"applied": False, "refusal": "stale_terminal"}, []),
+        ("host-1", "host_draining", {"applied": False, "refusal": "host_draining"}, [(25, 90)]),
+    ],
+)
+def test_resize_fences_attempt_and_reports_host_refusal(
+    epoch: str,
+    failure: str | None,
+    expected: dict[str, bool | str],
+    calls: list[tuple[int, int]],
+) -> None:
+    seen: list[tuple[int, int]] = []
+    row = SimpleNamespace(state="live", host_epoch="host-1", attempt_generation=3, backend="native")
+
+    @asynccontextmanager
+    async def settle_lock(terminal_id: str) -> AsyncIterator[None]:
+        assert terminal_id == "terminal-1"
+        yield
+
+    async def resize(terminal: object, rows: int, cols: int) -> None:
+        assert terminal is row
+        seen.append((rows, cols))
+        if failure:
+            raise HostCommandError(failure)
+
+    owner = _owner(row=row, runtime=SimpleNamespace(resize=resize))
+    owner.terminal_manager.settle_lock = settle_lock
+    params = {
+        "terminal_id": "terminal-1",
+        "host_epoch": epoch,
+        "attempt_generation": 3,
+        "rows": 25,
+        "cols": 90,
+    }
+    assert _call(owner, "resize_terminal", params) == expected
+    assert seen == calls

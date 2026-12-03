@@ -240,7 +240,24 @@ pub(super) async fn pump(
             End::Finalize(reason) => break reason,
             End::Settled => return,
             End::Lost => match link.reopen(&mut proxied).await {
-                Some(reopened) => stream = reopened,
+                Some(reopened) => {
+                    if let Some(lease) = link.lease.upgrade() {
+                        let theme_supported = proxied
+                            .locator
+                            .capabilities
+                            .iter()
+                            .any(|cap| cap == super::attach::THEME_CAPABILITY);
+                        super::sizing::restore_frame(
+                            &lease,
+                            connection,
+                            proxied.token,
+                            reopened.control(),
+                            theme_supported,
+                        )
+                        .await;
+                    }
+                    stream = reopened;
+                }
                 None => break "proxy_frame_eof",
             },
         }

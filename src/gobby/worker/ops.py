@@ -307,6 +307,22 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         func="gobby.worker.terminal_ops:terminate_terminal",
         params={"terminal_id": Str()},
     ),
+    DomainOp(
+        name="terminal_inventory_processes",
+        func="gobby.worker.terminal_ops:terminal_inventory_processes",
+        params={"pids": JsonObject()},
+    ),
+    DomainOp(
+        name="resize_terminal",
+        func="gobby.worker.terminal_ops:resize_terminal",
+        params={
+            "terminal_id": Str(),
+            "host_epoch": Optional(Str()),
+            "attempt_generation": Int(),
+            "rows": Int(),
+            "cols": Int(),
+        },
+    ),
 )
 
 OPS: Mapping[str, DomainOp] = _build(_REGISTRATIONS)

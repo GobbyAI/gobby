@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::control::Snapshot;
 use crate::family::LIFECYCLE_CAPACITY;
 use crate::frames::{ClientMessage, FrameError, RenderEncoding, ServerMessage};
-use crate::inventory::{InventoryPage, InventoryQuery};
+use crate::inventory::{InventoryMetadata, InventoryPage, InventoryQuery};
 use crate::leases::Registry;
 use crate::repository::Terminal;
 use crate::write::BoxFuture;
@@ -21,9 +21,12 @@ use crate::write::BoxFuture;
 mod attach;
 mod control;
 mod host;
+mod inventory;
 mod lifecycle;
 mod relay;
+mod sizing;
 
+pub(crate) use attach::require_machine_owned;
 pub use host::HostAttach;
 pub use lifecycle::TerminalWs;
 
@@ -137,6 +140,13 @@ pub trait TerminalEffects: Send + Sync + 'static {
         Box::pin(async { Err(EffectUnavailable) })
     }
 
+    fn inventory_metadata<'a>(
+        &'a self,
+        _rows: &'a [Terminal],
+    ) -> BoxFuture<'a, HashMap<Uuid, InventoryMetadata>> {
+        Box::pin(async { HashMap::new() })
+    }
+
     fn resize<'a>(
         &'a self,
         _terminal: &'a Terminal,
@@ -153,6 +163,15 @@ pub trait TerminalEffects: Send + Sync + 'static {
         _cols: u16,
     ) -> BoxFuture<'_, Result<(), EffectUnavailable>> {
         Box::pin(async { Err(EffectUnavailable) })
+    }
+
+    fn record_dimensions_for<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        rows: u16,
+        cols: u16,
+    ) -> BoxFuture<'a, Result<(), EffectUnavailable>> {
+        self.record_dimensions(terminal.id, rows, cols)
     }
 
     /// How long a relay waits for an upgraded host to answer before a lost frame
