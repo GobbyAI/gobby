@@ -1,6 +1,6 @@
 //! Per-key config validation: the carrier, its census, `validate_value` over
 //! Python's recorded per-key corpus, the validator ports' model-level and
-//! per-key cases, `json.rs` and `pystr` casefolding.
+//! per-key cases, `json.rs` and `pystr` case mappings.
 
 use std::collections::BTreeSet;
 
@@ -316,30 +316,32 @@ fn json_py_eq_and_float_repr() -> Result<()> {
 }
 
 #[test]
-fn pystr_casefold_matches_python_on_every_code_point() -> Result<()> {
+fn pystr_case_mappings_match_python_on_every_code_point() -> Result<()> {
     let fixture: Value = serde_json::from_str(CASEFOLD).context("parse casefold_python.json")?;
-    let folds = fixture
-        .get("folds")
-        .and_then(Value::as_object)
-        .context("folds")?;
     let recorded: BTreeSet<String> = array(&fixture, "d18")?
         .iter()
         .filter_map(|row| row.as_str().map(str::to_owned))
         .collect();
-    let mut mismatches = BTreeSet::new();
-    for code in (0..=0x10FFFFu32).filter(|code| !(0xD800..=0xDFFF).contains(code)) {
-        let character = char::from_u32(code).context("scalar value")?.to_string();
-        let expected = folds
-            .get(&format!("{code:04X}"))
-            .and_then(Value::as_str)
-            .unwrap_or(&character);
-        if pystr::casefold(&character) != expected {
-            mismatches.insert(format!("{code:04X}"));
+    for (name, mapping) in [
+        ("folds", pystr::casefold as fn(&str) -> String),
+        ("lowers", pystr::lower),
+    ] {
+        let python = fixture.get(name).and_then(Value::as_object).context(name)?;
+        let mut mismatches = BTreeSet::new();
+        for code in (0..=0x10FFFFu32).filter(|code| !(0xD800..=0xDFFF).contains(code)) {
+            let character = char::from_u32(code).context("scalar value")?.to_string();
+            let expected = python
+                .get(&format!("{code:04X}"))
+                .and_then(Value::as_str)
+                .unwrap_or(&character);
+            if mapping(&character) != expected {
+                mismatches.insert(format!("{code:04X}"));
+            }
         }
+        ensure!(
+            mismatches == recorded,
+            "{name} mismatches not recorded as D18 rows: {mismatches:?}"
+        );
     }
-    ensure!(
-        mismatches == recorded,
-        "casefold mismatches not recorded as D18 rows: {mismatches:?}"
-    );
     Ok(())
 }

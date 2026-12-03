@@ -81,10 +81,12 @@ fn validate_endpoint_url(value: &str, field: &str) -> Result<String, String> {
     Ok(normalized.to_string())
 }
 
-/// `SplitResult.port` does not raise: ASCII digits within 0 to 65535.
+/// `SplitResult.port` does not raise: ASCII digits within 0 to 65535, and no more of them
+/// than Python's `int` reads, leading zeros included.
 fn valid_port(port: &str) -> bool {
     let digits = port.trim_start_matches('0');
-    port.bytes().all(|byte| byte.is_ascii_digit())
+    port.len() <= 4300
+        && port.bytes().all(|byte| byte.is_ascii_digit())
         && (digits.is_empty() || digits.parse::<u32>().is_ok_and(|number| number <= 65535))
 }
 

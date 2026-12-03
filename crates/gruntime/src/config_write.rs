@@ -29,6 +29,8 @@ const EMBEDDING_STRUCTURE: [&str; 5] = [
     "ai.embeddings.query_prefix",
 ];
 const EMBEDDING_JOURNAL: &str = "ai.embeddings.switch_run";
+/// The proof an embedding switch leaves when it completes.
+const EMBEDDING_COMPLETED: &str = "ai.embeddings.completed_switch";
 
 /// Python's `EmbeddingSwitchJournalMutation`.
 struct ConfigMutation;
@@ -133,7 +135,7 @@ pub async fn commit(
     // Loaded now to keep a slow key derivation out of the locks. Only a write that meets a
     // secret needs the key, and that one tries again and reports the failure.
     let _ = store.preload().await;
-    pool.transaction(None, async |tx| apply(tx, store, write).await)
+    pool.transaction(None, async |tx| apply(tx, store, write, None).await)
         .await
 }
 
@@ -144,7 +146,39 @@ pub async fn commit_in(
     write: &ConfigWrite<'_>,
 ) -> Result<Committed, ConfigWriteError> {
     check_request(write)?;
-    apply(tx, store, write).await
+    apply(tx, store, write, None).await
+}
+
+/// Applies `patch` inside the caller's transaction for the embedding switch `run_id`, which
+/// must own the stored journal. It may name the keys only a switch changes, the journal and
+/// the completion proof.
+pub async fn commit_switch_in(
+    tx: &Transaction<'_>,
+    store: &SecretStore,
+    run_id: &str,
+    patch: &ConfigPatch,
+    expected_revision: i64,
+) -> Result<Committed, ConfigWriteError> {
+    let write = ConfigWrite {
+        patch,
+        expected_revision,
+        source: "embedding_switch",
+        allow_internal: true,
+        namespace: None,
+    };
+    check_request(&write)?;
+    let own = |key: &String| {
+        EMBEDDING_STRUCTURE.contains(&key.as_str())
+            || key == EMBEDDING_JOURNAL
+            || key == EMBEDDING_COMPLETED
+    };
+    if !patch.secrets.is_empty() || !patch.keys().all(own) {
+        return Err(invalid(
+            "Embedding switch owner may write only canonical embedding values".to_string(),
+            None,
+        ));
+    }
+    apply(tx, store, &write, Some(run_id)).await
 }
 
 /// Takes the mutation lock and the revision row's, then reads the stored config.
@@ -159,10 +193,12 @@ pub async fn locked_snapshot(
     })
 }
 
+/// Applies `write` for the embedding switch `switch`, or for any other writer.
 async fn apply(
     tx: &Transaction<'_>,
     store: &SecretStore,
     write: &ConfigWrite<'_>,
+    switch: Option<&str>,
 ) -> Result<Committed, ConfigWriteError> {
     let revision = locked_revision(tx).await?;
     if revision != write.expected_revision {
@@ -178,7 +214,7 @@ async fn apply(
         patch.to_mut().unset.extend(unnamed);
     }
     let patch = patch.as_ref();
-    admit(patch, &stored)?;
+    admit(patch, &stored, switch)?;
     let secrets = named_secrets(tx, store, patch, &stored).await;
     let accepted = validate_candidate(patch, &stored, secrets, write.allow_internal)?;
     let changed = effective_changes(patch, &accepted, &stored)?;
@@ -394,27 +430,51 @@ fn unnamed_keys(
     Ok(unnamed)
 }
 
-/// `_validate_embedding_admission` for every source but the switch itself.
-fn admit(patch: &ConfigPatch, stored: &StoredConfig) -> Result<(), ConfigWriteError> {
-    if !patch
-        .keys()
-        .any(|key| EMBEDDING_STRUCTURE.contains(&key.as_str()))
+/// Refuses a patch that an embedding switch's journal does not admit. `switch` is the run
+/// that writes, if one does.
+fn admit(
+    patch: &ConfigPatch,
+    stored: &StoredConfig,
+    switch: Option<&str>,
+) -> Result<(), ConfigWriteError> {
+    if switch.is_none()
+        && !patch
+            .keys()
+            .any(|key| EMBEDDING_STRUCTURE.contains(&key.as_str()))
     {
         return Ok(());
     }
+    let active = active_switch(stored)?;
+    if active == switch {
+        return Ok(());
+    }
+    Err(ConfigWriteError::Blocked(match (active, switch) {
+        (Some(run), None) => {
+            format!("Embedding switch {run} is active; config mutation is blocked")
+        }
+        (active, switch) => format!(
+            "Embedding switch owner mismatch: expected {}, got {}",
+            active.unwrap_or("none"),
+            switch.unwrap_or("none")
+        ),
+    }))
+}
+
+/// The run that owns the stored journal.
+fn active_switch(stored: &StoredConfig) -> Result<Option<&str>, ConfigWriteError> {
     let run = match stored.value(EMBEDDING_JOURNAL) {
-        None | Some(Json::Null) => return Ok(()),
+        None | Some(Json::Null) => return Ok(None),
         Some(Json::Object(entries)) => entries.iter().find_map(|(name, value)| match value {
             // `unknown` is what Python calls a run it cannot read.
-            Json::Str(run) if name == "run_id" && !run.is_empty() && run != "unknown" => Some(run),
+            Json::Str(run) if name == "run_id" && !run.is_empty() && run != "unknown" => {
+                Some(run.as_str())
+            }
             _ => None,
         }),
         Some(_) => None,
     };
-    Err(ConfigWriteError::Blocked(match run {
-        Some(run) => format!("Embedding switch {run} is active; config mutation is blocked"),
-        None => "Malformed embedding switch journal".to_string(),
-    }))
+    run.map(Some)
+        .ok_or_else(|| ConfigWriteError::Blocked("Malformed embedding switch journal".to_string()))
 }
 
 /// The secrets the patch newly points keys at, by normalized name. One that cannot be read

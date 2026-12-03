@@ -122,7 +122,12 @@ impl<'de> Visitor<'de> for Node<'_> {
         Ok(Json::Int(value.to_string()))
     }
 
-    fn visit_f64<E>(self, value: f64) -> Result<Json, E> {
+    /// The library rounds a whole number outside its 128-bit range to a float, so a finite
+    /// float that large is refused.
+    fn visit_f64<E: Error>(self, value: f64) -> Result<Json, E> {
+        if value.is_finite() && (value <= i128::MIN as f64 || value >= u128::MAX as f64) {
+            return Err(E::custom("the number is outside the 128-bit range"));
+        }
         Ok(Json::Float(value))
     }
 
