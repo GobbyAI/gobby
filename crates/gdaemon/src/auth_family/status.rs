@@ -161,7 +161,11 @@ fn cleared_cookie(now: OffsetDateTime) -> String {
 }
 
 /// Python's global handler answer for an uncaught error on `method path`.
-fn global_handler_answer(method: &str, path: &str, error: &anyhow::Error) -> Response<Body> {
+pub(crate) fn global_handler_answer(
+    method: &str,
+    path: &str,
+    error: &anyhow::Error,
+) -> Response<Body> {
     if pool_unavailable(error) {
         tracing::warn!(
             method,

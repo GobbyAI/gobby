@@ -37,8 +37,8 @@ use sha2::{Digest, Sha256};
 
 use super::corpus::{Case, parse_case};
 use super::differential::{Extras, Verdict, run_differential};
-use super::open_window;
 use super::platform_http::case_target;
+use super::{expanded, open_window};
 use crate::fixture_database::ready_database;
 
 /// The recorded list, mint and revoke cases, the class B one included.
@@ -311,7 +311,10 @@ fn recorded_key_cases_replay_natively() {
         if let Some((name, value)) = header {
             case.request.as_mut().expect("a request")["headers"][name] = json!(value);
         }
-        let recorded = case.response.clone().expect("a recorded response");
+        // The proxy leg serves the recording with each normalized token, such as a minted
+        // key's `@uuid:1@`, re-expanded to a raw value its normalizer reads back.
+        let window = open_window();
+        let recorded = expanded(case.response.clone().expect("a recorded response"), &window);
         let outcome = runtime.block_on(async {
             let target = case_target(&case, &recorded).await;
             let verdict = run_differential(
@@ -319,7 +322,7 @@ fn recorded_key_cases_replay_natively() {
                 &families,
                 target.addr,
                 home.path(),
-                &open_window(),
+                &window,
                 Extras::default(),
                 Extras::default(),
             )

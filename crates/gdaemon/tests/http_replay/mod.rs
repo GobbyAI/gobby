@@ -688,7 +688,7 @@ fn self_side_effects(case: &Case, window: &Window) -> Result<Vec<Value>, DriverE
 /// N seconds after it, so the ranks come back in order. Every other value, masks included, is kept.
 /// `@pattern@` sits inside a string, not as the whole of it, and is expanded by
 /// [`with_pattern_samples`] instead.
-fn expanded(value: Value, window: &Window) -> Value {
+pub(crate) fn expanded(value: Value, window: &Window) -> Value {
     let mut sequence = 0_u64;
     expand_value(value, window, &mut sequence)
 }
