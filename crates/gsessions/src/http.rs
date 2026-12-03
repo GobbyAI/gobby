@@ -6,7 +6,6 @@
 //! another project is refused before any hub access, and an absent one takes the
 //! verified project, so a confined caller never resolves a project from `cwd`.
 
-use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,9 +71,10 @@ pub struct ReadServices {
     pub variables: Arc<dyn SessionVariablesRead>,
     pub commits: Arc<dyn CommitCountRead>,
     pub checkouts: Arc<dyn CheckoutRead>,
-    /// `context_window_overrides` of the server config, then of the services config.
-    pub server_overrides: Option<BTreeMap<String, i32>>,
-    pub services_overrides: Option<BTreeMap<String, i32>>,
+    /// `context_window_overrides` of the server config, then of the services config, each
+    /// in configured order.
+    pub server_overrides: Option<Vec<(String, i32)>>,
+    pub services_overrides: Option<Vec<(String, i32)>>,
 }
 
 /// The list, usage, detail, changes and diff routes. The family mounts none of them yet.
@@ -398,8 +398,8 @@ async fn detail_route(
         commits: &*reads.commits,
     };
     let overrides = ContextOverrides {
-        server: reads.server_overrides.as_ref(),
-        services: reads.services_overrides.as_ref(),
+        server: reads.server_overrides.as_deref(),
+        services: reads.services_overrides.as_deref(),
     };
     match session_detail(&reads.pool, id, scope, overrides, &owners).await {
         Ok(Some(session)) => {

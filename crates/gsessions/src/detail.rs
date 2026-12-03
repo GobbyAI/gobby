@@ -17,13 +17,13 @@ use crate::owner::{DetailOwners, internal};
 use crate::ports::ProjectScope;
 use crate::store::session_row;
 
-/// The configured context windows by model substring. The first match wins, in the
-/// key order the configuration store reads them in.
+/// The configured context windows by model substring, in configured order: the first
+/// match wins, so a map that sorts its keys cannot hold them.
 #[derive(Default)]
 pub struct ContextOverrides<'a> {
-    pub server: Option<&'a BTreeMap<String, i32>>,
+    pub server: Overrides<'a>,
     /// Read only when there is no `server` configuration.
-    pub services: Option<&'a BTreeMap<String, i32>>,
+    pub services: Overrides<'a>,
 }
 
 /// One session with its task refs, effective context window and activity counts. A
@@ -129,7 +129,7 @@ async fn variables(
     }
 }
 
-type Overrides<'a> = Option<&'a BTreeMap<String, i32>>;
+type Overrides<'a> = Option<&'a [(String, i32)]>;
 
 /// Python's `effective_context_window_for_session`. Its provider catalog and model
 /// registry lookup, between the configured override and the stored window, has no
@@ -251,9 +251,7 @@ fn model_override(model: &str, overrides: Overrides<'_>) -> Option<i32> {
     let model = model.to_lowercase();
     overrides?
         .iter()
-        .find(|(key, window)| {
-            !key.is_empty() && **window > 0 && model.contains(&key.to_lowercase())
-        })
+        .find(|(key, window)| !key.is_empty() && *window > 0 && model.contains(&key.to_lowercase()))
         .map(|(_, window)| *window)
 }
 
@@ -614,12 +612,17 @@ mod tests {
 
     #[test]
     fn configured_windows_match_python() {
-        let overrides = BTreeMap::from([
+        let overrides = [
             ("a-zero".to_owned(), 0),
             ("gemini-3".to_owned(), 5_000),
             ("synthetic".to_owned(), 7_000),
-        ]);
+            ("alpha-pro".to_owned(), 200_000),
+            ("alpha".to_owned(), 50_000),
+        ];
         for (model, expected) in [
+            // The configured order decides between overlapping keys.
+            ("alpha-pro", Some(200_000)),
+            ("alpha-mini", Some(50_000)),
             ("Synthetic-Large", Some(7_000)),
             ("synthetic[1m]", Some(1_000_000)),
             ("synthetic[context_1M]", Some(1_000_000)),

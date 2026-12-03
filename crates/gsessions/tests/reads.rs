@@ -833,8 +833,12 @@ INSERT INTO token_events (session_id, project_id, source, origin, event_at, cont
         fixture
             .defaults
             .insert("context_window".into(), json!(61_000));
-        let server = BTreeMap::from([("context-fixture".into(), 96_000)]);
-        let services = BTreeMap::from([("context-fixture".into(), 98_000)]);
+        // The configured order puts the specific key first; sorted keys would not.
+        let server = [
+            ("context-fixture".to_owned(), 96_000),
+            ("context".to_owned(), 40_000),
+        ];
+        let services = [("context-fixture".to_owned(), 98_000)];
         let both = || ContextOverrides {
             server: Some(&server),
             services: Some(&services),
@@ -940,7 +944,7 @@ UPDATE sessions SET is_local = true, model = 'endpoint:metal/resolved-model', co
             .insert("context_window".into(), json!(28_000));
         let found = detail(pool, &fixture, ContextOverrides::default()).await?;
         assert_eq!(found.session.context_window, Some(28_000));
-        let server = BTreeMap::from([("resolved-model".into(), 26_000)]);
+        let server = [("resolved-model".to_owned(), 26_000)];
         let override_only = || ContextOverrides {
             server: Some(&server),
             services: None,
