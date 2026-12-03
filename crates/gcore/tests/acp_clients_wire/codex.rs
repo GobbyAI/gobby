@@ -1,11 +1,11 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_core::acp::codex::{
-    CodexCallbacks, CodexClient, CodexConnectionState, CodexLaunchOptions, CodexThreadOptions,
-    CodexTurnOptions,
+    CodexCallbacks, CodexClient, CodexConnectionState, CodexLaunchOptions, CodexNotification,
+    CodexNotificationCallback, CodexThreadOptions, CodexTurnOptions,
 };
 use gobby_core::acp::{CallbackError, ClientError, SessionId};
 use serde_json::{Value, json};
@@ -14,6 +14,340 @@ use super::fixtures::{Fixture, PROMPT, document, python, repo};
 
 const APPROVAL: &str = "item/commandExecution/requestApproval";
 const LOGIN_VALUE: &str = "agent-wire-login-value";
+
+type ReceivedNotifications = Arc<Mutex<Vec<(&'static str, CodexNotification)>>>;
+
+fn collect_notifications(
+    received: &ReceivedNotifications,
+    subscriber: &'static str,
+) -> CodexNotificationCallback {
+    let received = Arc::clone(received);
+    Arc::new(move |event| {
+        let received = Arc::clone(&received);
+        Box::pin(async move {
+            received.lock().unwrap().push((subscriber, event));
+            Ok(())
+        })
+    })
+}
+
+#[tokio::test]
+async fn codex_notification_subscriptions_run_global_first_and_remove_individually() {
+    let fixture = Fixture::new("codex_thread_turn");
+    let options = scripted_options(
+        &fixture,
+        r#"
+for sequence in (1, 2):
+    status = request("account/status")
+    send({"method": "synthetic/matched", "params": {"sequence": sequence}})
+    send({"method": "synthetic/unmatched", "params": {"sequence": sequence}})
+    reply(status, {})
+"#,
+    );
+    let received = ReceivedNotifications::default();
+    let callbacks = CodexCallbacks {
+        notification: Some(collect_notifications(&received, "global")),
+        ..CodexCallbacks::default()
+    };
+    let client = connect(options, callbacks).await;
+    let first = client.add_notification_handler(
+        "synthetic/matched",
+        collect_notifications(&received, "first"),
+    );
+    client.add_notification_handler(
+        "synthetic/matched",
+        collect_notifications(&received, "second"),
+    );
+    client.account_status().await.unwrap();
+    client.remove_notification_handler(first);
+    client.account_status().await.unwrap();
+    client.stop().await.unwrap();
+
+    let entries = received.lock().unwrap();
+    let deliveries: Vec<_> = entries
+        .iter()
+        .map(|(name, event)| {
+            (
+                *name,
+                event.method.as_str(),
+                event.params["sequence"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        deliveries,
+        [
+            ("global", "synthetic/matched", Some(1)),
+            ("first", "synthetic/matched", Some(1)),
+            ("second", "synthetic/matched", Some(1)),
+            ("global", "synthetic/unmatched", Some(1)),
+            ("global", "synthetic/matched", Some(2)),
+            ("second", "synthetic/matched", Some(2)),
+            ("global", "synthetic/unmatched", Some(2)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn codex_registers_approval_and_request_handlers_after_connect() {
+    let fixture = Fixture::new("codex_thread_turn");
+    let options = scripted_options(
+        &fixture,
+        r#"
+approval = "item/commandExecution/requestApproval"
+for methods in ((approval, "synthetic/late"), ("synthetic/late",)):
+    status = request("account/status")
+    responses = []
+    for method in methods:
+        send({"id": method, "method": method, "params": {}})
+        responses.append(read())
+    reply(status, {"responses": responses})
+"#,
+    );
+    let client = connect(options, CodexCallbacks::default()).await;
+    client.register_approval_handler(Arc::new(|method, params| {
+        Box::pin(
+            async move { Ok(json!({"decision": "decline", "method": method, "params": params})) },
+        )
+    }));
+    client.register_request_handler(
+        "synthetic/late",
+        Arc::new(|params| Box::pin(async move { Ok(params) })),
+    );
+    let registered = client.account_status().await.unwrap();
+    assert_eq!(
+        registered["responses"],
+        json!([
+            {"jsonrpc": "2.0", "id": APPROVAL, "result": {
+                "decision": "decline", "method": APPROVAL, "params": {"_gobby_request_id": APPROVAL}
+            }},
+            {"jsonrpc": "2.0", "id": "synthetic/late", "result": {"_gobby_request_id": "synthetic/late"}},
+        ])
+    );
+    client.remove_request_handler("synthetic/late");
+    let removed = client.account_status().await.unwrap();
+    assert_eq!(
+        removed["responses"],
+        json!([{"jsonrpc": "2.0", "id": "synthetic/late", "result": {
+            "decision": "decline", "method": "synthetic/late",
+            "params": {"_gobby_request_id": "synthetic/late"}
+        }}])
+    );
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_enriches_notifications_and_retires_cached_context() {
+    let fixture = Fixture::new("codex_thread_turn");
+    let options = scripted_options(
+        &fixture,
+        r#"
+def notify(method, **params):
+    send({"method": method, "params": params})
+start = request("thread/start")
+assert start["params"] == {"cwd": "synthetic-cwd"}
+notify("thread/started", thread={"id": "thread-1", "cwd": "synthetic-cwd"})
+reply(start, {"thread": {"id": "thread-1", "cwd": "synthetic-cwd"}})
+turn = request("turn/start")
+notify("turn/started", threadId="thread-1", turn={"id": "turn-1"})
+reply(turn, {"turn": {"id": "turn-1", "status": "inProgress"}})
+sync = request("account/status")
+notify("turn/completed", threadId="thread-1", turn={"id": "turn-1", "status": "completed"})
+notify("turn/started", threadId="thread-1", turn={"id": "turn-1"})
+notify("thread/archive", threadId="thread-1")
+notify("thread/started", thread={"id": "thread-1"})
+notify("thread/started", thread={"id": "thread-2", "cwd": "second-cwd"})
+notify("thread/closed", threadId="thread-2")
+notify("synthetic/after-close", threadId="thread-2")
+reply(sync, {})
+"#,
+    );
+    let received = ReceivedNotifications::default();
+    let client = connect(
+        options,
+        CodexCallbacks {
+            notification: Some(collect_notifications(&received, "global")),
+            ..CodexCallbacks::default()
+        },
+    )
+    .await;
+    let context = json!({"terminal_id": "synthetic-terminal"});
+    let thread = client
+        .start_thread(CodexThreadOptions {
+            cwd: Some("synthetic-cwd".into()),
+            terminal_context: Some(context.clone()),
+            ..CodexThreadOptions::default()
+        })
+        .await
+        .unwrap();
+    client
+        .start_turn(
+            &thread.id,
+            CodexTurnOptions {
+                prompt: "synthetic user prompt".into(),
+                ..CodexTurnOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.account_status().await.unwrap();
+    client.stop().await.unwrap();
+
+    let entries = received.lock().unwrap();
+    let [
+        (_, started),
+        (_, turn),
+        _,
+        (_, after_turn),
+        (_, archived),
+        (_, after_archive),
+        _,
+        (_, closed),
+        (_, after_close),
+    ] = entries.as_slice()
+    else {
+        panic!("expected nine notifications, got {}", entries.len());
+    };
+    assert_eq!(started.params["terminal_context"], context);
+    assert_eq!(turn.params["cwd"], "synthetic-cwd");
+    assert_eq!(turn.params["prompt"], "synthetic user prompt");
+    assert!(after_turn.params.get("prompt").is_none());
+    assert_eq!(archived.params["cwd"], "synthetic-cwd");
+    assert!(after_archive.params.get("cwd").is_none());
+    assert!(after_archive.params.get("terminal_context").is_none());
+    assert_eq!(closed.params["cwd"], "second-cwd");
+    assert!(after_close.params.get("cwd").is_none());
+}
+
+#[tokio::test]
+async fn codex_preserves_thread_metadata_and_structured_turn_errors() {
+    let fixture = Fixture::new("codex_thread_turn");
+    let options = scripted_options(
+        &fixture,
+        r#"
+reply(request("thread/start"), {"thread": {"id": "thread-1", "modelProvider": "synthetic-provider", "createdAt": 1234567890, "path": "/synthetic/transcript"}})
+reply(request("thread/resume"), {"thread": {"id": "thread-2"}})
+reply(request("turn/start"), {"turn": {"id": "turn-1", "status": "failed", "error": {"message": "synthetic error", "details": {"code": 42}}}})
+"#,
+    );
+    let client = connect(options, CodexCallbacks::default()).await;
+    let started = client
+        .start_thread(CodexThreadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(started.model_provider, "synthetic-provider");
+    assert_eq!(started.created_at, 1_234_567_890);
+    assert_eq!(started.path.as_deref(), Some("/synthetic/transcript"));
+    let resumed = client
+        .resume_thread(&SessionId("thread-2".into()))
+        .await
+        .unwrap();
+    assert_eq!(resumed.model_provider, "openai");
+    assert_eq!(resumed.created_at, 0);
+    assert_eq!(resumed.path, None);
+    let turn = client
+        .start_turn(
+            &started.id,
+            CodexTurnOptions {
+                prompt: "fixture".into(),
+                ..CodexTurnOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        turn.error,
+        Some(json!({"message": "synthetic error", "details": {"code": 42}}))
+    );
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_yields_terminal_failures_before_returning_the_error() {
+    let fixture = Fixture::new("codex_thread_turn");
+    let options = scripted_options(
+        &fixture,
+        r#"
+cases = [
+    ("turn/failed", {"error": "explicit failure"}),
+    ("turn/completed", {"turn": {"id": "turn-1", "error": "completion failure"}}),
+    ("turn/completed", {"turn": {"id": "turn-1", "status": "error"}}),
+    ("turn/completed", {"turn": {"id": "turn-1", "status": "failed"}}),
+    ("thread/closed", {}),
+]
+for method, params in cases:
+    reply(request("turn/start"), {"turn": {"id": "turn-1", "status": "inProgress"}})
+    send({"method": method, "params": {"threadId": "thread-1", **params}})
+reply(request("account/status"), {})
+"#,
+    );
+    let client = connect(options, CodexCallbacks::default()).await;
+    for (method, diagnostic) in [
+        ("turn/failed", "Codex turn failed: explicit failure"),
+        ("turn/completed", "Codex turn failed: completion failure"),
+        ("turn/completed", "Codex turn failed with status error"),
+        ("turn/completed", "Codex turn failed with status failed"),
+        (
+            "thread/closed",
+            "Codex thread thread-1 closed before turn completed",
+        ),
+    ] {
+        let mut run = client
+            .run_turn(
+                &SessionId("thread-1".into()),
+                CodexTurnOptions {
+                    prompt: "fixture".into(),
+                    ..CodexTurnOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.next().await.unwrap().unwrap().method, method);
+        let error = run.next().await.unwrap().unwrap_err().to_string();
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(run.next().await.is_none());
+    }
+    client.account_status().await.unwrap();
+    client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_run_drains_buffered_events_before_provider_eof() {
+    let fixture = Fixture::new("codex_thread_turn");
+    let options = scripted_options(
+        &fixture,
+        r#"
+reply(request("turn/start"), {"turn": {"id": "turn-1", "status": "inProgress"}})
+for delta in ("first", "second"):
+    send({"method": "item/agentMessage/delta", "params": {"threadId": "thread-1", "turnId": "turn-1", "delta": delta}})
+request("account/status")
+"#,
+    );
+    let client = connect(options, CodexCallbacks::default()).await;
+    let mut run = client
+        .run_turn(
+            &SessionId("thread-1".into()),
+            CodexTurnOptions {
+                prompt: "fixture".into(),
+                ..CodexTurnOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.account_status().await,
+        Err(ClientError::UnexpectedEof(_))
+    ));
+    for expected in ["first", "second"] {
+        assert_eq!(run.next().await.unwrap().unwrap().params["delta"], expected);
+    }
+    assert!(matches!(
+        run.next().await,
+        Some(Err(ClientError::UnexpectedEof(_)))
+    ));
+    assert!(run.next().await.is_none());
+    client.stop().await.unwrap();
+}
 
 fn recording_options(fixture: &Fixture) -> CodexLaunchOptions {
     CodexLaunchOptions {

@@ -26,16 +26,23 @@ pub struct CodexLaunchOptions {
 
 pub type CodexRequestCallback = Arc<dyn Fn(Value) -> CallbackFuture<Value> + Send + Sync>;
 pub type CodexApprovalCallback = Arc<dyn Fn(String, Value) -> CallbackFuture<Value> + Send + Sync>;
+pub type CodexNotificationCallback =
+    Arc<dyn Fn(CodexNotification) -> CallbackFuture<()> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodexSubscription(u64);
 
 #[derive(Default)]
 pub struct CodexCallbacks {
     pub requests: BTreeMap<String, CodexRequestCallback>,
     pub approval: Option<CodexApprovalCallback>,
+    pub notification: Option<CodexNotificationCallback>,
 }
 
 #[derive(Default)]
 pub struct CodexThreadOptions {
     pub cwd: Option<PathBuf>,
+    pub terminal_context: Option<Value>,
     pub model: Option<String>,
     pub approval_policy: Option<String>,
     pub sandbox: Option<String>,
@@ -57,6 +64,9 @@ pub struct CodexTurnOptions {
 pub struct CodexThread {
     pub id: SessionId,
     pub preview: String,
+    pub model_provider: String,
+    pub created_at: i64,
+    pub path: Option<String>,
     pub ephemeral: bool,
 }
 
@@ -74,7 +84,7 @@ pub struct CodexTurn {
     pub thread_id: SessionId,
     pub status: String,
     pub items: Vec<Value>,
-    pub error: Option<String>,
+    pub error: Option<Value>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -99,6 +109,22 @@ impl CodexClient {
     pub fn state(&self) -> CodexConnectionState {
         CodexConnectionState::Disconnected
     }
+
+    pub fn add_notification_handler(
+        &self,
+        _method: &str,
+        _handler: CodexNotificationCallback,
+    ) -> CodexSubscription {
+        CodexSubscription(0)
+    }
+
+    pub fn remove_notification_handler(&self, _subscription: CodexSubscription) {}
+
+    pub fn register_approval_handler(&self, _handler: CodexApprovalCallback) {}
+
+    pub fn register_request_handler(&self, _method: &str, _handler: CodexRequestCallback) {}
+
+    pub fn remove_request_handler(&self, _method: &str) {}
 
     pub async fn start_thread(
         &self,
