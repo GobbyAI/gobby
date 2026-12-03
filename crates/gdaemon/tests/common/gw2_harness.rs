@@ -48,7 +48,7 @@ const PROTOCOL: &str = "2025-06-18";
 /// The JSON-RPC id of the gmcp driver's one `tools/call`, the recorder's call id.
 const STDIO_CALL_ID: u64 = 2;
 /// How long one whole gmcp driver exchange may take, from the spawn to the reply.
-const STDIO_REPLY: Duration = Duration::from_secs(120);
+pub const STDIO_REPLY: Duration = Duration::from_secs(120);
 /// How long a session token the gmcp driver mints stays valid, in seconds.
 const SESSION_TOKEN_TTL: i64 = 3600;
 /// The Gobby home's store of session-bound credentials, which gmcp reads for its CLI process.
@@ -766,21 +766,14 @@ impl GmcpStdio {
             .unwrap_or_else(|error| panic!("the {name} call: {error}"))
     }
 
-    /// `program` as a stdio MCP server of this harness, started in `cwd`: an environment of
-    /// the daemon's home, the test fence and the daemon's front door only, as the contract
-    /// recorder starts its stdio wrapper.
+    /// `program` as a stdio MCP server of this harness, started in `cwd`.
     fn stdio_command(&self, program: &Path, cwd: &Path) -> Command {
-        let home = self.0.gobby_home();
-        let mut command = Command::new(program);
-        command
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("GOBBY_HOME", &home)
-            .env("GOBBY_TEST_PROTECT", "1")
-            .env("GOBBY_DAEMON_URL", self.0.daemon.front_door());
-        command
+        stdio_server(
+            program,
+            &self.0.gobby_home(),
+            cwd,
+            &self.0.daemon.front_door(),
+        )
     }
 
     /// Replays one recorded stdio case, given as its raw JSON, as the contract recorder sent
@@ -867,6 +860,22 @@ impl GmcpStdio {
             .ok_or_else(|| format!("{name}: no tool"))?;
         Ok(self.call(tool, &invocation["arguments"], binding))
     }
+}
+
+/// `program` as a stdio MCP server of the daemon at `daemon_url`, started in `cwd`: an
+/// environment of the Gobby home `home`, the test fence and the daemon's front door only, as
+/// the contract recorder starts its stdio wrapper.
+pub fn stdio_server(program: &Path, home: &Path, cwd: &Path, daemon_url: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("GOBBY_HOME", home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("GOBBY_DAEMON_URL", daemon_url);
+    command
 }
 
 /// A stdio server's process, killed and reaped when dropped.
@@ -986,7 +995,7 @@ fn stdio_reply(
 
 /// The workspace-built `gmcp` beside this run's `gdaemon`. It is built before the tests run,
 /// because a build inside a test waits on the target directory's lock.
-fn gmcp_binary() -> PathBuf {
+pub fn gmcp_binary() -> PathBuf {
     let gmcp = Path::new(GDAEMON).with_file_name("gmcp");
     assert!(
         gmcp.is_file(),
