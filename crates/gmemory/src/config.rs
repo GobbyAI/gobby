@@ -148,8 +148,13 @@ impl SearchSettings {
         self.number("memory.access_debounce_seconds", 60.0)
     }
 
-    pub fn rrf_k(&self) -> f64 {
-        self.number("databases.falkordb.rrf_k", 60.0)
+    pub fn rrf_k(&self, graph_active: bool) -> f64 {
+        const DEFAULT_RRF_K: f64 = 60.0;
+        if graph_active {
+            self.number("databases.falkordb.rrf_k", DEFAULT_RRF_K)
+        } else {
+            DEFAULT_RRF_K
+        }
     }
 
     fn string(&self, key: &str, default: &str) -> String {

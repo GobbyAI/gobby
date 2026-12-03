@@ -129,6 +129,29 @@ pub fn search_with_timeout(
     request: SearchRequest,
     timeout: Duration,
 ) -> anyhow::Result<Vec<SearchHit>> {
+    let data = search_response(config, collection, request, timeout)?;
+    Ok(response_hits(&data).filter_map(parse_search_hit).collect())
+}
+
+/// Search for scored point IDs without narrowing the response scores to `f32`.
+pub fn search_scores_with_timeout(
+    config: &QdrantConfig,
+    collection: &str,
+    request: SearchRequest,
+    timeout: Duration,
+) -> anyhow::Result<Vec<(String, f64)>> {
+    let data = search_response(config, collection, request, timeout)?;
+    Ok(response_hits(&data)
+        .filter_map(parse_search_score)
+        .collect())
+}
+
+fn search_response(
+    config: &QdrantConfig,
+    collection: &str,
+    request: SearchRequest,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
     let request_path = format!("{}/points/search", collection_request_path(collection));
     let req = qdrant_request(config, reqwest::Method::POST, &request_path)?.timeout(timeout);
 
@@ -154,19 +177,14 @@ pub fn search_with_timeout(
         .into());
     }
 
-    let data: Value = resp.json()?;
-    let hits = data
-        .get("result")
-        .and_then(Value::as_array)
-        .map(|results| {
-            results
-                .iter()
-                .filter_map(parse_search_hit)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    Ok(resp.json()?)
+}
 
-    Ok(hits)
+fn response_hits(data: &Value) -> impl Iterator<Item = &Value> {
+    data.get("result")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
 }
 
 /// Retrieve raw vectors with a typed HTTP error for a missing collection.
@@ -592,15 +610,24 @@ fn parse_upsert_result(data: &Value) -> anyhow::Result<UpsertResult> {
 }
 
 fn parse_search_hit(hit: &Value) -> Option<SearchHit> {
-    let id = parse_point_id(hit.get("id")?)?;
-    let score = hit.get("score")?.as_f64()? as f32;
+    let (id, score) = parse_search_score(hit)?;
     let payload = hit
         .get("payload")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
 
-    Some(SearchHit { id, score, payload })
+    Some(SearchHit {
+        id,
+        score: score as f32,
+        payload,
+    })
+}
+
+fn parse_search_score(hit: &Value) -> Option<(String, f64)> {
+    let id = parse_point_id(hit.get("id")?)?;
+    let score = hit.get("score")?.as_f64()?;
+    Some((id, score))
 }
 
 fn parse_point_id(id: &Value) -> Option<String> {

@@ -75,15 +75,11 @@ pub(super) async fn semantic(
         filter,
     };
     match tokio::task::spawn_blocking(move || {
-        qdrant::search_with_timeout(&config, &collection, request, VECTOR_TIMEOUT)
+        qdrant::search_scores_with_timeout(&config, &collection, request, VECTOR_TIMEOUT)
     })
     .await
     {
-        Ok(Ok(hits)) => Some(
-            hits.into_iter()
-                .map(|hit| (hit.id, f64::from(hit.score)))
-                .collect(),
-        ),
+        Ok(Ok(hits)) => Some(hits),
         _ => {
             log::info!("Memory vector search unavailable, using other search legs");
             None

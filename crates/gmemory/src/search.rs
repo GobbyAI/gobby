@@ -89,7 +89,7 @@ pub(crate) async fn search(store: &MemoryStore, request: &Search<'_>) -> Result<
                 vector: &vector,
                 graph: graph.as_ref(),
                 embedding: &embedding,
-                rrf_k: settings.rrf_k(),
+                rrf_k: settings.rrf_k(graph.is_some()),
                 half_life: settings.memory_half_life(),
             },
         )

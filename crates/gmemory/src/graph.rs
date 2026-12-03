@@ -327,14 +327,13 @@ impl GraphReader {
         let result = self.traverse(request, seeds, query);
         if let Ok(mut breaker) = self.breaker.lock() {
             match &result {
-                Ok(_) => *breaker = TraversalBreaker::default(),
+                Ok(_) | Err(GraphQueryError::Unavailable) => *breaker = TraversalBreaker::default(),
                 Err(GraphQueryError::Timeout) => {
                     breaker.timeouts = breaker.timeouts.saturating_add(1);
                     if breaker.timeouts >= 3 {
                         breaker.disabled_until = Some(clock() + Duration::from_secs(60));
                     }
                 }
-                Err(GraphQueryError::Unavailable) => {}
             }
         }
         result.unwrap_or_default()
