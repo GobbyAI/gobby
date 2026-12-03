@@ -5,10 +5,23 @@
 //! that includes spawn. Its owned child is killed and reaped on timeout or caller
 //! cancellation.
 
+mod control;
+mod spawn;
+mod stream;
+
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::oneshot;
+
+use control::Control;
+use spawn::SpawnPlan;
+use stream::Report;
+
+pub use spawn::spawn_environment;
 
 /// Byte size of each chunk `DaemonGit::stream_bytes` hands its consumer (`daemon_git.py:83`).
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -78,7 +91,7 @@ pub enum SpawnFailure {
     MissingCwd(PathBuf),
     /// The executable did not resolve on the effective PATH (`spawn.py:57-71`).
     MissingExecutable(String),
-    /// Any other launch error, as the OS reported it.
+    /// Any other launch or worker I/O error, as the OS reported it.
     Os(String),
 }
 
@@ -145,8 +158,32 @@ impl DaemonGit {
 
     /// Run one command to completion and return its full stdout and stderr.
     pub async fn run(&self, request: GitRequest) -> GitOutcome {
-        let _ = (&self.base_env, request);
-        GitOutcome::SpawnFailed(SpawnFailure::Os(String::new()))
+        let GitRequest {
+            args,
+            cwd,
+            timeout,
+            env,
+            stdin,
+        } = request;
+        let (plan, control) = match self.prepare(args, &cwd, timeout, env.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(outcome) => return outcome,
+        };
+        let worker = Arc::clone(&control);
+        let report = launch(move || stream::run_worker(&plan, stdin, &worker));
+        match control::finish(&control, timeout, report).await {
+            Ok(Report::Exited {
+                code,
+                output,
+                stderr,
+            }) => GitOutcome::Exited {
+                code,
+                stdout: output,
+                stderr,
+            },
+            Ok(Report::SpawnFailed(failure)) => GitOutcome::SpawnFailed(failure),
+            Err(outcome) => outcome,
+        }
     }
 
     /// Spool stdout, then feed `consume` fixed-size chunks only after a zero exit.
@@ -157,8 +194,68 @@ impl DaemonGit {
         request: GitRequest,
         consume: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<GitOutcome, E> {
-        let _ = (&self.base_env, request, consume);
-        Ok(GitOutcome::SpawnFailed(SpawnFailure::Os(String::new())))
+        let GitRequest {
+            args,
+            cwd,
+            timeout,
+            env,
+            ..
+        } = request;
+        let (plan, control) = match self.prepare(args, &cwd, timeout, env.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(outcome) => return Ok(outcome),
+        };
+        let worker = Arc::clone(&control);
+        let report = launch(move || stream::stream_worker(&plan, &worker));
+        let (code, mut stdout, stderr) = match control::finish(&control, timeout, report).await {
+            Ok(Report::Exited {
+                code,
+                output,
+                stderr,
+            }) => (code, output, stderr),
+            Ok(Report::SpawnFailed(failure)) => return Ok(GitOutcome::SpawnFailed(failure)),
+            Err(outcome) => return Ok(outcome),
+        };
+        if code == 0 {
+            match stream::consume_spool(&control, &mut stdout, consume) {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    let diagnostic = control.expired_diagnostic().unwrap_or_default();
+                    let stderr = format!("Git timed out: {diagnostic} cleanup_seconds=0.000");
+                    return Ok(GitOutcome::TimedOut { timeout, stderr });
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(error) => {
+                    return Ok(GitOutcome::SpawnFailed(SpawnFailure::Os(error.to_string())));
+                }
+            }
+        }
+        Ok(GitOutcome::Exited {
+            code,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+
+    /// Apply the non-positive timeout and `os.path.abspath` steps that precede spawn
+    /// (`daemon_git.py:322-329`).
+    fn prepare(
+        &self,
+        args: Vec<OsString>,
+        cwd: &Path,
+        timeout: Duration,
+        explicit: Option<&[(OsString, OsString)]>,
+    ) -> Result<(SpawnPlan, Arc<Control>), GitOutcome> {
+        if timeout.is_zero() {
+            return Err(GitOutcome::TimedOut {
+                timeout,
+                stderr: String::new(),
+            });
+        }
+        let cwd = spawn::absolute(cwd)
+            .map_err(|error| GitOutcome::SpawnFailed(SpawnFailure::Os(error.to_string())))?;
+        let env = spawn_environment(&self.base_env, explicit);
+        Ok((SpawnPlan { cwd, args, env }, Control::new(timeout)))
     }
 }
 
@@ -168,15 +265,14 @@ impl Default for DaemonGit {
     }
 }
 
-/// Return the environment a Git child receives.
-///
-/// An explicit environment replaces `base`. Otherwise `base` is kept when `git`
-/// resolves on its PATH, and the ordered, deduplicated [`GIT_FALLBACK_PATHS`] are
-/// appended when it does not. [`GIT_OPTIONAL_LOCKS_ENV`] is always `0`.
-pub fn spawn_environment(
-    base: &[(OsString, OsString)],
-    explicit: Option<&[(OsString, OsString)]>,
-) -> EnvVars {
-    let _ = (base, explicit);
-    Vec::new()
+/// Run a worker on its own thread and return the channel it reports on. A failed
+/// thread start drops the sender, which `control::finish` reports as a launch error.
+fn launch<T: Send + 'static>(worker: impl FnOnce() -> T + Send + 'static) -> oneshot::Receiver<T> {
+    let (sender, receiver) = oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("gobby-daemon-git".into())
+        .spawn(move || {
+            let _ = sender.send(worker());
+        });
+    receiver
 }
