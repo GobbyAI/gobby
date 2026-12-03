@@ -4,6 +4,11 @@
 //! keeps its last value. A boolean is also read from 0, 1 and pydantic's words for one.
 //! Ids and labels lose their surrounding whitespace and may not be empty, and a matcher
 //! with bounded inputs names its languages.
+//!
+//! Two JSON texts that Python accepts are refused here, because the JSON reader refuses
+//! them before any member is looked at. One has a lone surrogate escape in a string, which
+//! has no UTF-8 form. The other has `NaN`, an infinity or a float that overflows a double
+//! under a key that is repeated later, whose earlier value Python never checks.
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
