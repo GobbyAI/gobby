@@ -436,3 +436,43 @@ fn variable_scan_errors_preserve_orphans_and_publish_valid_siblings() {
     assert_eq!(rows[1]["name"], "synth_sibling");
     assert_eq!(fixture.revision(), 2);
 }
+
+#[test]
+fn variable_restore_collision_reports_python_conflict_and_preserves_rows() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let path = "shared/workflows/variables/fixture.yaml".to_owned();
+    let initial = BTreeMap::from([(
+        path.clone(),
+        "variables: {synth_collision: {value: 1}, synth_other: {value: 4}}".to_owned(),
+    )]);
+    assert_eq!(fixture.sync(&initial)["synced"], 2);
+    let without_collision = BTreeMap::from([(
+        path.clone(),
+        "variables: {synth_other: {value: 4}}".to_owned(),
+    )]);
+    assert_eq!(fixture.sync(&without_collision)["orphaned"], 1);
+    fixture.seed(&json!({ "method": "create", "kwargs": {
+        "name": "synth_collision", "source": "custom", "default_value": 2, "tags": [],
+    }}));
+    let before = fixture.rows();
+    let revision = fixture.revision();
+    assert_eq!(
+        fixture.notifications(),
+        ["variables:1", "variables:2", "variables:3"]
+    );
+
+    let candidate = BTreeMap::from([(path, "variables: {synth_collision: {value: 3}}".to_owned())]);
+    assert_eq!(
+        fixture.sync(&candidate),
+        json!({
+            "success": false, "synced": 0, "updated": 0, "skipped": 0, "orphaned": 0,
+            "errors": ["Failed to sync variable 'synth_collision' from fixture.yaml: Session variable default 'synth_collision' already exists in global"],
+        })
+    );
+    assert_eq!(fixture.rows(), before);
+    assert_eq!(fixture.revision(), revision);
+    assert!(fixture.notifications().is_empty());
+}
