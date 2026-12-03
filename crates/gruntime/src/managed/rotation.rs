@@ -4,9 +4,6 @@
 //! (runner_init/servers.py:631-652) and one attempt of the retry caller
 //! (`_issue_managed_with_retry`'s `attempt`, runner_init/servers.py:447-464).
 //!
-//! STUB (plan commit 10): every entry point answers an inert value so the reds in
-//! `tests/managed_rotation.rs` fail by assertion. Commit 11 fills it.
-//!
 //! Outcomes (rulings R18, R28, R36.4 and R36.5):
 //! - Reuse answers `None` only when the execution has no draining binding. A binding that is not
 //!   live, or is ambiguous, refuses as `Authorization`; an unsafe or mismatched bootstrap as
@@ -21,6 +18,10 @@
 //! - The directory sync added after the grant rename (R4 item 4) is logged on failure and the
 //!   rotation counts as done.
 //!
+//! A hub read or write that fails where Python lets the driver's error escape (the reuse and
+//! liveness reads, `cancel_principal_rotation`) answers `Credential(Issuance)`: native has no
+//! counterpart of a raw driver error, and the variant carries none of its text.
+//!
 //! The fault seam: [`RotationProbe`] is awaited at each named [`RotationPoint`]. Production
 //! passes [`NoProbe`], which always answers `Ok`. A probe error at a point is that step's own
 //! failure; a probe may also change state (the tests' between-reads rows). No file state reaches
@@ -29,14 +30,44 @@
 //! compensation path itself. Python's own tests inject at the same call granularity
 //! (tests/storage/test_managed_credentials.py:500-599).
 
+use std::fs::File;
 use std::future::Future;
 use std::io;
+use std::path::Path;
 use std::pin::Pin;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use serde_json::Value;
+use tokio_postgres::Client;
 use uuid::Uuid;
 
-use super::credential::{CredentialError, ManagedCredential, ManagedCredentials, OwnerKind};
+use super::bootstrap::{
+    Bootstrap, execution_root, isoformat, materialize_bootstrap, python_equals_int,
+    replace_private_file,
+};
+use super::credential::{
+    CredentialError, IssueRequest, ManagedCredential, ManagedCredentials, OwnerKind, auth_schema,
+    scoped_dsn, validate_expiry,
+};
+use super::launch::{GrantRewrite, rewrite_managed_grant_file};
+use crate::conninfo::Conninfo;
+use crate::handshake::random_password;
+
+const BOOTSTRAP_FILE: &str = "bootstrap.json";
+const GRANT_FILE: &str = "grant.json";
+const ROTATION_ROLLBACK: &str = "rotation-rollback";
+/// The drain window `_rotation_owner_is_live` accepts (:725), Python's constant.
+const DRAIN_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// `ACTIVE_AGENT_RUN_STATUSES` (storage/agents/_constants.py:44-48).
+const ACTIVE_AGENT_RUN_STATUSES: [&str; 3] = ["queued", "pending", "running"];
+
+const NO_BINDING: &str = "managed principal binding does not exist";
+const NOT_LIVE: &str = "managed rotation binding is not live";
+const AMBIGUOUS: &str = "managed rotation binding is ambiguous";
+const DOES_NOT_MATCH: &str = "managed rotation authority does not match";
+const BOOTSTRAP_UNAVAILABLE: &str = "managed current bootstrap is unavailable";
+const CHANGED: &str = "managed rotation authority changed";
+const ROTATION_FAILED: &str = "managed credential rotation failed";
 
 /// Python's rotation and reuse refusals. The messages are Python's; none carries a value from the
 /// hub, a path or a DSN.
@@ -52,7 +83,7 @@ pub enum RotationError {
     /// (storage/managed_credential_types.py:74).
     #[error("managed credential rotation lost binding race")]
     LostRace,
-    /// A refusal of `issue` inside the retry attempt.
+    /// A refusal of `issue`, `revoke` or the expiry check, or a hub failure Python lets escape.
     #[error(transparent)]
     Credential(#[from] CredentialError),
 }
@@ -61,8 +92,7 @@ impl RotationError {
     /// `_transient_rotation_failure` (runner_init/servers.py:425-429) for the errors this module
     /// raises: only the lost race is retried.
     pub fn is_transient(&self) -> bool {
-        // STUB: commit 11 answers Python's predicate.
-        true
+        matches!(self, Self::LostRace)
     }
 }
 
@@ -128,6 +158,68 @@ pub struct ReuseRequest {
     pub project_id: Uuid,
 }
 
+/// One row of `managed_binding_states(machine)` (migration 466), every column, so two reads
+/// compare as Python compares its row lists.
+#[derive(Debug, PartialEq)]
+struct BindingState {
+    managed_execution_id: Uuid,
+    role_name: String,
+    credential_generation: i32,
+    owner_kind: String,
+    agent_run_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    issuing_machine_id: Option<Uuid>,
+    expires_at: Option<SystemTime>,
+    revocation_requested_at: Option<SystemTime>,
+    predecessor_drain_deadline: Option<SystemTime>,
+    login_capable: Option<bool>,
+    code_overlay_project_id: Option<Uuid>,
+}
+
+impl BindingState {
+    /// Neither a revocation request nor a drain deadline: current authority.
+    fn is_current(&self) -> bool {
+        self.revocation_requested_at.is_none() && self.predecessor_drain_deadline.is_none()
+    }
+
+    /// `_rotation_owner_is_live`'s predecessor check (:719-742) against `current`.
+    fn drains_into(&self, current: &Self) -> bool {
+        let window = match (
+            self.revocation_requested_at,
+            self.predecessor_drain_deadline,
+        ) {
+            (Some(requested), Some(deadline)) => {
+                requested < deadline
+                    && requested
+                        .checked_add(DRAIN_WINDOW)
+                        .is_some_and(|limit| deadline <= limit)
+            }
+            _ => false,
+        };
+        window
+            && current.credential_generation.checked_sub(1) == Some(self.credential_generation)
+            && self.owner_kind == current.owner_kind
+            && self.agent_run_id == current.agent_run_id
+            && self.session_id == current.session_id
+            && self.project_id == current.project_id
+            && self.issuing_machine_id == current.issuing_machine_id
+            && self.code_overlay_project_id == current.code_overlay_project_id
+    }
+}
+
+/// The hub failure Python lets escape as the driver's error.
+fn hub_failure<E>(_error: E) -> RotationError {
+    RotationError::Credential(CredentialError::Issuance)
+}
+
+fn owner_kind_text(kind: OwnerKind) -> &'static str {
+    match kind {
+        OwnerKind::AgentRun => "agent_run",
+        OwnerKind::ToolChat => "tool_chat",
+    }
+}
+
 impl ManagedCredentials {
     /// `rotate` (:433-454): the expiry check and the heartbeat, the live generation (none
     /// refuses as `Authorization`), then `_rotate_if_generation`, whose `None` is `LostRace`.
@@ -137,8 +229,23 @@ impl ManagedCredentials {
         expires_at: SystemTime,
         context: &RotationContext<'_>,
     ) -> Result<ManagedCredential, RotationError> {
-        let _ = (managed_execution_id, expires_at, context);
-        Err(RotationError::LostRace)
+        let issued_at = SystemTime::now();
+        let expires_at = validate_expiry(issued_at, expires_at)?;
+        self.heartbeat().await?;
+        let Some(predecessor_generation) =
+            self.live_binding_generation(managed_execution_id).await?
+        else {
+            return Err(RotationError::Authorization(NO_BINDING));
+        };
+        self.rotate_if_generation(
+            managed_execution_id,
+            predecessor_generation,
+            issued_at,
+            expires_at,
+            context,
+        )
+        .await?
+        .ok_or(RotationError::LostRace)
     }
 
     /// `_rotate_if_generation` (:612-689).
@@ -150,14 +257,159 @@ impl ManagedCredentials {
         expires_at: SystemTime,
         context: &RotationContext<'_>,
     ) -> Result<Option<ManagedCredential>, RotationError> {
-        let _ = (
-            managed_execution_id,
-            predecessor_generation,
-            issued_at,
-            expires_at,
-            context,
-        );
-        Ok(None)
+        if !self.rotation_owner_is_live(managed_execution_id).await? {
+            return Ok(None);
+        }
+        let bootstrap_path =
+            execution_root(&self.runtime_root, managed_execution_id).join(BOOTSTRAP_FILE);
+        let password = random_password();
+        let mut successor = None;
+        let mut predecessor_bootstrap = None;
+        let rotated = self
+            .rotate_minting(
+                &Minting {
+                    managed_execution_id,
+                    predecessor_generation,
+                    issued_at,
+                    expires_at,
+                    password: &password,
+                    bootstrap_path: &bootstrap_path,
+                    context,
+                },
+                &mut successor,
+                &mut predecessor_bootstrap,
+            )
+            .await;
+        drop(password);
+        if let Ok(credential) = rotated {
+            return Ok(credential);
+        }
+        if let Some(successor_generation) = successor {
+            if let Some(payload) = predecessor_bootstrap {
+                let restored = match context.probe.reached(RotationPoint::Restore).await {
+                    Ok(()) => {
+                        replace_private_file(&bootstrap_path, ".bootstrap-rollback-", &payload)
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = restored {
+                    log::error!(
+                        "Failed to restore managed bootstrap for {managed_execution_id}: {}",
+                        error.kind()
+                    );
+                }
+            }
+            // Python's `revoke` raising ends the `except` arm before the cancel.
+            self.revoke(
+                managed_execution_id,
+                Some(successor_generation),
+                ROTATION_ROLLBACK,
+            )
+            .await?;
+            self.cancel_rotation(
+                managed_execution_id,
+                predecessor_generation,
+                successor_generation,
+            )
+            .await?;
+        }
+        Err(RotationError::Issuance(ROTATION_FAILED))
+    }
+
+    /// The body of `_rotate_if_generation`'s `try`: `Ok(None)` when the SQL returns no row.
+    /// `successor` names the generation the SQL returned once it exists, and
+    /// `predecessor_bootstrap` the bytes read when `grant.json` existed.
+    async fn rotate_minting(
+        &self,
+        minting: &Minting<'_>,
+        successor: &mut Option<i32>,
+        predecessor_bootstrap: &mut Option<Vec<u8>>,
+    ) -> Result<Option<ManagedCredential>, ()> {
+        let execution = minting.managed_execution_id;
+        let grant_path = minting.bootstrap_path.with_file_name(GRANT_FILE);
+        if grant_path.exists() {
+            *predecessor_bootstrap = Some(std::fs::read(minting.bootstrap_path).map_err(drop)?);
+        }
+        let (role_name, generation) = {
+            let client = self.pool.get().await.map_err(drop)?;
+            let auth = auth_schema(&client).await.map_err(drop)?;
+            let Some(row) = client
+                .query_opt(
+                    &format!(
+                        "SELECT role_name::text, credential_generation \
+                         FROM {auth}.rotate_principal_if_generation($1, $2, $3, $4)"
+                    ),
+                    &[
+                        &execution,
+                        &minting.predecessor_generation,
+                        &minting.expires_at,
+                        &minting.password,
+                    ],
+                )
+                .await
+                .map_err(drop)?
+            else {
+                return Ok(None);
+            };
+            let role_name: String = row.try_get(0).map_err(drop)?;
+            let generation: i32 = row.try_get(1).map_err(drop)?;
+            (role_name, generation)
+        };
+        *successor = Some(generation);
+        let scoped = scoped_dsn(&self.hub_conninfo, &role_name, minting.password, execution)
+            .map_err(drop)?;
+        minting
+            .context
+            .probe
+            .reached(RotationPoint::Materialize)
+            .await
+            .map_err(drop)?;
+        let bootstrap_path = materialize_bootstrap(
+            &self.runtime_root,
+            &Bootstrap {
+                managed_execution_id: execution,
+                role_name: &role_name,
+                credential_generation: generation,
+                expires_at: minting.expires_at,
+                scoped_dsn: &scoped,
+            },
+        )
+        .map_err(drop)?;
+        let credential = ManagedCredential {
+            managed_execution_id: execution,
+            role_name,
+            credential_generation: generation,
+            issued_at: minting.issued_at,
+            expires_at: minting.expires_at,
+            bootstrap_path,
+        };
+        if predecessor_bootstrap.is_some() {
+            rewrite_launch_grant(&credential, &scoped, minting.context).await?;
+        }
+        Ok(Some(credential))
+    }
+
+    /// `cancel_principal_rotation(execution, g, s)` (baseline.sql:87-111).
+    async fn cancel_rotation(
+        &self,
+        managed_execution_id: Uuid,
+        predecessor_generation: i32,
+        successor_generation: i32,
+    ) -> Result<(), RotationError> {
+        let client = self.pool.get().await.map_err(hub_failure)?;
+        let auth = auth_schema(&client).await.map_err(hub_failure)?;
+        client
+            .execute(
+                &format!("SELECT {auth}.cancel_principal_rotation($1, $2, $3)"),
+                &[
+                    &managed_execution_id,
+                    &predecessor_generation,
+                    &successor_generation,
+                ],
+            )
+            .await
+            .map_err(hub_failure)?;
+        Ok(())
     }
 
     /// `reuse_current_during_drain` (:456-555).
@@ -166,8 +418,97 @@ impl ManagedCredentials {
         request: &ReuseRequest,
         probe: &dyn RotationProbe,
     ) -> Result<Option<ManagedCredential>, RotationError> {
-        let _ = (request, probe);
-        Ok(None)
+        let now = SystemTime::now();
+        let execution = request.managed_execution_id;
+        let bindings = self.binding_states(execution).await?;
+        let draining = bindings.iter().any(|binding| {
+            binding
+                .predecessor_drain_deadline
+                .is_some_and(|deadline| deadline > now)
+        });
+        if !draining {
+            return Ok(None);
+        }
+        if bindings.len() != 2 || !self.rotation_owner_is_live(execution).await? {
+            return Err(RotationError::Authorization(NOT_LIVE));
+        }
+        let mut current = bindings.iter().filter(|binding| binding.is_current());
+        let (Some(binding), None) = (current.next(), current.next()) else {
+            return Err(RotationError::Authorization(AMBIGUOUS));
+        };
+        let expected_run = match request.owner_kind {
+            OwnerKind::AgentRun => Some(execution),
+            OwnerKind::ToolChat => None,
+        };
+        let Some(expiry) = binding.expires_at.filter(|expiry| *expiry > now) else {
+            return Err(RotationError::Authorization(DOES_NOT_MATCH));
+        };
+        if binding.owner_kind != owner_kind_text(request.owner_kind)
+            || binding.session_id != Some(request.session_id)
+            || binding.project_id != Some(request.project_id)
+            || binding.agent_run_id != expected_run
+            || binding.login_capable != Some(true)
+        {
+            return Err(RotationError::Authorization(DOES_NOT_MATCH));
+        }
+        let bootstrap_path = execution_root(&self.runtime_root, execution).join(BOOTSTRAP_FILE);
+        let matches = read_private_bootstrap(&bootstrap_path)
+            .is_ok_and(|bytes| self.bootstrap_names(&bytes, execution, binding, expiry));
+        if !matches {
+            return Err(RotationError::Issuance(BOOTSTRAP_UNAVAILABLE));
+        }
+        // A concurrent publication or revocation must never turn stale file data into a grant.
+        probe
+            .reached(RotationPoint::ReuseReread)
+            .await
+            .map_err(hub_failure)?;
+        let latest = self.binding_states(execution).await?;
+        if latest != bindings || !self.rotation_owner_is_live(execution).await? {
+            return Err(RotationError::Authorization(CHANGED));
+        }
+        Ok(Some(ManagedCredential {
+            managed_execution_id: execution,
+            role_name: binding.role_name.clone(),
+            credential_generation: binding.credential_generation,
+            issued_at: now,
+            expires_at: expiry,
+            bootstrap_path,
+        }))
+    }
+
+    /// Whether the bootstrap bytes name `binding` exactly (:519-532): the execution, generation,
+    /// role and expiry, and a DSN whose `conninfo_to_dict` equals the scoped DSN rebuilt from the
+    /// hub conninfo with the bootstrap's own non-empty password.
+    ///
+    /// The expiry is compared with the binding's `isoformat()` text, the one form either writer
+    /// emits; Python's `fromisoformat` would also accept other spellings of the same instant.
+    fn bootstrap_names(
+        &self,
+        bytes: &[u8],
+        execution: Uuid,
+        binding: &BindingState,
+        expiry: SystemTime,
+    ) -> bool {
+        let Ok(Value::Object(payload)) = serde_json::from_slice::<Value>(bytes) else {
+            return false;
+        };
+        let text = |key: &str| payload.get(key).and_then(Value::as_str);
+        let Some(dsn) = text("database_url").and_then(|url| Conninfo::from_url(url).ok()) else {
+            return false;
+        };
+        let Some(password) = dsn.get("password").filter(|password| !password.is_empty()) else {
+            return false;
+        };
+        text("managed_execution_id") == Some(execution.to_string().as_str())
+            && payload
+                .get("credential_generation")
+                .is_some_and(|value| python_equals_int(value, binding.credential_generation))
+            && text("role_name") == Some(binding.role_name.as_str())
+            && text("expires_at").is_some_and(|text| isoformat(expiry).as_deref() == Some(text))
+            && scoped_dsn(&self.hub_conninfo, &binding.role_name, password, execution)
+                .ok()
+                .and_then(|scoped| Conninfo::from_url(&scoped).ok())
+                .is_some_and(|scoped| scoped.dict_eq(&dsn))
     }
 
     /// One attempt of `_issue_managed_with_retry` (runner_init/servers.py:447-464): issue when
@@ -179,7 +520,241 @@ impl ManagedCredentials {
         expires_at: SystemTime,
         context: &RotationContext<'_>,
     ) -> Result<ManagedCredential, RotationError> {
-        let _ = (request, expires_at, context);
-        Err(RotationError::LostRace)
+        let execution = request.managed_execution_id;
+        if self.live_binding_generation(execution).await?.is_none() {
+            return Ok(self
+                .issue(IssueRequest {
+                    managed_execution_id: execution,
+                    owner_kind: request.owner_kind,
+                    session_id: request.session_id,
+                    agent_run_id: match request.owner_kind {
+                        OwnerKind::AgentRun => Some(execution),
+                        OwnerKind::ToolChat => None,
+                    },
+                    expires_at,
+                    requested_project_path: None,
+                })
+                .await?);
+        }
+        if let Some(reused) = self
+            .reuse_current_during_drain(request, context.probe)
+            .await?
+        {
+            return Ok(reused);
+        }
+        self.rotate(execution, expires_at, context).await
     }
+
+    /// This machine's `managed_binding_states` rows for the execution, in the function's order.
+    async fn binding_states(
+        &self,
+        managed_execution_id: Uuid,
+    ) -> Result<Vec<BindingState>, RotationError> {
+        let client = self.pool.get().await.map_err(hub_failure)?;
+        let auth = auth_schema(&client).await.map_err(hub_failure)?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT managed_execution_id, role_name::text, credential_generation, \
+                     owner_kind, agent_run_id, session_id, project_id, issuing_machine_id, \
+                     expires_at, revocation_requested_at, predecessor_drain_deadline, \
+                     login_capable, code_overlay_project_id \
+                     FROM {auth}.managed_binding_states($1) WHERE managed_execution_id = $2"
+                ),
+                &[&self.machine_id, &managed_execution_id],
+            )
+            .await
+            .map_err(hub_failure)?;
+        rows.iter()
+            .map(|row| {
+                Ok(BindingState {
+                    managed_execution_id: row.try_get(0)?,
+                    role_name: row.try_get(1)?,
+                    credential_generation: row.try_get(2)?,
+                    owner_kind: row.try_get(3)?,
+                    agent_run_id: row.try_get(4)?,
+                    session_id: row.try_get(5)?,
+                    project_id: row.try_get(6)?,
+                    issuing_machine_id: row.try_get(7)?,
+                    expires_at: row.try_get(8)?,
+                    revocation_requested_at: row.try_get(9)?,
+                    predecessor_drain_deadline: row.try_get(10)?,
+                    login_capable: row.try_get(11)?,
+                    code_overlay_project_id: row.try_get(12)?,
+                })
+            })
+            .collect::<Result<_, tokio_postgres::Error>>()
+            .map_err(hub_failure)
+    }
+
+    /// `_rotation_owner_is_live` (:691-759): exactly one current binding among at most two with
+    /// an expiry, an adjacent predecessor draining within five minutes under the same owner, and
+    /// a live owner: a maintenance role that logs in, a live session, and for an agent run an
+    /// active run.
+    async fn rotation_owner_is_live(&self, execution_id: Uuid) -> Result<bool, RotationError> {
+        let bindings: Vec<BindingState> = self
+            .binding_states(execution_id)
+            .await?
+            .into_iter()
+            .filter(|binding| binding.expires_at.is_some())
+            .collect();
+        let mut current = bindings.iter().filter(|binding| binding.is_current());
+        let (Some(binding), None) = (current.next(), current.next()) else {
+            return Ok(false);
+        };
+        if bindings.len() > 2
+            || bindings
+                .iter()
+                .filter(|other| !std::ptr::eq(*other, binding))
+                .any(|predecessor| !predecessor.drains_into(binding))
+        {
+            return Ok(false);
+        }
+        if binding.owner_kind == "maintenance" {
+            return Ok(binding.login_capable == Some(true));
+        }
+        let client = self.pool.get().await.map_err(hub_failure)?;
+        let session = status(
+            &client,
+            "SELECT status::text FROM sessions WHERE id = $1 AND machine_id = $2",
+            binding.session_id,
+            self.machine_id,
+        )
+        .await?;
+        match session {
+            None => return Ok(false),
+            Some(Some(status)) if status == "expired" || status == "deleted" => return Ok(false),
+            Some(_) => {}
+        }
+        match binding.owner_kind.as_str() {
+            "tool_chat" => return Ok(true),
+            "agent_run" => {}
+            _ => return Ok(false),
+        }
+        let run = status(
+            &client,
+            "SELECT status::text FROM agent_runs WHERE id = $1 AND machine_id = $2",
+            binding.agent_run_id,
+            self.machine_id,
+        )
+        .await?;
+        Ok(
+            matches!(run, Some(Some(status)) if ACTIVE_AGENT_RUN_STATUSES.contains(&status.as_str())),
+        )
+    }
+}
+
+/// The arguments `_rotate_if_generation`'s `try` reads.
+struct Minting<'a> {
+    managed_execution_id: Uuid,
+    predecessor_generation: i32,
+    issued_at: SystemTime,
+    expires_at: SystemTime,
+    password: &'a str,
+    bootstrap_path: &'a Path,
+    context: &'a RotationContext<'a>,
+}
+
+/// The owner's `status` row: `None` when no row, else its (nullable) status.
+async fn status(
+    client: &Client,
+    sql: &str,
+    id: Option<Uuid>,
+    machine_id: Uuid,
+) -> Result<Option<Option<String>>, RotationError> {
+    let row = client
+        .query_opt(sql, &[&id, &machine_id])
+        .await
+        .map_err(hub_failure)?;
+    row.map(|row| row.try_get(0).map_err(hub_failure))
+        .transpose()
+}
+
+/// The launch grant rewriter Python binds (runner_init/servers.py:631-652): a lease without a
+/// signing context refuses, else `rewrite_managed_grant_file` at the bootstrap's `grant.json`.
+/// The native directory sync after its rename follows (R4 item 4): its failure is logged and the
+/// rewrite counts as done.
+async fn rewrite_launch_grant(
+    credential: &ManagedCredential,
+    scoped_dsn: &str,
+    context: &RotationContext<'_>,
+) -> Result<(), ()> {
+    let Some(signing) = context
+        .signing
+        .filter(|signing| !signing.signing_secret.is_empty())
+    else {
+        return Err(());
+    };
+    let directory = credential.bootstrap_path.parent().ok_or(())?;
+    context
+        .probe
+        .reached(RotationPoint::Rewrite)
+        .await
+        .map_err(drop)?;
+    rewrite_managed_grant_file(
+        &directory.join(GRANT_FILE),
+        &GrantRewrite {
+            managed_execution_id: credential.managed_execution_id,
+            scoped_dsn,
+            role_name: &credential.role_name,
+            credential_generation: credential.credential_generation,
+            issued_at: credential.issued_at,
+            expires_at: credential.expires_at,
+            deployment_token: signing.deployment_token,
+            fencing_epoch: signing.fencing_epoch,
+            signing_secret: signing.signing_secret,
+        },
+        signing.signing_key,
+        SystemTime::now(),
+    )
+    .map_err(drop)?;
+    let synced = match context
+        .probe
+        .reached(RotationPoint::GrantDirectorySync)
+        .await
+    {
+        Ok(()) => File::open(directory).and_then(|directory| directory.sync_all()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = synced {
+        log::warn!(
+            "managed launch grant directory sync failed after the rename: {}",
+            error.kind()
+        );
+    }
+    Ok(())
+}
+
+/// The bootstrap opened as Python opens it (:509-518): `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, so a
+/// symlink refuses and a FIFO does not block, then `fstat` before any read: a regular file owned
+/// by the real uid (`os.getuid()`, R28) with mode exactly 0600.
+#[cfg(unix)]
+fn read_private_bootstrap(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use rustix::fs::{Mode, OFlags};
+
+    let descriptor = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut file = File::from(descriptor);
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file()
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.uid() != rustix::process::getuid().as_raw()
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Python's `os.O_NOFOLLOW` does not exist off unix, so reuse raises before the open (R28).
+#[cfg(not(unix))]
+fn read_private_bootstrap(_path: &Path) -> io::Result<Vec<u8>> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }

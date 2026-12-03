@@ -243,7 +243,7 @@ fn remove_missing_ok(path: &Path) -> io::Result<()> {
 
 /// Python's `==` between a decoded JSON value and an `int`: numbers compare by value and
 /// `True`/`False` equal 1/0.
-fn python_equals_int(value: &Value, expected: i32) -> bool {
+pub(super) fn python_equals_int(value: &Value, expected: i32) -> bool {
     match value {
         Value::Number(number) => {
             number.as_i64() == Some(i64::from(expected))

@@ -264,6 +264,16 @@ impl Conninfo {
         Ok(())
     }
 
+    /// Python's `==` between two `conninfo_to_dict` results: the same keywords with the same
+    /// values, in any order.
+    pub(crate) fn dict_eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .all(|(keyword, value)| other.get(keyword) == Some(value.as_str()))
+    }
+
     pub(crate) fn get(&self, keyword: &str) -> Option<&str> {
         self.entries
             .iter()
