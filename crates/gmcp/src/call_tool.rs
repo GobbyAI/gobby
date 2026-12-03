@@ -201,7 +201,7 @@ where
             let dispatch = worker_dispatch;
             match tokio::task::spawn_blocking(move || {
                 let timeout = dialer
-                    .tool_timeout(&request.tool_name)
+                    .tool_timeout(&request.tool_name, Some(&dispatch))
                     .unwrap_or(request.http_timeout);
                 let params: Vec<_> = request
                     .params
@@ -221,6 +221,7 @@ where
                             params: &params,
                             call_id: Some(dispatch.call_id()),
                             dispatch: Some(&dispatch),
+                            observe_only: false,
                         },
                     )
                 })

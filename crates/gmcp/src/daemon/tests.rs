@@ -43,11 +43,11 @@ fn tool_timeout_uses_the_exact_override_and_caches_the_inventory() -> anyhow::Re
         ),
         |server, dialer| {
             assert_eq!(
-                dialer.tool_timeout("configured"),
+                dialer.tool_timeout("configured", None),
                 Some(Duration::from_millis(1250))
             );
             let cache_lookup_started = Instant::now();
-            assert_eq!(dialer.tool_timeout("unconfigured"), None);
+            assert_eq!(dialer.tool_timeout("unconfigured", None), None);
             server.wait_for_requests(1);
             let requests = server.requests();
             assert_eq!(requests.len(), 1);

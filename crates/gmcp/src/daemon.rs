@@ -110,6 +110,9 @@ pub struct RequestOptions<'a> {
     pub call_id: Option<&'a str>,
     /// The cancellation state of that call; every send is admitted through it.
     pub dispatch: Option<&'a CallDispatch>,
+    /// A lookup made on the call's behalf: its sends stop once the call is cancelled, but
+    /// never record or replace the call's cancel binding.
+    pub observe_only: bool,
 }
 
 impl Default for RequestOptions<'_> {
@@ -122,6 +125,7 @@ impl Default for RequestOptions<'_> {
             params: &[],
             call_id: None,
             dispatch: None,
+            observe_only: false,
         }
     }
 }
@@ -262,16 +266,31 @@ impl Dialer {
         &self.cwd
     }
 
-    /// Capture the daemon's active tool budgets once, without locking target I/O.
-    pub(crate) fn tool_timeout(&self, tool: &str) -> Option<Duration> {
+    /// Capture the daemon's active tool budgets once, without locking target I/O. A lookup
+    /// for a call observes that call's cancellation, including after waiting for the
+    /// lookup lock, and carries neither its call id nor its cancel binding.
+    pub(crate) fn tool_timeout(
+        &self,
+        tool: &str,
+        dispatch: Option<&CallDispatch>,
+    ) -> Option<Duration> {
+        let cancelled = || dispatch.is_some_and(CallDispatch::is_cancelled);
+        if cancelled() {
+            return None;
+        }
         let mut cached = self.tool_timeouts.lock().ok()?;
         if cached.is_none() {
+            if cancelled() {
+                return None;
+            }
             let answer = self.request(
                 "GET",
                 "/api/mcp/bridge/tool-timeouts",
                 None,
                 RequestOptions {
                     timeout: Duration::from_secs(2),
+                    dispatch,
+                    observe_only: true,
                     ..RequestOptions::default()
                 },
             );
@@ -469,6 +488,9 @@ impl Dialer {
         let cancel_headers = headers.clone();
         let admit = |auth: &Headers| {
             options.dispatch.is_none_or(|dispatch| {
+                if options.observe_only {
+                    return !dispatch.is_cancelled();
+                }
                 dispatch.admit(CancelBinding {
                     base: base.clone(),
                     headers: cancel_headers.clone(),
