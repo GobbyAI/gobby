@@ -47,7 +47,7 @@ use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
 use super::argument_check;
-use super::authority::DispatchedPair;
+use super::authority::{AuthorityClass, DispatchedPair};
 use super::call_tool::{self, ClientGuard};
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
@@ -69,6 +69,9 @@ use super::session::{
     EffectGuard, OwnerKey, ProbeOutcome, SESSION_HEADER, SessionTable, session_not_found,
 };
 use super::surface::{Read, read_capped, resend, too_large};
+
+/// The principal a Native handler is given for a caller Python reads as the operator.
+const OPERATOR_PRINCIPAL: &str = "operator";
 
 /// Resolves the caller session a `call_tool` names, under Python's caller-session rules.
 pub trait CallerSessions: Send + Sync {
@@ -384,11 +387,17 @@ impl Call<'_> {
             }
             _ => {
                 let pair = handler_pair(&context);
+                let tool_context = ToolContext {
+                    session_id: pair.0.clone(),
+                    project_id: pair.1.clone(),
+                    principal: handler_principal(&context),
+                    intent: read.intent.clone(),
+                    ..ToolContext::default()
+                };
                 let dispatched = dispatch(
                     self.tools,
-                    pair.clone(),
+                    tool_context,
                     &call,
-                    read.intent.clone(),
                     &guard,
                     (effect, running),
                     self.metrics_pool,
@@ -554,25 +563,34 @@ fn handler_pair(context: &CallContext) -> (Option<String>, Option<String>) {
     }
 }
 
-/// Dispatches `call` with the handler pair, holding the session `effect` and the cancel
-/// registration while the tool runs. A guarded call is awaited for its timeout plus the wrapper's grace,
-/// after which the wrapper's timeout payload answers and the call keeps running, still
-/// holding both; any other call is awaited in place.
+/// The principal a Native handler is given, from the authority of the authorized scope when
+/// the policy authorized one, else the caller context's: the operator for an API key or a
+/// class A browser session, the two callers Python's request principal reads as the
+/// operator (`servers/auth_service.py:578-595`); none for any other authority, or when the
+/// call carries none.
+fn handler_principal(context: &CallContext) -> Option<String> {
+    let authority = match context.authorized_scope.get() {
+        Some(scope) => scope.authority(),
+        None => context.effect_authority.as_ref()?,
+    };
+    match authority.class() {
+        AuthorityClass::ApiKey | AuthorityClass::Browser => Some(OPERATOR_PRINCIPAL.to_owned()),
+        AuthorityClass::Agent | AuthorityClass::DaemonOwned => None,
+    }
+}
+
+/// Dispatches `call` with the handler's `tool_context`, holding the session `effect` and the
+/// cancel registration while the tool runs. A guarded call is awaited for its timeout plus
+/// the wrapper's grace, after which the wrapper's timeout payload answers and the call keeps
+/// running, still holding both; any other call is awaited in place.
 async fn dispatch(
     tools: &Arc<NativeTools>,
-    (session_id, project_id): (Option<String>, Option<String>),
+    tool_context: ToolContext,
     call: &CanonicalCall,
-    intent: Option<String>,
     guard: &ClientGuard,
     effect: (EffectGuard, Running),
     metrics_pool: Option<&Arc<Pool>>,
 ) -> Invoked {
-    let tool_context = ToolContext {
-        session_id,
-        project_id,
-        intent,
-        ..ToolContext::default()
-    };
     let arguments = Value::Object(call.arguments.clone());
     let (Some(limit), Some(timeout)) = (guard.limit(), guard.timeout) else {
         let _effect = effect;
