@@ -465,13 +465,18 @@ async fn revoke_and_force_revoke() -> Result<()> {
             rows.len() == 1 && rows[0].revoked && rows[0].revocation_requested,
             "the binding is revoked: {rows:?}"
         );
+        // revoke_principal (baseline.sql:1228-1330) counts the role's sessions in
+        // pg_stat_activity, which is snapshotted per transaction, so the first call still sees
+        // the backend it just terminated: it writes revoke_retry and returns -1. Python's poll
+        // (managed_credentials.py:307-321) calls again and that call writes revoke.
         assert_eq!(
             audit(db, run).await?,
             [
                 ("issue".to_owned(), credential.role_name.clone(), 1),
+                ("revoke_retry".to_owned(), credential.role_name.clone(), 1),
                 ("revoke".to_owned(), credential.role_name.clone(), 1),
             ],
-            "issue then revoke audit events"
+            "issue, the live-session retry, then revoke audit events"
         );
         assert_eq!(
             manager.live_binding_generation(run).await.ok(),
