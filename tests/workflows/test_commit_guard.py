@@ -1686,6 +1686,33 @@ async def test_same_second_history_only_edit_stays_owned(guard_harness: GuardHar
     assert decision.decision == "allow", decision.reason
 
 
+def test_shell_snapshot_reads_the_owned_content_once(
+    guard_harness: GuardHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gobby.workflows.dirty_edit_grants import claimed_task_owned_paths
+
+    h = guard_harness
+    path = h.repo / "owned.txt"
+    path.write_bytes(b"recorded")
+    _record_claimant_edit(h, path.name)
+    expected = file_fingerprint(path)
+    reads: list[Path] = []
+    read_bytes = Path.read_bytes
+
+    def count_read(file: Path) -> bytes:
+        if file == path:
+            reads.append(file)
+        return read_bytes(file)
+
+    monkeypatch.setattr(Path, "read_bytes", count_read)
+    owned = claimed_task_owned_paths(
+        h.db, session_id=h.current_session.id, checkout_root=str(h.repo)
+    )
+    assert path.name in owned
+    assert owned[path.name][1] == expected
+    assert reads == [path]
+
+
 @pytest.mark.asyncio
 async def test_claimant_shell_rewrite_keeps_its_edit_owned(guard_harness: GuardHarness) -> None:
     """A claimed task's own shell rewrite of its edited path stays owned (#25161)."""
