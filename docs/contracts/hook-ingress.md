@@ -32,6 +32,13 @@ defaults to false. `enqueued_at` and `response_capability` are request metadata.
 `X-Gobby-Envelope-Id` identifies the spool file stem and enables deduplication.
 `X-Gobby-Session-Id` supplies the platform session identity; it may be absent.
 
+Managed PreToolUse and PermissionRequest hooks, including provider aliases, send
+`X-Gobby-Live-Decision-Id` with a fresh canonical UUID. This header and
+`X-Gobby-Envelope-Id` are mutually exclusive. The hub rejects a malformed live
+ID or a live ID on an unsupported event with HTTP 400. Nodes forward these
+requests and the response headers directly. The decision has no inbox request,
+processing lease, or replay.
+
 The route rejects a non-object with HTTP 400 `{"detail":"JSON object required"}`.
 A missing or unsupported schema version gets HTTP 400, for example:
 
@@ -104,6 +111,9 @@ and [`session_binds_event`](../../src/gobby/hooks/session_binding.py).
 
 ## Duplicate envelopes and replay
 
+Only spooled requests use this protocol. An expired tool request left in the
+inbox cannot authorize the original call. The drain discards it.
+
 With `X-Gobby-Envelope-Id`, the route claims the envelope before adapter
 execution and renews its processing lease. A duplicate with a stored terminal
 response returns that same response with HTTP 200. A vanished or stale
@@ -128,6 +138,13 @@ Authority: [`execute_hook`](../../src/gobby/servers/routes/mcp/hooks.py) and
 
 ## Retryable failures
 
+A live client requires both `X-Gobby-Hook-Verdict: evaluated` and a valid
+provider decision response. An incomplete evaluation can return HTTP 503 with
+`{"status":"retry","retry_kind":"no_verdict"}`. A missing verdict, a malformed
+body, or backpressure refuses the tool. On an adapter or socket timeout the
+spawned seat receives a denial. The unspawned seat receives a warning and the
+host applies its ordinary permissions. An evaluated denial applies to both.
+
 An uninitialized hook manager returns HTTP 503
 `{"detail":"HookManager not initialized"}`. This is not a retry envelope;
 it has no `status` or `retry_kind` fields.
@@ -144,6 +161,13 @@ of these bodies. ghook retains the spool envelope for retry:
 Authority: [`execute_hook`](../../src/gobby/servers/routes/mcp/hooks.py).
 
 ## Receipt acknowledgement file
+
+A live decision that has receipt-staged effects uses `live-<decision UUID>` as
+its receipt carrier. Only a successful flush of the provider response creates
+`hooks/inbox/live-<decision UUID>.json` with the acknowledgement below. An
+ordinary decision with no staged effects creates no file. An abandoned live
+receipt expires on the existing idempotency window. The daemon settles pending
+acknowledgements for the resolved session before evaluating its next decision.
 
 ghook spools `<gobby_home>/hooks/inbox/{c|n}-<ts13>-<uuid>.json`; the envelope
 ID is the file stem. After a successful 2xx response with a receipt and successful
