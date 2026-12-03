@@ -26,7 +26,7 @@ pub enum ProjectionSourceKind {
     Tool,
 }
 
-/// One non-secret configuration override as read from the hub.
+/// One embedding config override or allowlisted lifecycle row from the hub.
 pub struct EmbeddingConfigRow {
     pub key: String,
     pub value: Value,
@@ -52,9 +52,10 @@ impl EmbeddingGenerationSnapshot {
                     "SELECT s.revision, c.key, c.value::text, c.revision
                      FROM config_state AS s
                      LEFT JOIN config_store AS c
-                         ON c.key = ANY($1::text[]) AND NOT c.is_secret
+                         ON c.key = ANY($1::text[])
+                        AND (NOT c.is_secret OR c.key = ANY($2::text[]))
                      WHERE s.id IS TRUE",
-                    &[&keys],
+                    &[&keys, &managed::LIFECYCLE_KEYS],
                 )
                 .await?;
             let revision = rows
