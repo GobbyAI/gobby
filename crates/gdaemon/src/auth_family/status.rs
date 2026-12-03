@@ -10,6 +10,7 @@
 //! (`src/gobby/servers/exception_handlers.py:74-145`), 503 for a hub pool outage and 500 for
 //! anything else, with no cookie set.
 
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -192,16 +193,20 @@ pub(super) fn log_uncaught(method: &str, path: &str, error: &anyhow::Error) -> b
 }
 
 /// `is_pool_unavailable` (`src/gobby/storage/hub/postgres_pool.py:114-142`) over the error
-/// chain: a pool that could not hand out a connection, or a driver error whose SQLSTATE is a
-/// connection, transaction-rollback, resource or shutdown class. A driver error with no
-/// SQLSTATE counts when the connection closed or its I/O failed, the failures Python's message
-/// markers name. Everything else, a missing table included, is not an outage.
+/// chain: a checkout that gave no connection, or a driver error that is an outage. Everything
+/// else, a missing table or a closed pool included, is not one.
+///
+/// Python's pool retries a failed connection until the checkout raises `PoolTimeout`. The native
+/// pool names a hub it cannot reach and a session without the runtime role instead, so those are
+/// Python's `PoolTimeout` too. Its `PoolClosed` is not.
 pub(crate) fn pool_unavailable(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         if let Some(pool) = cause.downcast_ref::<PoolError>() {
             return matches!(
                 pool,
-                PoolError::Unavailable { .. } | PoolError::AcquireTimeout | PoolError::Closed
+                PoolError::Unavailable { .. }
+                    | PoolError::RuntimeRoleUnavailable { .. }
+                    | PoolError::AcquireTimeout
             );
         }
         cause
@@ -210,6 +215,23 @@ pub(crate) fn pool_unavailable(error: &anyhow::Error) -> bool {
     })
 }
 
+/// `_POOL_UNAVAILABLE_MESSAGE_MARKERS` (`src/gobby/storage/hub/postgres_pool.py:95-107`).
+const OUTAGE_MARKERS: [&str; 11] = [
+    "couldn't get a connection",
+    "terminating connection",
+    "connection is closed",
+    "connection not open",
+    "server closed the connection unexpectedly",
+    "ssl syscall error",
+    "could not receive data from server",
+    "could not send data to server",
+    "connection refused",
+    "connection timed out",
+    "no connection to the server",
+];
+
+/// With a SQLSTATE the code alone decides: a connection, transaction-rollback, resource or
+/// shutdown class. Without one an outage marker does.
 fn driver_outage(error: &tokio_postgres::Error) -> bool {
     match error.code() {
         Some(state) => {
@@ -219,11 +241,32 @@ fn driver_outage(error: &tokio_postgres::Error) -> bool {
                 .any(|class| code.starts_with(class))
                 || matches!(code, "57P01" | "57P02" | "57P03" | "57P05")
         }
-        None => {
-            error.is_closed()
-                || std::error::Error::source(error)
-                    .is_some_and(|source| source.is::<std::io::Error>())
+        None => psycopg_text(error).is_some_and(|text| {
+            let text = text.to_lowercase();
+            OUTAGE_MARKERS.iter().any(|marker| text.contains(marker))
+        }),
+    }
+}
+
+/// What psycopg's `OperationalError` says where the driver reports `error`, which has no
+/// SQLSTATE. The driver words its failures differently, so its own text would match no marker for
+/// a lost connection. `None` where psycopg raises something else, whose message Python never
+/// reads: an answer that breaks the protocol, or a value that cannot be encoded or decoded.
+fn psycopg_text(error: &tokio_postgres::Error) -> Option<String> {
+    if error.is_closed() {
+        return Some("the connection is closed".to_owned());
+    }
+    let cause = std::error::Error::source(error)?.downcast_ref::<std::io::Error>()?;
+    // The driver keeps its error kind private, and parse and encode failures have an I/O source
+    // too, so the kind is read from the fixed text each one displays.
+    match error.to_string().as_str() {
+        "error connecting to server" => Some(cause.to_string()),
+        // The codec refused a message header: libpq's `lost synchronization with server`.
+        "error communicating with the server" if cause.kind() == ErrorKind::InvalidData => None,
+        "error communicating with the server" => {
+            Some(format!("could not receive data from server: {cause}"))
         }
+        _ => None,
     }
 }
 
