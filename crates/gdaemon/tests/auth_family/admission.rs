@@ -121,28 +121,27 @@ impl Doors {
             .clone()
     }
 
-    /// Admit the agent `claims` name, with `headers` beside its bearer, first with no lock held
-    /// and then while `lock` is.
-    fn admits_agent_after(
+    /// The admission of the agent `claims` name, with `headers` beside its bearer, that waited
+    /// for `lock`. The same request is admitted with no lock held first.
+    fn agent_admission_after(
         &self,
         claims: &AgentClaims,
         headers: &[(&str, &str)],
         lock: &'static str,
-    ) {
+    ) -> Admission {
         let bearer = format!("Bearer {}", token(claims));
         let mut all = vec![("authorization", bearer.as_str())];
         all.extend_from_slice(headers);
-        let admitted = Admission::Admitted(Caller::Agent(claims.clone()));
-        assert_eq!(self.on(self.admission(&all)), admitted, "no lock held");
         assert_eq!(
-            self.on(waiting_an_hour(
-                self.fx.run.url(),
-                lock,
-                self.admission(&all)
-            )),
-            admitted,
-            "after {lock}"
+            self.on(self.admission(&all)),
+            admitted(claims),
+            "no lock held"
         );
+        self.on(waiting_an_hour(
+            self.fx.run.url(),
+            lock,
+            self.admission(&all),
+        ))
     }
 
     /// What the node endpoint's authority reads for the cookie `token`.
@@ -185,6 +184,10 @@ fn token(claims: &AgentClaims) -> String {
     )
 }
 
+fn admitted(claims: &AgentClaims) -> Admission {
+    Admission::Admitted(Caller::Agent(claims.clone()))
+}
+
 fn cookie(token: &str) -> String {
     format!("gobby_session={token}")
 }
@@ -202,7 +205,11 @@ fn a_session_tokens_liveness_waits_for_its_lock() {
     let Some(doors) = Doors::open() else {
         return;
     };
-    doors.admits_agent_after(&claims("session", SESSION, None, None), &[], SESSIONS);
+    let claims = claims("session", SESSION, None, None);
+    assert_eq!(
+        doors.agent_admission_after(&claims, &[], SESSIONS),
+        admitted(&claims)
+    );
 }
 
 /// `_agent_run_is_live` (`src/gobby/servers/auth_service.py:706-721`) is a plain `fetchone`. The
@@ -212,10 +219,10 @@ fn a_run_tokens_liveness_waits_for_its_lock() {
     let Some(doors) = Doors::open() else {
         return;
     };
-    doors.admits_agent_after(
-        &claims("agent_run", ENDED_SESSION, Some(RUN), None),
-        &[],
-        AGENT_RUNS,
+    let claims = claims("agent_run", ENDED_SESSION, Some(RUN), None);
+    assert_eq!(
+        doors.agent_admission_after(&claims, &[], AGENT_RUNS),
+        admitted(&claims)
     );
 }
 
@@ -244,10 +251,10 @@ fn an_execution_tokens_liveness_waits_for_its_lock() {
         client: connect_readwrite_without_grant(doors.fx.run.url()).expect("a cleanup connection"),
         execution_id: execution_id.clone(),
     };
-    doors.admits_agent_after(
-        &claims("tool_chat", SESSION, None, Some(&execution_id)),
-        &[],
-        PRINCIPALS,
+    let claims = claims("tool_chat", SESSION, None, Some(&execution_id));
+    assert_eq!(
+        doors.agent_admission_after(&claims, &[], PRINCIPALS),
+        admitted(&claims)
     );
 }
 
@@ -259,10 +266,10 @@ fn a_session_reference_waits_for_its_lock() {
     let Some(doors) = Doors::open() else {
         return;
     };
-    doors.admits_agent_after(
-        &claims("agent_run", SESSION, Some(RUN), None),
-        &[("x-gobby-session-id", "#1")],
-        SESSIONS,
+    let claims = claims("agent_run", SESSION, Some(RUN), None);
+    assert_eq!(
+        doors.agent_admission_after(&claims, &[("x-gobby-session-id", "#1")], SESSIONS),
+        admitted(&claims)
     );
 }
 
