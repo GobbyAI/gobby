@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use crate::control::Snapshot;
 use crate::family::LIFECYCLE_CAPACITY;
-use crate::frames::{FrameError, RenderEncoding, ServerMessage};
+use crate::frames::{ClientMessage, FrameError, RenderEncoding, ServerMessage};
+use crate::inventory::{InventoryPage, InventoryQuery};
 use crate::leases::Registry;
 use crate::repository::Terminal;
 use crate::write::BoxFuture;
@@ -128,6 +129,32 @@ pub trait TerminalEffects: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Snapshot, EffectUnavailable>>;
     fn create(&self, request: CreateTerminal) -> BoxFuture<'_, CreateOutcome>;
     fn kill<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, Result<bool, String>>;
+
+    fn inventory(
+        &self,
+        _query: InventoryQuery,
+    ) -> BoxFuture<'_, Result<InventoryPage, EffectUnavailable>> {
+        Box::pin(async { Err(EffectUnavailable) })
+    }
+
+    fn resize<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+        _rows: u16,
+        _cols: u16,
+    ) -> BoxFuture<'a, Result<(), EffectUnavailable>> {
+        Box::pin(async { Err(EffectUnavailable) })
+    }
+
+    fn record_dimensions(
+        &self,
+        _terminal: Uuid,
+        _rows: u16,
+        _cols: u16,
+    ) -> BoxFuture<'_, Result<(), EffectUnavailable>> {
+        Box::pin(async { Err(EffectUnavailable) })
+    }
+
     /// How long a relay waits for an upgraded host to answer before a lost frame
     /// stream ends its attachment.
     fn reopen_window(&self) -> Duration {
@@ -141,6 +168,15 @@ pub const HOST_UPGRADE_BUDGET: Duration = Duration::from_secs(15);
 /// A host frame connection after attachment.
 pub trait FrameStream: Send {
     fn recv(&mut self) -> BoxFuture<'_, Result<HostFrame, FrameError>>;
+
+    fn control(&self) -> Option<Arc<dyn FrameControl>> {
+        None
+    }
+}
+
+/// Write to one frame attachment while its reader continues draining output.
+pub trait FrameControl: Send + Sync {
+    fn send<'a>(&'a self, message: &'a ClientMessage) -> BoxFuture<'a, Result<(), FrameError>>;
 }
 
 pub struct HostFrame {

@@ -18,6 +18,7 @@ pub mod family;
 pub mod frames;
 pub mod hold;
 pub mod host;
+pub mod inventory;
 pub mod leases;
 pub mod native_write;
 pub mod reconcile;
