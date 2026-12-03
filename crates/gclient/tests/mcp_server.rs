@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::env;
 use std::fs;
@@ -30,18 +30,32 @@ fn install_candidate(home: &Path) -> Result<()> {
     let candidate = env::var_os("GOBBY_TEST_GMCP_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(CLI).with_file_name(gmcp_name()));
-    copy_candidate(home, &candidate, None)
+    let installed_bin = gobby_core::gobby_home()?.join("bin");
+    copy_candidate(home, &candidate, Some(&installed_bin))
 }
 
-fn copy_candidate(home: &Path, candidate: &Path, _installed_bin: Option<&Path>) -> Result<()> {
-    let installed = gmcp_path(home);
+/// Copies a built gmcp into the fixture home. The candidate must be an absolute regular
+/// file that resolves outside `installed_bin`, so no test can exercise the managed install.
+fn copy_candidate(home: &Path, candidate: &Path, installed_bin: Option<&Path>) -> Result<()> {
+    ensure!(
+        candidate.is_absolute() && candidate.is_file(),
+        "gmcp candidate must be an absolute existing file: {}; build the checkout's gobby-mcp binary or set GOBBY_TEST_GMCP_BIN",
+        candidate.display()
+    );
+    let source = candidate.canonicalize()?;
+    if let Some(dir) = installed_bin {
+        // A machine without a managed install has nothing to exclude.
+        if dir.try_exists()? {
+            ensure!(
+                !source.starts_with(dir.canonicalize()?),
+                "use a built gmcp candidate outside the installed bin directory: {}",
+                candidate.display()
+            );
+        }
+    }
     fs::create_dir_all(home.join("bin"))?;
-    fs::copy(candidate, &installed).with_context(|| {
-        format!(
-            "copy built gmcp candidate {}; build the checkout's gobby-mcp binary or set GOBBY_TEST_GMCP_BIN",
-            candidate.display()
-        )
-    })?;
+    fs::copy(&source, gmcp_path(home))
+        .with_context(|| format!("copy built gmcp candidate {}", source.display()))?;
     Ok(())
 }
 
