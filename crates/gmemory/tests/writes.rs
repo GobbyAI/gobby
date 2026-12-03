@@ -1080,17 +1080,22 @@ async fn stale_projection_loses_to_newer_writes() {
 #[tokio::test]
 async fn null_rationale_clears_repair_after_indexing() {
     let db = Arc::new(write_database().await);
+    execute(
+        &db,
+        include_str!("../../../tests/contracts/v3/seeds/memory_update_ok.sql").to_owned(),
+    )
+    .await;
+    execute(&db, "UPDATE memories SET rationale = NULL".to_owned()).await;
     let transport = projection_transport(Arc::clone(&db)).await;
     let epoch = write_epoch(&db, &transport, None).await;
     let (context, _) = projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
     let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;
     family.start(&context).await.unwrap();
-    let fixture: Value = serde_json::from_str(CREATE).unwrap();
-    let mut request = fixture["request"].clone();
-    request["body"]["rationale"] = Value::Null;
-    let (status, body) = write_on(family, &request, Caller::BreakGlass).await;
-    assert_eq!(status, StatusCode::CREATED);
+    let fixture: Value = serde_json::from_str(UPDATE).unwrap();
+    let (status, body) = write_on(family, &fixture["request"], Caller::BreakGlass).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["rationale"], Value::Null);
     assert_eq!(body["vector_needs_reindex"], false);
     let rows = memory_rows(&db).await;
     assert_eq!(rows.len(), 1);
@@ -1101,6 +1106,28 @@ async fn null_rationale_clears_repair_after_indexing() {
             write.action == "upsert" && write.body["points"][0]["id"] == body["id"]
         })
     );
+}
+
+#[tokio::test]
+async fn create_rejects_null_rationale_without_writes() {
+    let db = Arc::new(write_database().await);
+    let before = memory_rows(&db).await;
+    let journal = projection_changes(&db).await;
+    let transport = projection_transport(Arc::clone(&db)).await;
+    let epoch = write_epoch(&db, &transport, None).await;
+    let (context, _) = projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context).await.unwrap();
+
+    let fixture: Value = serde_json::from_str(CREATE).unwrap();
+    let mut request = fixture["request"].clone();
+    request["body"]["rationale"] = Value::Null;
+    let (status, _) = write_on(family, &request, Caller::BreakGlass).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(memory_rows(&db).await, before);
+    assert_eq!(projection_changes(&db).await, journal);
+    assert!(transport.writes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
