@@ -15,7 +15,6 @@ use axum::http::{Method, Request};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{ActivationEntry, StartReport, activate_families};
-use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_runtime::RUNTIME_SIGNED;
 use http_body_util::BodyExt;
@@ -87,6 +86,9 @@ fn is_nonce((status, body): &(u16, Value)) -> bool {
             .is_some_and(|nonce| !nonce.is_empty())
 }
 
+/// A refused request: the case, the content type, the body and the expected answer.
+type Refusal = (&'static str, Option<&'static str>, Vec<u8>, (u16, Value));
+
 /// FastAPI's 422 for one validation error.
 fn invalid(error: Value) -> (u16, Value) {
     (422, json!({"detail": [error]}))
@@ -123,7 +125,7 @@ async fn nonce_route_400_422_503_bodies() {
     let of_length = |length: usize| json!({"payload": "A".repeat(length)}).to_string();
     let text = String::from_utf8_lossy(ACCEPTED).into_owned();
 
-    let refusals: Vec<(&str, Option<&str>, Vec<u8>, (u16, Value))> = vec![
+    let refusals: Vec<Refusal> = vec![
         ("an empty body", JSON_TYPE, Vec::new(), no_body()),
         ("null", JSON_TYPE, b"null".to_vec(), no_body()),
         (
