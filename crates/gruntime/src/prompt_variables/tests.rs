@@ -1,4 +1,6 @@
-use super::{DigitLimit, Grammar, Member, PyJson, decode, detail_member, loads, stored};
+use super::{
+    BodyRefusal, DigitLimit, Member, PyJson, decode, detail_member, loads, loads_body, stored,
+};
 
 /// `json.dumps(value)` of a parsed value, whatever its truth value.
 fn dumped(value: &PyJson) -> String {
@@ -7,8 +9,12 @@ fn dumped(value: &PyJson) -> String {
     out
 }
 
-fn shape(text: &str, grammar: Grammar) -> String {
-    match loads(text, grammar) {
+fn shape(text: &str) -> String {
+    shape_bytes(text.as_bytes())
+}
+
+fn shape_bytes(text: &[u8]) -> String {
+    match loads(text) {
         Ok(value) => dumped(&value),
         Err(_) => "refused".to_owned(),
     }
@@ -69,10 +75,7 @@ fn loads_accepts_what_python_accepts() {
         ("\"open", "refused"),
         ("\u{a0}1", "refused"),
     ];
-    let answers: Vec<_> = cases
-        .iter()
-        .map(|(text, _)| (*text, shape(text, Grammar::Python)))
-        .collect();
+    let answers: Vec<_> = cases.iter().map(|(text, _)| (*text, shape(text))).collect();
     let expected: Vec<_> = cases
         .iter()
         .map(|(text, answer)| (*text, (*answer).to_owned()))
@@ -80,50 +83,60 @@ fn loads_accepts_what_python_accepts() {
     assert_eq!(answers, expected);
 }
 
-/// A save body is strict JSON: the non-finite literals, a float beyond the double
-/// range and a lone surrogate, in a value or a key, are refused, while integers keep
-/// every digit and a repeated key keeps its last value.
+/// A string is Python's code points: only a high surrogate escape directly followed by
+/// a low one joins, while the three-byte form of a surrogate stays alone even beside
+/// another, and objects sort by code point. Each answer is `json.dumps` of
+/// `json.loads` of the bytes on Python 3.14.
 #[test]
-fn strict_grammar_refuses_what_strict_json_refuses() {
-    let cases = [
-        ("NaN", "refused"),
-        ("[Infinity]", "refused"),
-        (r#"{"a": -Infinity}"#, "refused"),
-        ("[1.0e400]", "refused"),
-        (r#"["\ud800"]"#, "refused"),
-        (r#"{"\udc00": 1}"#, "refused"),
-        (r#""\ud83d\ude00""#, r#""\ud83d\ude00""#),
+fn strings_hold_python_code_points() {
+    let cases: [(&[u8], &str); 4] = [
+        (b"\"\xed\xa0\xbd\xed\xb8\x80\"", r#""\ud83d\ude00""#),
+        (br#""\ud83d\u0041""#, r#""\ud83dA""#),
+        (b"\"\\ud83d\\ude00\xed\xa0\x80\"", r#""\ud83d\ude00\ud800""#),
         (
-            "[123456789012345678901234567890, -98765432109876543210987654321]",
-            "[123456789012345678901234567890, -98765432109876543210987654321]",
+            b"[\"\\udc00\\ud800\", \"\xf0\x9f\x98\x80\"]",
+            r#"["\udc00\ud800", "\ud83d\ude00"]"#,
         ),
-        ("[-0, 1e-400]", "[0, 0.0]"),
-        (r#"{"a": 1, "b": 2, "a": 3}"#, r#"{"a": 3, "b": 2}"#),
     ];
-    let answers: Vec<_> = cases
+    let answers: Vec<String> = cases.iter().map(|(text, _)| shape_bytes(text)).collect();
+    let expected: Vec<String> = cases
         .iter()
-        .map(|(text, _)| (*text, shape(text, Grammar::Strict)))
-        .collect();
-    let expected: Vec<_> = cases
-        .iter()
-        .map(|(text, answer)| (*text, (*answer).to_owned()))
+        .map(|(_, answer)| (*answer).to_owned())
         .collect();
     assert_eq!(answers, expected);
+    let sorted = decode(Some(r#"{"\ud83d\ude00": 1, "\uffff": 2, "a": 3}"#))
+        .ok()
+        .flatten()
+        .map(|value| dumped(&value));
+    assert_eq!(
+        sorted.as_deref(),
+        Some(r#"{"a": 3, "\uffff": 2, "\ud83d\ude00": 1}"#)
+    );
+    // The surrogate pair a member holds is one character; a lone surrogate is not text.
+    let body = loads_body(br#"{"pair": "\ud83d\ude00", "lone": "a\ud800"}"#);
+    let members = body.map(|body| (body.member("pair"), body.member("lone")));
+    assert!(matches!(
+        members,
+        Ok((Member::Text(pair), Member::UnencodableText(lone)))
+            if pair == "\u{1f600}" && lone == "a\u{fffd}"
+    ));
 }
 
 #[test]
 fn integers_stop_at_python_digit_limit() {
     let at_limit = format!("-1{}", "0".repeat(4299));
-    for grammar in [Grammar::Python, Grammar::Strict] {
-        assert_eq!(shape(&at_limit, grammar), at_limit);
-        let past = loads(&format!("[1{}]", "0".repeat(4300)), grammar);
-        assert!(past.is_err_and(|error| error.is::<DigitLimit>()));
-    }
+    assert_eq!(shape(&at_limit), at_limit);
+    let past = format!("[1{}]", "0".repeat(4300));
+    assert!(loads(past.as_bytes()).is_err_and(|error| error.is::<DigitLimit>()));
+    // A request body past the limit is one FastAPI cannot read, not malformed JSON.
+    assert!(matches!(
+        loads_body(past.as_bytes()),
+        Err(BodyRefusal::Unreadable)
+    ));
+    assert!(matches!(loads_body(b"[1,]"), Err(BodyRefusal::Malformed)));
     // A float literal has no digit limit.
     let long_float = format!("1{}.0", "0".repeat(5000));
-    assert_eq!(shape(&long_float, Grammar::Python), "Infinity");
-    let strict = loads(&long_float, Grammar::Strict);
-    assert!(strict.is_err_and(|error| !error.is::<DigitLimit>()));
+    assert_eq!(shape(&long_float), "Infinity");
 }
 
 /// Values nested as deep as the save route's 2 MiB body allows read, sort, render,
@@ -164,7 +177,7 @@ fn nesting_has_no_depth_limit() -> std::thread::Result<()> {
             );
 
             let body = format!(r#"{{"content": "Body", "variables": {spec}}}"#);
-            let saved = match loads(&body, Grammar::Strict).map(|body| body.member("variables")) {
+            let saved = match loads_body(body.as_bytes()).map(|body| body.member("variables")) {
                 Ok(Member::Object(variables)) => stored(Some(&variables)).ok().flatten(),
                 _ => None,
             };

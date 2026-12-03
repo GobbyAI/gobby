@@ -1028,19 +1028,20 @@ fn nested_objects(depth: usize) -> String {
 }
 
 /// A route's status and body text for a body sent exactly as written, so an integer
-/// wider than 64 bits reaches the route with all its digits.
+/// wider than 64 bits reaches the route with all its digits and bytes that are not
+/// UTF-8 reach it as they are.
 async fn send_raw(
     family: &RuntimeFamily,
     method: Method,
     uri: &str,
-    body: &str,
+    body: impl AsRef<[u8]>,
 ) -> Result<(StatusCode, String)> {
     let request = Request::builder()
         .method(method)
         .uri(uri)
         .extension(api_key_admission())
         .header("content-type", "application/json")
-        .body(Body::from(body.to_owned()))?;
+        .body(Body::from(body.as_ref().to_vec()))?;
     let response = call(family, request).await;
     let status = response.status();
     let bytes = response.into_body().collect().await?.to_bytes();
@@ -1075,10 +1076,12 @@ fn answer((status, body): (StatusCode, String)) -> String {
 
 /// Python reads a variables column nested far deeper than 256 levels: `json.loads`
 /// is bounded only by the C stack, which on Python 3.14 takes `[` nested 10,000 levels
-/// inside a jsonb string, and a jsonb container nested 1,000 levels that the pool
-/// loader re-dumps. So the list, a save with explicit variables and a reset answer
-/// 200 on such rows. Detail answers 200 where the variables are an object, rendering
-/// a deep default in full, and 500 where they are an array, which has no `items()`.
+/// inside a jsonb string, and a jsonb container nested 500 levels that the pool loader
+/// re-dumps. So the list, a save with explicit variables and a reset answer 200 on
+/// such rows. Detail answers 200 where the variables are an object, rendering a default
+/// nested 500 levels in full, and 500 where they are an array, which has no `items()`.
+/// Python's render converts the body recursively first, so a default nested near a
+/// thousand levels fails there; the native render has no such limit.
 #[tokio::test]
 async fn deeply_nested_variables_rows_read_as_python() -> Result<()> {
     database_case(async |db| {
@@ -1091,7 +1094,7 @@ async fn deeply_nested_variables_rows_read_as_python() -> Result<()> {
             ),
             (
                 "area/deep-default",
-                format!(r#"{{"v": {{"default": {}}}}}"#, nested_arrays(1_000)),
+                format!(r#"{{"v": {{"default": {}}}}}"#, nested_arrays(500)),
             ),
         ];
         for (name, text) in &rows {
@@ -1161,7 +1164,7 @@ async fn deeply_nested_variables_rows_read_as_python() -> Result<()> {
                     "area/deep-default",
                     &format!(
                         r#"{{"v":{{"type":"str","required":false,"default":{}}}}}"#,
-                        nested_arrays(1_000)
+                        nested_arrays(500)
                     ),
                 ),
             ),
@@ -1295,6 +1298,99 @@ async fn integers_wider_than_64_bits_round_trip_as_python_stores_them() -> Resul
                 ),
             ),
         ];
+        assert_eq!(answers, expected);
+        Ok(())
+    })
+    .await
+}
+
+/// A save reads its body as FastAPI's `json.loads` of the request bytes does on Python
+/// 3.14: an integer past 4,300 digits or bytes that do not decode are its 400, a body
+/// in UTF-16 reads, and `NaN` in a member the save ignores is no refusal. A refusal of
+/// the request model whose input holds `NaN` cannot render its 422, which is the global
+/// 500. Python's 500 follows when storing fails: `NaN` in the variables, which jsonb
+/// refuses, and a lone surrogate in the content, which UTF-8 cannot encode. A body
+/// without a JSON content type is not read, a 422. Nothing is stored for any refusal.
+#[tokio::test]
+async fn save_bodies_answer_as_fastapi_reads_them() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let utf16: Vec<u8> =
+            r#"{"content":"Body"}"#.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "area/digits",
+                format!(r#"{{"content":"Body","n":1{}}}"#, "0".repeat(4300)).into_bytes(),
+            ),
+            ("area/invalid", b"{\"content\":\"\xff\"}".to_vec()),
+            ("area/utf16", utf16),
+            (
+                "area/ignored-nan",
+                br#"{"content":"Body","x":NaN}"#.to_vec(),
+            ),
+            ("area/nan-content", br#"{"content":NaN}"#.to_vec()),
+            (
+                "area/nan-variables",
+                br#"{"content":"Body","variables":{"v":NaN}}"#.to_vec(),
+            ),
+            ("area/surrogate", br#"{"content":"Body\ud800"}"#.to_vec()),
+        ];
+        let mut answers = Vec::new();
+        for (name, body) in &cases {
+            answers.push((
+                (*name).to_owned(),
+                answer(send_raw(&family, Method::PUT, &prompt_uri(name), body).await?),
+            ));
+        }
+        // Without a JSON content type FastAPI does not read the body.
+        let unread = Request::builder()
+            .method(Method::PUT)
+            .uri(prompt_uri("area/no-content-type"))
+            .extension(api_key_admission())
+            .body(Body::from(r#"{"content":"Body"}"#))?;
+        let response = call(&family, unread).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await?.to_bytes();
+        answers.push((
+            "area/no-content-type".to_owned(),
+            format!("{} {}", status.as_u16(), String::from_utf8(bytes.to_vec())?),
+        ));
+        let stored = client
+            .query("SELECT name, content FROM prompts ORDER BY name", &[])
+            .await?;
+        let stored: Vec<(String, String)> = stored
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect::<Result<_>>()?;
+        answers.push(("stored".to_owned(), format!("{stored:?}")));
+
+        let unreadable = r#"400 {"detail":"There was an error parsing the body"}"#;
+        let failed = r#"500 {"detail":"Internal server error"}"#;
+        let ok = r#"200 {"ok":true}"#;
+        let expected: Vec<(String, String)> = [
+            ("area/digits", unreadable),
+            ("area/invalid", unreadable),
+            ("area/utf16", ok),
+            ("area/ignored-nan", ok),
+            (
+                "area/nan-content",
+                r#"500 {"status":"error","message":"Internal server error","error_logged":true}"#,
+            ),
+            ("area/nan-variables", failed),
+            ("area/surrogate", failed),
+            (
+                "area/no-content-type",
+                r#"422 {"detail":"invalid prompt request"}"#,
+            ),
+            (
+                "stored",
+                r#"[("area/ignored-nan", "Body"), ("area/utf16", "Body")]"#,
+            ),
+        ]
+        .into_iter()
+        .map(|(label, answer)| (label.to_owned(), answer.to_owned()))
+        .collect();
         assert_eq!(answers, expected);
         Ok(())
     })

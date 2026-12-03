@@ -1,17 +1,24 @@
 //! Prompt variables as Python reads them: the pool's jsonb loader
 //! (`_JsonContainerTextLoader`), then `PromptRecord.from_row`'s `json.loads`, then the
 //! detail route's `_normalize_variable_spec` under Starlette's render, and the save's
-//! `json.dumps`. The save body is read here too, as strict JSON.
+//! `json.dumps`. The save body is read here too, as FastAPI's `json.loads` of the
+//! request bytes reads it.
 //!
 //! `json.loads` accepts more than strict JSON: the `NaN`, `Infinity` and `-Infinity`
 //! literals, a float literal beyond the double range (read as an infinity), a lone
-//! surrogate escape, and integers of any width up to Python's 4,300-digit conversion
-//! limit. [`PyJson`] holds all of them, so a row reads wherever Python's does, and the
-//! render fails where Python's does.
+//! surrogate, and integers of any width up to Python's 4,300-digit conversion limit.
+//! [`PyJson`] holds all of them, with each string as Python's code points, so a value
+//! reads wherever Python's does. The render refuses what Starlette's refuses: a
+//! non-finite float and a lone surrogate.
 //!
 //! Nesting has no depth limit. A value is a flat arena of nodes that refer to their
 //! children by index, and reading, sorting, writing and dropping it are loops over that
 //! arena, so a value nested a million levels deep takes no more stack than a flat one.
+//! Python's detail render converts the response recursively first (`to_json_safe`), so
+//! past its recursion limit, under a thousand levels, Python's detail answers 500 where
+//! this render answers 200.
+
+use std::borrow::Cow;
 
 use gobby_core::json;
 
@@ -36,19 +43,19 @@ impl std::fmt::Display for DigitLimit {
 
 impl std::error::Error for DigitLimit {}
 
-/// Which text [`loads`] accepts.
+/// Why FastAPI refuses a request body before the route runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Grammar {
-    /// What `json.loads` accepts.
-    Python,
-    /// Strict JSON: no `NaN` or infinity literal, no float literal beyond the double
-    /// range, and no lone surrogate escape. Integers keep every digit.
-    Strict,
+pub(crate) enum BodyRefusal {
+    /// `json.loads` raised something other than `JSONDecodeError`: the bytes do not
+    /// decode, or an integer is past the digit limit. FastAPI answers 400.
+    Unreadable,
+    /// `JSONDecodeError`: FastAPI answers 422.
+    Malformed,
 }
 
-/// One value in a [`PyJson`] arena. A string is UTF-16 code units, since a Python
-/// `str` decoded from JSON can hold a lone surrogate; an array and an object hold the
-/// arena indices of their items.
+/// One value in a [`PyJson`] arena. A string is its code points, since a Python `str`
+/// can hold a lone surrogate; an array and an object hold the arena indices of their
+/// items.
 #[derive(Debug, Clone)]
 enum Node {
     Null,
@@ -56,10 +63,10 @@ enum Node {
     /// An integer, as its decimal digits.
     Int(String),
     Float(f64),
-    Str(Vec<u16>),
+    Str(Vec<u32>),
     Array(Vec<usize>),
     /// Members in order, each key once: its first position and its last value.
-    Object(Vec<(Vec<u16>, usize)>),
+    Object(Vec<(Vec<u32>, usize)>),
 }
 
 impl Node {
@@ -70,7 +77,7 @@ impl Node {
             Node::Bool(flag) => *flag,
             Node::Int(digits) => digits != "0",
             Node::Float(number) => *number != 0.0,
-            Node::Str(units) => !units.is_empty(),
+            Node::Str(points) => !points.is_empty(),
             Node::Array(items) => !items.is_empty(),
             Node::Object(members) => !members.is_empty(),
         }
@@ -89,6 +96,9 @@ pub(crate) enum Member {
     Absent,
     Null,
     Text(String),
+    /// A string holding a lone surrogate, which UTF-8 cannot encode, so storing it
+    /// fails. The text has U+FFFD in place of each lone surrogate.
+    UnencodableText(String),
     Object(PyJson),
     Other,
 }
@@ -114,7 +124,7 @@ impl PyJson {
         };
         members
             .iter()
-            .find(|(key, _)| key.iter().copied().eq(name.encode_utf16()))
+            .find(|(key, _)| key.iter().copied().eq(name.chars().map(u32::from)))
             .map(|(_, item)| *item)
     }
 
@@ -125,7 +135,15 @@ impl PyJson {
         };
         match self.node(at) {
             Node::Null => Member::Null,
-            Node::Str(units) => String::from_utf16(units).map_or(Member::Other, Member::Text),
+            Node::Str(points) => match text(points) {
+                Some(text) => Member::Text(text),
+                None => Member::UnencodableText(
+                    points
+                        .iter()
+                        .map(|&point| char::from_u32(point).unwrap_or(char::REPLACEMENT_CHARACTER))
+                        .collect(),
+                ),
+            },
             Node::Object(_) => Member::Object(PyJson {
                 nodes: self.nodes.clone(),
                 root: at,
@@ -134,33 +152,175 @@ impl PyJson {
         }
     }
 
+    /// Whether Starlette's render takes this value: no non-finite float and no lone
+    /// surrogate anywhere in it.
+    pub(crate) fn renders(&self) -> bool {
+        self.renders_at(self.root)
+    }
+
+    /// Whether Starlette's render takes member `name`, when present.
+    pub(crate) fn member_renders(&self, name: &str) -> bool {
+        self.member_at(self.root, name)
+            .is_none_or(|at| self.renders_at(at))
+    }
+
+    fn renders_at(&self, at: usize) -> bool {
+        write(self, at, Style::Http, &mut String::new()).is_ok()
+    }
+
     /// The loader's `json.dumps(sort_keys=True)` read back: every object's members in
     /// code point order of their keys.
     fn sort_objects(&mut self) {
         for node in &mut self.nodes {
             if let Node::Object(members) = node {
-                members.sort_by_cached_key(|(key, _)| code_points(key));
+                members.sort_by(|left, right| left.0.cmp(&right.0));
             }
         }
     }
 }
 
-fn code_points(units: &[u16]) -> Vec<u32> {
-    char::decode_utf16(units.iter().copied())
-        .map(|decoded| decoded.map_or_else(|lone| u32::from(lone.unpaired_surrogate()), u32::from))
-        .collect()
+/// The code points as a `String`, unless one is a lone surrogate.
+fn text(points: &[u32]) -> Option<String> {
+    points.iter().map(|&point| char::from_u32(point)).collect()
 }
 
-/// `json.loads(text)` under `grammar`. An integer past Python's digit limit fails with
-/// [`DigitLimit`].
-pub(crate) fn loads(text: &str, grammar: Grammar) -> Result<PyJson, Failure> {
+/// `json.loads(text)` over text in UTF-8 that may also hold the three-byte form of a
+/// lone surrogate. An integer past Python's digit limit fails with [`DigitLimit`].
+fn loads(text: &[u8]) -> Result<PyJson, Failure> {
     Parser {
-        text: text.as_bytes(),
+        text,
         at: 0,
-        grammar,
         nodes: Vec::new(),
     }
     .document()
+}
+
+/// FastAPI's read of a JSON request body: `json.loads` of the bytes, which decodes them
+/// in the encoding `json.detect_encoding` names, with `surrogatepass`, then parses.
+pub(crate) fn loads_body(body: &[u8]) -> Result<PyJson, BodyRefusal> {
+    let text = decode_body(body).ok_or(BodyRefusal::Unreadable)?;
+    loads(&text).map_err(|error| {
+        if error.is::<DigitLimit>() {
+            BodyRefusal::Unreadable
+        } else {
+            BodyRefusal::Malformed
+        }
+    })
+}
+
+/// `bytes.decode(json.detect_encoding(body), "surrogatepass")`, as UTF-8 that may hold
+/// the three-byte form of a lone surrogate. `None` where Python's decode raises.
+fn decode_body(body: &[u8]) -> Option<Cow<'_, [u8]>> {
+    const UTF32_BOMS: [&[u8]; 2] = [b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00"];
+    let points = if let Some(bom) = UTF32_BOMS.iter().find(|bom| body.starts_with(bom)) {
+        utf32_points(&body[4..], bom[0] == 0)?
+    } else if body.starts_with(b"\xfe\xff") || body.starts_with(b"\xff\xfe") {
+        utf16_points(&body[2..], body[0] == 0xfe)?
+    } else if let Some(rest) = body.strip_prefix(b"\xef\xbb\xbf") {
+        utf8_points(rest)?;
+        return Some(Cow::Borrowed(rest));
+    } else {
+        match body {
+            [0, second, ..] if body.len() >= 4 && *second != 0 => utf16_points(body, true)?,
+            [0, ..] if body.len() >= 4 => utf32_points(body, true)?,
+            [_, 0, third, fourth, ..] if *third != 0 || *fourth != 0 => utf16_points(body, false)?,
+            [_, 0, _, _, ..] => utf32_points(body, false)?,
+            [0, _] => utf16_points(body, true)?,
+            [_, 0] => utf16_points(body, false)?,
+            _ => {
+                utf8_points(body)?;
+                return Some(Cow::Borrowed(body));
+            }
+        }
+    };
+    Some(Cow::Owned(encode_points(&points)))
+}
+
+/// UTF-8 decoded with `surrogatepass`: UTF-8, plus the three-byte form of a surrogate,
+/// each surrogate its own code point.
+fn utf8_points(bytes: &[u8]) -> Option<Vec<u32>> {
+    let mut points = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        let (valid, tail) = match std::str::from_utf8(rest) {
+            Ok(valid) => (valid, &[][..]),
+            Err(error) => {
+                let (valid, tail) = rest.split_at(error.valid_up_to());
+                (std::str::from_utf8(valid).ok()?, tail)
+            }
+        };
+        points.extend(valid.chars().map(u32::from));
+        match tail {
+            [] => return Some(points),
+            [0xed, second @ 0xa0..=0xbf, third @ 0x80..=0xbf, after @ ..] => {
+                points.push(0xd000 | (u32::from(second & 0x3f) << 6) | u32::from(third & 0x3f));
+                rest = after;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// UTF-16 decoded with `surrogatepass`: a high surrogate followed by a low one is one
+/// code point, any other surrogate stands alone, and an odd byte count fails.
+fn utf16_points(bytes: &[u8], big_endian: bool) -> Option<Vec<u32>> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            let pair = [pair[0], pair[1]];
+            if big_endian {
+                u16::from_be_bytes(pair)
+            } else {
+                u16::from_le_bytes(pair)
+            }
+        })
+        .collect();
+    Some(
+        char::decode_utf16(units)
+            .map(|decoded| {
+                decoded.map_or_else(|lone| u32::from(lone.unpaired_surrogate()), u32::from)
+            })
+            .collect(),
+    )
+}
+
+/// UTF-32 decoded with `surrogatepass`: a surrogate is its own code point, a value past
+/// U+10FFFF and a byte count that is not a multiple of four fail.
+fn utf32_points(bytes: &[u8], big_endian: bool) -> Option<Vec<u32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    bytes
+        .chunks_exact(4)
+        .map(|quad| {
+            let quad = [quad[0], quad[1], quad[2], quad[3]];
+            let point = if big_endian {
+                u32::from_be_bytes(quad)
+            } else {
+                u32::from_le_bytes(quad)
+            };
+            (point <= 0x10ffff).then_some(point)
+        })
+        .collect()
+}
+
+/// Code points as UTF-8, a lone surrogate in its three-byte form.
+fn encode_points(points: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(points.len());
+    for &point in points {
+        match char::from_u32(point) {
+            Some(c) => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            None => out.extend_from_slice(&[
+                0xed,
+                0x80 | ((point >> 6) & 0x3f) as u8,
+                0x80 | (point & 0x3f) as u8,
+            ]),
+        }
+    }
+    out
 }
 
 /// `PromptRecord.from_row`'s variables, from the column's jsonb text as the pool loader
@@ -172,7 +332,7 @@ pub(crate) fn decode(text: Option<&str>) -> Result<Option<PyJson>, Failure> {
     let Some(text) = text else {
         return Ok(None);
     };
-    let mut value = loads(text, Grammar::Python)?;
+    let mut value = loads(text.as_bytes())?;
     let root = value.node(value.root);
     if matches!(root, Node::Array(_) | Node::Object(_)) {
         value.sort_objects();
@@ -180,7 +340,7 @@ pub(crate) fn decode(text: Option<&str>) -> Result<Option<PyJson>, Failure> {
     }
     match root {
         scalar if !scalar.truthy() => Ok(None),
-        Node::Str(units) => Ok(Some(loads(&String::from_utf16(units)?, Grammar::Python)?)),
+        Node::Str(points) => Ok(Some(loads(&encode_points(points))?)),
         _ => Err("prompt variables hold a non-string scalar".into()),
     }
 }
@@ -260,7 +420,7 @@ fn write(tree: &PyJson, at: usize, style: Style, out: &mut String) -> Result<(),
     enum Step<'a> {
         Value(usize),
         Text(&'static str),
-        Key(&'a [u16]),
+        Key(&'a [u32]),
     }
     let (item_separator, key_separator) = match style {
         Style::Python => (", ", ": "),
@@ -330,16 +490,19 @@ fn write_float(number: f64, style: Style, out: &mut String) -> Result<(), Failur
     Ok(())
 }
 
-/// A string with its quotes. `json.dumps` escapes `"`, `\` and every unit outside
-/// printable ASCII, a lone surrogate included; the render writes UTF-8, which a lone
-/// surrogate cannot be.
-fn write_string(units: &[u16], style: Style, out: &mut String) -> Result<(), Failure> {
+/// A string with its quotes. `json.dumps` escapes `"`, `\` and every code point
+/// outside printable ASCII, a lone surrogate included and one past U+FFFF as its
+/// surrogate pair; the render writes UTF-8, which a lone surrogate cannot be.
+fn write_string(points: &[u32], style: Style, out: &mut String) -> Result<(), Failure> {
     if style == Style::Http {
-        out.push_str(&json::quote(&String::from_utf16(units)?, false));
+        let Some(text) = text(points) else {
+            return Err("a lone surrogate does not render".into());
+        };
+        out.push_str(&json::quote(&text, false));
         return Ok(());
     }
     out.push('"');
-    for &unit in units {
+    for &unit in points {
         match unit {
             0x22 => out.push_str("\\\""),
             0x5c => out.push_str("\\\\"),
@@ -349,6 +512,12 @@ fn write_string(units: &[u16], style: Style, out: &mut String) -> Result<(), Fai
             0x08 => out.push_str("\\b"),
             0x0c => out.push_str("\\f"),
             0x20..=0x7e => out.push(char::from(unit as u8)),
+            0x10000.. => {
+                let offset = unit - 0x10000;
+                let high = 0xd800 | (offset >> 10);
+                let low = 0xdc00 | (offset & 0x3ff);
+                out.push_str(&format!("\\u{high:04x}\\u{low:04x}"));
+            }
             _ => out.push_str(&format!("\\u{unit:04x}")),
         }
     }
@@ -364,17 +533,17 @@ enum Frame {
     },
     Object {
         at: usize,
-        members: Vec<(Vec<u16>, usize)>,
-        key: Vec<u16>,
+        members: Vec<(Vec<u32>, usize)>,
+        key: Vec<u32>,
     },
 }
 
-/// Python's `json` scanner (`Modules/_json.c`) over UTF-8 text, strict mode, with its
-/// open containers on a heap stack.
+/// Python's `json` scanner (`Modules/_json.c`), strict mode, with its open containers
+/// on a heap stack, over UTF-8 text that may also hold the three-byte form of a lone
+/// surrogate.
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
-    grammar: Grammar,
     nodes: Vec<Node>,
 }
 
@@ -491,7 +660,7 @@ impl Parser<'_> {
     }
 
     /// A member's key and its `:`, with the whitespace after it.
-    fn key(&mut self) -> Result<Vec<u16>, Failure> {
+    fn key(&mut self) -> Result<Vec<u32>, Failure> {
         if !self.eat(b'"') {
             return self.fail("expecting property name enclosed in double quotes");
         }
@@ -527,9 +696,6 @@ impl Parser<'_> {
         let (word, node) = LITERALS
             .into_iter()
             .find(|(word, _)| rest.starts_with(word.as_bytes()))?;
-        if self.grammar == Grammar::Strict && matches!(node, Node::Float(_)) {
-            return None;
-        }
         self.at += word.len();
         Some(node)
     }
@@ -564,11 +730,7 @@ impl Parser<'_> {
         let token = std::str::from_utf8(&self.text[start..self.at])?;
         if float {
             // Rust rounds correctly and, as `float()` does, overflows to an infinity.
-            let number: f64 = token.parse()?;
-            if self.grammar == Grammar::Strict && !number.is_finite() {
-                return self.fail("number out of range");
-            }
-            return Ok(Node::Float(number));
+            return Ok(Node::Float(token.parse()?));
         }
         let digits = token.trim_start_matches('-');
         if digits.len() > MAX_INT_DIGITS {
@@ -580,8 +742,8 @@ impl Parser<'_> {
     }
 
     /// The rest of a string after its opening quote.
-    fn string(&mut self) -> Result<Vec<u16>, Failure> {
-        let mut units = Vec::new();
+    fn string(&mut self) -> Result<Vec<u32>, Failure> {
+        let mut points = Vec::new();
         loop {
             let start = self.at;
             while self
@@ -590,7 +752,10 @@ impl Parser<'_> {
             {
                 self.at += 1;
             }
-            units.extend(std::str::from_utf8(&self.text[start..self.at])?.encode_utf16());
+            let Some(run) = utf8_points(&self.text[start..self.at]) else {
+                return self.fail("invalid text");
+            };
+            points.extend(run);
             let Some(byte) = self.peek_at(0) else {
                 return self.fail("unterminated string");
             };
@@ -602,28 +767,39 @@ impl Parser<'_> {
             }
             let escaped = self.peek_at(0);
             self.at += 1;
-            let unit = match escaped {
-                Some(b'"') => u16::from(b'"'),
-                Some(b'\\') => u16::from(b'\\'),
-                Some(b'/') => u16::from(b'/'),
+            let point = match escaped {
+                Some(b'"') => u32::from(b'"'),
+                Some(b'\\') => u32::from(b'\\'),
+                Some(b'/') => u32::from(b'/'),
                 Some(b'b') => 0x08,
                 Some(b'f') => 0x0c,
-                Some(b'n') => u16::from(b'\n'),
-                Some(b'r') => u16::from(b'\r'),
-                Some(b't') => u16::from(b'\t'),
-                // A high surrogate escape directly followed by a low one makes a pair,
-                // which adjacent UTF-16 units already are.
-                Some(b'u') => self.hex_unit()?,
+                Some(b'n') => u32::from(b'\n'),
+                Some(b'r') => u32::from(b'\r'),
+                Some(b't') => u32::from(b'\t'),
+                Some(b'u') => self.unicode_escape()?,
                 _ => return self.fail("invalid escape"),
             };
-            units.push(unit);
+            points.push(point);
         }
-        if self.grammar == Grammar::Strict
-            && char::decode_utf16(units.iter().copied()).any(|decoded| decoded.is_err())
-        {
-            return self.fail("lone surrogate");
+        Ok(points)
+    }
+
+    /// The code point of a `\uXXXX` escape after its `\u`. A high surrogate directly
+    /// followed by a low surrogate escape joins it into one code point; any other
+    /// surrogate stays alone.
+    fn unicode_escape(&mut self) -> Result<u32, Failure> {
+        let unit = self.hex_unit()?;
+        if !(0xd800..0xdc00).contains(&unit) || !self.text[self.at..].starts_with(b"\\u") {
+            return Ok(u32::from(unit));
         }
-        Ok(units)
+        let resume = self.at;
+        self.at += 2;
+        let low = self.hex_unit()?;
+        if (0xdc00..0xe000).contains(&low) {
+            return Ok(0x10000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(low) - 0xdc00));
+        }
+        self.at = resume;
+        Ok(u32::from(unit))
     }
 
     fn hex_unit(&mut self) -> Result<u16, Failure> {
@@ -641,12 +817,12 @@ impl Parser<'_> {
 
 /// An object's members as a `dict` keeps them: each key at its first position, with
 /// its last value.
-fn last_value_per_key(members: Vec<(Vec<u16>, usize)>) -> Vec<(Vec<u16>, usize)> {
+fn last_value_per_key(members: Vec<(Vec<u32>, usize)>) -> Vec<(Vec<u32>, usize)> {
     if members.len() < 2 {
         return members;
     }
-    let mut kept: Vec<(Vec<u16>, usize)> = Vec::with_capacity(members.len());
-    let mut positions: std::collections::HashMap<Vec<u16>, usize> = Default::default();
+    let mut kept: Vec<(Vec<u32>, usize)> = Vec::with_capacity(members.len());
+    let mut positions: std::collections::HashMap<Vec<u32>, usize> = Default::default();
     for (key, value) in members {
         match positions.get(&key) {
             Some(&position) => kept[position].1 = value,

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
-use axum::http::{HeaderValue, Response, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, Uri};
 use gobby_core::json;
 use openssl::sha::Sha1;
 use serde_json::{Map, Value, json};
@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::RuntimeState;
 use crate::config::json_response;
-use crate::prompt_variables::{self, DigitLimit, Grammar, Member, PyJson};
+use crate::prompt_variables::{self, BodyRefusal, Member, PyJson};
 
 const DETAIL_PREFIX: &str = "/api/config/prompts/";
 
@@ -478,63 +478,157 @@ async fn detail_body(state: &RuntimeState, name: &str) -> Result<Option<String>,
 }
 
 /// The JSON save body. An absent member is `None`; `variables: Some(None)` is an
-/// explicit null, which clears.
+/// explicit null, which clears. `unencodable` marks a text member that held a lone
+/// surrogate, kept with U+FFFD in its place, which UTF-8 cannot store.
 struct SaveRequest {
     content: String,
     description: Option<String>,
     version: Option<String>,
     variables: Option<Option<PyJson>>,
+    unencodable: bool,
 }
 
-/// Parses strict UTF-8 JSON, nested to any depth and with integers of any width up to
-/// Python's digit limit: `content` a string, `description` and `version` strings when
-/// present, `variables` an object or null when present, unknown members ignored.
-/// `Ok(None)` is a body to refuse with 422. An integer past the digit limit is an
-/// error, as `int()` raising `ValueError` in Python's frontmatter read is its 500.
-fn parse_save(body: &[u8]) -> Result<Option<SaveRequest>, Failure> {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return Ok(None);
+/// Why a save body is refused before anything is read or stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveRefusal {
+    /// The body does not decode, or holds an integer past Python's digit limit:
+    /// FastAPI's 400.
+    Unreadable,
+    /// 422.
+    Invalid,
+    /// A refusal Python's request model makes, whose 422 cannot render the refused
+    /// input (a non-finite float or a lone surrogate in it): the global 500.
+    Unrenderable,
+}
+
+/// Reads the body as FastAPI's `json.loads` of the request bytes does, nested to any
+/// depth: `content` a string, `description` and `version` strings when present,
+/// `variables` an object or null when present, unknown members ignored. A string that
+/// holds a lone surrogate is read, and its save fails when stored.
+fn parse_save(body: &[u8]) -> Result<SaveRequest, SaveRefusal> {
+    let body = prompt_variables::loads_body(body).map_err(|refusal| match refusal {
+        BodyRefusal::Unreadable => SaveRefusal::Unreadable,
+        BodyRefusal::Malformed => SaveRefusal::Invalid,
+    })?;
+    // The request model's own refusals report the refused input: the whole body, or
+    // the `content` member.
+    let refuse_input = |renders: bool| {
+        if renders {
+            SaveRefusal::Invalid
+        } else {
+            SaveRefusal::Unrenderable
+        }
     };
-    let body = match prompt_variables::loads(text, Grammar::Strict) {
-        Ok(body) if body.is_object() => body,
-        Err(error) if error.is::<DigitLimit>() => return Err(error),
-        _ => return Ok(None),
+    if !body.is_object() {
+        return Err(refuse_input(body.renders()));
+    }
+    let mut unencodable = false;
+    let content = match body.member("content") {
+        Member::Text(text) => text,
+        Member::UnencodableText(text) => {
+            unencodable = true;
+            text
+        }
+        Member::Absent => return Err(refuse_input(body.renders())),
+        _ => return Err(refuse_input(body.member_renders("content"))),
     };
-    let Member::Text(content) = body.member("content") else {
-        return Ok(None);
+    let mut text_member = |key: &str| match body.member(key) {
+        Member::Absent => Ok(None),
+        Member::Text(text) => Ok(Some(text)),
+        Member::UnencodableText(text) => {
+            unencodable = true;
+            Ok(Some(text))
+        }
+        _ => Err(SaveRefusal::Invalid),
     };
-    let text_member = |key: &str| match body.member(key) {
-        Member::Absent => Some(None),
-        Member::Text(text) => Some(Some(text)),
-        _ => None,
-    };
-    let (Some(description), Some(version)) = (text_member("description"), text_member("version"))
-    else {
-        return Ok(None);
-    };
+    let description = text_member("description")?;
+    let version = text_member("version")?;
     let variables = match body.member("variables") {
         Member::Absent => None,
         Member::Null => Some(None),
         Member::Object(object) => Some(Some(object)),
-        _ => return Ok(None),
+        _ => return Err(SaveRefusal::Invalid),
     };
-    Ok(Some(SaveRequest {
+    Ok(SaveRequest {
         content,
         description,
         version,
         variables,
-    }))
+        unencodable,
+    })
+}
+
+/// Whether FastAPI reads the body as JSON: a `content-type` whose media type, read as
+/// `email.message` reads it (before any `;`, stripped, lowercased, exactly one `/`),
+/// is `application/json` or `application/*+json`. A header value's bytes are Latin-1.
+fn declares_json(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(CONTENT_TYPE) else {
+        return false;
+    };
+    let value: String = value
+        .as_bytes()
+        .iter()
+        .map(|&byte| char::from(byte))
+        .collect();
+    let media_type = python_strip(
+        value
+            .split_once(';')
+            .map_or(value.as_str(), |(media_type, _)| media_type),
+    )
+    .to_lowercase();
+    match media_type.split_once('/') {
+        Some(("application", subtype)) if !subtype.contains('/') => {
+            subtype == "json" || subtype.ends_with("+json")
+        }
+        _ => false,
+    }
+}
+
+/// A body FastAPI does not read as JSON reaches the request model as bytes, which it
+/// refuses; its 422 renders those bytes as UTF-8 text, so bytes that are not UTF-8
+/// cannot render. An empty body is a missing one.
+fn refuse_unread_body(body: &[u8]) -> SaveRefusal {
+    if body.is_empty() || std::str::from_utf8(body).is_ok() {
+        SaveRefusal::Invalid
+    } else {
+        SaveRefusal::Unrenderable
+    }
 }
 
 pub(crate) async fn save(
     State(state): State<Arc<RuntimeState>>,
     uri: Uri,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
-    let request = match parse_save(&body) {
-        Ok(Some(request)) => request,
-        Ok(None) => return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid prompt request"),
-        Err(error) => return internal("save prompt override", &error),
+    let parsed = if declares_json(&headers) {
+        parse_save(&body)
+    } else {
+        Err(refuse_unread_body(&body))
+    };
+    let request = match parsed {
+        Ok(request) => request,
+        Err(SaveRefusal::Unreadable) => {
+            return detail(
+                StatusCode::BAD_REQUEST,
+                "There was an error parsing the body",
+            );
+        }
+        Err(SaveRefusal::Invalid) => {
+            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid prompt request");
+        }
+        Err(SaveRefusal::Unrenderable) => {
+            log::error!("gdaemon runtime: a refused prompt save body does not render");
+            // Python's global handler body, written in its key order.
+            let mut response = Response::new(Body::from(
+                r#"{"status":"error","message":"Internal server error","error_logged":true}"#,
+            ));
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            return response;
+        }
     };
     if opens_with_frontmatter(&request.content) {
         return detail(StatusCode::BAD_REQUEST, FRONTMATTER_REFUSAL);
@@ -601,6 +695,10 @@ async fn store(
         Some(variables) => variables.as_ref(),
         None => inherited.and_then(|record| record.variables.as_ref()),
     })?;
+    // Python reads the override, then its write fails encoding the text to UTF-8.
+    if request.unencodable {
+        return Err("a prompt field holds a lone surrogate, which UTF-8 cannot encode".into());
+    }
 
     match existing {
         Some(record) => {
@@ -681,162 +779,5 @@ async fn remove_override(state: &RuntimeState, name: &str) -> Result<bool, Failu
 }
 
 #[cfg(test)]
-mod tests {
-    use axum::http::StatusCode;
-    use http_body_util::BodyExt;
-    use serde_json::json;
-
-    use super::{
-        list_page, opens_with_frontmatter, override_id, parse_int, parse_save, percent_decode,
-        python_strip,
-    };
-
-    #[test]
-    fn override_ids_match_python_uuid5() {
-        assert_eq!(
-            override_id("area/fresh", "global", None).to_string(),
-            "3e81fa4f-1f25-5b2f-8d43-3df6e1a39ae0"
-        );
-        assert_eq!(
-            override_id(
-                "é/x",
-                "project",
-                Some(&"0b1c2d3e-0000-4000-8000-000000000001".to_owned())
-            )
-            .to_string(),
-            "c4e804c4-2777-5977-84b9-d95cf08a1ab4"
-        );
-    }
-
-    #[test]
-    fn frontmatter_needs_raw_opening_and_a_closing_line() {
-        assert!(opens_with_frontmatter("---\na: 1\n---\nBody"));
-        assert!(opens_with_frontmatter("--- \t\na: 1\n \u{1c}---\r\nBody"));
-        assert!(!opens_with_frontmatter(" ---\na: 1\n---\nBody"));
-        assert!(!opens_with_frontmatter("---\na: 1\nBody"));
-        assert!(!opens_with_frontmatter("---"));
-        assert!(!opens_with_frontmatter("----\n---\n"));
-        assert_eq!(python_strip("\u{1f} body \u{a0}\n"), "body");
-    }
-
-    #[test]
-    fn list_integers_follow_pydantic_lax_parsing() {
-        let parsed: Vec<Option<i128>> = [
-            "5", " 5 ", "+5", "-1", "05", "1_000", "5.0", "5.00", "1_0.0", "\u{a0}5", "5.", "5.5",
-            "_5", "5_", "1__0", "", "+", "0x10", "1e3", "\u{ff15}", "5\u{1c}",
-        ]
-        .into_iter()
-        .map(parse_int)
-        .collect();
-        assert_eq!(
-            json!(parsed),
-            json!([
-                5, 5, 5, -1, 5, 1000, 5, 5, 10, 5, null, null, null, null, null, null, null, null,
-                null, null, null
-            ])
-        );
-        assert_eq!(
-            parse_int("99999999999999999999999999999999999999999"),
-            Some(i128::MAX)
-        );
-    }
-
-    #[tokio::test]
-    async fn list_query_refusals_are_fastapi_lists() {
-        assert_eq!(
-            list_page(Some("limit=0&limit=3&offset=1_0")).ok(),
-            Some((3, 10))
-        );
-        assert_eq!(list_page(None).ok(), Some((500, 0)));
-        let Err(refusal) = list_page(Some("limit=1&limit=0&offset=x")) else {
-            panic!("limit 0 and offset x are refused");
-        };
-        assert_eq!(refusal.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let body = refusal
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).expect("json"),
-            json!({"detail": [
-                {
-                    "type": "greater_than_equal",
-                    "loc": ["query", "limit"],
-                    "msg": "Input should be greater than or equal to 1",
-                    "input": "0",
-                    "ctx": {"ge": 1},
-                },
-                {
-                    "type": "int_parsing",
-                    "loc": ["query", "offset"],
-                    "msg": "Input should be a valid integer, unable to parse string as an integer",
-                    "input": "x",
-                },
-            ]})
-        );
-    }
-
-    /// A save body is strict JSON nested to any depth. Integers keep every digit up to
-    /// Python's limit; past it the save fails as Python's `int()` does in its
-    /// frontmatter read, while what strict JSON refuses is a 422.
-    #[test]
-    fn save_bodies_read_strict_json_without_a_depth_limit() {
-        let wide = "123456789012345678901234567890";
-        let deep = format!("{}{}", "[".repeat(1000), "]".repeat(1000));
-        let body = format!(
-            r#"{{"content":"Body","version":"2","variables":{{"v":{{"default":[{wide},{deep}]}}}}}}"#
-        );
-        let request = parse_save(body.as_bytes()).ok().flatten();
-        let saved = request.as_ref().map(|request| {
-            let variables = request.variables.as_ref().and_then(Option::as_ref);
-            (
-                request.content.as_str(),
-                request.description.as_deref(),
-                request.version.as_deref(),
-                crate::prompt_variables::stored(variables).ok().flatten(),
-            )
-        });
-        assert_eq!(
-            saved,
-            Some((
-                "Body",
-                None,
-                Some("2"),
-                Some(format!(r#"{{"v": {{"default": [{wide}, {deep}]}}}}"#))
-            ))
-        );
-        let cleared = parse_save(br#"{"content":"x","variables":null}"#)
-            .ok()
-            .flatten();
-        assert!(cleared.is_some_and(|request| matches!(request.variables, Some(None))));
-
-        for refused in [
-            &br#"{"content":"x","variables":{"v":NaN}}"#[..],
-            br#"{"content":"x","variables":{"v":"\ud800"}}"#,
-            br#"{"content":"x","variables":[]}"#,
-            br#"{"content":"x","version":2}"#,
-            br#"{"description":"x"}"#,
-            br#"["content"]"#,
-            b"{\"content\":\"\xff\"}",
-        ] {
-            assert!(
-                matches!(parse_save(refused), Ok(None)),
-                "{}",
-                String::from_utf8_lossy(refused)
-            );
-        }
-        let past_limit = format!(r#"{{"content":"x","n":1{}}}"#, "0".repeat(4300));
-        assert!(parse_save(past_limit.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn paths_decode_percent_escapes_only() {
-        assert_eq!(percent_decode("area%2Fx%20y+z"), "area/x y+z");
-        assert_eq!(percent_decode("bad%zz%2"), "bad%zz%2");
-        assert_eq!(percent_decode("%C3%A9%FF"), "é\u{fffd}");
-        // Python's `unquote` needs two hex digits; a sign is not one.
-        assert_eq!(percent_decode("a%+1x%-fy%+F"), "a%+1x%-fy%+F");
-    }
-}
+#[path = "prompts/tests.rs"]
+mod tests;
