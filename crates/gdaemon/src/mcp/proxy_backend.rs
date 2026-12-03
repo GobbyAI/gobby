@@ -376,7 +376,7 @@ pub(super) async fn dispatch_mcp<E>(
 
 /// The intercepted MCP versions use the SDK's legacy tool-result model. Its typed fields omit
 /// nulls, while the dictionaries carried in `structuredContent` and `_meta` remain opaque.
-fn legacy_tool_result(mut result: Value) -> Value {
+pub(super) fn legacy_tool_result(mut result: Value) -> Value {
     let Some(result_fields) = result.as_object_mut() else {
         return result;
     };
@@ -393,8 +393,16 @@ fn legacy_tool_result(mut result: Value) -> Value {
         for block in blocks.iter_mut().filter_map(Value::as_object_mut) {
             block.retain(|_, value| !value.is_null());
             omit_model_nulls(block.get_mut("annotations"));
-            if block.get("type").and_then(Value::as_str) == Some("resource") {
-                omit_model_nulls(block.get_mut("resource"));
+            match block.get("type").and_then(Value::as_str) {
+                Some("resource") => omit_model_nulls(block.get_mut("resource")),
+                Some("resource_link") => {
+                    if let Some(icons) = block.get_mut("icons").and_then(Value::as_array_mut) {
+                        for icon in icons {
+                            omit_model_nulls(Some(icon));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -601,6 +609,31 @@ mod tests {
         assert_eq!(
             legacy_tool_result(json!({"content": [], "resultType": "complete"})),
             json!({"content": []})
+        );
+    }
+
+    #[test]
+    fn legacy_tool_result_omits_nulls_from_resource_link_icons() {
+        let answer = legacy_tool_result(json!({
+            "content": [{
+                "type": "resource_link", "name": "fixture", "uri": "fixture:///resource",
+                "icons": [
+                    {"src": "fixture:///i", "mimeType": null, "sizes": null, "theme": null},
+                    {"src": "fixture:///j", "mimeType": "image/png", "sizes": ["any"], "theme": "dark"},
+                ],
+            }],
+        }));
+        assert_eq!(
+            answer,
+            json!({
+                "content": [{
+                    "type": "resource_link", "name": "fixture", "uri": "fixture:///resource",
+                    "icons": [
+                        {"src": "fixture:///i"},
+                        {"src": "fixture:///j", "mimeType": "image/png", "sizes": ["any"], "theme": "dark"},
+                    ],
+                }],
+            }),
         );
     }
 }
