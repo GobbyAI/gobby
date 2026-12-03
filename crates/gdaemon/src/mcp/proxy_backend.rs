@@ -365,13 +365,46 @@ pub(super) async fn dispatch_mcp<E>(
             let standing = completed.get("content").is_some_and(Value::is_array)
                 && completed.get("error_code").is_none();
             if tool_result && standing {
-                McpAnswer::ToolResult(completed)
+                McpAnswer::ToolResult(legacy_tool_result(completed))
             } else {
                 McpAnswer::Shaped(completed)
             }
         }
         Err(error) => McpAnswer::Shaped(error_answer(call, &error)),
     })
+}
+
+/// The intercepted MCP versions use the SDK's legacy tool-result model. Its typed fields omit
+/// nulls, while the dictionaries carried in `structuredContent` and `_meta` remain opaque.
+fn legacy_tool_result(mut result: Value) -> Value {
+    let Some(result_fields) = result.as_object_mut() else {
+        return result;
+    };
+    result_fields.retain(|name, value| {
+        matches!(
+            name.as_str(),
+            "content" | "isError" | "structuredContent" | "_meta"
+        ) && !value.is_null()
+    });
+    if let Some(blocks) = result_fields
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+    {
+        for block in blocks.iter_mut().filter_map(Value::as_object_mut) {
+            block.retain(|_, value| !value.is_null());
+            omit_model_nulls(block.get_mut("annotations"));
+            if block.get("type").and_then(Value::as_str) == Some("resource") {
+                omit_model_nulls(block.get_mut("resource"));
+            }
+        }
+    }
+    result
+}
+
+fn omit_model_nulls(value: Option<&mut Value>) {
+    if let Some(fields) = value.and_then(Value::as_object_mut) {
+        fields.retain(|_, value| !value.is_null());
+    }
 }
 
 /// One Proxy dispatch on a REST route.
@@ -523,5 +556,51 @@ impl RestAnswer {
             result,
             form: RestForm::Answered,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_tool_result_omits_nulls_from_nested_models() {
+        let answer = legacy_tool_result(json!({
+            "content": [
+                {"type": "text", "text": "fixture", "annotations": null, "_meta": null},
+                {"type": "resource", "annotations": {"priority": 0.5, "audience": null},
+                 "resource": {"uri": "fixture:///file", "text": "fixture", "mimeType": null}},
+            ],
+            "isError": false,
+        }));
+        assert_eq!(
+            answer,
+            json!({
+                "content": [
+                    {"type": "text", "text": "fixture"},
+                    {"type": "resource", "annotations": {"priority": 0.5},
+                     "resource": {"uri": "fixture:///file", "text": "fixture"}},
+                ],
+                "isError": false,
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_tool_result_preserves_nulls_in_opaque_dictionaries() {
+        let answer = json!({
+            "content": [{"type": "text", "text": "fixture", "_meta": {"state": null}}],
+            "structuredContent": {"state": null, "nested": {"state": null}},
+            "_meta": {"state": null},
+        });
+        assert_eq!(legacy_tool_result(answer.clone()), answer);
+    }
+
+    #[test]
+    fn legacy_tool_result_omits_the_modern_result_type() {
+        assert_eq!(
+            legacy_tool_result(json!({"content": [], "resultType": "complete"})),
+            json!({"content": []})
+        );
     }
 }

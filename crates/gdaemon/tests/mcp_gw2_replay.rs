@@ -295,10 +295,8 @@ async fn fixture_replay_dispatches_on_the_native_table() {
     use gobby_daemon::mcp::surface::GatewayMount;
     use serde_json::json;
 
-    use crate::http_replay::corpus::Kind;
-    use crate::http_replay::{
-        Door, Presents, Replay, Transports, classify, no_waivers, observe_on, open_window,
-    };
+    use crate::http_replay::mcp_session::{session_call_as, session_door, stub_answer};
+    use crate::http_replay::{Door, Presents};
     use crate::mcp_intercept::{CALLER_REF, FixtureSessions};
     use crate::mcp_runtime::{ContextHandles, no_node_name};
 
@@ -328,9 +326,12 @@ async fn fixture_replay_dispatches_on_the_native_table() {
     let table = native_fixture_table(&registry);
     let tools = NativeTools::new(registry, table, Arc::new(FixtureSessions));
     let mut extensions = Extensions::new();
+    extensions.insert(Arc::new(FixturePing) as Arc<dyn gobby_core::admission::InternalCall>);
     extensions.insert(tools);
     let mount = GatewayMount::Native;
-    let context = ContextHandles::new(None, ConfigEpoch::unpublished())
+    let (_status, backend) =
+        tokio::sync::watch::channel(gobby_core::family::BackendStatus::Starting { pid: 100 });
+    let context = ContextHandles::new(Some(backend), ConfigEpoch::unpublished())
         .install(extensions, mount, no_node_name())
         .await;
     let door = Door {
@@ -338,54 +339,123 @@ async fn fixture_replay_dispatches_on_the_native_table() {
         context: Some(Arc::new(context)),
         presents: Presents::ReplayKey,
     };
-    let case = Case {
-        schema_version: 3,
-        kind: Kind::Mcp,
-        name: "replay_fixture_echo".into(),
-        family: "gateway".into(),
-        backend: "up".into(),
-        target: "front_door".into(),
-        ledger_key: None,
-        request: None,
-        invocation: Some(json!({
-            "transport": "http", "tool": "call_tool",
-            "arguments": {
-                "server_name": "replay-fixture", "tool_name": "echo",
-                "arguments": {"text": "fixture"}, "session_id": CALLER_REF,
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the fixture relay");
+    let target = backend.local_addr().expect("the relay address");
+    let relay = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(
+            |headers: axum::http::HeaderMap, body: bytes::Bytes| async move {
+                let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+                let message = serde_json::from_slice(&body).expect("the fixture request is JSON");
+                let unexpected = json!({"jsonrpc": "2.0", "id": 2, "error": {
+                    "code": -32601, "message": "fixture call reached the relay"
+                }});
+                stub_answer(
+                    &message,
+                    header("authorization"),
+                    header("mcp-session-id"),
+                    &unexpected,
+                )
+                .map(axum::body::Body::new)
             },
-        })),
-        response: Some(json!({"jsonrpc": "2.0", "id": 2, "result": {
-            "content": [{"type": "text", "text": "{\n  \"echo\": \"fixture\"\n}"}],
-            "isError": false,
-        }})),
-        cli_seed: Vec::new(),
-        db_delta: Vec::new(),
-        side_effects: Vec::new(),
-        cors_headers: false,
-        platform_http: false,
-        normalizers: serde_json::Map::new(),
-        mask: json!([]),
-        waiver: None,
-        native_response: None,
-        b64json_answers: Vec::new(),
-    };
+        ),
+    );
+    let relay_task = tokio::spawn(async move { axum::serve(backend, relay).await });
     let home = tempfile::tempdir().expect("a fixture replay home");
-    let window = open_window();
-    let answer = observe_on(&case, home.path(), &window, &Transports::recorded(), &door).await;
+    let (addr, door_task) = session_door(&door, target, home.path()).await;
+    let invocation = json!({
+        "tool": "call_tool",
+        "arguments": {
+            "server_name": "replay-fixture", "tool_name": "echo",
+            "arguments": {"text": "fixture"}, "session_id": CALLER_REF,
+        },
+    });
+    let answer = session_call_as(addr, &addr.to_string(), &invocation).await;
+    door_task.abort();
+    relay_task.abort();
     assert_eq!(
         calls.load(Ordering::Relaxed),
         1,
-        "the Native fixture case dispatches once"
+        "the Native fixture case dispatches once: {answer:?}"
     );
-    let answer = answer.expect("the Native fixture answers");
-    assert!(matches!(
-        classify(&case, &no_waivers(), &answer, &window),
-        Ok(Replay::Match)
-    ));
+    assert_eq!(
+        answer.expect("the Native fixture answers"),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {
+            "content": [{"type": "text", "text": "{\n  \"echo\": \"fixture\"\n}"}],
+            "isError": false,
+        }})
+    );
 }
 
 fn native_fixture_table(
     registry: &gobby_core::mcp::ToolRegistry,
 ) -> gobby_daemon::mcp::routing::BackendTable {
-    gobby_daemon::mcp::routing::BackendTable::compiled_default(registry)
+    use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+
+    let entries = registry.servers().flat_map(|(server, _)| {
+        registry
+            .tools(server)
+            .map(move |tool| (ToolKey::new(server, tool.name()), Backend::Native))
+    });
+    BackendTable::new(entries, Some(std::sync::Arc::new(FixturePolicy)))
+        .expect("the Native fixture table binds a policy")
+}
+
+struct FixturePolicy;
+
+impl gobby_daemon::mcp::dispatch::PreDispatch for FixturePolicy {
+    fn deadline(&self) -> std::time::Duration {
+        gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT
+    }
+
+    fn before<'a>(
+        &'a self,
+        _: &'a gobby_daemon::mcp::dispatch::CallContext,
+        _: &'a gobby_daemon::mcp::dispatch::CanonicalCall,
+    ) -> gobby_core::route_family::BoxFut<
+        'a,
+        Result<
+            gobby_daemon::mcp::dispatch::PolicyOutcome,
+            gobby_daemon::mcp::dispatch::PolicyError,
+        >,
+    > {
+        Box::pin(async { Ok(gobby_daemon::mcp::dispatch::PolicyOutcome::Allow) })
+    }
+}
+
+struct FixturePing;
+
+impl gobby_core::admission::InternalCall for FixturePing {
+    fn forward<'a>(
+        &'a self,
+        _: &'a axum::http::request::Parts,
+        outbound: gobby_core::admission::OutboundRequest,
+    ) -> gobby_core::route_family::BoxFut<
+        'a,
+        Result<axum::http::Response<axum::body::Body>, gobby_core::admission::InternalCallError>,
+    > {
+        use axum::body::Body;
+        use axum::http::Response;
+        use http_body_util::BodyExt;
+        use serde_json::json;
+
+        Box::pin(async move {
+            let body = outbound
+                .body
+                .collect()
+                .await
+                .expect("read the fixture ping")
+                .to_bytes();
+            let message: Value = serde_json::from_slice(&body).expect("the fixture ping is JSON");
+            assert_eq!(message["method"], "ping");
+            let reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": {}});
+            Ok(Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(Body::from(reply.to_string()))
+                .expect("build the fixture ping answer"))
+        })
+    }
 }
