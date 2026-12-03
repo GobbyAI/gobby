@@ -400,6 +400,7 @@ impl FilesHome {
                 Durability::Uncertain
             }
         };
+        fault!(&self.hooks, WrittenStat)?;
         let written = sys::identity(&sys::fstat(file.as_fd())?);
         let named = sys::stat_at(directory, &parent.leaf).map(|status| sys::identity(&status));
         if named.ok() != Some(written) {
