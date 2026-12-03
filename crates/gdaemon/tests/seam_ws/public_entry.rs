@@ -585,6 +585,45 @@ async fn leg_free_replays_python_messages_without_bound_worker() {
     fixture.assert_no_leg();
 }
 
+/// Ruling 48ef863c: a binary frame that does not decode meets the broker's invalid-JSON
+/// answer and leaves the socket as any other invalid input does.
+#[tokio::test]
+async fn leg_free_undecodable_binary_is_invalid_json() {
+    const INVALID_JSON: &str =
+        r#"{"type": "error", "code": "ERROR", "message": "Invalid JSON format"}"#;
+    let mut fixture = EntryFixture::new(Some(settings()), None).await;
+    let browser = fixture.listen("browser", ([127, 0, 0, 1], 0).into()).await;
+    let (stream, head, rest) =
+        connect(browser, "/ws", "127.0.0.1", &fixture.headers("api_key")).await;
+    let mut public = Public::upgraded(stream, head, rest).await;
+    public.text("welcome").await;
+    fixture.connected(&mut public, "undecodable binary").await;
+    let frames: [&[u8]; 4] = [
+        b"\x80{}",
+        // A lone UTF-16 surrogate after a little-endian byte order mark.
+        b"\xFF\xFE\x00\xD8",
+        // A UTF-32 code point beyond Unicode after a big-endian byte order mark.
+        b"\x00\x00\xFE\xFF\x00\x11\x00\x00",
+        // An odd UTF-16 length.
+        b"{\x00}",
+    ];
+    for frame in frames {
+        public.send(Message::binary(frame.to_vec())).await;
+        assert_eq!(
+            public.text("undecodable binary").await,
+            INVALID_JSON,
+            "{frame:?}"
+        );
+    }
+    public.send(Message::text(r#"{"type":"ping"}"#)).await;
+    assert_eq!(
+        public.text("ping after undecodable binary").await,
+        r#"{"type": "pong", "latency": 0.0}"#
+    );
+    fixture.disconnect(public, "undecodable binary").await;
+    fixture.assert_no_leg();
+}
+
 #[tokio::test]
 async fn disabled_native_ws_uses_legacy_unavailable_outcomes() {
     let fixture = EntryFixture::new(None, None).await;

@@ -210,6 +210,39 @@ async fn confined_broker_refuses_subscription_controls_without_state_change() {
     );
 }
 
+/// Python's confinement check runs before dispatch, so a confined caller's frame without a
+/// string type meets the uniform refusal. An unconfined caller keeps the broker's error.
+#[tokio::test(start_paused = true)]
+async fn confined_broker_refuses_frames_without_a_string_type() {
+    let broker = BroadcastBroker::default();
+    let mut browser = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
+    let mut operator = connect(&broker, 2, EntryMode::Browser, false);
+    for frame in [r#"{"type":1}"#, r#"{"type":null}"#, r#"{"events":["*"]}"#] {
+        assert_eq!(
+            broker.receive(&browser.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&browser.drain().await),
+            vec![super::seam_ws::confined_refusal_frame()],
+            "{frame}: confined"
+        );
+        assert_eq!(
+            broker.receive(&operator.registration, frame),
+            None,
+            "{frame}"
+        );
+        assert_eq!(
+            texts(&operator.drain().await),
+            vec![
+                r#"{"type": "error", "code": "ERROR", "message": "Message type must be a string"}"#
+            ],
+            "{frame}: unconfined"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn confined_broker_delivers_only_exact_server_subscriptions() {
     let broker = BroadcastBroker::default();
