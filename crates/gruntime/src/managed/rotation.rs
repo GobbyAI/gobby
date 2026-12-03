@@ -352,19 +352,29 @@ impl ManagedCredentials {
                     );
                 }
             }
-            // Python's `revoke` raising ends the `except` arm before the cancel.
-            self.revoke(
-                managed_execution_id,
-                Some(successor_generation),
-                ROTATION_ROLLBACK,
-            )
-            .await?;
-            self.cancel_rotation(
-                managed_execution_id,
-                predecessor_generation,
-                successor_generation,
-            )
-            .await?;
+            let mut revoked = self
+                .revoke(
+                    managed_execution_id,
+                    Some(successor_generation),
+                    ROTATION_ROLLBACK,
+                )
+                .await
+                .map(drop)
+                .map_err(RotationError::from);
+            // Python's `revoke` raising ends the `except` arm before the cancel. A maintenance
+            // renewal still cancels (R35.3): the successor can be revoked by then, and the
+            // predecessor is the execution's only other binding.
+            if revoked.is_ok() || confirm.is_some() {
+                revoked = revoked.and(
+                    self.cancel_rotation(
+                        managed_execution_id,
+                        predecessor_generation,
+                        successor_generation,
+                    )
+                    .await,
+                );
+            }
+            revoked?;
         }
         Err(rotation_failure(failure))
     }
