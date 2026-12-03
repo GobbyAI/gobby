@@ -191,7 +191,7 @@ impl Door {
 }
 
 /// Write the break-glass file as Python does: owner-only, its value stripped when read.
-fn write_break_glass(home: &Path) {
+pub(super) fn write_break_glass(home: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let path = home.join("break_glass");

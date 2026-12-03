@@ -4,6 +4,8 @@
 mod admission;
 #[path = "auth_family/bootstrap.rs"]
 mod bootstrap;
+#[path = "auth_family/family.rs"]
+mod family;
 #[path = "auth_family/keys.rs"]
 mod keys;
 #[path = "auth_family/liveness.rs"]

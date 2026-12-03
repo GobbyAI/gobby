@@ -66,7 +66,7 @@ impl StandInKdf {
     }
 }
 
-fn stand_in_digest(password: &[u8], salt: &[u8]) -> [u8; DIGEST_LEN] {
+pub(super) fn stand_in_digest(password: &[u8], salt: &[u8]) -> [u8; DIGEST_LEN] {
     let mut digest = Sha256::new();
     digest.update(salt);
     digest.update(password);
@@ -81,7 +81,7 @@ impl PasswordKdf for StandInKdf {
 }
 
 /// The canonical Argon2id encoding of `password` under the stand-in derivation.
-fn stand_in_hash(password: &str) -> String {
+pub(super) fn stand_in_hash(password: &str) -> String {
     format!(
         "$argon2id$v=19$m=65536,t=3,p=4${}${}",
         STANDARD_NO_PAD.encode(FIXTURE_SALT),

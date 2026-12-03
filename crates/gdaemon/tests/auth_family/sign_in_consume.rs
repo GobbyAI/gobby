@@ -36,7 +36,7 @@ use super::sign_in_mint::{
     run_token, runtime, sha256_hex,
 };
 
-const INVALID_LINK: &str = "Invalid or expired sign-in link";
+pub(super) const INVALID_LINK: &str = "Invalid or expired sign-in link";
 const NOT_AUTHORIZED: &str = "Minting run is no longer authorized";
 const RUN_EXPIRED: &str = "Run expired";
 
@@ -127,7 +127,7 @@ fn query_of(token: &str) -> String {
 
 /// The session token of a successful exchange, once the whole answer is the 303 Python renders
 /// around it.
-fn session_token(label: &str, answer: &Outcome, secure: bool) -> String {
+pub(super) fn session_token(label: &str, answer: &Outcome, secure: bool) -> String {
     assert_eq!(answer.status, 303, "{label}: {answer:?}");
     let token = answer
         .headers
