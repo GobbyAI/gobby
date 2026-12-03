@@ -189,6 +189,16 @@ impl ActiveDaemonLease {
             .map(|owner| &owner.fence)
     }
 
+    /// The write fence a lifetime admitted on this lease binds its guarded transactions to:
+    /// the deployment's token and the epoch its installed authority holds. None only without an
+    /// authority. A loss published since the last heartbeat leaves it: the epoch is the one the
+    /// heartbeat verified, and a successor's rotation refuses every write bound to it.
+    pub fn write_fence(&self) -> Option<gobby_core::write_fence::WriteFence> {
+        self.authority.as_ref().map(|owner| {
+            gobby_core::write_fence::WriteFence::new(&self.deployment_token, owner.fence.epoch)
+        })
+    }
+
     /// Uses gcore's bounded connection/TLS contract, then detaches the session.
     /// The dedicated lease control plane uses bootstrap credentials, matching
     /// Python's lease connection. RESET ROLE never touches a recyclable session.

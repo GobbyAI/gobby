@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use gobby_core::api_key_format;
 use gobby_core::family::IDENTITY_ENTRY_HEADERS;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 
 use super::admission::browser::class_b_candidate;
 use super::admission::cookie::bearer_token;
@@ -60,6 +60,8 @@ impl KeyResolver for PostgresKeyResolver {
                 ),
             )
             .await??;
+            // The read's checkout goes back before the touch takes its own.
+            drop(client);
             let Some(row) = row else { return Ok(None) };
             let identity = KeyIdentity {
                 user_id: row.try_get(0)?,
@@ -85,10 +87,25 @@ impl KeyResolver for PostgresKeyResolver {
                 }
             };
             if touch {
-                tokio::time::timeout(Duration::from_secs(5), client.execute(
-                    "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = $1::text::uuid AND revoked_at IS NULL",
-                    &[&identity.key_id],
-                )).await??;
+                let touched = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.pool.transaction(None, async |txn| {
+                        txn.execute(
+                            "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP \
+                             WHERE id = $1::text::uuid AND revoked_at IS NULL",
+                            &[&identity.key_id],
+                        )
+                        .await
+                        .map(drop)
+                    }),
+                )
+                .await?;
+                match touched {
+                    // A standby or superseded daemon still authenticates; only the touch,
+                    // a write, waits for the lease.
+                    Ok(()) | Err(TransactionError::Stale(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             Ok(Some(identity))
         })

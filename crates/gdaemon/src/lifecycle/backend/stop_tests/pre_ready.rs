@@ -41,16 +41,21 @@ async fn drain_report(drain: &mut watch::Receiver<Option<DrainOutcome>>) -> Drai
     outcome.unwrap().unwrap().expect("observed drain")
 }
 
-fn assert_worker_deadline(lines: &Lines, signal_ms: u64) {
+/// The kill lands WORKER_WAIT after the supervisor sent SIGTERM. The send is bounded by the
+/// trigger below and by the worker's recorded receipt above, which its handler writes after
+/// the send: so the kill is no earlier than the wait past the trigger, and no later than the
+/// wait past the receipt.
+fn assert_worker_deadline(lines: &Lines, trigger_ms: u64, signal_ms: u64) {
     let killed_at = lines
         .phase_at("stop phase worker_terminated")
         .expect("W2 ended");
     let kill_wall_ms =
         wall_ms().saturating_sub(u64::try_from(killed_at.elapsed().as_millis()).unwrap());
-    let wait_ms = kill_wall_ms.saturating_sub(signal_ms);
+    let from_trigger = kill_wall_ms.saturating_sub(trigger_ms);
+    let from_receipt = kill_wall_ms.saturating_sub(signal_ms);
     assert!(
-        (27_850..=28_500).contains(&wait_ms),
-        "kill was {wait_ms} ms after SIGTERM"
+        from_trigger >= 27_850 && from_receipt <= 28_500,
+        "kill was {from_trigger} ms after the trigger and {from_receipt} ms after SIGTERM's receipt"
     );
 }
 
@@ -191,7 +196,7 @@ async fn fault_drains(fault: RecoveryFault, trigger: Trigger) -> anyhow::Result<
             let outcome = drain_report(&mut drain).await;
             assert_eq!(outcome.in_flight, FlightDisposition::Moved);
             assert_eq!(outcome.status.signal(), Some(libc::SIGKILL));
-            assert_worker_deadline(&lines, signal_ms);
+            assert_worker_deadline(&lines, trigger_ms, signal_ms);
         })
         .await;
     let expected = match trigger {

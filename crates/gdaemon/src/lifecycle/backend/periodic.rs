@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::Result;
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
 use gobby_core::family::lifecycle::ActivationEntry;
+use gobby_core::write_fence::WriteFence;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout_at};
@@ -115,6 +116,7 @@ impl LeaseWork {
 fn daemon_lease(
     home: &Path,
     native_families: &BTreeSet<&'static str>,
+    fence: Option<&WriteFence>,
 ) -> (Arc<Registry>, AdmissionDeps) {
     let registry = Arc::new(Registry::new(steps::groups()));
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
@@ -144,6 +146,7 @@ fn daemon_lease(
         &registry,
         NATIVE_STEPS,
         &database_url,
+        fence,
         native_families,
         deps.hub,
     );
@@ -158,6 +161,7 @@ fn bind_natives(
     registry: &Registry,
     entries: &[NativeEntry],
     database_url: &str,
+    fence: Option<&WriteFence>,
     native_families: &BTreeSet<&'static str>,
     hub: bool,
 ) {
@@ -181,7 +185,7 @@ fn bind_natives(
             );
             continue;
         }
-        let bound = (entry.construct)(database_url)
+        let bound = (entry.construct)(database_url, fence)
             .map_err(anyhow::Error::from)
             .and_then(|step| {
                 registry
@@ -244,9 +248,11 @@ impl BackendSupervisor {
             return Ok(());
         }
         let (registry, deps) = match &self.lease_work.source {
-            LeaseSource::Daemon => {
-                daemon_lease(&self.config.home, &self.lease_work.native_families)
-            }
+            LeaseSource::Daemon => daemon_lease(
+                &self.config.home,
+                &self.lease_work.native_families,
+                self.fence.as_ref(),
+            ),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
         if let Some(recovery) = &self.recovery {

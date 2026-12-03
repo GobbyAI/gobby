@@ -181,6 +181,9 @@ impl RuntimeState {
         let pool = pool.context("native runtime ownership requires bootstrap database_url")?;
         let machine = gobby_core::machine::read_machine_id_from_home(home)?;
         let token = gobby_core::grant::deployment_token(home);
+        // The serve pool writes only inside a lifetime admitted on the lease: until then, and
+        // between lifetimes, its guarded transactions are refused before any checkout.
+        pool.revoke_fence();
         let lease = ActiveDaemonLease::new(pool, &machine, &token, bootstrap.mode)?;
         let lease_state = Some(lease.subscribe());
         let lease = Some(Arc::new(NamedLock::new(lease)));
@@ -230,6 +233,8 @@ impl RuntimeState {
         // The lifetime the next acquisition ends. A guard dropped any other way is abandoned
         // and keeps every other acquisition refused for the rest of the process.
         let mut previous: Option<LeaseLifetime> = None;
+        // Armed per admitted lifetime; prepare revoked it, since a lease runtime holds it.
+        let serve_pool = self.lease.as_ref().and(families.ctx.serve_pool());
         loop {
             if *shutdown.borrow() {
                 return Ok(());
@@ -264,19 +269,30 @@ impl RuntimeState {
                     }
                 }
             };
-            let services = crate::state_services::ActiveServices::start(
-                &bootstrap,
-                &terminals,
-                &home,
-                self.write_token.clone(),
-                &families,
-            )
-            .await?;
-            *self
-                .terminal_route
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = services.route();
-            let outcome = supervisor.run(shutdown.clone()).await;
+            // The lease's services start inside the lifetime, under the fence it admitted with.
+            let mut services = None;
+            let outcome = supervisor
+                .run_admitting(shutdown.clone(), async |fence| {
+                    if let (Some(pool), Some(fence)) = (&serve_pool, &fence) {
+                        pool.rebind_fence(fence.clone());
+                    }
+                    let started = crate::state_services::ActiveServices::start(
+                        &bootstrap,
+                        &terminals,
+                        &home,
+                        self.write_token.clone(),
+                        &families,
+                        fence,
+                    )
+                    .await?;
+                    *self
+                        .terminal_route
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner) = started.route();
+                    services = Some(started);
+                    Ok(())
+                })
+                .await;
             if !matches!(outcome, Ok(SupervisorExit::RestartTerminals))
                 && let Some(lifetime) = &lifetime
             {
@@ -289,9 +305,23 @@ impl RuntimeState {
                 .terminal_route
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = None;
-            let end = supervisor.teardown_end(T4_SERVICES);
-            services.stop(drain, end).await?;
-            supervisor.teardown_phase("services_stopped");
+            let stopped = match services {
+                Some(services) => {
+                    let end = supervisor.teardown_end(T4_SERVICES);
+                    let stopped = services.stop(drain, end).await;
+                    if stopped.is_ok() {
+                        supervisor.teardown_phase("services_stopped");
+                    }
+                    stopped
+                }
+                None => Ok(()),
+            };
+            // Until the old epoch rotates, a write still bound to it would pass its check, so
+            // the revoke precedes a failed stop's error too.
+            if let Some(pool) = &serve_pool {
+                pool.revoke_fence();
+            }
+            stopped?;
             match outcome? {
                 SupervisorExit::Stopped | SupervisorExit::StopTerminals => return Ok(()),
                 SupervisorExit::Refused => {
