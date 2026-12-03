@@ -101,14 +101,33 @@ fn reachable_census_is_validators_md() -> Result<()> {
     Ok(())
 }
 
-/// Every recorded case of one port file: a model-level input validated against
-/// the candidate schema's model, or a per-key write through `validate_value`.
-fn port_cases_match(port: &str) -> Result<()> {
+/// The top-level fields a case records (`scope`), in the recorded order; the
+/// whole dump when the case names none.
+fn project(case: &Value, value: Json) -> Json {
+    let Some(scope) = case.get("scope").and_then(Value::as_array) else {
+        return value;
+    };
+    let Json::Object(fields) = value else {
+        return value;
+    };
+    Json::Object(
+        scope
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|name| fields.iter().find(|(field, _)| field == name).cloned())
+            .collect(),
+    )
+}
+
+/// Every recorded case the filter selects: a model-level input validated
+/// against the candidate schema's model, or a per-key write through
+/// `validate_value`.
+fn port_cases_match(label: &str, selects: impl Fn(&Value) -> bool) -> Result<()> {
     let corpus = corpus()?;
     let mut failures = Vec::new();
     let mut seen = 0usize;
     for case in array(&corpus, "ports")? {
-        if text(case, "port")? != port {
+        if !selects(case) {
             continue;
         }
         seen += 1;
@@ -116,6 +135,7 @@ fn port_cases_match(port: &str) -> Result<()> {
         let answer = match case.get("key").and_then(Value::as_str) {
             Some(key) => validate_value(key, &input).map_err(|error| error.to_string()),
             None => validation::validate_model(text(case, "model")?, &input)
+                .map(|value| project(case, value))
                 .map_err(|error| error.to_string()),
         };
         let matched = match (case.get("stored").and_then(Value::as_str), &answer) {
@@ -127,29 +147,62 @@ fn port_cases_match(port: &str) -> Result<()> {
             failures.push(format!("{case} -> {answer:?}"));
         }
     }
-    ensure!(seen > 0, "no {port} port cases recorded");
+    ensure!(seen > 0, "no {label} cases recorded");
     ensure!(
         failures.is_empty(),
-        "{} {port} cases differ:\n{}",
+        "{} {label} cases differ:\n{}",
         failures.len(),
         failures.join("\n")
     );
     Ok(())
 }
 
+fn port_is(port: &'static str) -> impl Fn(&Value) -> bool {
+    move |case| case.get("port").and_then(Value::as_str) == Some(port)
+}
+
+#[test]
+fn misc_ports_match_python() -> Result<()> {
+    port_cases_match("misc", port_is("misc"))
+}
+
+/// V44 key rules: strip, casefold, empty, then duplicate, in Python's order.
+/// No case reaches the context-limit floor (pair 43-44).
+#[test]
+fn provider_key_rules_in_python_order() -> Result<()> {
+    port_cases_match("hooks", port_is("hooks"))
+}
+
+/// V74 never runs its own message: the Literal check refuses first.
+#[test]
+fn injection_format_answers_the_literal_message() -> Result<()> {
+    port_cases_match("injection_format", |case| {
+        case.get("function").and_then(Value::as_str)
+            == Some("gobby.config.skills.SkillsConfig.validate_injection_format")
+    })
+}
+
+/// Validators that never raise (clamps, defaults, normalisation) show their effect.
+#[test]
+fn never_raising_validators_apply_their_effect() -> Result<()> {
+    port_cases_match("effect", |case| {
+        case.get("expect").and_then(Value::as_str) == Some("effect")
+    })
+}
+
 #[test]
 fn url_ports_match_python() -> Result<()> {
-    port_cases_match("urls")
+    port_cases_match("urls", port_is("urls"))
 }
 
 #[test]
 fn ai_ports_match_python() -> Result<()> {
-    port_cases_match("ai")
+    port_cases_match("ai", port_is("ai"))
 }
 
 #[test]
 fn validation_detection_ports_match_python() -> Result<()> {
-    port_cases_match("validation_detection")
+    port_cases_match("validation_detection", port_is("validation_detection"))
 }
 
 #[test]

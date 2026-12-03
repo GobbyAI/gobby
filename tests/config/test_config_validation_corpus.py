@@ -43,10 +43,28 @@ from gobby.config.ai import (
     RerankConsumerConfig,
     ScoreConsumerConfig,
 )
+from gobby.config.app import DaemonConfig, McpExposureConfig
+from gobby.config.bin_freshness import BinFreshnessConfig
 from gobby.config.communications import CommunicationsConfig
+from gobby.config.cron import CronConfig
+from gobby.config.database_concurrency import DatabaseConcurrencyConfig
 from gobby.config.extensions import WebhookEndpointConfig
 from gobby.config.feature_base import FeatureCandidateConfig
-from gobby.config.persistence import EmbeddingsConfig, QdrantConfig
+from gobby.config.features import (
+    ChatConfig,
+    MetricsConfig,
+    ToolResultOffloadConfig,
+)
+from gobby.config.hooks import HookTimeoutConfig
+from gobby.config.logging import LoggingSettings
+from gobby.config.persistence import (
+    EmbeddingsConfig,
+    FalkorConfig,
+    MemoryBackupConfig,
+    MemoryConfig,
+    MemoryDreamConfig,
+    QdrantConfig,
+)
 from gobby.config.registry import (
     CONFIG_REGISTRY,
     ConfigFieldSpec,
@@ -54,11 +72,21 @@ from gobby.config.registry import (
     RegistrySpec,
     UnknownConfigKeyError,
 )
-from gobby.config.skills import HubConfig
+from gobby.config.servers import MCPClientProxyConfig, WebSocketSettings
+from gobby.config.sessions import (
+    ContextHandoffConfig,
+    MessageTrackingConfig,
+    SessionLifecycleConfig,
+)
+from gobby.config.skills import HubConfig, SkillsConfig
+from gobby.config.system_loops import AutomationLoopConfig
+from gobby.config.tasks import WorkflowConfig
+from gobby.config.ui import UIConfig
 from gobby.config.validation_detection import ValidationCommandWrapper
 from gobby.config.validation_matchers import ValidationCommandMatcher
-from gobby.config.voice import OpenAICompatibleAudioBindingConfig
+from gobby.config.voice import OpenAICompatibleAudioBindingConfig, VoiceConfig
 from gobby.storage.config_mutations import ConfigMutations, ConfigValidationError
+from gobby.telemetry.config import TelemetrySettings
 
 pytestmark = pytest.mark.unit
 
@@ -159,7 +187,8 @@ class ProbeKey:
     owner: RegistrySpec | ConfigFieldSpec
 
 
-Expectation = Literal["accept", "reject", "effect"]
+# "type": the field's type check refuses before the validator can run.
+Expectation = Literal["accept", "reject", "effect", "type"]
 
 
 @dataclass(frozen=True)
@@ -167,7 +196,8 @@ class PortCase:
     """One validator port case: a model-level input, or a per-key write when ``key`` is set.
 
     ``want`` maps a dotted path in the stored dump to the value an ``effect`` case
-    must produce there.
+    must produce there. ``scope`` records only those top-level fields of the dump,
+    which keeps whole-daemon cases small.
     """
 
     port: str
@@ -177,12 +207,22 @@ class PortCase:
     model: type[BaseModel] | None = None
     key: str | None = None
     want: tuple[tuple[str, object], ...] = ()
+    scope: tuple[str, ...] = ()
 
 
 AI = "gobby.config.ai"
 FEATURE = "gobby.config.feature_base.FeatureCandidateConfig"
 WRAPPER = "gobby.config.validation_detection.ValidationCommandWrapper"
 MATCHER = "gobby.config.validation_matchers.ValidationCommandMatcher"
+APP = "gobby.config.app"
+FEATURES = "gobby.config.features"
+PERSISTENCE = "gobby.config.persistence"
+SERVERS = "gobby.config.servers"
+SESSIONS = "gobby.config.sessions"
+INJECTION_FORMAT = "gobby.config.skills.SkillsConfig.validate_injection_format"
+PATH_VALIDATOR = (
+    "pydantic._internal._generate_schema.GenerateSchema._path_schema.<locals>.path_validator"
+)
 # Each port file's rows (validators.md section 2, as corrected by the pair 23 ruling).
 PORT_FUNCTIONS: dict[str, tuple[str, ...]] = {
     "urls": (
@@ -220,6 +260,66 @@ PORT_FUNCTIONS: dict[str, tuple[str, ...]] = {
         f"{MATCHER}.validate_label",
         f"{MATCHER}.validate_bounded_inputs",
     ),
+    # Pair 25-26 also carries DaemonConfig's model validators (V17, V18, V22, V23):
+    # every DaemonConfig case runs them (gobby#22918 ruling).
+    "misc": (
+        f"{APP}.McpExposureConfig._funnel_port_is_allowed",
+        f"{APP}.DaemonConfig._ui_and_funnel_ports_differ",
+        f"{APP}.DaemonConfig.apply_generation_profile_defaults",
+        f"{APP}.DaemonConfig.validate_mcp_allowed_hosts",
+        f"{APP}.DaemonConfig.validate_port",
+        f"{APP}.DaemonConfig.validate_health_check_interval",
+        f"{APP}.DaemonConfig.reject_removed_config_sections",
+        f"{APP}.DaemonConfig.validate_hook_timeout_order",
+        "gobby.config.bin_freshness.BinFreshnessConfig.validate_non_negative_seconds",
+        "gobby.config.bin_freshness.BinFreshnessConfig.validate_positive_seconds",
+        "gobby.config.cron.CronConfig.validate_check_interval",
+        "gobby.config.cron.CronConfig.validate_max_concurrent",
+        "gobby.config.cron.CronConfig.validate_running_timeout",
+        "gobby.config.cron.CronConfig.validate_stale_run_grace",
+        "gobby.config.database_concurrency.DatabaseConcurrencyConfig.validate_concurrency_value",
+        "gobby.config.feature_base.FeatureDefaultConfig.populate_and_validate_candidates",
+        f"{FEATURES}.ToolResultOffloadConfig.validate_size_relationships",
+        f"{FEATURES}.MetricsConfig.validate_list_limit",
+        f"{FEATURES}.ChatConfig.validate_default_mode",
+        f"{FEATURES}.ChatConfig.cap_attachment_total_by_file_product",
+        "gobby.config.logging.LoggingSettings.validate_positive",
+        "gobby.config.logging.LoggingSettings.validate_positive_float",
+        f"{PERSISTENCE}.FalkorConfig.validate_password",
+        f"{PERSISTENCE}.FalkorConfig.validate_score",
+        f"{PERSISTENCE}.EmbeddingsConfig.validate_dim",
+        f"{PERSISTENCE}.MemoryDreamConfig.validate_positive_int",
+        f"{PERSISTENCE}.MemoryDreamConfig.validate_positive_float",
+        f"{PERSISTENCE}.MemoryDreamConfig.validate_confidence",
+        f"{PERSISTENCE}.MemoryConfig.reject_removed_keys",
+        f"{PERSISTENCE}.MemoryConfig.validate_probability",
+        f"{PERSISTENCE}.MemoryConfig.validate_positive_links",
+        f"{PERSISTENCE}.MemoryConfig.validate_half_life",
+        f"{PERSISTENCE}.MemoryConfig.validate_edge_half_life",
+        f"{PERSISTENCE}.MemoryConfig.validate_cluster_expansion",
+        f"{PERSISTENCE}.MemoryConfig.validate_cluster_min_cluster_size",
+        f"{PERSISTENCE}.MemoryConfig.validate_cluster_min_samples",
+        f"{PERSISTENCE}.MemoryConfig.validate_backend",
+        f"{SERVERS}.WebSocketSettings.validate_port",
+        f"{SERVERS}.WebSocketSettings.validate_positive",
+        f"{SERVERS}.MCPClientProxyConfig.validate_connect_timeout",
+        f"{SERVERS}.MCPClientProxyConfig.validate_timeout",
+        f"{SERVERS}.MCPClientProxyConfig.validate_min_similarity",
+        f"{SERVERS}.MCPClientProxyConfig.validate_top_k",
+        f"{SESSIONS}.MessageTrackingConfig.validate_positive",
+        f"{SESSIONS}.SessionLifecycleConfig.validate_positive",
+        f"{SESSIONS}.ContextHandoffConfig.validate_threshold_order",
+        INJECTION_FORMAT,
+        "gobby.config.system_loops.AutomationLoopConfig.validate_interval",
+        "gobby.config.tasks.WorkflowConfig.validate_timeout",
+        "gobby.config.ui.UIConfig.validate_port",
+        "gobby.config.ui.UIConfig.validate_mode",
+        "gobby.config.voice.VoiceConfig.validate_openai_compatible_audio_provider_ids",
+        "gobby.telemetry.config.TelemetrySettings.validate_sample_rate",
+        PATH_VALIDATOR,
+    ),
+    # V43, the context-limit floor, lands at pair 43-44; no case here goes below it.
+    "hooks": ("gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits",),
 }
 # Validators that never raise: their cases show the effect instead of a refusal.
 # validate_profile_defaults only sees items FeatureCandidateConfig already accepted.
@@ -229,6 +329,11 @@ NEVER_RAISING = frozenset(
         f"{AI}.GenerationConfig.validate_profile_defaults",
         f"{AI}.DecisionOverrides.drop_unset_entries",
         f"{FEATURE}.coerce_legacy_candidate",
+        f"{APP}.DaemonConfig.apply_generation_profile_defaults",
+        "gobby.config.cron.CronConfig.validate_check_interval",
+        "gobby.config.feature_base.FeatureDefaultConfig.populate_and_validate_candidates",
+        INJECTION_FORMAT,
+        PATH_VALIDATOR,
     }
 )
 ENDPOINT = {"api_base": "https://example.com/v1", "model": "m"}
@@ -464,7 +569,12 @@ def _generation_cases() -> list[PortCase]:
             "effect",
             {
                 "profile_defaults": {
-                    "feature_high": ["claude/claude-sonnet-4-5", "claude/Sonnet", "codex/x", "codex/x"],
+                    "feature_high": [
+                        "claude/claude-sonnet-4-5",
+                        "claude/Sonnet",
+                        "codex/x",
+                        "codex/x",
+                    ],
                     "feature_low": [],
                 }
             },
@@ -658,7 +768,9 @@ def _candidate_cases() -> list[PortCase]:
             ["codex/gpt", {"candidate": "claude/opus"}],
             key="chat.candidates",
         ),
-        PortCase("ai", legacy, "accept", ["codex/gpt"], key="ai.generation.profile_defaults.feature_high"),
+        PortCase(
+            "ai", legacy, "accept", ["codex/gpt"], key="ai.generation.profile_defaults.feature_high"
+        ),
         PortCase("ai", label, "reject", {"candidate": "codex"}, FeatureCandidateConfig),
         PortCase("ai", label, "reject", {"candidate": f"{QUOTED}/"}, FeatureCandidateConfig),
         PortCase("ai", label, "reject", {"candidate": " local:x/m"}, FeatureCandidateConfig),
@@ -831,12 +943,587 @@ def _validation_detection_cases() -> list[PortCase]:
     ]
 
 
+FieldRow = tuple[str, type[BaseModel], str, tuple[object, ...], tuple[object, ...]]
+DREAM = f"{PERSISTENCE}.MemoryDreamConfig"
+MEMORY = f"{PERSISTENCE}.MemoryConfig"
+PROXY = f"{SERVERS}.MCPClientProxyConfig"
+NON_NEGATIVE = "gobby.config.bin_freshness.BinFreshnessConfig.validate_non_negative_seconds"
+POSITIVE_SECONDS = "gobby.config.bin_freshness.BinFreshnessConfig.validate_positive_seconds"
+CONCURRENCY = (
+    "gobby.config.database_concurrency.DatabaseConcurrencyConfig.validate_concurrency_value"
+)
+LOG_POSITIVE = "gobby.config.logging.LoggingSettings.validate_positive"
+# (function, model, field, accepted values, refused values): one single-field case each.
+MISC_FIELDS: tuple[FieldRow, ...] = (
+    (NON_NEGATIVE, BinFreshnessConfig, "initial_delay_seconds", (0, 0.5), (-0.5,)),
+    (NON_NEGATIVE, BinFreshnessConfig, "jitter_seconds", (-0.0,), (-1,)),
+    (POSITIVE_SECONDS, BinFreshnessConfig, "interval_seconds", (0.001,), (0, -0.0)),
+    (POSITIVE_SECONDS, BinFreshnessConfig, "github_timeout_seconds", (), (-1,)),
+    (
+        "gobby.config.cron.CronConfig.validate_max_concurrent",
+        CronConfig,
+        "max_concurrent_jobs",
+        (1,),
+        (0,),
+    ),
+    (
+        "gobby.config.cron.CronConfig.validate_running_timeout",
+        CronConfig,
+        "running_timeout_seconds",
+        (60,),
+        (59,),
+    ),
+    (
+        "gobby.config.cron.CronConfig.validate_stale_run_grace",
+        CronConfig,
+        "stale_run_grace_seconds",
+        (0,),
+        (-1,),
+    ),
+    (
+        CONCURRENCY,
+        DatabaseConcurrencyConfig,
+        "pool_max_size",
+        ("auto", 3),
+        ("AUTO", True, 0, -1, 1.5, "3", None),
+    ),
+    (CONCURRENCY, DatabaseConcurrencyConfig, "coverage_max_concurrency", (1,), (0,)),
+    (f"{FEATURES}.MetricsConfig.validate_list_limit", MetricsConfig, "list_limit", (0,), (-1,)),
+    (
+        f"{FEATURES}.ChatConfig.validate_default_mode",
+        ChatConfig,
+        "default_mode",
+        ("bypass", "plan"),
+        ("x", "Plan", QUOTED),
+    ),
+    (LOG_POSITIVE, LoggingSettings, "max_size_mb", (1,), (0,)),
+    (LOG_POSITIVE, LoggingSettings, "allow_audit_queue_capacity", (), (-1,)),
+    (
+        "gobby.config.logging.LoggingSettings.validate_positive_float",
+        LoggingSettings,
+        "allow_audit_shutdown_timeout_seconds",
+        (0.5,),
+        (0, -0.0),
+    ),
+    (
+        f"{PERSISTENCE}.FalkorConfig.validate_password",
+        FalkorConfig,
+        "password",
+        (None, "pa$$w0rd~"),
+        ("", "a b", "a　b", "a\x1cb", "a\x7f", "a\x01", "é", "é \x01"),
+    ),
+    (
+        f"{PERSISTENCE}.FalkorConfig.validate_score",
+        FalkorConfig,
+        "graph_min_score",
+        (0, 1, 0.5),
+        (1.5, -0.1),
+    ),
+    (f"{PERSISTENCE}.EmbeddingsConfig.validate_dim", EmbeddingsConfig, "dim", (1,), (0,)),
+    (f"{DREAM}.validate_positive_int", MemoryDreamConfig, "max_tokens", (1,), (0,)),
+    (f"{DREAM}.validate_positive_int", MemoryDreamConfig, "run_retention_days", (), (-3,)),
+    (
+        f"{DREAM}.validate_positive_float",
+        MemoryDreamConfig,
+        "work_unit_timeout_seconds",
+        (0.1,),
+        (0, -0.0),
+    ),
+    (
+        f"{DREAM}.validate_positive_float",
+        MemoryDreamConfig,
+        "evidence_phase_timeout_seconds",
+        (),
+        (-1,),
+    ),
+    (
+        f"{DREAM}.validate_confidence",
+        MemoryDreamConfig,
+        "min_action_confidence",
+        (0, 1),
+        (1.01, -0.01),
+    ),
+    (f"{MEMORY}.validate_probability", MemoryConfig, "crossref_threshold", (0.0,), (1.1,)),
+    (f"{MEMORY}.validate_probability", MemoryConfig, "code_link_min_score", (1,), (-0.5,)),
+    (f"{MEMORY}.validate_positive_links", MemoryConfig, "crossref_max_links", (1,), (0,)),
+    (f"{MEMORY}.validate_half_life", MemoryConfig, "temporal_decay_half_life_days", (0,), (-1,)),
+    (f"{MEMORY}.validate_edge_half_life", MemoryConfig, "edge_half_life_days", (0.5,), (-0.5,)),
+    (
+        f"{MEMORY}.validate_cluster_expansion",
+        MemoryConfig,
+        "cluster_expansion_per_entity",
+        (0,),
+        (-1,),
+    ),
+    (
+        f"{MEMORY}.validate_cluster_min_cluster_size",
+        MemoryConfig,
+        "cluster_min_cluster_size",
+        (2,),
+        (1,),
+    ),
+    (
+        f"{MEMORY}.validate_cluster_min_samples",
+        MemoryConfig,
+        "cluster_min_samples",
+        (None, 1),
+        (0,),
+    ),
+    (
+        f"{MEMORY}.validate_backend",
+        MemoryConfig,
+        "backend",
+        ("null", "local"),
+        ("remote", QUOTED, ""),
+    ),
+    (
+        f"{SERVERS}.WebSocketSettings.validate_port",
+        WebSocketSettings,
+        "port",
+        (1024, 65535),
+        (1023, 65536),
+    ),
+    (
+        f"{SERVERS}.WebSocketSettings.validate_positive",
+        WebSocketSettings,
+        "ping_interval",
+        (1,),
+        (0,),
+    ),
+    (
+        f"{SERVERS}.WebSocketSettings.validate_positive",
+        WebSocketSettings,
+        "ping_timeout",
+        (),
+        (-1,),
+    ),
+    (f"{PROXY}.validate_connect_timeout", MCPClientProxyConfig, "connect_timeout", (0.5,), (0,)),
+    (f"{PROXY}.validate_connect_timeout", MCPClientProxyConfig, "refresh_timeout", (), (-1,)),
+    (f"{PROXY}.validate_timeout", MCPClientProxyConfig, "proxy_timeout", (1,), (0,)),
+    (f"{PROXY}.validate_timeout", MCPClientProxyConfig, "tool_timeout", (), (-5,)),
+    (
+        f"{PROXY}.validate_min_similarity",
+        MCPClientProxyConfig,
+        "min_similarity",
+        (0, 1),
+        (1.5, -0.1),
+    ),
+    (f"{PROXY}.validate_top_k", MCPClientProxyConfig, "top_k", (1,), (0,)),
+    (
+        f"{SESSIONS}.MessageTrackingConfig.validate_positive",
+        MessageTrackingConfig,
+        "poll_interval",
+        (0.1,),
+        (0,),
+    ),
+    (
+        f"{SESSIONS}.MessageTrackingConfig.validate_positive",
+        MessageTrackingConfig,
+        "debounce_delay",
+        (),
+        (-1,),
+    ),
+    (
+        f"{SESSIONS}.SessionLifecycleConfig.validate_positive",
+        SessionLifecycleConfig,
+        "active_session_pause_minutes",
+        (1,),
+        (0,),
+    ),
+    (
+        f"{SESSIONS}.SessionLifecycleConfig.validate_positive",
+        SessionLifecycleConfig,
+        "workflow_audit_retention_days",
+        (),
+        (-1,),
+    ),
+    (
+        "gobby.config.system_loops.AutomationLoopConfig.validate_interval",
+        AutomationLoopConfig,
+        "interval_seconds",
+        (1,),
+        (0,),
+    ),
+    ("gobby.config.ui.UIConfig.validate_port", UIConfig, "port", (1024,), (1023, 70000)),
+    (
+        "gobby.config.ui.UIConfig.validate_mode",
+        UIConfig,
+        "mode",
+        ("dev", "auto", "production"),
+        ("Auto", ""),
+    ),
+    (
+        "gobby.telemetry.config.TelemetrySettings.validate_sample_rate",
+        TelemetrySettings,
+        "trace_sample_rate",
+        (0, 1.0),
+        (2.0, -0.1),
+    ),
+)
+
+
+def _field_cases() -> list[PortCase]:
+    cases: list[PortCase] = []
+    for function, model, field, accepted, refused in MISC_FIELDS:
+        cases += [PortCase("misc", function, "accept", {field: value}, model) for value in accepted]
+        cases += [PortCase("misc", function, "reject", {field: value}, model) for value in refused]
+    # Every field is validated; errors come back in field definition order.
+    cases += [
+        PortCase(
+            "misc",
+            NON_NEGATIVE,
+            "reject",
+            {"jitter_seconds": -1, "interval_seconds": 0, "initial_delay_seconds": -1},
+            BinFreshnessConfig,
+        ),
+        PortCase(
+            "misc", LOG_POSITIVE, "reject", {"backup_count": 0, "max_size_mb": 0}, LoggingSettings
+        ),
+    ]
+    return cases
+
+
+def _daemon(
+    function: str,
+    expect: Expectation,
+    value: dict[str, object],
+    want: tuple[tuple[str, object], ...] = (),
+    scope: tuple[str, ...] = (),
+) -> PortCase:
+    """A whole-daemon case, recording only the fields it names (a full dump is ~23 KB)."""
+    fields = scope or tuple(dict.fromkeys([*value, *(path.split(".")[0] for path, _ in want)]))
+    return PortCase(
+        "misc",
+        f"{APP}.DaemonConfig.{function}",
+        expect,
+        value,
+        DaemonConfig,
+        want=want,
+        scope=fields or ("daemon_port",),
+    )
+
+
+def _daemon_cases() -> list[PortCase]:
+    funnel = {"mcp_exposure": {"mode": "funnel", "port": 443}}
+    low = [{"candidate": "claude/sonnet"}]
+    defaults: dict[str, object] = {"ai": {"generation": {"profile_defaults": {"feature_low": low}}}}
+    static_low = [{"candidate": "codex/gpt-5.6-luna"}, {"candidate": "claude/haiku"}]
+    summary = ("session_summary",)
+    hosts = (
+        "Host.ts.net",
+        "http://h",
+        "h:123456",
+        "*.ts.net",
+        "",
+        "h:",
+        "h\n",
+        "ĥ",
+        QUOTED,
+        "[::G]",
+    )
+    removed = (
+        "conductor",
+        "memory_recall_helper",
+        "memory_recall",
+        "memory_usefulness",
+        "memory_sync",
+        "local",
+    )
+    return [
+        _daemon(
+            "_ui_and_funnel_ports_differ",
+            "accept",
+            {**funnel, "ui_exposure": {"mode": "tailnet", "port": 8443}},
+        ),
+        _daemon(
+            "_ui_and_funnel_ports_differ",
+            "accept",
+            {**funnel, "ui_exposure": {"mode": "off", "port": 443}},
+        ),
+        _daemon(
+            "_ui_and_funnel_ports_differ",
+            "reject",
+            {**funnel, "ui_exposure": {"mode": "tailnet", "port": 443}},
+        ),
+        _daemon(
+            "validate_mcp_allowed_hosts",
+            "accept",
+            {"mcp_allowed_hosts": ["myhost.ts.net:8443", "[::1]:*", "a-b", "h:0"]},
+        ),
+        *(
+            _daemon("validate_mcp_allowed_hosts", "reject", {"mcp_allowed_hosts": ["ok", host]})
+            for host in hosts
+        ),
+        _daemon("validate_port", "accept", {"daemon_port": 1024}),
+        _daemon("validate_port", "accept", {"daemon_port": 65535}),
+        _daemon("validate_port", "reject", {"daemon_port": 1023}),
+        _daemon("validate_port", "reject", {"daemon_port": 65536}),
+        _daemon("validate_health_check_interval", "accept", {"daemon_health_check_interval": 1}),
+        _daemon(
+            "validate_health_check_interval", "accept", {"daemon_health_check_interval": 300.0}
+        ),
+        _daemon("validate_health_check_interval", "reject", {"daemon_health_check_interval": 0.5}),
+        _daemon(
+            "validate_health_check_interval", "reject", {"daemon_health_check_interval": 300.5}
+        ),
+        _daemon("reject_removed_config_sections", "accept", {}),
+        *(
+            _daemon("reject_removed_config_sections", "reject", {section: {}})
+            for section in removed
+        ),
+        # The checks run in a fixed order, whatever order the input lists the sections in.
+        _daemon(
+            "reject_removed_config_sections",
+            "reject",
+            {"local": {}, "memory_sync": {}, "conductor": {}},
+        ),
+        _daemon(
+            "validate_hook_timeout_order",
+            "accept",
+            {
+                "workflow": {"timeout": 20.5},
+                "hooks": {"adapter_timeout": 29.5, "provider_timeout": 31},
+            },
+        ),
+        _daemon("validate_hook_timeout_order", "reject", {"workflow": {"timeout": 20}}),
+        _daemon("validate_hook_timeout_order", "reject", {"hooks": {"adapter_timeout": 30}}),
+        _daemon("validate_hook_timeout_order", "reject", {"hooks": {"provider_timeout": 30}}),
+        # A zero workflow timeout becomes the 24 s default before the ladder is checked.
+        _daemon(
+            "validate_hook_timeout_order",
+            "reject",
+            {"workflow": {"timeout": 0}, "hooks": {"adapter_timeout": 24}},
+        ),
+        _daemon("apply_generation_profile_defaults", "accept", {"daemon_port": 60887}),
+        _daemon(
+            "apply_generation_profile_defaults",
+            "effect",
+            defaults,
+            want=(("session_summary.candidates.0.candidate", "claude/sonnet"),),
+            scope=summary,
+        ),
+        # An explicit list equal to the static profile default counts as omitted.
+        _daemon(
+            "apply_generation_profile_defaults",
+            "effect",
+            {**defaults, "session_summary": {"candidates": static_low}},
+            want=(("session_summary.candidates", [{**low[0], "reasoning_effort": None}]),),
+            scope=summary,
+        ),
+        _daemon(
+            "apply_generation_profile_defaults",
+            "effect",
+            {**defaults, "session_summary": {"candidates": ["claude/opus"]}},
+            want=(("session_summary.candidates.0.candidate", "claude/opus"),),
+            scope=summary,
+        ),
+    ]
+
+
+def _misc_model_cases() -> list[PortCase]:
+    funnel = f"{APP}.McpExposureConfig._funnel_port_is_allowed"
+    populate = "gobby.config.feature_base.FeatureDefaultConfig.populate_and_validate_candidates"
+    offload = f"{FEATURES}.ToolResultOffloadConfig.validate_size_relationships"
+    attachments = f"{FEATURES}.ChatConfig.cap_attachment_total_by_file_product"
+    handoff = f"{SESSIONS}.ContextHandoffConfig.validate_threshold_order"
+    removed = f"{MEMORY}.reject_removed_keys"
+    interval = "gobby.config.cron.CronConfig.validate_check_interval"
+    workflow = "gobby.config.tasks.WorkflowConfig.validate_timeout"
+    voice = "gobby.config.voice.VoiceConfig.validate_openai_compatible_audio_provider_ids"
+    product = {
+        "attachment_max_file_bytes": 10,
+        "attachment_max_files_per_message": 2,
+        "attachment_max_total_bytes_per_message": 20,
+    }
+
+    def bindings(*providers: str) -> dict[str, object]:
+        return {
+            "openai_compatible_audio": [
+                {"provider": provider, "url": "https://example.com/v1", "model": "m"}
+                for provider in providers
+            ]
+        }
+
+    opus = {"candidate": "claude/opus", "reasoning_effort": None}
+    return [
+        PortCase("misc", funnel, "accept", {"mode": "funnel", "port": 8443}, McpExposureConfig),
+        PortCase("misc", funnel, "accept", {"mode": "tailnet", "port": 1}, McpExposureConfig),
+        PortCase("misc", funnel, "reject", {"mode": "funnel", "port": 444}, McpExposureConfig),
+        PortCase(
+            "misc",
+            populate,
+            "effect",
+            {},
+            MemoryDreamConfig,
+            want=(("candidates.0.candidate", "codex/gpt-6-luna"),),
+        ),
+        PortCase(
+            "misc",
+            populate,
+            "effect",
+            {"profile": "feature_high"},
+            MemoryDreamConfig,
+            want=(("candidates.0.reasoning_effort", "xhigh"),),
+        ),
+        PortCase(
+            "misc",
+            populate,
+            "effect",
+            {"candidates": ["claude/opus", " claude / opus "]},
+            MemoryDreamConfig,
+            want=(("candidates", [opus]),),
+        ),
+        PortCase("misc", offload, "accept", {}, ToolResultOffloadConfig),
+        PortCase("misc", offload, "reject", {"threshold_chars": 8000}, ToolResultOffloadConfig),
+        PortCase("misc", offload, "reject", {"preview_chars": 8001}, ToolResultOffloadConfig),
+        PortCase("misc", offload, "reject", {"max_stored_chars": 10000}, ToolResultOffloadConfig),
+        PortCase(
+            "misc",
+            offload,
+            "reject",
+            {"threshold_chars": 8000, "preview_chars": 9000},
+            ToolResultOffloadConfig,
+        ),
+        PortCase("misc", attachments, "accept", product, ChatConfig),
+        PortCase(
+            "misc",
+            attachments,
+            "reject",
+            {**product, "attachment_max_total_bytes_per_message": 21},
+            ChatConfig,
+        ),
+        PortCase(
+            "misc",
+            attachments,
+            "accept",
+            {
+                "attachment_max_file_bytes": 500000000,
+                "attachment_max_files_per_message": 100,
+                "attachment_max_total_bytes_per_message": 2147483648,
+            },
+            ChatConfig,
+        ),
+        PortCase("misc", handoff, "accept", {}, ContextHandoffConfig),
+        PortCase("misc", handoff, "reject", {"warn_tokens": 300000}, ContextHandoffConfig),
+        PortCase(
+            "misc", handoff, "reject", {"small_window_block_ratio": 0.5}, ContextHandoffConfig
+        ),
+        PortCase(
+            "misc", handoff, "reject", {"extended_window_tokens": 256000}, ContextHandoffConfig
+        ),
+        PortCase("misc", handoff, "reject", {"extended_warn_tokens": 400000}, ContextHandoffConfig),
+        PortCase(
+            "misc",
+            handoff,
+            "reject",
+            {"warn_tokens": 300000, "small_window_block_ratio": 0.5},
+            ContextHandoffConfig,
+        ),
+        PortCase("misc", removed, "accept", {"unknown_extra": 1}, MemoryConfig),
+        PortCase("misc", removed, "reject", {"use_fitted_recall_constants": 1}, MemoryConfig),
+        PortCase(
+            "misc",
+            removed,
+            "reject",
+            {"recall_signal_logging": True, "fitted_recall_decision_path": "x"},
+            MemoryConfig,
+        ),
+        PortCase("misc", interval, "accept", {"check_interval_seconds": 61}, CronConfig),
+        PortCase(
+            "misc",
+            interval,
+            "effect",
+            {"check_interval_seconds": 59},
+            CronConfig,
+            want=(("check_interval_seconds", 60),),
+        ),
+        PortCase(
+            "misc",
+            interval,
+            "effect",
+            {"check_interval_seconds": -5},
+            CronConfig,
+            want=(("check_interval_seconds", 60),),
+        ),
+        PortCase("misc", workflow, "accept", {"timeout": 2.5}, WorkflowConfig),
+        PortCase(
+            "misc", workflow, "effect", {"timeout": 0}, WorkflowConfig, want=(("timeout", 24.0),)
+        ),
+        PortCase(
+            "misc", workflow, "effect", {"timeout": -0.0}, WorkflowConfig, want=(("timeout", 24.0),)
+        ),
+        PortCase("misc", workflow, "reject", {"timeout": -1}, WorkflowConfig),
+        PortCase("misc", workflow, "reject", {"timeout": -0.5}, WorkflowConfig),
+        PortCase("misc", voice, "accept", bindings("a", "b"), VoiceConfig),
+        PortCase("misc", voice, "reject", bindings(" Whisper "), VoiceConfig),
+        PortCase("misc", voice, "reject", bindings("A", " a "), VoiceConfig),
+        PortCase("misc", voice, "reject", bindings(QUOTED, QUOTED.upper()), VoiceConfig),
+        PortCase("misc", voice, "reject", bindings("a", " "), VoiceConfig),
+        PortCase("misc", INJECTION_FORMAT, "accept", {"injection_format": "full"}, SkillsConfig),
+        PortCase("misc", INJECTION_FORMAT, "type", {"injection_format": "bogus"}, SkillsConfig),
+        PortCase("misc", PATH_VALIDATOR, "accept", {"backup_path": "/abs"}, MemoryBackupConfig),
+        PortCase(
+            "misc",
+            PATH_VALIDATOR,
+            "effect",
+            {"backup_path": "a//b/"},
+            MemoryBackupConfig,
+            want=(("backup_path", "a/b"),),
+        ),
+        PortCase(
+            "misc",
+            PATH_VALIDATOR,
+            "effect",
+            {"backup_path": ""},
+            MemoryBackupConfig,
+            want=(("backup_path", "."),),
+        ),
+        PortCase(
+            "misc",
+            PATH_VALIDATOR,
+            "effect",
+            {"backup_path": "./x/../y"},
+            MemoryBackupConfig,
+            want=(("backup_path", "x/../y"),),
+        ),
+        PortCase("misc", PATH_VALIDATOR, "accept", "x\x00y", key="memory_backup.backup_path"),
+        PortCase("misc", PATH_VALIDATOR, "accept", "a//b/", key="memory_backup.backup_path"),
+    ]
+
+
+def _hooks_cases() -> list[PortCase]:
+    normalize = "gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits"
+    limits = "additional_context_limits"
+
+    def case(expect: Expectation, value: dict[str, int], want: object = None) -> PortCase:
+        wanted = ((limits, want),) if want is not None else ()
+        return PortCase("hooks", normalize, expect, {limits: value}, HookTimeoutConfig, want=wanted)
+
+    # Every limit stays well above the context-limit floor (pair 43-44).
+    return [
+        case("accept", {}),
+        case("effect", {" Claude ": 5000, "　codex\x1c": 6000}, {"claude": 5000, "codex": 6000}),
+        case("effect", {"Straße": 5000}, {"strasse": 5000}),
+        case("reject", {"": 5000}),
+        case("reject", {"   ": 5000}),
+        case("reject", {"A": 5000, "a": 6000}),
+        case("reject", {"ß": 5000, "SS": 5000}),
+        case("reject", {"K": 5000, "k": 5000}),
+        case("reject", {"a": 5000, "A": 5000, "": 5000}),
+        case("reject", {"": 5000, "a": 5000, "A": 5000}),
+    ]
+
+
 PORT_CASES: tuple[PortCase, ...] = (
     *_url_cases(),
     *_generation_cases(),
     *_decision_cases(),
     *_alias_and_candidate_cases(),
     *_validation_detection_cases(),
+    *_field_cases(),
+    *_daemon_cases(),
+    *_misc_model_cases(),
+    *_hooks_cases(),
 )
 
 
@@ -1063,7 +1750,11 @@ def _port_answer(case: PortCase) -> dict[str, object]:
     except ValidationError as exc:
         answer["error"] = ConfigMutations._validation_detail(exc)
         return answer
-    answer["stored"] = json.dumps(validated.model_dump(mode="json"))
+    dump = validated.model_dump(mode="json")
+    if case.scope:
+        answer["scope"] = list(case.scope)
+        dump = {field: dump[field] for field in case.scope}
+    answer["stored"] = json.dumps(dump)
     return answer
 
 
@@ -1174,6 +1865,9 @@ def test_port_case_meets_its_expectation(case: PortCase) -> None:
     answer = _port_answer(case)
     if case.expect == "reject":
         assert "Value error, " in str(answer.get("error")), answer
+        return
+    if case.expect == "type":
+        assert "error" in answer and "Value error, " not in str(answer["error"]), answer
         return
     assert "stored" in answer, answer
     stored = json.loads(cast(str, answer["stored"]))
