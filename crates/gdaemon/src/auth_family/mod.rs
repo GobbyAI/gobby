@@ -5,6 +5,7 @@ pub mod body;
 pub mod bootstrap;
 pub mod keys;
 pub mod limiter;
+pub mod liveness;
 pub mod login;
 pub mod password;
 pub mod sessions;

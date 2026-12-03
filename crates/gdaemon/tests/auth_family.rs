@@ -4,6 +4,8 @@
 mod bootstrap;
 #[path = "auth_family/keys.rs"]
 mod keys;
+#[path = "auth_family/liveness.rs"]
+mod liveness;
 #[path = "auth_family/login.rs"]
 mod login;
 #[path = "auth_family/sessions.rs"]
