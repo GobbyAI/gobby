@@ -29,16 +29,17 @@ def server_resolution(
     ``route`` is the name the route dispatches, or None when the route answers its unknown
     server body. ``unresolved`` is the service's undispatched result when the dispatch
     project resolves no config for it. None for a body that names no server and tool by
-    name, or that names a server id.
+    name. The body's server id goes to the route's own check, which reads a null or empty
+    one as absent; gdaemon relays a body that names one.
     """
     server_name, tool_name = body.get("server_name"), body.get("tool_name")
     if not (isinstance(server_name, str) and server_name and isinstance(tool_name, str)):
         return None
-    if not tool_name or "server_id" in body:
+    if not tool_name:
         return None
     route = server_name
     if server.mcp_manager is not None:
-        checked = route_server_check(server, server_name, None, scope_project)
+        checked = route_server_check(server, server_name, body.get("server_id"), scope_project)
         if not checked.known:
             return {"route": None, "unresolved": None}
         route = checked.name or server_name
