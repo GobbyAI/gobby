@@ -489,7 +489,10 @@ fn explicit_prompt_scalar_errors_preserve_previous_inventory() {
         ("int", "version: !!int abc", "integer"),
         ("int_empty", "version: !!int ''", "integer"),
         ("int_fraction", "version: !!int 1.5", "integer"),
+        ("int_key", "!!int abc: 1", "integer"),
         ("int_legacy", "version: !!int 1:20", "integer"),
+        ("int_root", "!!int abc", "integer"),
+        ("int_root_location", "!!int 'abc at line 3'", "integer"),
         ("mixed", "version: !!int abc\nb: [", "integer"),
     ] {
         let path = format!("shared/prompts/synth/{name}.md");

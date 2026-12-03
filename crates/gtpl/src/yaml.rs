@@ -27,20 +27,20 @@ pub(crate) fn frontmatter_refusal(reason: &str) -> Option<&str> {
     if matches!(reason, "non-finite YAML number" | "unsupported YAML tag !!") {
         return Some(reason);
     }
-    // yaml_serde only exposes these range and explicit scalar errors as text.
-    // Remove the location suffix before matching the parser's expected type.
-    let (message, _) = reason.rsplit_once(" at line ")?;
-    if message.contains("invalid type: integer `")
-        && [
-            "` as u128, expected any YAML value",
-            "` as i128, expected any YAML value",
-        ]
-        .into_iter()
-        .any(|suffix| message.ends_with(suffix))
+    // The parser may omit the location. Strip it from the expected type only,
+    // since the input scalar can contain the same text.
+    let (invalid, expected) = reason.rsplit_once(", expected ")?;
+    let expected = expected
+        .split_once(" at line ")
+        .map_or(expected, |(kind, _)| kind);
+    if expected == "any YAML value"
+        && invalid.contains("invalid type: integer `")
+        && ["` as u128", "` as i128"]
+            .into_iter()
+            .any(|suffix| invalid.ends_with(suffix))
     {
         return Some("YAML integer outside native range");
     }
-    let (invalid, expected) = message.rsplit_once(", expected ")?;
     if !invalid.contains("invalid value: string ") {
         return None;
     }
