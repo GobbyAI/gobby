@@ -297,22 +297,31 @@ pub(super) async fn check_version(
     else {
         return;
     };
-    if let Some(mut stdout) = child.stdout.take() {
-        // One read, as anyio's `stdout.receive()` with its default `max_bytes`.
-        let mut chunk = vec![0; 65_536];
-        if let Ok(Ok(length)) =
-            tokio::time::timeout(VERSION_PROBE_TIMEOUT, stdout.read(&mut chunk)).await
-            && let Ok(output) = std::str::from_utf8(&chunk[..length])
-            && let Some(version) = unsupported_version(output)
-        {
-            log::warn!(
-                "Claude Code version {version} at {} is unsupported in the Agent SDK. Minimum required version is 2.0.0. Some features may not work correctly.",
-                Path::new(&cli[0]).display()
-            );
+    let probe = async {
+        if let Some(mut stdout) = child.stdout.take() {
+            // One read, as anyio's `stdout.receive()` with its default `max_bytes`.
+            let mut chunk = vec![0; 65_536];
+            if let Ok(length) = stdout.read(&mut chunk).await
+                && let Ok(output) = std::str::from_utf8(&chunk[..length])
+                && let Some(version) = unsupported_version(output)
+            {
+                log::warn!(
+                    "Claude Code version {version} at {} is unsupported in the Agent SDK. Minimum required version is 2.0.0. Some features may not work correctly.",
+                    Path::new(&cli[0]).display()
+                );
+            }
         }
+        super::terminate(&mut child);
+        let _ = child.wait().await;
+    };
+    // Python waits without a bound after terminating; here the SDK's 2 s covers the
+    // read and the exit, then the child is killed and reaped.
+    if tokio::time::timeout(VERSION_PROBE_TIMEOUT, probe)
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
     }
-    super::terminate(&mut child);
-    let _ = child.wait().await;
 }
 
 /// The leading `[0-9]+\.[0-9]+\.[0-9]+` of the stripped output when it is below
