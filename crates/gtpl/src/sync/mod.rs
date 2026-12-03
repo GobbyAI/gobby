@@ -1,5 +1,6 @@
 //! Bundled definition publishers.
 
+pub mod agents;
 mod pipeline_store;
 pub mod pipelines;
 mod python_value;
