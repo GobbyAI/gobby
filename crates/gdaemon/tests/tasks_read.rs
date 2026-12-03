@@ -459,8 +459,8 @@ struct Canned {
     body: Bytes,
 }
 
-/// The method and target of one request the fake Python received.
-type Relayed = (String, String);
+/// The method, target and body of one request the fake Python received.
+type Relayed = (String, String, Bytes);
 
 type Answers = Arc<Mutex<Vec<(String, String, Canned)>>>;
 
@@ -498,8 +498,12 @@ impl Python {
                         let (log, table) = (Arc::clone(&log), Arc::clone(&table));
                         async move {
                             let (parts, body) = request.into_parts();
-                            let _ = body.collect().await;
-                            Ok::<_, Infallible>(python_answer(&parts, &log, &table))
+                            let body = body
+                                .collect()
+                                .await
+                                .map(|body| body.to_bytes())
+                                .unwrap_or_default();
+                            Ok::<_, Infallible>(python_answer(&parts, body, &log, &table))
                         }
                     });
                     let _ = http1::Builder::new()
@@ -532,10 +536,20 @@ impl Python {
     fn count(&self) -> usize {
         self.relayed.lock().expect("relays").len()
     }
+
+    /// The body of the last request the fake Python received, if any.
+    fn last_body(&self) -> Option<Bytes> {
+        self.relayed
+            .lock()
+            .expect("relays")
+            .last()
+            .map(|(_, _, body)| body.clone())
+    }
 }
 
 fn python_answer(
     parts: &axum::http::request::Parts,
+    body: Bytes,
     log: &Mutex<Vec<Relayed>>,
     table: &Mutex<Vec<(String, String, Canned)>>,
 ) -> Response<Full<Bytes>> {
@@ -546,7 +560,7 @@ fn python_answer(
     );
     log.lock()
         .expect("relays")
-        .push((method.clone(), target.clone()));
+        .push((method.clone(), target.clone(), body));
     let canned = table
         .lock()
         .expect("answers")
@@ -2030,7 +2044,8 @@ fn native_tool_result(answer: &Answer) -> Result<Value, String> {
 }
 
 /// Sends `call` in [`MCP_SESSION`] with `credential` and requires that it relays: Python
-/// receives it once and its answer is Python's, with no native read and no native dispatch.
+/// receives it once, as sent, and its answer is Python's, with no native read and no native
+/// dispatch.
 async fn relays_whole(
     harness: &Harness,
     door: &TaskDoor,
@@ -2052,6 +2067,17 @@ async fn relays_whole(
         return Err(format!(
             "{relayed} relays and answer {} where the call relays once and Python answers",
             answer.describe()
+        ));
+    }
+    // Python receives the call as sent, nested `arguments.session_id` included, so the
+    // selection record it writes names the caller's session.
+    let received: Option<Value> = harness
+        .python
+        .last_body()
+        .and_then(|body| serde_json::from_slice(&body).ok());
+    if received.as_ref() != Some(call) {
+        return Err(format!(
+            "Python received {received:?} where the call relays as sent: {call}"
         ));
     }
     match (door.native_reads(), door.dispatches()) {
