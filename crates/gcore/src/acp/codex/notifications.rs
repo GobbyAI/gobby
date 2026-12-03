@@ -7,20 +7,32 @@ use serde_json::{Map, Value};
 
 type Fields = Map<String, Value>;
 
-struct PendingTerminalContext {
+/// A `thread/start` or `turn/start` whose reply is not processed yet. Notifications
+/// about the new thread or turn can arrive first.
+struct Starting {
     id: u64,
-    cwd: Option<String>,
-    context: Fields,
+    expected: Expected,
+    /// Threads and turns that ended meanwhile, whose context must not be cached.
+    retired: Vec<String>,
+}
+
+enum Expected {
+    Thread {
+        cwd: Option<String>,
+        context: Option<Fields>,
+    },
+    Turn {
+        thread_id: String,
+        prompt: Option<String>,
+    },
 }
 
 #[derive(Default)]
 pub(super) struct NotificationContext {
     pub(super) cwds: HashMap<String, String>,
     pub(super) terminal_contexts: HashMap<String, Fields>,
-    pending_terminal_contexts: Vec<PendingTerminalContext>,
-    next_pending: u64,
-    /// The prompt of a turn whose id the app-server has not announced, by thread.
-    pub(super) pending_prompts: HashMap<String, String>,
+    starting: Vec<Starting>,
+    next_start: u64,
     /// The prompt of a running turn, by turn.
     pub(super) prompts: HashMap<String, String>,
 }
@@ -32,17 +44,49 @@ pub(super) fn text<'a>(fields: &'a Fields, key: &str) -> Option<&'a str> {
 impl NotificationContext {
     /// Hold a terminal context for a `thread/started` that arrives before the
     /// `thread/start` reply names its thread.
-    pub(super) fn expect_thread(&mut self, cwd: Option<String>, context: Fields) -> u64 {
-        let id = self.next_pending;
-        self.next_pending += 1;
-        self.pending_terminal_contexts
-            .push(PendingTerminalContext { id, cwd, context });
+    pub(super) fn expect_thread(&mut self, cwd: Option<String>, context: Option<Fields>) -> u64 {
+        self.expect(Expected::Thread { cwd, context })
+    }
+
+    /// Hold a prompt for a `turn/started` that arrives before the `turn/start` reply
+    /// names its turn.
+    pub(super) fn expect_turn(&mut self, thread_id: String, prompt: String) -> u64 {
+        self.expect(Expected::Turn {
+            thread_id,
+            prompt: Some(prompt),
+        })
+    }
+
+    fn expect(&mut self, expected: Expected) -> u64 {
+        let id = self.next_start;
+        self.next_start += 1;
+        self.starting.push(Starting {
+            id,
+            expected,
+            retired: Vec::new(),
+        });
         id
     }
 
-    pub(super) fn forget_expected_thread(&mut self, id: u64) {
-        self.pending_terminal_contexts
-            .retain(|pending| pending.id != id);
+    /// Whether the thread or turn that start `id` created has already ended.
+    pub(super) fn retired(&self, id: u64, created: &str) -> bool {
+        let start = self.starting.iter().find(|start| start.id == id);
+        start.is_some_and(|start| start.retired.iter().any(|retired| retired == created))
+    }
+
+    pub(super) fn forget_start(&mut self, id: u64) {
+        self.starting.retain(|start| start.id != id);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn starting(&self) -> bool {
+        !self.starting.is_empty()
+    }
+
+    fn retire(&mut self, ended: &str) {
+        for start in &mut self.starting {
+            start.retired.push(ended.to_owned());
+        }
     }
 
     /// `enrich_notification`.
@@ -71,11 +115,13 @@ impl NotificationContext {
             ("turn/completed", _) => {
                 if let Some(turn_id) = turn_id(&params) {
                     self.prompts.remove(turn_id);
+                    self.retire(turn_id);
                 }
             }
             ("thread/archive" | "thread/closed", Some(thread_id)) => {
                 self.cwds.remove(&thread_id);
                 self.terminal_contexts.remove(&thread_id);
+                self.retire(&thread_id);
             }
             _ => {}
         }
@@ -89,16 +135,21 @@ impl NotificationContext {
         params: &mut Fields,
     ) {
         if !self.terminal_contexts.contains_key(&thread_id) {
-            let expected = self.pending_terminal_contexts.iter().position(|pending| {
-                match (pending.cwd.as_deref(), cwd) {
-                    (Some(pending), Some(cwd)) => pending == cwd,
-                    _ => true,
+            let pending = self.starting.iter_mut().find_map(|start| {
+                let Expected::Thread {
+                    cwd: expected,
+                    context,
+                } = &mut start.expected
+                else {
+                    return None;
+                };
+                match (expected.as_deref(), cwd) {
+                    (Some(expected), Some(cwd)) if expected != cwd => None,
+                    _ => context.take(),
                 }
             });
-            let Some(expected) = expected else { return };
-            let pending = self.pending_terminal_contexts.remove(expected);
-            self.terminal_contexts
-                .insert(thread_id.clone(), pending.context);
+            let Some(context) = pending else { return };
+            self.terminal_contexts.insert(thread_id.clone(), context);
         }
         if !params.get("terminal_context").is_some_and(Value::is_object) {
             let context = self.terminal_contexts[&thread_id].clone();
@@ -111,15 +162,38 @@ impl NotificationContext {
         let thread_id = text(params, "threadId").map(str::to_owned);
         if text(params, "prompt").is_none() {
             let started = turn_id.as_ref().and_then(|id| self.prompts.get(id));
-            let pending = || self.pending_prompts.get(thread_id.as_ref()?);
+            let pending = || self.pending_prompt(thread_id.as_deref()?);
             let prompt = started.filter(|prompt| !prompt.is_empty()).or_else(pending);
             if let Some(prompt) = prompt.filter(|prompt| !prompt.is_empty()) {
                 params.insert("prompt".into(), prompt.clone().into());
             }
         }
         if let (Some(_), Some(thread_id)) = (turn_id, thread_id) {
-            self.pending_prompts.remove(&thread_id);
+            for start in &mut self.starting {
+                if let Expected::Turn {
+                    thread_id: expected,
+                    prompt,
+                } = &mut start.expected
+                    && *expected == thread_id
+                {
+                    *prompt = None;
+                }
+            }
         }
+    }
+
+    /// The thread's newest unannounced prompt; Python keeps only that one.
+    fn pending_prompt(&self, thread_id: &str) -> Option<&String> {
+        self.starting
+            .iter()
+            .rev()
+            .find_map(|start| match &start.expected {
+                Expected::Turn {
+                    thread_id: expected,
+                    prompt,
+                } if expected == thread_id => prompt.as_ref(),
+                _ => None,
+            })
     }
 }
 
@@ -140,10 +214,11 @@ mod tests {
     #[test]
     fn pending_terminal_context_matches_its_cwd() {
         let mut context = NotificationContext::default();
-        context.expect_thread(Some("/one".into()), fields(json!({"pane": 1})));
-        let abandoned = context.expect_thread(Some("/two".into()), fields(json!({"pane": 2})));
-        context.expect_thread(Some("/two".into()), fields(json!({"pane": 3})));
-        context.forget_expected_thread(abandoned);
+        context.expect_thread(Some("/one".into()), Some(fields(json!({"pane": 1}))));
+        let abandoned =
+            context.expect_thread(Some("/two".into()), Some(fields(json!({"pane": 2}))));
+        context.expect_thread(Some("/two".into()), Some(fields(json!({"pane": 3}))));
+        context.forget_start(abandoned);
 
         let started = fields(json!({"thread": {"id": "t", "cwd": "/two"}}));
         let enriched = context.enrich("thread/started", started);

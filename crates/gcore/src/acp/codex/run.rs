@@ -27,6 +27,8 @@ pub struct CodexRun {
     shared: Arc<Shared>,
     turn: CodexTurn,
     events: mpsc::UnboundedReceiver<CodexNotification>,
+    /// The terminal event was read; what is already queued is still yielded.
+    terminal: bool,
     finished: bool,
     failure: Option<ClientError>,
 }
@@ -68,18 +70,22 @@ impl CodexRun {
             shared,
             turn,
             events,
+            terminal: false,
             finished: false,
             failure: None,
         }
     }
 
+    /// The turn as `turn/start` returned it, available before any event. It replaces
+    /// the `turn/created` envelope that Python yields first.
     pub fn turn(&self) -> &CodexTurn {
         &self.turn
     }
 
-    /// The next event of this turn, ending with its terminal event. A failed turn
-    /// yields that event and then the error. If the app-server exits first, the
-    /// buffered events come first and then `UnexpectedEof`.
+    /// The next event of this turn. After its terminal event come the matching events
+    /// already queued, then the end. A failed turn yields its terminal event, then the
+    /// error, and ends. If the app-server exits first, the buffered events come first
+    /// and then `UnexpectedEof`.
     pub async fn next(&mut self) -> Option<Result<CodexNotification, ClientError>> {
         if let Some(failure) = self.failure.take() {
             return Some(Err(failure));
@@ -89,6 +95,10 @@ impl CodexRun {
             let live = self.shared.live();
             let event = match self.events.try_recv() {
                 Ok(event) => Some(event),
+                Err(_) if self.terminal => {
+                    self.finish();
+                    return None;
+                }
                 Err(_) if live => wait_for(CodexClock::EventPoll, self.events.recv())
                     .await
                     .ok()
@@ -140,18 +150,21 @@ impl CodexRun {
             event.method.as_str(),
             "turn/completed" | "turn/failed" | "thread/closed"
         ) {
+            self.terminal = true;
             self.failure = self.terminal_failure(event);
-            self.finish();
+            if self.failure.is_some() {
+                self.finish();
+            }
         }
     }
 
     /// `raise_for_terminal_error`.
     fn terminal_failure(&self, event: &CodexNotification) -> Option<ClientError> {
         if event.method == "thread/closed" {
-            return Some(ClientError::UnexpectedEof(format!(
+            return Some(ClientError::UnexpectedEof(self.shared.redact(&format!(
                 "Codex thread {} closed before turn completed",
                 self.turn.thread_id.0
-            )));
+            ))));
         }
         let payload = event
             .params
@@ -171,21 +184,24 @@ impl CodexRun {
             return Some(ClientError::Refused(format!("Codex turn failed: {detail}")));
         }
         let status = payload.get("status")?.as_str()?;
-        matches!(status.to_lowercase().as_str(), "error" | "failed")
-            .then(|| ClientError::Refused(format!("Codex turn failed with status {status}")))
+        matches!(status.to_lowercase().as_str(), "error" | "failed").then(|| {
+            let message = format!("Codex turn failed with status {status}");
+            ClientError::Refused(self.shared.redact(&message))
+        })
     }
 
     /// Whether the app-server may still be working on the turn, counting a terminal
     /// event that is buffered but unread.
     fn running(&mut self) -> bool {
-        while !self.finished
+        while !self.terminal
+            && !self.finished
             && let Ok(event) = self.events.try_recv()
         {
             if self.owns(&event) {
                 self.observe(&event);
             }
         }
-        !self.finished && !self.turn.id.is_empty() && self.shared.live()
+        !self.terminal && !self.finished && !self.turn.id.is_empty() && self.shared.live()
     }
 }
 
@@ -198,7 +214,9 @@ impl Drop for CodexRun {
         let (thread_id, turn_id) = (self.turn.thread_id.0.clone(), self.turn.id.clone());
         self.shared.spawn(async move {
             if let Err(error) = interrupt_abandoned(&shared, &thread_id, &turn_id).await {
-                log::warn!("Codex turn {turn_id} was abandoned but not interrupted: {error}");
+                let message =
+                    format!("Codex turn {turn_id} was abandoned but not interrupted: {error}");
+                log::warn!("{}", shared.redact(&message));
             }
         });
     }
@@ -226,9 +244,9 @@ async fn interrupt_abandoned(
     )
     .await
     .unwrap_or_else(|_| {
-        Err(ClientError::Timeout(format!(
+        Err(ClientError::Timeout(shared.redact(&format!(
             "Codex turn {turn_id} did not interrupt in time"
-        )))
+        ))))
     })
 }
 
@@ -246,6 +264,10 @@ mod tests {
 
     /// `cat` echoes every frame the client writes.
     fn echo() -> (Child, Lines<BufReader<ChildStdout>>, Arc<Shared>) {
+        echo_with(Vec::new())
+    }
+
+    fn echo_with(credentials: Vec<String>) -> (Child, Lines<BufReader<ChildStdout>>, Arc<Shared>) {
         let mut child = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -254,7 +276,7 @@ mod tests {
             .unwrap();
         let writer = Writer::new(child.stdin.take().unwrap());
         let frames = BufReader::new(child.stdout.take().unwrap()).lines();
-        let shared = Shared::new(writer, CodexCallbacks::default(), Vec::new());
+        let shared = Shared::new(writer, CodexCallbacks::default(), credentials);
         (child, frames, Arc::new(shared))
     }
 
@@ -280,18 +302,53 @@ mod tests {
     #[tokio::test]
     async fn only_an_unfinished_run_interrupts_its_turn_when_dropped() {
         let (_child, mut frames, shared) = echo();
-        let (events, finished) = run(&shared);
+        let (events, unread) = run(&shared);
         events.send(completed("turn-1")).unwrap();
-        drop(finished);
+        drop(unread);
+        let (events, mut read) = run(&shared);
+        events.send(completed("turn-1")).unwrap();
+        read.next().await.unwrap().unwrap();
+        drop(read);
         let (events, unfinished) = run(&shared);
         events.send(completed("other")).unwrap();
         drop(unfinished);
         let frame = frames.next_line().await.unwrap().unwrap();
-        // Request 1 belongs to the second run, so the finished run sent nothing.
+        // Request 1 belongs to the last run, so the finished runs sent nothing.
         assert_eq!(
             serde_json::from_str::<Value>(&frame).unwrap(),
             json!({"jsonrpc": "2.0", "id": 1, "method": "turn/interrupt",
                    "params": {"threadId": "thread-1", "turnId": "turn-1"}})
+        );
+        // It is the only interrupt: the next frame is this marker.
+        shared.send(json!({"marker": true})).await.unwrap();
+        let frame = frames.next_line().await.unwrap().unwrap();
+        assert_eq!(frame, r#"{"marker":true}"#);
+    }
+
+    #[tokio::test]
+    async fn run_errors_mask_credentials_inside_provider_ids() {
+        let (_child, _frames, shared) = echo_with(vec!["thread-1".into(), "turn-1".into()]);
+        let (events, mut closed) = run(&shared);
+        let event = CodexNotification {
+            method: "thread/closed".into(),
+            params: json!({"threadId": "thread-1"}),
+        };
+        events.send(event.clone()).unwrap();
+        // The event itself is provider data and stays intact.
+        assert_eq!(closed.next().await.unwrap().unwrap(), event);
+        assert_eq!(
+            closed.next().await.unwrap().unwrap_err().to_string(),
+            ClientError::UnexpectedEof(
+                "Codex thread [REDACTED] closed before turn completed".into()
+            )
+            .to_string()
+        );
+        tokio::time::pause();
+        let (_events, mut unanswered) = run(&shared);
+        assert_eq!(
+            unanswered.cancel().await.unwrap_err().to_string(),
+            ClientError::Timeout("Codex turn [REDACTED] did not interrupt in time".into())
+                .to_string()
         );
     }
 
@@ -302,6 +359,23 @@ mod tests {
         events.send(completed("other")).unwrap();
         events.send(completed("turn-1")).unwrap();
         assert_eq!(run.next().await.unwrap().unwrap(), completed("turn-1"));
+        assert!(run.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_yields_matching_events_queued_after_its_terminal_event() {
+        let (_child, _frames, shared) = echo();
+        let (events, mut run) = run(&shared);
+        let late = |turn_id: &str| CodexNotification {
+            method: "item/completed".into(),
+            params: json!({"threadId": "thread-1", "turnId": turn_id}),
+        };
+        for event in [completed("turn-1"), late("other"), late("turn-1")] {
+            events.send(event).unwrap();
+        }
+        assert_eq!(run.next().await.unwrap().unwrap(), completed("turn-1"));
+        let queued = run.next().await.map(Result::unwrap);
+        assert_eq!(queued, Some(late("turn-1")));
         assert!(run.next().await.is_none());
     }
 }

@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 
 use super::super::ClientError;
 use super::super::content::py_str;
-use super::super::diagnostics::redact;
+use super::super::diagnostics::{redact, redacted_repr};
 use super::super::transport::Writer;
 use super::notifications::NotificationContext;
 use super::run::queued_for_thread;
@@ -24,10 +24,19 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// A caller waiting for its reply, and a secret it sent that an error may quote back.
+struct Waiter {
+    reply: oneshot::Sender<Result<Value, ClientError>>,
+    secret: Option<String>,
+}
+
+/// One notification and the callbacks registered when it was read, in order.
+pub(super) type Delivery = (CodexNotification, Vec<CodexNotificationCallback>);
+
 struct Link {
     state: CodexConnectionState,
     last_id: u64,
-    pending: HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>,
+    pending: HashMap<u64, Waiter>,
 }
 
 impl Link {
@@ -87,6 +96,17 @@ impl Shared {
         }
     }
 
+    /// Mask the child's credentials in a complete diagnostic.
+    pub(super) fn redact(&self, text: &str) -> String {
+        redact(text, &self.credentials)
+    }
+
+    pub(super) fn callback_failure(&self, method: &str, error: &str) -> String {
+        self.redact(&format!(
+            "Codex notification handler failed for {method}: {error}"
+        ))
+    }
+
     pub(super) fn state(&self) -> CodexConnectionState {
         lock(&self.link).state
     }
@@ -109,7 +129,7 @@ impl Shared {
             link.state = CodexConnectionState::Error;
         }
         for (_, waiter) in link.pending.drain() {
-            let _ = waiter.send(Err(ClientError::UnexpectedEof(
+            let _ = waiter.reply.send(Err(ClientError::UnexpectedEof(
                 "Codex app-server process terminated".into(),
             )));
         }
@@ -119,7 +139,7 @@ impl Shared {
         let mut link = lock(&self.link);
         link.state = CodexConnectionState::Disconnected;
         for (_, waiter) in link.pending.drain() {
-            let _ = waiter.send(Err(not_connected()));
+            let _ = waiter.reply.send(Err(not_connected()));
         }
     }
 
@@ -150,6 +170,16 @@ impl Shared {
         method: &str,
         params: Value,
     ) -> Result<Value, ClientError> {
+        self.request_with_secret(method, params, None).await
+    }
+
+    /// `request`, also masking `secret` in the provider's refusal.
+    pub(super) async fn request_with_secret(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+        secret: Option<String>,
+    ) -> Result<Value, ClientError> {
         let (sender, reply) = oneshot::channel();
         let id = {
             let mut link = lock(&self.link);
@@ -164,7 +194,11 @@ impl Shared {
             }
             link.last_id += 1;
             let id = link.last_id;
-            link.pending.insert(id, sender);
+            let waiter = Waiter {
+                reply: sender,
+                secret,
+            };
+            link.pending.insert(id, waiter);
             id
         };
         let _registered = Registered { shared: self, id };
@@ -192,7 +226,11 @@ impl Shared {
         }
     }
 
-    async fn dispatch(self: &Arc<Self>, mut message: Map<String, Value>) {
+    fn dispatch(
+        self: &Arc<Self>,
+        mut message: Map<String, Value>,
+        deliveries: &mpsc::UnboundedSender<Delivery>,
+    ) {
         let method = message.get("method").map(py_str);
         let id = message.remove("id");
         match (method, id) {
@@ -201,7 +239,9 @@ impl Shared {
                 self.spawn(self.clone().answer(id, method, take_params(&mut message)));
             }
             (None, Some(id)) => self.resolve(&id, message),
-            (Some(method), None) => self.notify(method, take_params(&mut message)).await,
+            (Some(method), None) => {
+                self.notify(method, take_params(&mut message), deliveries);
+            }
             (None, None) => {}
         }
     }
@@ -211,14 +251,22 @@ impl Shared {
             .as_u64()
             .and_then(|id| lock(&self.link).pending.remove(&id));
         let Some(waiter) = waiter else { return };
-        let _ = waiter.send(match message.get("error") {
+        let Waiter { reply, secret } = waiter;
+        let _ = reply.send(match message.get("error") {
             None | Some(Value::Null) => Ok(message.remove("result").unwrap_or_else(|| json!({}))),
             Some(error) => Err(ClientError::Protocol {
                 code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
-                message: redact(
-                    &error.get("message").map_or_else(|| "None".into(), py_str),
-                    &self.credentials,
-                ),
+                message: {
+                    // Longest first, so that a credential inside the secret cannot
+                    // break it up and leave the rest of it readable.
+                    let mut secrets = self.credentials.clone();
+                    secrets.extend(secret);
+                    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+                    match error.get("message") {
+                        Some(Value::String(text)) => redact(text, &secrets),
+                        other => redacted_repr(other.unwrap_or(&Value::Null), &secrets),
+                    }
+                },
             }),
         });
     }
@@ -239,22 +287,23 @@ impl Shared {
             (Some(handler), _) => handler(params).await,
             (None, Some(approval)) => approval(method, params).await,
             (None, None) => {
-                let message = format!("No handler registered for {method}");
+                let message = self.redact(&format!("No handler registered for {method}"));
                 return self.writer.error(&id, -32601, &message).await;
             }
         };
         match reply {
             Ok(result) => self.writer.result(&id, &result).await,
             Err(error) => {
-                let message = redact(&error.0, &self.credentials);
+                let message = self.redact(&error.0);
                 self.writer.error(&id, -32603, &message).await;
             }
         }
     }
 
-    /// Enrich one notification, then run the global callback and this method's
-    /// subscribers in order before the next frame is read (`client_rpc.py:291-310`).
-    async fn notify(&self, method: String, params: Value) {
+    /// Enrich one notification, then hand it to the global callback and this method's
+    /// subscribers, in that order, and to the runs (`client_rpc.py:291-310`). The
+    /// callbacks run in `deliver`, so one may await a request on this client.
+    fn notify(&self, method: String, params: Value, deliveries: &mpsc::UnboundedSender<Delivery>) {
         let params = match params {
             Value::Object(fields) => Value::Object(lock(&self.context).enrich(&method, fields)),
             other => other,
@@ -269,14 +318,8 @@ impl Shared {
                 .map(|(_, _, callback)| callback);
             handlers.global.iter().chain(subscribed).cloned().collect()
         };
-        for callback in callbacks {
-            if let Err(error) = callback(notification.clone()).await {
-                log::warn!(
-                    "Codex notification handler failed for {}: {}",
-                    notification.method,
-                    redact(&error.0, &self.credentials)
-                );
-            }
+        if !callbacks.is_empty() {
+            let _ = deliveries.send((notification.clone(), callbacks));
         }
         lock(&self.runs).retain(|run| {
             !run.events.is_closed()
@@ -305,7 +348,7 @@ impl Drop for Registered<'_> {
     }
 }
 
-/// Retires the connection however the reader ends, a panicking callback included.
+/// Retires the connection however its task ends, a panic included.
 struct Reading(Arc<Shared>);
 
 impl Drop for Reading {
@@ -314,9 +357,30 @@ impl Drop for Reading {
     }
 }
 
+/// Run notification callbacks one at a time, in the order their frames were read,
+/// until the reader has gone and everything it read is delivered.
+pub(super) async fn deliver(
+    shared: Arc<Shared>,
+    mut deliveries: mpsc::UnboundedReceiver<Delivery>,
+) {
+    let reading = Reading(shared);
+    while let Some((notification, callbacks)) = deliveries.recv().await {
+        for callback in callbacks {
+            if let Err(error) = callback(notification.clone()).await {
+                let message = reading.0.callback_failure(&notification.method, &error.0);
+                log::warn!("{message}");
+            }
+        }
+    }
+}
+
 /// `_consume_stdout` (`client_rpc.py:230-317`): invalid frames are skipped, and EOF
 /// ends the connection. As in Python, a line has no size limit.
-pub(super) async fn read(shared: Arc<Shared>, stdout: impl AsyncRead + Unpin) {
+pub(super) async fn read(
+    shared: Arc<Shared>,
+    stdout: impl AsyncRead + Unpin,
+    deliveries: mpsc::UnboundedSender<Delivery>,
+) {
     let reading = Reading(shared);
     let mut stdout = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -331,7 +395,7 @@ pub(super) async fn read(shared: Arc<Shared>, stdout: impl AsyncRead + Unpin) {
             }
         }
         match serde_json::from_slice(&line) {
-            Ok(Value::Object(message)) => reading.0.dispatch(message).await,
+            Ok(Value::Object(message)) => reading.0.dispatch(message, &deliveries),
             _ => log::warn!(
                 "Skipping invalid Codex app-server frame ({} bytes)",
                 line.len()

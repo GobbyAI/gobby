@@ -18,6 +18,7 @@ use super::diagnostics::{credential_values, diagnostic_excerpt, redact};
 use super::launch::{AGENT_TOKEN, env_get, remove_key, resolve_executable, set_key};
 use super::transport::{StderrDrain, Writer};
 use super::{CallbackFuture, ChildEnvironment, ClientError, SessionId};
+use notifications::NotificationContext;
 use rpc::{Shared, lock};
 
 #[cfg(test)]
@@ -120,6 +121,8 @@ pub struct CodexClient {
     child: tokio::sync::Mutex<Child>,
     stderr: StderrDrain,
     reader: Mutex<Option<JoinHandle<()>>>,
+    /// Runs notification callbacks. It ends by itself once the reader has gone.
+    delivery: tokio::sync::Mutex<JoinHandle<()>>,
     stopped: tokio::sync::OnceCell<()>,
 }
 
@@ -172,8 +175,11 @@ impl CodexClient {
             return Err(start_failure("stdio was not piped", &[], &credentials));
         };
         let shared = Arc::new(Shared::new(Writer::new(stdin), callbacks, credentials));
+        let (deliveries, queue) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(rpc::read(shared.clone(), stdout, deliveries));
         let client = Self {
-            reader: Mutex::new(Some(tokio::spawn(rpc::read(shared.clone(), stdout)))),
+            reader: Mutex::new(Some(reader)),
+            delivery: tokio::sync::Mutex::new(tokio::spawn(rpc::deliver(shared.clone(), queue))),
             shared,
             child: tokio::sync::Mutex::new(child),
             stderr: StderrDrain::start(stderr),
@@ -213,8 +219,8 @@ impl CodexClient {
     }
 
     /// Call `handler` for each `method` notification, after the global callback and
-    /// earlier subscribers. Callbacks run before the next frame is read, so one that
-    /// awaits a request on this client blocks its own reply; spawn such work instead.
+    /// earlier subscribers. Callbacks run one at a time apart from the reader, so one
+    /// may await a request on this client; it delays only the callbacks after it.
     pub fn add_notification_handler(
         &self,
         method: &str,
@@ -290,19 +296,29 @@ impl CodexClient {
             Some(Value::Object(context)) if !context.is_empty() => Some(context),
             _ => None,
         };
-        let _expected = terminal_context.clone().map(|context| ExpectedThread {
+        let start = Start {
             shared: &self.shared,
-            id: lock(&self.shared.context).expect_thread(cwd.clone(), context),
-        });
+            id: lock(&self.shared.context).expect_thread(cwd.clone(), terminal_context.clone()),
+        };
         let result = self.shared.request("thread/start", params.into()).await?;
         let data = &result["thread"];
         let thread = thread(data, "");
-        self.remember_cwd(&thread.id, &[&result["cwd"], &data["cwd"]], cwd);
-        if let Some(context) = terminal_context.filter(|_| !thread.id.0.is_empty()) {
-            lock(&self.shared.context)
-                .terminal_contexts
-                .insert(thread.id.0.clone(), context);
+        let mut context = lock(&self.shared.context);
+        if !context.retired(start.id, &thread.id.0) {
+            remember_cwd(
+                &mut context,
+                &thread.id,
+                &[&result["cwd"], &data["cwd"]],
+                cwd,
+            );
+            if let Some(terminal) = terminal_context.filter(|_| !thread.id.0.is_empty()) {
+                context
+                    .terminal_contexts
+                    .insert(thread.id.0.clone(), terminal);
+            }
         }
+        // `start` takes the same lock when it is dropped.
+        drop(context);
         Ok(thread)
     }
 
@@ -311,7 +327,8 @@ impl CodexClient {
         let result = self.shared.request("thread/resume", params).await?;
         let data = &result["thread"];
         let thread = thread(data, &id.0);
-        self.remember_cwd(&thread.id, &[&result["cwd"], &data["cwd"]], None);
+        let reported = [&result["cwd"], &data["cwd"]];
+        remember_cwd(&mut lock(&self.shared.context), &thread.id, &reported, None);
         Ok(thread)
     }
 
@@ -332,7 +349,12 @@ impl CodexClient {
                 path: None,
                 ..thread(item, "")
             };
-            self.remember_cwd(&thread.id, &[&item["cwd"]], None);
+            remember_cwd(
+                &mut lock(&self.shared.context),
+                &thread.id,
+                &[&item["cwd"]],
+                None,
+            );
             threads.push(thread);
         }
         Ok((threads, result["nextCursor"].as_str().map(str::to_owned)))
@@ -390,25 +412,19 @@ impl CodexClient {
         options: CodexTurnOptions,
     ) -> Result<CodexTurn, ClientError> {
         let prompt = options.prompt.clone();
-        lock(&self.shared.context)
-            .pending_prompts
-            .insert(thread_id.0.clone(), prompt.clone());
-        let params = turn_params(thread_id, options);
-        let mut result = match self.shared.request("turn/start", params).await {
-            Ok(result) => result,
-            Err(error) => {
-                lock(&self.shared.context)
-                    .pending_prompts
-                    .remove(&thread_id.0);
-                return Err(error);
-            }
+        let start = Start {
+            shared: &self.shared,
+            id: lock(&self.shared.context).expect_turn(thread_id.0.clone(), prompt.clone()),
         };
+        let params = turn_params(thread_id, options);
+        let mut result = self.shared.request("turn/start", params).await?;
         let mut turn = result.get_mut("turn").map(Value::take).unwrap_or_default();
         let id = string(&turn["id"], "");
-        if !id.is_empty() {
-            lock(&self.shared.context)
-                .prompts
-                .insert(id.clone(), prompt);
+        {
+            let mut context = lock(&self.shared.context);
+            if !id.is_empty() && !context.retired(start.id, &id) {
+                context.prompts.insert(id.clone(), prompt);
+            }
         }
         let items = match turn.get_mut("items").map(Value::take) {
             Some(Value::Array(items)) => items,
@@ -437,16 +453,8 @@ impl CodexClient {
     pub async fn login_with_api_key(&self, api_key: &str) -> Result<Value, ClientError> {
         let params = json!({"type": "apiKey", "apiKey": api_key});
         self.shared
-            .request("account/login/start", params)
+            .request_with_secret("account/login/start", params, Some(api_key.to_owned()))
             .await
-            .map_err(|error| match error {
-                // A refusal may quote the key back.
-                ClientError::Protocol { code, message } => ClientError::Protocol {
-                    code,
-                    message: redact(&message, &[api_key]),
-                },
-                other => other,
-            })
     }
 
     pub async fn account_status(&self) -> Result<Value, ClientError> {
@@ -454,7 +462,9 @@ impl CodexClient {
     }
 
     /// Fail pending requests, stop the reader and handlers, then terminate and reap
-    /// the child (`client_lifecycle.py:109-165`). Concurrent callers wait for the same
+    /// the child (`client_lifecycle.py:109-165`). Notifications already read still reach
+    /// their callbacks, which are aborted if they outlast the forced-close wait; a
+    /// callback may itself call `stop`, which then does not wait for it. Concurrent callers wait for the same
     /// teardown; a cancelled call leaves it for the next caller.
     pub async fn stop(&self) -> Result<(), ClientError> {
         self.stopped.get_or_init(|| self.teardown()).await;
@@ -486,15 +496,15 @@ impl CodexClient {
         }
         self.stderr.stop();
         self.shared.writer.close().await;
-    }
-
-    fn remember_cwd(&self, id: &SessionId, reported: &[&Value], requested: Option<String>) {
-        let cwd = reported
-            .iter()
-            .find(|cwd| truthy(cwd))
-            .map_or(requested, |cwd| cwd.as_str().map(str::to_owned));
-        if let Some(cwd) = cwd {
-            lock(&self.shared.context).cwds.insert(id.0.clone(), cwd);
+        let mut delivery = self.delivery.lock().await;
+        if !delivery.is_finished()
+            && tokio::task::try_id() != Some(delivery.id())
+            && wait_for(CodexClock::ForcedClose, &mut *delivery)
+                .await
+                .is_err()
+        {
+            log::warn!("Codex notification callbacks did not finish; aborting them");
+            delivery.abort();
         }
     }
 }
@@ -506,19 +516,35 @@ impl Drop for CodexClient {
             reader.abort();
         }
         drop(self.shared.take_tasks());
+        self.delivery.get_mut().abort();
         self.stderr.stop();
     }
 }
 
-/// Withdraws a terminal context that no `thread/started` claimed.
-struct ExpectedThread<'a> {
+/// Withdraws a start's pending context however its request ends.
+struct Start<'a> {
     shared: &'a Shared,
     id: u64,
 }
 
-impl Drop for ExpectedThread<'_> {
+impl Drop for Start<'_> {
     fn drop(&mut self) {
-        lock(&self.shared.context).forget_expected_thread(self.id);
+        lock(&self.shared.context).forget_start(self.id);
+    }
+}
+
+fn remember_cwd(
+    context: &mut NotificationContext,
+    id: &SessionId,
+    reported: &[&Value],
+    requested: Option<String>,
+) {
+    let cwd = reported
+        .iter()
+        .find(|cwd| truthy(cwd))
+        .map_or(requested, |cwd| cwd.as_str().map(str::to_owned));
+    if let Some(cwd) = cwd {
+        context.cwds.insert(id.0.clone(), cwd);
     }
 }
 
@@ -638,5 +664,238 @@ mod tests {
                 "provider launch failed: Failed to start Codex app-server: [REDACTED]; stderr: ...CTED]{filler}"
             )
         );
+    }
+
+    /// A client of a shell script that answers `initialize`, runs `body`, then reads on.
+    /// Each `read` in `body` takes one client frame; request ids start at 2.
+    #[cfg(unix)]
+    async fn fake(body: &str, env: &[(&str, &str)]) -> CodexClient {
+        let script = format!(
+            "{body_prefix}\n{body}\nwhile read -r frame; do :; done",
+            body_prefix =
+                r#"trap "$TRAP" TERM; read -r frame; echo '{"id":1,"result":{}}'; read -r frame"#,
+        );
+        let options = CodexLaunchOptions {
+            command: "/bin/sh".into(),
+            global_args: vec!["-c".into(), script.into()],
+            parent_env: env
+                .iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+            ..CodexLaunchOptions::default()
+        };
+        CodexClient::connect(options, CodexCallbacks::default())
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_kills_and_reaps_a_child_that_ignores_sigterm() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // The empty trap ignores SIGTERM.
+        let client = fake("", &[("TRAP", "")]).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        client.stop().await.unwrap();
+        assert_eq!(started.elapsed().as_secs(), 5);
+        // tokio keeps the status only of a child it has reaped.
+        let status = client.child.lock().await.try_wait().unwrap().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_callback_can_await_a_request_on_its_client() {
+        // Neither request is answered until the callback's own request arrives.
+        let body = r#"read -r frame; echo '{"method":"note","params":{}}'; read -r frame
+            echo '{"id":3,"result":{"from":"callback"}}'; echo '{"id":2,"result":{"from":"caller"}}'"#;
+        let client = Arc::new(fake(body, &[("TRAP", "-")]).await);
+        let (sender, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let inner = Arc::downgrade(&client);
+        let handler: CodexNotificationCallback = Arc::new(move |_| {
+            let (client, sender) = (inner.upgrade().unwrap(), sender.clone());
+            Box::pin(async move {
+                let _ = sender.send(client.account_status().await);
+                Ok(())
+            })
+        });
+        client.add_notification_handler("note", handler);
+        let reply = client.account_status().await.unwrap();
+        assert_eq!(reply, json!({"from": "caller"}));
+        let reply = replies.recv().await.unwrap().unwrap();
+        assert_eq!(reply, json!({"from": "callback"}));
+        client.stop().await.unwrap();
+    }
+
+    /// Two notifications, then the reply that shows both were read.
+    #[cfg(unix)]
+    const TWO_NOTES: &str = r#"read -r frame; echo '{"method":"note","params":{"n":1}}'
+        echo '{"method":"note","params":{"n":2}}'; echo '{"id":2,"result":{}}'"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_fails_callback_requests_and_delivers_what_was_read() {
+        let client = Arc::new(fake(TWO_NOTES, &[("TRAP", "-")]).await);
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let (inner, seen) = (Arc::downgrade(&client), delivered.clone());
+        let handler: CodexNotificationCallback = Arc::new(move |note| {
+            let (client, seen) = (inner.upgrade().unwrap(), seen.clone());
+            Box::pin(async move {
+                // The fake never answers this.
+                let failed = client.account_status().await.is_err();
+                lock(&seen).push((note.params["n"].as_i64(), failed));
+                Ok(())
+            })
+        });
+        client.add_notification_handler("note", handler);
+        client.account_status().await.unwrap();
+        client.stop().await.unwrap();
+        assert_eq!(*lock(&delivered), [(Some(1), true), (Some(2), true)]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_aborts_a_callback_that_never_finishes() {
+        let client = fake(TWO_NOTES, &[("TRAP", "-")]).await;
+        let (sender, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let handler: CodexNotificationCallback = Arc::new(move |note| {
+            let sender = sender.clone();
+            Box::pin(async move {
+                let _ = sender.send(note.params["n"].as_i64());
+                std::future::pending().await
+            })
+        });
+        let subscription = client.add_notification_handler("note", handler);
+        client.account_status().await.unwrap();
+        client.remove_notification_handler(subscription);
+        assert_eq!(calls.recv().await, Some(Some(1)));
+        tokio::time::pause();
+        client.stop().await.unwrap();
+        // The aborted task dropped every sender without starting the second call.
+        assert_eq!(calls.recv().await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_callback_can_stop_its_client() {
+        let client = Arc::new(fake(TWO_NOTES, &[("TRAP", "-")]).await);
+        let (sender, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let inner = Arc::downgrade(&client);
+        let handler: CodexNotificationCallback = Arc::new(move |note| {
+            let (client, sender) = (inner.upgrade().unwrap(), sender.clone());
+            Box::pin(async move {
+                client.stop().await.unwrap();
+                let _ = sender.send((note.params["n"].as_i64(), client.state()));
+                Ok(())
+            })
+        });
+        client.add_notification_handler("note", handler);
+        // `stop` may come before this reply.
+        let _ = client.account_status().await;
+        let call = calls.recv().await.unwrap();
+        assert_eq!(call, (Some(1), CodexConnectionState::Disconnected));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn diagnostics_mask_the_method_and_a_login_key_containing_a_credential() {
+        // The client's answer to the server request comes back as the reply to id 2.
+        let body = r#"read -r frame; echo '{"id":9,"method":"x/synthetic-secret","params":{}}'
+            read -r answer; echo "{\"id\":2,\"result\":$answer}"; read -r frame
+            echo '{"id":3,"error":{"code":-32000,"message":"bad key synthetic-secret-extended"}}'"#;
+        let env = [("TRAP", "-"), ("OPENAI_API_KEY", "synthetic-secret")];
+        let client = fake(body, &env).await;
+        let answer = client.account_status().await.unwrap();
+        assert_eq!(
+            answer["error"],
+            json!({"code": -32601, "message": "No handler registered for x/[REDACTED]"})
+        );
+        assert_eq!(
+            client
+                .shared
+                .callback_failure("x/synthetic-secret", "bad synthetic-secret"),
+            "Codex notification handler failed for x/[REDACTED]: bad [REDACTED]"
+        );
+        let refusal = client.login_with_api_key("synthetic-secret-extended").await;
+        assert!(
+            matches!(
+                &refusal,
+                Err(ClientError::Protocol { code: -32000, message }) if message == "bad key [REDACTED]"
+            ),
+            "{refusal:?}"
+        );
+        client.stop().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn context_of_a_thread_or_turn_that_ended_before_its_reply_stays_retired() {
+        let body = r#"read -r frame
+            echo '{"method":"thread/closed","params":{"threadId":"thread-1"}}'
+            echo '{"id":2,"result":{"thread":{"id":"thread-1","cwd":"/work"}}}'
+            read -r frame
+            echo '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1"}}}'
+            echo '{"id":3,"result":{"turn":{"id":"turn-1"}}}'"#;
+        let client = fake(body, &[("TRAP", "-")]).await;
+        let options = CodexThreadOptions {
+            terminal_context: Some(json!({"pane": 1})),
+            ..CodexThreadOptions::default()
+        };
+        let thread = client.start_thread(options).await.unwrap();
+        {
+            let context = lock(&client.shared.context);
+            assert!(context.cwds.is_empty());
+            assert!(context.terminal_contexts.is_empty());
+        }
+        let options = || CodexTurnOptions {
+            prompt: "hello".into(),
+            ..CodexTurnOptions::default()
+        };
+        let turn = client.start_turn(&thread.id, options()).await.unwrap();
+        assert_eq!(turn.id, "turn-1");
+        assert!(lock(&client.shared.context).prompts.is_empty());
+
+        // Cancelled while waiting for a reply that never comes.
+        let mut cancelled = Box::pin(client.start_turn(&thread.id, options()));
+        std::future::poll_fn(|cx| {
+            assert!(cancelled.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(lock(&client.shared.context).starting());
+        drop(cancelled);
+        assert!(!lock(&client.shared.context).starting());
+        client.stop().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_turn_returns_the_created_turn_before_its_first_event() {
+        // The first event waits for another request, sent after `turn()` is read.
+        let body = r#"read -r frame
+            echo '{"id":2,"result":{"turn":{"id":"turn-1","status":"queued","items":[{"n":1}]}}}'
+            read -r frame
+            echo '{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1"}}}'
+            echo '{"id":3,"result":{}}'"#;
+        let client = fake(body, &[("TRAP", "-")]).await;
+        let thread = SessionId("thread-1".into());
+        let mut run = client
+            .run_turn(&thread, CodexTurnOptions::default())
+            .await
+            .unwrap();
+        let created = CodexTurn {
+            id: "turn-1".into(),
+            thread_id: thread,
+            status: "queued".into(),
+            items: vec![json!({"n": 1})],
+            error: None,
+        };
+        assert_eq!(run.turn(), &created);
+        client.account_status().await.unwrap();
+        let first = run.next().await.unwrap().unwrap();
+        assert_eq!(first.method, "turn/started");
+        client.stop().await.unwrap();
     }
 }
