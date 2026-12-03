@@ -12,6 +12,11 @@
 //! commits in place. No database error is caught: Python's global handler answers it
 //! (`src/gobby/servers/exception_handlers.py:74-145`).
 //!
+//! With no hub database the order is the same. `_db()`, the route's only source of the 503
+//! `Database not available`, runs after the password is verified, and the user lookup before it
+//! fails on the absent database (`src/gobby/storage/users.py:114-119`). So an email the lookup
+//! normalizes answers the global handler's 500, and every earlier answer is unchanged.
+//!
 //! No statement here has a time bound. Python's hub bounds one only under an active operation
 //! deadline (`src/gobby/storage/hub/postgres_pool.py:405-425`), and bootstrap opens none.
 
@@ -20,6 +25,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use anyhow::Context as _;
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
@@ -89,7 +95,7 @@ LIMIT 1";
 /// verification permits and failed-login limiter it shares with login, and the password
 /// derivation.
 pub struct Bootstrap<K = Argon2idKdf, C = SystemClock> {
-    pool: Arc<Pool>,
+    pool: Option<Arc<Pool>>,
     verifications: Arc<Semaphore>,
     limiter: Arc<LoginLimiter<C>>,
     kdf: Arc<K>,
@@ -107,10 +113,10 @@ where
     K: PasswordKdf + Send + Sync + 'static,
     C: MonotonicClock + 'static,
 {
-    /// Bootstrap over the hub `pool`, verifying with `kdf` under one of `verifications`'
-    /// permits and counting failures in `limiter`.
+    /// Bootstrap over the hub `pool`, or with no hub database when `pool` is `None`, verifying
+    /// with `kdf` under one of `verifications`' permits and counting failures in `limiter`.
     pub fn new(
-        pool: Arc<Pool>,
+        pool: Option<Arc<Pool>>,
         verifications: Arc<Semaphore>,
         limiter: Arc<LoginLimiter<C>>,
         kdf: Arc<K>,
@@ -147,7 +153,7 @@ where
             return lockout_response(retry_after);
         }
         let verified = verify_password(
-            &self.pool,
+            self.pool.as_deref(),
             &self.verifications,
             &self.kdf,
             &request.email,
@@ -180,7 +186,12 @@ where
     ) -> anyhow::Result<Bound> {
         // `str(req.machine_id)`: lower case, hyphenated.
         let machine_id = request.machine_id.to_string();
-        let mut client = self.pool.get().await?;
+        // Only a hub verifies a user, so `_db()`'s 503 for an absent one is never reached.
+        let pool = self
+            .pool
+            .as_deref()
+            .context("no hub database is configured")?;
+        let mut client = pool.get().await?;
         let claimed = upsert_seen(
             &mut client,
             &machine_id,

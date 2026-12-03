@@ -215,7 +215,7 @@ impl Fixture {
         limiter: &Arc<LoginLimiter<TestClock>>,
     ) -> Bootstrap<StandInKdf, TestClock> {
         Bootstrap::new(
-            Arc::clone(&self.pool),
+            Some(Arc::clone(&self.pool)),
             Arc::clone(&self.verifications),
             Arc::clone(limiter),
             Arc::clone(kdf),
@@ -237,11 +237,11 @@ impl Fixture {
     }
 
     /// Bootstrap over a pool whose hub never answers: nothing listens on its port.
-    fn bootstrap_without_hub(&self) -> Bootstrap<StandInKdf, TestClock> {
+    fn bootstrap_over_unreachable_hub(&self) -> Bootstrap<StandInKdf, TestClock> {
         let url = "postgresql://gobby_test:gobby_test@127.0.0.1:9/gobby_test";
         let pool = self.on(async { pool_for(url) });
         Bootstrap::new(
-            Arc::new(pool),
+            Some(Arc::new(pool)),
             Arc::clone(&self.verifications),
             Arc::new(LoginLimiter::with_clock(TestClock::new())),
             Arc::new(StandInKdf::default()),
@@ -912,7 +912,7 @@ fn bootstrap_db_error_500() {
     );
 
     let reply = fx.on(post(
-        &fx.bootstrap_without_hub(),
+        &fx.bootstrap_over_unreachable_hub(),
         PEER,
         &claim(EMAIL, PASSWORD, MACHINE),
     ));
@@ -950,6 +950,130 @@ fn bootstrap_db_error_500() {
             "failure {attempt} after the upsert error"
         );
     }
+}
+
+/// Bootstrap built with no hub database. It needs no fixture, so its tests never skip.
+fn bootstrap_with_no_hub(
+    kdf: &Arc<StandInKdf>,
+    limiter: &Arc<LoginLimiter<TestClock>>,
+) -> Bootstrap<StandInKdf, TestClock> {
+    Bootstrap::new(
+        None,
+        Arc::new(Semaphore::new(MIN_EXECUTOR_WORKERS as usize)),
+        Arc::clone(limiter),
+        Arc::clone(kdf),
+    )
+}
+
+/// With no hub database the body is still validated first
+/// (`src/gobby/servers/routes/api_keys.py:120-121`): an empty object is FastAPI's 422 naming the
+/// four required fields, for a fresh client and for a locked one.
+#[tokio::test]
+async fn no_hub_invalid_body_422() {
+    const MISSING: &str = concat!(
+        r#"{"detail":[{"type":"missing","loc":["body","email"],"msg":"Field required","input":{}},"#,
+        r#"{"type":"missing","loc":["body","password"],"msg":"Field required","input":{}},"#,
+        r#"{"type":"missing","loc":["body","machine_id"],"msg":"Field required","input":{}},"#,
+        r#"{"type":"missing","loc":["body","label"],"msg":"Field required","input":{}}]}"#
+    );
+    let kdf = Arc::new(StandInKdf::default());
+    let limiter = new_limiter(&TestClock::new());
+    let bootstrap = bootstrap_with_no_hub(&kdf, &limiter);
+    let fresh = post(&bootstrap, PEER, &json!({})).await;
+    assert_eq!(
+        fresh.outcome(),
+        (422, Some("application/json"), MISSING),
+        "a fresh client"
+    );
+    for _ in 1..=5 {
+        limiter.record_failure(&format!("peer:{PEER}"));
+    }
+    let locked = post(&bootstrap, PEER, &claim(EMAIL, PASSWORD, MACHINE)).await;
+    assert_eq!(locked.status, 429, "the client is locked");
+    let reply = post(&bootstrap, PEER, &json!({})).await;
+    assert_eq!(
+        reply.outcome(),
+        (422, Some("application/json"), MISSING),
+        "a locked client"
+    );
+    assert_eq!(kdf.derivations(), 0);
+}
+
+/// With no hub database an email `normalize_user_email` refuses raises before the absent
+/// database is touched (`src/gobby/storage/users.py:113-115`), so it is checked against the dummy
+/// hash and answers a counted 401 (`src/gobby/servers/auth_service.py:739-747`). Five of them
+/// lock the client, which then answers 429 before any verification, whatever the email
+/// (`src/gobby/servers/routes/api_keys.py:123-132`).
+#[tokio::test]
+async fn no_hub_refused_email_401_then_429() {
+    let kdf = Arc::new(StandInKdf::default());
+    let bootstrap = bootstrap_with_no_hub(&kdf, &new_limiter(&TestClock::new()));
+    for attempt in 1..=5 {
+        let reply = post(&bootstrap, PEER, &claim("not-an-email", "wrong", MACHINE)).await;
+        assert_eq!(
+            reply.outcome(),
+            (401, Some("application/json"), INVALID_BODY),
+            "failure {attempt}"
+        );
+        assert_eq!(
+            kdf.derivations(),
+            attempt,
+            "failure {attempt} costs one derivation"
+        );
+    }
+    for email in ["not-an-email", EMAIL] {
+        let locked = post(&bootstrap, PEER, &claim(email, PASSWORD, MACHINE)).await;
+        assert_eq!(
+            locked.outcome(),
+            (429, Some("application/json"), LOCKOUT_BODY),
+            "{email}"
+        );
+        assert_eq!(locked.header(RETRY_AFTER), Some("60"), "{email}");
+    }
+    assert_eq!(kdf.derivations(), 5, "a 429 verifies nothing");
+}
+
+/// With no hub database a normalized email fails at `None.fetchone`
+/// (`src/gobby/servers/http.py:98`, `src/gobby/storage/users.py:114-119`), before any password
+/// is hashed, and the global handler answers 500
+/// (`src/gobby/servers/exception_handlers.py:123-145`). The route's own `_db()` runs only after a
+/// verified password (`src/gobby/servers/routes/api_keys.py:127-136`), so its 503 `Database not
+/// available` is never sent. The 500 neither counts a failure nor clears the count: between a
+/// fourth and a fifth refused email, the fifth still answers 401 and the next request 429.
+#[tokio::test]
+async fn no_hub_normalized_email_500() {
+    let kdf = Arc::new(StandInKdf::default());
+    let bootstrap = bootstrap_with_no_hub(&kdf, &new_limiter(&TestClock::new()));
+    let internal = (500, Some("application/json"), INTERNAL_BODY);
+    let refused = claim("not-an-email", "wrong", MACHINE);
+
+    let reply = post(&bootstrap, PEER, &claim(EMAIL, PASSWORD, MACHINE)).await;
+    assert_eq!(reply.outcome(), internal, "a fresh client");
+    assert_eq!(kdf.derivations(), 0, "no password was hashed");
+
+    for attempt in 1..=4 {
+        let reply = post(&bootstrap, PEER, &refused).await;
+        assert_eq!(reply.status, 401, "refused email {attempt}");
+    }
+    for email in [EMAIL.to_owned(), format!("  {EMAIL} ")] {
+        let reply = post(&bootstrap, PEER, &claim(&email, PASSWORD, MACHINE)).await;
+        assert_eq!(reply.outcome(), internal, "{email:?}");
+    }
+    // A refused email with a password Python cannot encode fails at the dummy hash, uncounted.
+    let surrogate = claim("not-an-email", "@surrogate@", MACHINE)
+        .to_string()
+        .replace("@surrogate@", r"x\ud800");
+    let reply = post_text(&bootstrap, PEER, surrogate).await;
+    assert_eq!(reply.outcome(), internal, "a surrogate password");
+    assert_eq!(kdf.derivations(), 4, "only the refused emails were hashed");
+
+    let fifth = post(&bootstrap, PEER, &refused).await;
+    assert_eq!(fifth.status, 401, "the fifth refused email");
+    let locked = post(&bootstrap, PEER, &claim(EMAIL, PASSWORD, MACHINE)).await;
+    assert_eq!(
+        locked.outcome(),
+        (429, Some("application/json"), LOCKOUT_BODY)
+    );
 }
 
 /// Bootstrap's database work is ordinary hub operations

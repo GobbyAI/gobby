@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
@@ -99,7 +100,7 @@ where
             return lockout_response(retry_after);
         }
         let verified = verify_password(
-            &self.pool,
+            Some(&self.pool),
             &self.verifications,
             &self.kdf,
             &request.email,
@@ -157,10 +158,12 @@ where
 ///
 /// # Errors
 ///
-/// The user lookup failed, or it succeeded and `password` holds a lone surrogate: a
-/// [`UnicodeEncodeError`], raised where Python encodes the password for the derivation.
+/// The user lookup failed, or had no `pool` to read (Python's `None.fetchone`,
+/// `src/gobby/storage/users.py:114-119`), both before any derivation. Or the lookup succeeded and
+/// `password` holds a lone surrogate: a [`UnicodeEncodeError`], raised where Python encodes the
+/// password for the derivation.
 pub(super) async fn verify_password<K>(
-    pool: &Pool,
+    pool: Option<&Pool>,
     permits: &Arc<Semaphore>,
     kdf: &Arc<K>,
     email: &PyStr,
@@ -173,7 +176,10 @@ where
     let permit = Arc::clone(permits).acquire_owned().await?;
     // An email with a lone surrogate matches no pattern, so `normalize_user_email` refuses it.
     let user = match email.as_str().and_then(normalize_user_email) {
-        Some(email) => user_by_email(pool, email).await?,
+        Some(email) => {
+            let pool = pool.context("no hub database is configured")?;
+            user_by_email(pool, email).await?
+        }
         None => None,
     };
     let stored_hash = user

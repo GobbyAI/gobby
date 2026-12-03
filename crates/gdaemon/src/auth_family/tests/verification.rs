@@ -170,7 +170,7 @@ async fn verifications_beyond_the_executor_size_queue_and_never_exceed_it() {
             Box::pin(async move {
                 let email = PyStr::from_text(MALFORMED_EMAIL.to_owned());
                 let password = PyStr::from_text("a password".to_owned());
-                verify_password(&pool, &permits, &kdf, &email, &password).await
+                verify_password(Some(&pool), &permits, &kdf, &email, &password).await
             }) as Verification
         })
         .collect();
