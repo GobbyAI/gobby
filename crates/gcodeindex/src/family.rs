@@ -15,6 +15,7 @@ mod graph;
 mod invalidate;
 mod lifecycle;
 mod path;
+mod prune;
 mod search;
 
 const SEARCH_PATH: &str = "/api/code-index/graph/search";
@@ -152,6 +153,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
                 "/api/code-index/invalidate",
                 post(move |State(state): State<S>, request: Request| async move {
                     invalidate::serve(context(&state), request).await
+                }),
+            )
+            .route(
+                "/api/code-index/prune",
+                post(move |State(state): State<S>, request: Request| async move {
+                    prune::serve(context(&state), request).await
                 }),
             )
     }

@@ -21,6 +21,7 @@ pub mod family_invalidate;
 pub mod family_lifecycle;
 pub mod family_search;
 pub mod graph_views;
+pub mod job_prune;
 
 /// The verified principal a hub read runs as.
 #[derive(Debug, Clone)]

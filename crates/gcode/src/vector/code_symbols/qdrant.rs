@@ -425,6 +425,15 @@ fn delete_qdrant_collection(
     Ok(1)
 }
 
+pub(crate) fn clear_project_points(
+    qdrant: &QdrantConfig,
+    project_id: &str,
+) -> Result<usize, VectorLifecycleError> {
+    let client = qdrant_http_client()?;
+    let collection = collection_name(CODE_SYMBOL_COLLECTION_PREFIX, project_id)?;
+    delete_vectors_for_filter(&client, qdrant, &collection, project_id, None)
+}
+
 pub(super) fn delete_vectors_for_filter(
     client: &reqwest::blocking::Client,
     qdrant: &QdrantConfig,

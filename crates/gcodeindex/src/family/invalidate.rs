@@ -22,14 +22,7 @@ pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response
 }
 
 async fn run(context: &FamilyContext, request: Request) -> Result<Value, Response> {
-    let body_is_json = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|value| json_media_type(value.as_bytes()));
-    let body = Bytes::from_request(request, &())
-        .await
-        .map_err(IntoResponse::into_response)?;
-    let project_id = invalidation_project(&body, body_is_json)?;
+    let project_id = invalidation_project(request_body(request).await?)?;
 
     let pool = context.serve_pool().ok_or_else(indexer_unavailable)?;
     let active = gobby_runtime::config::active_state(&pool, &deployment_token(context.home()))
@@ -80,20 +73,30 @@ async fn run(context: &FamilyContext, request: Request) -> Result<Value, Respons
     }))
 }
 
-fn invalidation_project(bytes: &[u8], body_is_json: bool) -> Result<String, Response> {
-    let body: Value = if bytes.is_empty() {
-        Value::Null
+pub(super) async fn request_body(request: Request) -> Result<Value, Response> {
+    let body_is_json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| json_media_type(value.as_bytes()));
+    let bytes = Bytes::from_request(request, &())
+        .await
+        .map_err(IntoResponse::into_response)?;
+    if bytes.is_empty() {
+        Ok(Value::Null)
     } else if body_is_json {
-        let text = json_text(bytes).ok_or_else(|| {
+        let text = json_text(&bytes).ok_or_else(|| {
             detail(
                 StatusCode::BAD_REQUEST,
                 "There was an error parsing the body",
             )
         })?;
-        serde_json::from_str(&text).map_err(|error| invalid_json(text.as_bytes(), &error))?
+        serde_json::from_str(&text).map_err(|error| invalid_json(text.as_bytes(), &error))
     } else {
-        Value::String(String::from_utf8_lossy(bytes).into_owned())
-    };
+        Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+}
+
+fn invalidation_project(body: Value) -> Result<String, Response> {
     let Some(fields) = body.as_object() else {
         let error = if body.is_null() {
             json!({"type": "missing", "loc": ["body"], "msg": "Field required", "input": null})
@@ -159,9 +162,13 @@ fn invalid_json(bytes: &[u8], error: &serde_json::Error) -> Response {
 }
 
 fn validation_error(error: Value) -> Response {
+    validation_errors(vec![error])
+}
+
+pub(super) fn validation_errors(errors: Vec<Value>) -> Response {
     (
         StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({"detail": [error]})),
+        Json(json!({"detail": errors})),
     )
         .into_response()
 }

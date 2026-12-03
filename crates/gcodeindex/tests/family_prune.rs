@@ -45,6 +45,14 @@ fn active_checkout(fixture: &Fixture) -> PathBuf {
     let mut client =
         connect_readwrite_without_grant(fixture.database().url()).expect("fixture database");
     let root = fixture.home(true).join("checkout");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&root)
+            .status()
+            .expect("initialize fixture checkout history")
+            .success()
+    );
     std::fs::create_dir(root.join(".gobby")).expect("checkout metadata directory");
     std::fs::write(
         root.join(".gobby/project.json"),
@@ -268,6 +276,46 @@ fn prune_route_preserves_validation_and_failure_bodies() {
             json!({"detail": "Code index prune failed"}),
         ),
     );
+}
+
+#[test]
+fn prune_refuses_unresolved_qdrant_key_before_connecting() {
+    let fixture = Fixture::new();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("isolated Qdrant connection observer");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking observer");
+    let address = listener.local_addr().expect("observer address");
+    publish_prune_config(
+        &fixture,
+        "databases.qdrant.url",
+        json!(format!("http://{address}")),
+    );
+    publish_prune_config(
+        &fixture,
+        "databases.qdrant.api_key",
+        json!("$secret:unresolved_fixture_key"),
+    );
+
+    let mut router = fixture.router(true);
+    assert_eq!(
+        runtime().block_on(post(&mut router, "null")),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail": "Code index pruner not available"}),
+        ),
+    );
+    let error = listener
+        .accept()
+        .expect_err("prune must not connect without its configured key");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    let mut conn =
+        connect_readwrite_without_grant(fixture.database().url()).expect("fixture database");
+    assert!(conn.query_opt(
+        "SELECT 1 FROM code_indexed_project_states WHERE machine_id = $1::text::uuid AND project_id = $2::text::uuid",
+        &[&HUB, &PROJECT],
+    ).expect("read original selector").is_some());
 }
 
 #[test]

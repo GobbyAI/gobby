@@ -1,0 +1,283 @@
+use axum::Json;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use gobby_code::node::hub::job_prune::{self, GlobalPruneOutcome, PruneEntry, PruneHub};
+use gobby_core::config::{
+    DaemonServedConfig, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY,
+    resolve_indexing_config_from_source, resolve_qdrant_config,
+};
+use gobby_core::family::FamilyContext;
+use gobby_core::grant::deployment_token;
+use gobby_core::postgres_pool::PoolError;
+use serde_json::{Map, Value, json};
+
+use super::detail;
+use super::graph::falkor_config;
+use super::invalidate::{request_body, validation_errors};
+use super::search::{active_flag, read_hub_identity};
+
+const RETENTION_KEY: &str = "code_index.content_retention_days";
+const DEFAULT_RETENTION_DAYS: u32 = 1;
+const QDRANT_API_KEY: &str = "databases.qdrant.api_key";
+
+pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response {
+    match run(context, request).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn run(context: &FamilyContext, request: Request) -> Result<GlobalPruneOutcome, Response> {
+    let input = PruneRequest::parse(request_body(request).await?)?;
+    let pool = context.serve_pool().ok_or_else(unavailable)?;
+    let active = gobby_runtime::config::active_state(&pool, &deployment_token(context.home()))
+        .await
+        .map_err(|error| {
+            if error.is::<PoolError>() {
+                unavailable()
+            } else {
+                failed()
+            }
+        })?
+        .ok_or_else(unavailable)?;
+    let values = &active.document.active_values;
+    if !active_flag(values, "code_index.enabled").map_err(|_| failed())? {
+        return Err(unavailable());
+    }
+    let retention = match input.retention_days {
+        Some(days) => i32::try_from(days)
+            .map_err(|_| detail(StatusCode::BAD_REQUEST, "GC retention days exceed i32"))?
+            as u32,
+        None => configured_retention(values)?,
+    };
+    let falkor = falkor_config(context, pool, &active)
+        .await
+        .map_err(|_| unavailable())?;
+    let mut source = DaemonServedConfig::new(
+        active.revision,
+        [
+            INDEXING_EXTRA_EXCLUDES_KEY,
+            INDEXING_RESPECT_GITIGNORE_KEY,
+            "databases.qdrant.url",
+            QDRANT_API_KEY,
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            let value = values.get(key).filter(|value| !value.is_null())?;
+            Some((
+                key.to_owned(),
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            ))
+        })
+        .collect(),
+    );
+    let indexing = resolve_indexing_config_from_source(&mut source).map_err(|_| failed())?;
+    let qdrant = resolve_qdrant_config(&mut source);
+    if qdrant
+        .as_ref()
+        .is_some_and(|config| config.api_key.is_none())
+        && values
+            .get(QDRANT_API_KEY)
+            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+    {
+        return Err(unavailable());
+    }
+    let home = context.home().to_path_buf();
+
+    // A prune may outlive the request and must not hold up Tokio runtime shutdown.
+    let (finished, result) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("code-index-prune".into())
+        .spawn(move || {
+            let result = (|| {
+                let (machine_id, database_url) = read_hub_identity(&home).map_err(|_| failed())?;
+                let hub = PruneHub {
+                    machine_id: &machine_id,
+                    falkor,
+                    qdrant,
+                    indexing,
+                };
+                job_prune::prune_all(
+                    &database_url,
+                    &hub,
+                    retention,
+                    PruneEntry::Wait,
+                    input.force,
+                )
+                .map_err(|error| {
+                    if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+                    }) {
+                        detail(StatusCode::GATEWAY_TIMEOUT, "Code index prune timed out")
+                    } else {
+                        failed()
+                    }
+                })?
+                .ok_or_else(failed)
+            })();
+            let _ = finished.send(result);
+        })
+        .map_err(|_| failed())?;
+    result.await.map_err(|_| failed())?
+}
+
+fn configured_retention(values: &Map<String, Value>) -> Result<u32, Response> {
+    match values.get(RETENTION_KEY) {
+        None => Ok(DEFAULT_RETENTION_DAYS),
+        Some(value) => value
+            .as_i64()
+            .and_then(|days| i32::try_from(days).ok())
+            .filter(|days| *days > 0)
+            .map(|days| days as u32)
+            .ok_or_else(failed),
+    }
+}
+
+#[derive(Default)]
+struct PruneRequest {
+    force: bool,
+    retention_days: Option<u64>,
+}
+
+impl PruneRequest {
+    fn parse(body: Value) -> Result<Self, Response> {
+        if body.is_null() {
+            return Ok(Self::default());
+        }
+        let Some(fields) = body.as_object() else {
+            return Err(validation_errors(vec![json!({
+                "type": "model_attributes_type", "loc": ["body"],
+                "msg": "Input should be a valid dictionary or object to extract fields from",
+                "input": body,
+            })]));
+        };
+        let mut errors = Vec::new();
+        let force = match fields.get("force").map(parse_force).transpose() {
+            Ok(force) => force.unwrap_or_default(),
+            Err(error) => {
+                errors.push(error);
+                false
+            }
+        };
+        let retention_days = match fields
+            .get("retention_days")
+            .filter(|value| !value.is_null())
+            .map(parse_days)
+            .transpose()
+        {
+            Ok(days) => days,
+            Err(error) => {
+                errors.push(error);
+                None
+            }
+        };
+        if errors.is_empty() {
+            Ok(Self {
+                force,
+                retention_days,
+            })
+        } else {
+            Err(validation_errors(errors))
+        }
+    }
+}
+
+fn parse_force(input: &Value) -> Result<bool, Value> {
+    let parsed = if let Some(value) = input.as_bool() {
+        return Ok(value);
+    } else if let Some(value) = input.as_str() {
+        match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "t" | "on" | "yes" | "y" => return Ok(true),
+            "0" | "false" | "f" | "off" | "no" | "n" => return Ok(false),
+            _ => "bool_parsing",
+        }
+    } else if let Some(value) = input.as_f64() {
+        if value == 0.0 || value == 1.0 {
+            return Ok(value == 1.0);
+        }
+        if value.fract() == 0.0 {
+            "bool_parsing"
+        } else {
+            "bool_type"
+        }
+    } else {
+        "bool_type"
+    };
+    let message = if parsed == "bool_parsing" {
+        "Input should be a valid boolean, unable to interpret input"
+    } else {
+        "Input should be a valid boolean"
+    };
+    Err(json!({"type": parsed, "loc": ["body", "force"], "msg": message, "input": input}))
+}
+
+fn parse_days(input: &Value) -> Result<u64, Value> {
+    let number = if let Some(value) = input.as_bool() {
+        Some(i128::from(value))
+    } else if let Some(value) = input.as_u64() {
+        Some(i128::from(value))
+    } else if let Some(value) = input.as_i64() {
+        Some(i128::from(value))
+    } else if let Some(value) = input.as_f64() {
+        if value.fract() != 0.0 {
+            return Err(retention_error(
+                "int_from_float",
+                "Input should be a valid integer, got a number with a fractional part",
+                input,
+            ));
+        }
+        Some(value as i128)
+    } else if let Some(value) = input.as_str() {
+        let value = value.trim();
+        value.parse().ok().or_else(|| {
+            let (whole, fraction) = value.split_once('.')?;
+            if !fraction.is_empty() && fraction.bytes().all(|digit| digit == b'0') {
+                whole.parse().ok()
+            } else {
+                None
+            }
+        })
+    } else {
+        return Err(retention_error(
+            "int_type",
+            "Input should be a valid integer",
+            input,
+        ));
+    };
+    let number = number.ok_or_else(|| {
+        retention_error(
+            "int_parsing",
+            "Input should be a valid integer, unable to parse string as an integer",
+            input,
+        )
+    })?;
+    if number < 1 {
+        return Err(
+            json!({"type": "greater_than_equal", "loc": ["body", "retention_days"],
+            "msg": "Input should be greater than or equal to 1", "input": input, "ctx": {"ge": 1}}),
+        );
+    }
+    // Keep large valid JSON integers distinguishable from an invalid body for the handler's 400.
+    Ok(u64::try_from(number).unwrap_or(u64::MAX))
+}
+
+fn retention_error(kind: &str, message: &str, input: &Value) -> Value {
+    json!({"type": kind, "loc": ["body", "retention_days"], "msg": message, "input": input})
+}
+
+fn unavailable() -> Response {
+    detail(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Code index pruner not available",
+    )
+}
+
+fn failed() -> Response {
+    log::error!("code-index prune worker could not complete");
+    detail(StatusCode::INTERNAL_SERVER_ERROR, "Code index prune failed")
+}
