@@ -8,9 +8,11 @@
 //! Errors carry no path content or payload: the grant names the scoped DSN and the datastore
 //! secrets, and the envelope holds the capability token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -191,7 +193,8 @@ pub fn rewrite_managed_grant_file(
 
 /// `materialize_managed_launch`: `<dest_dir>/grant.json` with a run-scoped capability token
 /// matching the grant's principal, and the child's environment overlay. The token is minted
-/// first, so a refused principal leaves the filesystem untouched.
+/// first, and the environment's paths are read as text before the write, so a refused
+/// principal or a path that is not UTF-8 leaves the filesystem untouched.
 pub fn materialize_managed_launch(
     request: &LaunchRequest<'_>,
 ) -> Result<ManagedLaunch, LaunchError> {
@@ -202,17 +205,15 @@ pub fn materialize_managed_launch(
         request.deadline_seconds,
         request.now,
     )?;
-    let grant_path = write_grant_file(&request.dest_dir.join(GRANT_FILE), grant, Some(&token))?;
+    let grant_path = request.dest_dir.join(GRANT_FILE);
+    let bootstrap = path_text(&grant_path)?;
+    let home = path_text(&resolve(request.home)?)?;
+    let gobby_home = path_text(&resolve(request.gobby_home)?)?;
+    let grant_path = write_grant_file(&grant_path, grant, Some(&token))?;
     let mut env = BTreeMap::from([
-        ("HOME".to_owned(), path_text(&resolve(request.home))?),
-        (
-            "GOBBY_HOME".to_owned(),
-            path_text(&resolve(request.gobby_home))?,
-        ),
-        (
-            "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".to_owned(),
-            path_text(&grant_path)?,
-        ),
+        ("HOME".to_owned(), home),
+        ("GOBBY_HOME".to_owned(), gobby_home),
+        ("GOBBY_MANAGED_EXECUTION_BOOTSTRAP".to_owned(), bootstrap),
         (
             "GOBBY_PROJECT_ID".to_owned(),
             grant.principal.project_id.clone(),
@@ -252,12 +253,77 @@ fn parse_envelope(raw: &[u8]) -> Result<(GrantBundle, Option<String>), LaunchErr
     Ok((grant, token))
 }
 
-/// `Path.resolve()`: the canonical path, or, where it does not resolve, the absolute path.
-/// Python's non-strict resolve also resolves the existing prefix of a missing path.
-fn resolve(path: &Path) -> PathBuf {
-    fs::canonicalize(path)
-        .or_else(|_| std::path::absolute(path))
-        .unwrap_or_else(|_| path.to_path_buf())
+/// `Path.resolve()`, which is `os.path.realpath(strict=False)` (posixpath.py): each name joins
+/// the path resolved so far, a symbolic link is replaced by its target resolved the same way,
+/// `..` drops the last resolved name, and a name that cannot be read is kept as written, so the
+/// existing prefix of a missing path resolves. A link met again while it is being resolved is a
+/// loop and is kept as written.
+fn resolve(path: &Path) -> Result<PathBuf, LaunchError> {
+    /// A name still to resolve, or the end of a link's target, which caches the link.
+    enum Part {
+        Name(OsString),
+        Resolved(PathBuf),
+    }
+    fn names(path: &Path) -> impl DoubleEndedIterator<Item = Part> + '_ {
+        path.as_os_str()
+            .as_bytes()
+            .split(|byte| *byte == b'/')
+            .map(|name| Part::Name(OsStr::from_bytes(name).to_os_string()))
+    }
+
+    let mut resolved = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().map_err(io_error)?
+    };
+    let mut rest: Vec<Part> = names(path).rev().collect();
+    // A link mapped to `None` is still being resolved.
+    let mut seen: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    while let Some(part) = rest.pop() {
+        let name = match part {
+            Part::Resolved(link) => {
+                seen.insert(link, Some(resolved.clone()));
+                continue;
+            }
+            Part::Name(name) => name,
+        };
+        if name.is_empty() || name == "." {
+            continue;
+        }
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&name);
+        let is_link = fs::symlink_metadata(&candidate)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if !is_link {
+            resolved = candidate;
+            continue;
+        }
+        match seen.get(&candidate) {
+            Some(Some(target)) => {
+                resolved = target.clone();
+                continue;
+            }
+            Some(None) => {
+                resolved = candidate;
+                continue;
+            }
+            None => {}
+        }
+        let Ok(target) = fs::read_link(&candidate) else {
+            resolved = candidate;
+            continue;
+        };
+        if target.is_absolute() {
+            resolved = PathBuf::from("/");
+        }
+        seen.insert(candidate.clone(), None);
+        rest.push(Part::Resolved(candidate));
+        rest.extend(names(&target).rev());
+    }
+    Ok(resolved)
 }
 
 /// `str(path)` for an environment value; a path that is not UTF-8 is refused.
