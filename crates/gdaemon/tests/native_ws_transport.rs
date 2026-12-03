@@ -1382,6 +1382,14 @@ async fn server_subscriptions_reach_only_the_named_leg() {
     let (mut browser, mut browser_leg) = h.admit(BROWSER, &[]).await;
     let (mut direct_other, mut direct_other_leg) = h.admit(DIRECT, &[]).await;
     let (mut browser_other, mut browser_other_leg) = h.admit(BROWSER, &[]).await;
+    let (mut departed, mut departed_leg) = h.admit(DIRECT, &[]).await;
+    let departed_id = departed_leg.id();
+    wait_connections(&h.broker, 5).await;
+    departed.send(Message::Close(None)).await;
+    assert!(matches!(
+        departed_leg.next("close retired leg").await,
+        Message::Close(_)
+    ));
     wait_connections(&h.broker, 4).await;
 
     // gclient's own subscribe. The broker acknowledges it and consumes it, so
@@ -1419,22 +1427,15 @@ async fn server_subscriptions_reach_only_the_named_leg() {
 
     // Published before the backend selects anything: never delivered.
     h.publish(json!([publish_op(&early)])).await;
-    // A target outside the binding refuses the entire operation list.
-    let result = publish_as(
-        h.native.clone(),
-        h.token.clone(),
-        h.generation.clone(),
-        json!([
-            subscribe_op(direct_other_leg.id(), &[selector]),
-            subscribe_op(UNREGISTERED_LEG, &[selector]),
-        ]),
-    )
+    // A batch can contain queued subscriptions for connections that have since left.
+    h.publish(json!([
+        subscribe_op(departed_id, &[selector]),
+        subscribe_op(direct_leg.id(), &[selector]),
+        subscribe_op(UNREGISTERED_LEG, &[selector]),
+        publish_op(&other),
+        publish_op(&event),
+    ]))
     .await;
-    assert_eq!(result, StatusCode::FORBIDDEN);
-    h.publish(json!([subscribe_op(direct_leg.id(), &[selector])]))
-        .await;
-    h.publish(json!([publish_op(&other), publish_op(&event)]))
-        .await;
 
     assert_eq!(
         frames_before_marker(&mut direct, &mut direct_leg, "direct after publish").await,
