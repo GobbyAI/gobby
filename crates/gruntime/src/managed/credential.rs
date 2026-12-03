@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::bootstrap::{
     Bootstrap, delete_bootstrap, delete_retry_record, materialize_bootstrap, write_retry_record,
 };
+use super::launch::resolve;
 use crate::conninfo::Conninfo;
 use crate::handshake::random_password;
 
@@ -712,36 +713,13 @@ pub fn scoped_dsn(
     Ok(parsed.render())
 }
 
-/// `_canonical_path` (:76-80): `os.path.realpath(os.path.normpath(path))`. A relative path is
-/// taken from the current directory; the longest existing prefix has its symlinks resolved and
-/// the rest is appended as written, as the non-strict `realpath` does.
+/// `_canonical_path` (:76-80): `os.path.realpath(os.path.normpath(path))`. `..` is folded before
+/// any symbolic link is followed.
 fn canonical_path(path: &str) -> Option<String> {
     if path.contains('\0') {
         return None;
     }
-    let normalized = PathBuf::from(normpath(path));
-    let absolute = if normalized.is_absolute() {
-        normalized
-    } else {
-        std::env::current_dir().ok()?.join(normalized)
-    };
-    let mut existing: &Path = &absolute;
-    let mut missing = Vec::new();
-    let resolved = loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            break missing
-                .iter()
-                .rev()
-                .fold(real, |resolved, name| resolved.join(name));
-        }
-        match (existing.file_name(), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                missing.push(name.to_owned());
-                existing = parent;
-            }
-            _ => break absolute.clone(),
-        }
-    };
+    let resolved = resolve(Path::new(&normpath(path))).ok()?;
     resolved.into_os_string().into_string().ok()
 }
 

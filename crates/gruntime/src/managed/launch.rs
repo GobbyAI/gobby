@@ -258,7 +258,7 @@ fn parse_envelope(raw: &[u8]) -> Result<(GrantBundle, Option<String>), LaunchErr
 /// `..` drops the last resolved name, and a name that cannot be read is kept as written, so the
 /// existing prefix of a missing path resolves. A link met again while it is being resolved is a
 /// loop and is kept as written.
-fn resolve(path: &Path) -> Result<PathBuf, LaunchError> {
+pub(super) fn resolve(path: &Path) -> Result<PathBuf, LaunchError> {
     /// A name still to resolve, or the end of a link's target, which caches the link.
     enum Part {
         Name(OsString),
