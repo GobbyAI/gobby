@@ -3,6 +3,7 @@
 
 pub mod body;
 pub mod limiter;
+pub mod login;
 pub mod password;
 pub mod sessions;
 
