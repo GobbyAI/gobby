@@ -15,6 +15,8 @@
 mod adapters;
 #[cfg(test)]
 mod auth_login;
+#[cfg(test)]
+mod auth_status;
 mod b64_json;
 mod backend;
 pub(crate) mod body_placeholders;

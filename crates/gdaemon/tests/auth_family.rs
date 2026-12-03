@@ -4,3 +4,5 @@
 mod login;
 #[path = "auth_family/sessions.rs"]
 mod sessions;
+#[path = "auth_family/status.rs"]
+mod status;

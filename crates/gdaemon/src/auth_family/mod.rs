@@ -6,6 +6,7 @@ pub mod limiter;
 pub mod login;
 pub mod password;
 pub mod sessions;
+pub mod status;
 
 #[cfg(test)]
 mod tests;
