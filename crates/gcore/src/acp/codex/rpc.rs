@@ -482,7 +482,10 @@ mod tests {
             let (entered, held, seen) = (entered.clone(), held.clone(), seen.clone());
             Box::pin(async move {
                 entered.send(()).unwrap();
-                let _ = lock(&held).recv();
+                // Hold the first poll open while allowing the runtime to deliver the RPC reply.
+                tokio::task::block_in_place(|| {
+                    let _ = lock(&held).recv();
+                });
                 seen.store(true, Ordering::SeqCst);
                 Ok(())
             })
