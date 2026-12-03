@@ -267,7 +267,11 @@ async fn elected_request(
         builder = builder.header("content-type", "application/json");
         Body::from(serde_json::to_vec(&request["body"]).expect("encode recorded request body"))
     };
-    let request = builder.body(body).expect("request");
+    answer(door, builder.body(body).expect("request")).await
+}
+
+/// The front door's status and body for one request.
+async fn answer(door: &FrontDoor, request: Request<Body>) -> (u16, Value) {
     let response = door
         .handle(request, "127.0.0.1:4000".parse().unwrap(), false)
         .await;
@@ -868,7 +872,25 @@ async fn routes_match_session_admission_for_unbound_credentials() {
             let name = format!("sessions_http_admission_{route}_{variant}");
             let mut case = recording(&name);
             if case["response"]["status"] == 200 {
-                // The GET-stop managed cookie probes stored signal state in the Hub fixture.
+                // Python still answers a confined browser's GET of the stop signal.
+                assert_eq!(
+                    name,
+                    "sessions_http_admission_get_sessions_session_id_stop_managed_cookie"
+                );
+                assert_eq!(
+                    elected_request(&door, &case, credential).await,
+                    (418, json!({"unexpected_proxy": true})),
+                    "{name}"
+                );
+                let relayed = std::mem::take(&mut *seen.lock().unwrap());
+                assert_eq!(relayed.len(), 1, "{name}");
+                assert_eq!(relayed[0].method, "GET");
+                assert_eq!(json!(relayed[0].target), case["request"]["path"]);
+                assert_eq!(
+                    relayed[0].headers.get("cookie").unwrap(),
+                    confined_cookie.as_str()
+                );
+                assert!(relayed[0].body.is_empty());
                 continue;
             }
             if variant == "agent_token" {
@@ -878,6 +900,39 @@ async fn routes_match_session_admission_for_unbound_credentials() {
                     "x-gobby-session-id": SESSION,
                     "x-gobby-agent-run-id": RUN,
                 });
+            }
+            if variant == "agent_token" && route.starts_with("post_sessions_variables_") {
+                // Python decides which session an agent's reference names, so its own ID,
+                // its own number, its `/clear` successor and a foreign session all reach it.
+                let recorded = case["request"]["path"].as_str().unwrap().to_owned();
+                let action = recorded.rsplit('/').next().unwrap();
+                for target in [
+                    SESSION,
+                    "%231",
+                    "32000000-0000-4000-8000-00000000000b",
+                    recorded.split('/').nth(3).unwrap(),
+                ] {
+                    let path = format!("/api/sessions/{target}/variables/{action}");
+                    case["request"]["path"] = json!(path);
+                    assert_eq!(
+                        elected_request(&door, &case, credential).await,
+                        (418, json!({"unexpected_proxy": true})),
+                        "{path}"
+                    );
+                    let relayed = std::mem::take(&mut *seen.lock().unwrap());
+                    assert_eq!(relayed.len(), 1, "{path}");
+                    assert_eq!(relayed[0].method, "POST");
+                    assert_eq!(relayed[0].target, path);
+                    assert_eq!(
+                        relayed[0].headers.get("authorization").unwrap(),
+                        agent.as_str()
+                    );
+                    assert_eq!(
+                        relayed[0].body,
+                        serde_json::to_vec(&case["request"]["body"]).unwrap()
+                    );
+                }
+                continue;
             }
             let (status, body) = elected_request(&door, &case, credential).await;
             assert_eq!(json!(status), case["response"]["status"], "{name}: {body}");
@@ -1168,8 +1223,9 @@ fn a_caller_revives_only_a_session_its_process_still_owns() -> anyhow::Result<()
 
 #[test]
 fn mcp_status_line_checks_the_target_against_the_caller() -> anyhow::Result<()> {
-    use gobby_core::mcp::ToolContext;
-    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+    use gobby_core::mcp::{ToolContext, ToolRegistry};
+    use gobby_daemon::front_door::sessions::tools;
+    use gobby_sessions::status_line::TranscriptFlush;
 
     const FOREIGN: &str = "32000000-0000-4000-8000-000000000009";
     with_sessions_hub(async |_, pool, _, _| {
@@ -1179,9 +1235,9 @@ fn mcp_status_line_checks_the_target_against_the_caller() -> anyhow::Result<()> 
              VALUES ('{SESSION}', 'home-status', '{MACHINE}', 'codex', '{PROJECT}', 1, NULL),
                     ('{FOREIGN}', 'away-status', '{MACHINE}', 'codex', '{FOREIGN_PROJECT}', 1, 'Untouched');"
         )).await?;
-        let registry = production_registry(&ServeDeps {
-            pool: Arc::clone(pool),
-        })?;
+        let registry = ToolRegistry::new(vec![Box::new(tools(pool).with_transcript_flusher(
+            Arc::new(|_| Box::pin(async { TranscriptFlush::Flushed })),
+        ))])?;
         let refusal = &recording("sessions_mcp_status_line_other_session")["response"];
         for (credential, principal, agent_run_id) in [
             ("agent", None, Some(RUN.into())),
@@ -1233,6 +1289,365 @@ fn mcp_status_line_checks_the_target_against_the_caller() -> anyhow::Result<()> 
                 .get(0);
             assert_eq!(home, credential);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn mcp_status_line_catches_up_the_transcript_before_it_writes() -> anyhow::Result<()> {
+    use std::sync::Mutex;
+
+    use gobby_core::mcp::{ToolContext, ToolRegistry};
+    use gobby_daemon::front_door::sessions::tools;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+    use gobby_sessions::status_line::TranscriptFlush;
+
+    with_sessions_hub(async |_, pool, _, _| {
+        let id: uuid::Uuid = SESSION.parse()?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+                 VALUES ('{SESSION}', 'home-status', '{MACHINE}', 'codex', '{PROJECT}', 1);"
+            ))
+            .await?;
+        let refusal = json!({
+            "success": false,
+            "error_code": "status_line_transcript_unavailable",
+            "error": "Could not catch up the session transcript before setting its status line.",
+        });
+        let flushed: Arc<Mutex<Vec<uuid::Uuid>>> = Arc::default();
+        let with_owner = |outcome: fn() -> TranscriptFlush| {
+            let flushed = Arc::clone(&flushed);
+            ToolRegistry::new(vec![Box::new(tools(pool).with_transcript_flusher(
+                Arc::new(move |session| {
+                    flushed.lock().unwrap().push(session);
+                    Box::pin(async move { outcome() })
+                }),
+            ))])
+        };
+        // No production owner is bound yet, so the production registry refuses as a failed
+        // flush does.
+        let unbound = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        for (case, registry, owned, accepted) in [
+            (
+                "flushed",
+                with_owner(|| TranscriptFlush::Flushed)?,
+                true,
+                true,
+            ),
+            (
+                "unregistered",
+                with_owner(|| TranscriptFlush::Unregistered)?,
+                true,
+                true,
+            ),
+            (
+                "failed",
+                with_owner(|| TranscriptFlush::Unavailable)?,
+                true,
+                false,
+            ),
+            ("unbound", unbound, false, false),
+        ] {
+            client
+                .execute(
+                    "UPDATE sessions SET status_line = 'Before' WHERE id = $1",
+                    &[&id],
+                )
+                .await?;
+            let before = session_row_snapshot(pool, id).await?;
+            let call = async |line: &str| {
+                registry
+                    .call(
+                        "gobby-sessions",
+                        "set_status_line",
+                        ToolContext {
+                            session_id: Some(SESSION.into()),
+                            project_id: Some(PROJECT.into()),
+                            machine_id: Some(MACHINE.into()),
+                            principal: Some(USER.into()),
+                            ..ToolContext::default()
+                        },
+                        json!({"status_line": line}),
+                    )
+                    .await
+            };
+            let reply = call(case).await;
+            if accepted {
+                let expected = json!({"success": true, "session_id": SESSION, "status_line": case});
+                assert_eq!(reply.as_ref().ok(), Some(&expected), "{case}: {reply:?}");
+            } else {
+                assert_eq!(reply.as_ref().ok(), Some(&refusal), "{case}: {reply:?}");
+                assert_eq!(session_row_snapshot(pool, id).await?, before, "{case}");
+            }
+            let expected_flushes = if owned { vec![id] } else { vec![] };
+            assert_eq!(
+                std::mem::take(&mut *flushed.lock().unwrap()),
+                expected_flushes
+            );
+
+            // A blank line clears the override and needs no transcript.
+            let cleared = call("  ").await;
+            assert_eq!(
+                cleared.as_ref().ok(),
+                Some(&json!({"success": true, "session_id": SESSION, "status_line": null})),
+                "{case}: {cleared:?}"
+            );
+            assert!(flushed.lock().unwrap().is_empty(), "{case}");
+            let stored: Option<String> = client
+                .query_one("SELECT status_line FROM sessions WHERE id = $1", &[&id])
+                .await?
+                .get(0);
+            assert_eq!(stored, None, "{case}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn mcp_registration_refuses_an_explicit_foreign_machine() -> anyhow::Result<()> {
+    use gobby_core::mcp::ToolContext;
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+
+    const AWAY: &str = "32000000-0000-4000-8000-00000000000c";
+    with_sessions_hub(async |_, pool, _, _| {
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 VALUES ('{AWAY}', 'sessions-away', '{USER}');
+                 UPDATE machines SET last_seen = '2026-01-01T00:00:00+00:00';"
+            ))
+            .await?;
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        // Python compares the texts, so a value that is no machine ID is refused the same way.
+        for machine in [AWAY, "not-a-machine", &MACHINE.replace('-', "")] {
+            let result = registry
+                .call(
+                    "gobby-sessions",
+                    "register_session",
+                    ToolContext {
+                        project_id: Some(PROJECT.into()),
+                        principal: Some(USER.into()),
+                        machine_id: Some(MACHINE.into()),
+                        ..ToolContext::default()
+                    },
+                    json!({"external_id": "away", "source": "codex", "machine_id": machine}),
+                )
+                .await;
+            let expected = json!({
+                "success": false,
+                "error": format!(
+                    "Session away belongs to machine {machine}, not current machine {MACHINE}"
+                ),
+                "error_code": "machine_ownership_mismatch",
+                "resource_kind": "session",
+                "resource_id": "away",
+                "owner_machine_id": machine,
+                "current_machine_id": MACHINE,
+            });
+            assert_eq!(result.as_ref().ok(), Some(&expected), "{result:?}");
+            let effects = client
+                .query_one(
+                    "SELECT (SELECT count(*) FROM sessions),
+                            (SELECT count(*) FROM machines
+                             WHERE last_seen <> '2026-01-01T00:00:00+00:00')",
+                    &[],
+                )
+                .await?;
+            assert_eq!(effects.get::<_, i64>(0), 0, "{machine}");
+            assert_eq!(effects.get::<_, i64>(1), 0, "{machine}");
+        }
+        Ok(())
+    })
+}
+
+/// Every expected answer was recorded from the route's model and Gobby's exception handlers on
+/// the pinned FastAPI, except where a comment gives what Python does instead.
+#[test]
+fn register_refuses_unreadable_bodies_as_fastapi_does() -> anyhow::Result<()> {
+    const JSON: Option<&str> = Some("application/json");
+    const NAMED: &[u8] = br#"{"external_id": "raw-body"}"#;
+    let refused = |kind: &str, message: &str, input: Value| json!({"detail": [{"type": kind, "loc": ["body"], "msg": message, "input": input}]});
+    let invalid = |position: usize, error: &str| {
+        json!({"detail": [{
+            "type": "json_invalid",
+            "loc": ["body", position],
+            "msg": "JSON decode error",
+            "input": {},
+            "ctx": {"error": error},
+        }]})
+    };
+    let not_an_object = |input: &str| {
+        refused(
+            "model_attributes_type",
+            "Input should be a valid dictionary or object to extract fields from",
+            json!(input),
+        )
+    };
+    let unreadable = json!({"detail": "There was an error parsing the body"});
+    let missing = refused("missing", "Field required", Value::Null);
+    let named = std::str::from_utf8(NAMED)?;
+    let unclosed = "[".repeat(200_000);
+    with_sessions_hub(async |door, pool, _, _| {
+        for (content_type, body, status, expected) in [
+            (JSON, &b""[..], 422, missing.clone()),
+            (JSON, b"null", 422, missing.clone()),
+            (
+                JSON,
+                b"{\"external_id\": \"a\",\n  \"source\": }",
+                422,
+                invalid(33, "Expecting value"),
+            ),
+            (
+                JSON,
+                "{\"é\": \"é\", x}".as_bytes(),
+                422,
+                invalid(11, "Expecting property name enclosed in double quotes"),
+            ),
+            (JSON, b"{} x", 422, invalid(3, "Extra data")),
+            (
+                Some("application/problem+json; charset=utf-8"),
+                b"{",
+                422,
+                invalid(1, "Expecting property name enclosed in double quotes"),
+            ),
+            (JSON, b"{\xff}", 400, unreadable),
+            // Python reads `NaN` and `Infinity`.
+            (
+                JSON,
+                br#"{"external_id": NaN}"#,
+                422,
+                invalid(16, "Expecting value"),
+            ),
+            (
+                JSON,
+                br#"{"external_id": "a", "x": Infinity}"#,
+                422,
+                invalid(26, "Expecting value"),
+            ),
+            // Python's decoder runs out of recursion here, and FastAPI answers 400.
+            (
+                JSON,
+                unclosed.as_bytes(),
+                422,
+                invalid(200_000, "Expecting value"),
+            ),
+            (None, NAMED, 422, not_an_object(named)),
+            (Some("text/plain"), NAMED, 422, not_an_object(named)),
+            (Some("text/plain"), b"{", 422, not_an_object("{")),
+            (
+                Some("text/plain"),
+                b"\xff\xfe",
+                500,
+                json!({
+                    "status": "error",
+                    "message": "Internal server error",
+                    "error_logged": true,
+                }),
+            ),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/sessions/register")
+                .header("host", "localhost")
+                .header("authorization", API_KEY);
+            if let Some(content_type) = content_type {
+                request = request.header("content-type", content_type);
+            }
+            let request = request.body(Body::from(body.to_vec()))?;
+            assert_eq!(
+                answer(door, request).await,
+                (status, expected),
+                "{content_type:?} {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        // Python's decoder reads these and serde_json cannot hold them, so no position is known.
+        let deep = format!(
+            "{{\"external_id\": \"a\", \"x\": {}{}}}",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        // Python refuses an integer this long, and FastAPI answers 400.
+        let long = format!("{{\"external_id\": \"a\", \"x\": {}}}", "9".repeat(5_000));
+        for body in [
+            r#"{"external_id": "a", "x": 1e999}"#,
+            r#"{"external_id": "\ud800"}"#,
+            deep.as_str(),
+            long.as_str(),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/sessions/register")
+                .header("host", "localhost")
+                .header("authorization", API_KEY)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))?;
+            let (status, reply) = answer(door, request).await;
+            assert_eq!(status, 422, "{body}: {reply}");
+            assert_eq!(reply["detail"][0]["type"], "json_invalid", "{body}");
+            assert_eq!(reply["detail"][0]["loc"], json!(["body", 0]), "{body}");
+        }
+        let count: i64 = pool
+            .get()
+            .await?
+            .query_one("SELECT count(*) FROM sessions", &[])
+            .await?
+            .get(0);
+        assert_eq!(count, 0);
+        Ok(())
+    })
+}
+
+/// The browser-testing gate runs before Sessions and admits a confined browser to reads only,
+/// its own project included.
+#[test]
+fn a_confined_browser_cannot_write_sessions_in_its_own_project() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, _, confined| {
+        let id: uuid::Uuid = SESSION.parse()?;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+                 VALUES ($1, 'own-project', $2::text::uuid, 'codex', $3::text::uuid, 'active')",
+                &[&id, &MACHINE, &PROJECT],
+            )
+            .await?;
+        let before = session_row_snapshot(pool, id).await?;
+        for (name, path) in [
+            ("register", "/api/sessions/register".to_owned()),
+            (
+                "session_id_expire",
+                format!("/api/sessions/{SESSION}/expire"),
+            ),
+        ] {
+            let mut case = recording(&format!(
+                "sessions_http_admission_post_sessions_{name}_managed_cookie"
+            ));
+            case["request"]["path"] = json!(path);
+            if name == "register" {
+                case["request"]["body"] = json!({
+                    "external_id": "own-project", "source": "codex", "project_id": PROJECT,
+                });
+            }
+            let (status, body) = elected_request(door, &case, Some(("cookie", confined))).await;
+            assert_eq!(json!(status), case["response"]["status"], "{name}: {body}");
+            assert_eq!(body, case["response"]["body"], "{name}");
+            assert_eq!(session_row_snapshot(pool, id).await?, before, "{name}");
+        }
+        let count: i64 = pool
+            .get()
+            .await?
+            .query_one("SELECT count(*) FROM sessions", &[])
+            .await?
+            .get(0);
+        assert_eq!(count, 1);
         Ok(())
     })
 }

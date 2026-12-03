@@ -91,16 +91,28 @@ impl RegisterError {
         else {
             return None;
         };
-        Some(json!({
-            "success": false,
-            "error": self.to_string(),
-            "error_code": "machine_ownership_mismatch",
-            "resource_kind": "session",
-            "resource_id": session_id,
-            "owner_machine_id": owner,
-            "current_machine_id": current,
-        }))
+        Some(machine_ownership_envelope(
+            &session_id.to_string(),
+            &owner.to_string(),
+            &current.to_string(),
+        ))
     }
+}
+
+/// `MachineOwnershipMismatchError.to_dict()` for a session named by its ID, or by its external
+/// ID when the caller asked for another machine before any row was read.
+pub(crate) fn machine_ownership_envelope(session: &str, owner: &str, current: &str) -> Value {
+    json!({
+        "success": false,
+        "error": format!(
+            "Session {session} belongs to machine {owner}, not current machine {current}"
+        ),
+        "error_code": "machine_ownership_mismatch",
+        "resource_kind": "session",
+        "resource_id": session,
+        "owner_machine_id": owner,
+        "current_machine_id": current,
+    })
 }
 
 impl From<RegisterError> for DomainError {
@@ -284,14 +296,22 @@ async fn refuse_foreign_owner(
 
 /// The row holding this external identity in `project`, or the most recently updated one
 /// in any project.
+///
+/// The row in `project` stays locked until the transaction ends, so `reuse` decides on a
+/// status that no other writer can change. A row from elsewhere is locked by its move.
 async fn find(
     tx: &Transaction<'_>,
     registration: &Registration<'_>,
     project: Option<Uuid>,
 ) -> Result<Option<SessionRow>, TransactionError> {
+    let lock = if project.is_some() {
+        " FOR UPDATE OF s"
+    } else {
+        ""
+    };
     let statement = format!(
         "{SELECT_SESSIONS} WHERE s.external_id = $1 AND s.source = $2 AND s.session_type = $3
-         AND ($4::uuid IS NULL OR s.project_id = $4) ORDER BY s.updated_at DESC LIMIT 1"
+         AND ($4::uuid IS NULL OR s.project_id = $4) ORDER BY s.updated_at DESC LIMIT 1{lock}"
     );
     tx.query_opt_as(
         &statement,

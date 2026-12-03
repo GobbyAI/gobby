@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Result, anyhow};
 use gobby_sessions::register::{Registration, register_session_in};
 use uuid::Uuid;
@@ -143,6 +145,67 @@ fn registration_persists_child_lineage_and_sandbox_policy_only_after_caller_comm
         assert_eq!(row.get::<_, &str>(3), "child-external");
         assert!(row.get::<_, bool>(4));
         assert_eq!(row.get::<_, String>(5), hash);
+        Ok(())
+    })
+}
+
+/// An expiry that commits while a registration is under way stays in force, because only the
+/// session itself may revive its row.
+#[test]
+fn registration_keeps_an_expiry_that_commits_while_it_waits() -> Result<()> {
+    with_session("active", async |pool| {
+        let mut client = pool.get().await?;
+        let expiry = client.transaction().await?;
+        expiry
+            .execute(
+                "UPDATE sessions SET status = 'expired' WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+        let same = Registration {
+            external_id: "fixture-session",
+            git_branch: Some("late-branch"),
+            ..root_session(PROJECT)
+        };
+        let registration = pool.transaction(None, async |tx| -> Result<_> {
+            Ok(register_session_in(tx, &same).await?)
+        });
+        let commit_once_awaited = async {
+            let awaited = async {
+                loop {
+                    let waiting: bool = expiry
+                        .query_one(
+                            "SELECT EXISTS (
+                                 SELECT 1 FROM pg_locks
+                                 WHERE NOT granted AND locktype = 'transactionid'
+                                   AND transactionid = pg_current_xact_id()::xid)",
+                            &[],
+                        )
+                        .await?
+                        .get(0);
+                    if waiting {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), awaited).await??;
+            expiry.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (registered, committed) = tokio::join!(registration, commit_once_awaited);
+        committed?;
+        let registered = registered?;
+        assert_eq!(registered.id, SESSION);
+        assert_eq!(registered.status.as_deref(), Some("expired"));
+        assert_eq!(registered.git_branch, None);
+        let stored: String = pool
+            .get()
+            .await?
+            .query_one("SELECT status FROM sessions WHERE id = $1", &[&SESSION])
+            .await?
+            .get(0);
+        assert_eq!(stored, "expired");
         Ok(())
     })
 }

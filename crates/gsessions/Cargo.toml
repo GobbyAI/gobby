@@ -28,4 +28,4 @@ uuid = { version = "1", features = ["serde"] }
 [dev-dependencies]
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }

@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Response, StatusCode};
 use axum::routing::{any, post};
@@ -71,35 +72,31 @@ pub(super) fn claims(parts: &Parts) -> bool {
     {
         return true;
     }
-    let Some((session, action)) = rest.split_once('/') else {
+    let Some((_, action)) = rest.split_once('/') else {
         return false;
     };
     match action {
         "expire" => parts.method == Method::POST,
         "stop" => {
             [Method::POST, Method::GET, Method::DELETE].contains(&parts.method)
-                && refusal(admission::of(parts), session, action).is_some()
+                && refusal(admission::of(parts), action).is_some()
         }
         _ => {
             parts.method == Method::POST
                 && REFUSALS.contains(&action)
-                && refusal(admission::of(parts), session, action).is_some()
+                && refusal(admission::of(parts), action).is_some()
         }
     }
 }
 
 /// The refusal a route not served here yet gives this caller, if any.
-fn refusal(admission: &Admission, session: &str, action: &str) -> Option<Response<Body>> {
-    // Agents reach the variables of their own session only.
-    if let Admission::Admitted(Caller::Agent(claims)) = admission
+fn refusal(admission: &Admission, action: &str) -> Option<Response<Body>> {
+    // Agents reach the variables of their own session only. Python decides which session a
+    // reference names.
+    if matches!(admission, Admission::Admitted(Caller::Agent(_)))
         && action.starts_with("variables/")
     {
-        return (session != claims.session_id).then(|| {
-            detail(
-                StatusCode::FORBIDDEN,
-                "Session does not match agent capability",
-            )
-        });
+        return None;
     }
     // Python admits a confined browser to reads only, through its own route list.
     if matches!(admission, Admission::Admitted(Caller::BrowserConfined(_))) {
@@ -115,7 +112,7 @@ async fn refuse(request: Request) -> Response<Body> {
         .path()
         .strip_prefix(PREFIX)
         .and_then(|rest| rest.split_once('/'))
-        .and_then(|(session, action)| refusal(admission::of(&parts), session, action))
+        .and_then(|(_, action)| refusal(admission::of(&parts), action))
         // `claims` admits only refused requests to this handler.
         .unwrap_or_else(internal_error)
 }
@@ -293,14 +290,11 @@ async fn register<S: SessionsHost>(State(host): State<S>, request: Request) -> R
     let Ok(bytes) = to_bytes(body, usize::MAX).await else {
         return internal_error();
     };
-    let body = match validated_register_body(&bytes) {
+    let body = match register_body_value(&parts.headers, &bytes)
+        .and_then(|body| validated_register_body(body).map_err(unprocessable))
+    {
         Ok(body) => body,
-        Err(errors) => {
-            return json_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &json!({ "detail": errors }),
-            );
-        }
+        Err((status, body)) => return json_response(status, &body),
     };
     if let Some(project) = &confined
         && text(&body, "project_id") != Some(project)
@@ -488,30 +482,77 @@ async fn current_branch(directory: &Path) -> Option<String> {
     Some(branch.trim().to_owned()).filter(|branch| output.status.success() && !branch.is_empty())
 }
 
-/// The body as Python's `SessionRegisterRequest`, or FastAPI's list of errors.
-fn validated_register_body(bytes: &[u8]) -> Result<Map<String, Value>, Vec<Value>> {
-    let error = |kind: &str, loc: Value, message: &str, input: &Value| json!({"type": kind, "loc": loc, "msg": message, "input": input});
+/// FastAPI's answer to a request its models refuse.
+fn unprocessable(errors: Vec<Value>) -> (StatusCode, Value) {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({ "detail": errors }),
+    )
+}
+
+/// The value FastAPI hands to the model: the decoded JSON, the text itself when the content
+/// type is not JSON, or null for an empty body.
+fn register_body_value(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, (StatusCode, Value)> {
     if bytes.is_empty() {
-        let loc = json!(["body"]);
-        return Err(vec![error("missing", loc, "Field required", &Value::Null)]);
+        return Ok(Value::Null);
     }
-    let parsed = admission::json_text(bytes).and_then(|text| serde_json::from_str(&text).ok());
-    let body = match parsed {
-        Some(Value::Object(body)) => body,
-        Some(other) => {
+    if !headers
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| admission::json_media_type(value.as_bytes()))
+    {
+        // Python cannot encode its own refusal of a body that is not UTF-8, so its
+        // application-wide handler answers.
+        return String::from_utf8(bytes.to_vec())
+            .map(Value::String)
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "status": "error",
+                        "message": "Internal server error",
+                        "error_logged": true,
+                    }),
+                )
+            });
+    }
+    let text = admission::json_text(bytes).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"detail": "There was an error parsing the body"}),
+        )
+    })?;
+    serde_json::from_str(&text).map_err(|refused| {
+        // Python reads a few texts that serde_json cannot hold, such as a lone surrogate. They
+        // have no Python error, so serde_json's own is reported.
+        let (position, message) = admission::json_decode_error(&text).map_or_else(
+            || (0, refused.to_string()),
+            |(position, message)| (position, message.to_owned()),
+        );
+        unprocessable(vec![json!({
+            "type": "json_invalid",
+            "loc": ["body", position],
+            "msg": "JSON decode error",
+            "input": {},
+            "ctx": {"error": message},
+        })])
+    })
+}
+
+/// The body as Python's `SessionRegisterRequest`, or FastAPI's list of errors.
+fn validated_register_body(body: Value) -> Result<Map<String, Value>, Vec<Value>> {
+    let error = |kind: &str, loc: Value, message: &str, input: &Value| json!({"type": kind, "loc": loc, "msg": message, "input": input});
+    let body = match body {
+        Value::Object(body) => body,
+        Value::Null => {
+            let loc = json!(["body"]);
+            return Err(vec![error("missing", loc, "Field required", &Value::Null)]);
+        }
+        other => {
             return Err(vec![error(
                 "model_attributes_type",
                 json!(["body"]),
                 "Input should be a valid dictionary or object to extract fields from",
                 &other,
-            )]);
-        }
-        None => {
-            return Err(vec![error(
-                "json_invalid",
-                json!(["body", 0]),
-                "JSON decode error",
-                &json!({}),
             )]);
         }
     };

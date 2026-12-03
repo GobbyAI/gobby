@@ -1,4 +1,4 @@
-//! The native `gobby-sessions` read tools, ported from Python's
+//! The native `gobby-sessions` tools. The read tools are ported from Python's
 //! `mcp_proxy/tools/sessions/_crud.py` `get_session` and `get_current_session`.
 //!
 //! The argument structs carry no doc comments and accept unknown fields, so their
@@ -17,6 +17,7 @@ use crate::lookup::find_current;
 use crate::model::McpSession;
 use crate::ports::{ProjectScope, TaskRead};
 use crate::refs::{SessionReference, resolve_session_ref};
+use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
 
 mod writes;
@@ -34,15 +35,27 @@ Use this when session_id wasn't in your injected context. Pass your external_id
 
 DO NOT use list_sessions to find your session - it won't work with multiple active sessions.";
 
-/// The Sessions read tools over the shared pool and the Tasks read port.
+/// The Sessions tools over the shared pool, the Tasks read port and the transcript owner.
 pub struct SessionsTools {
     pool: Arc<Pool>,
     tasks: Arc<dyn TaskRead>,
+    flusher: Arc<TranscriptFlusher>,
 }
 
 impl SessionsTools {
     pub fn new(pool: Arc<Pool>, tasks: Arc<dyn TaskRead>) -> Self {
-        Self { pool, tasks }
+        Self {
+            pool,
+            tasks,
+            flusher: Arc::new(|_| Box::pin(async { TranscriptFlush::Unavailable })),
+        }
+    }
+
+    /// Bind the owner that catches up a session's transcript before its status line is set.
+    /// Without one, `set_status_line` refuses every line that is not blank.
+    pub fn with_transcript_flusher(mut self, flusher: Arc<TranscriptFlusher>) -> Self {
+        self.flusher = flusher;
+        self
     }
 }
 
@@ -72,7 +85,7 @@ impl ToolFamily for SessionsTools {
         )
         .read_only(true);
         let mut tools = vec![get_session, get_current_session];
-        tools.extend(writes::tools(&self.pool));
+        tools.extend(writes::tools(&self.pool, &self.flusher));
         ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }

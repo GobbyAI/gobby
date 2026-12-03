@@ -20,9 +20,10 @@ use crate::mutate::{StatusSink, python_error_text};
 use crate::ports::UnboundTerminals;
 use crate::refs::python_uuid;
 use crate::register::{
-    MissingTranscript, RegisterError, Registration, register_in, revive_registered,
+    MissingTranscript, RegisterError, Registration, machine_ownership_envelope, register_in,
+    revive_registered,
 };
-use crate::status_line;
+use crate::status_line::{self, TranscriptFlusher};
 use crate::store::session_row;
 
 const REGISTER_SESSION: &str =
@@ -83,15 +84,15 @@ struct SetStatusLineArgs {
     session_id: Option<String>,
 }
 
-pub(super) fn tools(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
+pub(super) fn tools(pool: &Arc<Pool>, flusher: &Arc<TranscriptFlusher>) -> Vec<ToolDefinition> {
     let register_pool = Arc::clone(pool);
-    let status_pool = Arc::clone(pool);
+    let (status_pool, flusher) = (Arc::clone(pool), Arc::clone(flusher));
     vec![
         ToolDefinition::new("register_session", REGISTER_SESSION, move |ctx, args| {
             register_session(Arc::clone(&register_pool), ctx, args)
         }),
         ToolDefinition::new("set_status_line", SET_STATUS_LINE, move |ctx, args| {
-            set_status_line(Arc::clone(&status_pool), ctx, args)
+            set_status_line(Arc::clone(&status_pool), Arc::clone(&flusher), ctx, args)
         }),
     ]
 }
@@ -107,12 +108,10 @@ fn sink() -> StatusSink {
 
 /// This daemon's machine. Before the family starts only the gateway's verified machine is
 /// known.
-fn local_machine(ctx: &ToolContext) -> Option<Uuid> {
+fn local_machine(ctx: &ToolContext) -> Option<String> {
     match SESSIONS.services() {
-        Some(services) => read_machine_id_from_home(services.home())
-            .ok()
-            .and_then(|machine| python_uuid(&machine)),
-        None => ctx.machine_id.as_deref().and_then(python_uuid),
+        Some(services) => read_machine_id_from_home(services.home()).ok(),
+        None => ctx.machine_id.clone(),
     }
 }
 
@@ -182,12 +181,17 @@ async fn register_session(
     let Some(local) = local_machine(&ctx) else {
         return Ok(register_failed("the local machine ID is not available"));
     };
-    let machine_id = match given(&args.machine_id) {
-        None => local,
-        Some(machine) => match python_uuid(machine) {
-            Some(machine) => machine,
-            None => return Ok(invalid(machine)),
-        },
+    // A caller may name only this machine. Python compares the texts, so another spelling of
+    // the same ID is refused too.
+    if let Some(machine) = given(&args.machine_id).filter(|machine| *machine != local) {
+        return Ok(machine_ownership_envelope(
+            &args.external_id,
+            machine,
+            &local,
+        ));
+    }
+    let Some(machine_id) = python_uuid(&local) else {
+        return Ok(invalid(&local));
     };
     let parent_session_id = match args.parent_session_id.as_deref() {
         None => None,
@@ -269,6 +273,7 @@ async fn register_session(
 
 async fn set_status_line(
     pool: Arc<Pool>,
+    flusher: Arc<TranscriptFlusher>,
     ctx: ToolContext,
     args: SetStatusLineArgs,
 ) -> Result<Value, ToolError> {
@@ -286,7 +291,7 @@ async fn set_status_line(
         caller,
         args.session_id.as_deref(),
         Some(args.status_line.as_str()),
-        None,
+        Some(&*flusher),
         sink(),
     )
     .await
