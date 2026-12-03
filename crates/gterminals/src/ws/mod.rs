@@ -1,8 +1,11 @@
 //! Lease-scoped state and effect ports for the terminal WebSocket family.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
 
+use gobby_core::family::websocket::{WsConnectionId, WsSender};
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -14,27 +17,45 @@ use crate::leases::Registry;
 use crate::repository::Terminal;
 use crate::write::BoxFuture;
 
+mod attach;
+mod control;
+mod host;
+mod lifecycle;
+mod relay;
+
+pub use host::HostAttach;
+pub use lifecycle::TerminalWs;
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The process-wide handle shared by the listener route tables.
 #[derive(Default)]
-pub struct TerminalHandle(RwLock<Option<Arc<TerminalLease>>>);
+pub struct TerminalHandle {
+    lease: RwLock<Option<Arc<TerminalLease>>>,
+    /// Every connected client. It outlives a lease, so a client that connected
+    /// before the lease was bound still hears of a lost writer lease.
+    clients: Mutex<HashMap<WsConnectionId, Arc<dyn WsSender>>>,
+}
 
 impl TerminalHandle {
     /// Publish the lease after its active services have started.
     pub fn bind(&self, lease: Arc<TerminalLease>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(lease);
+        *self.lease.write().unwrap_or_else(PoisonError::into_inner) = Some(lease);
     }
 
     /// Resolve the current lease without holding the slot lock across I/O.
     pub fn current(&self) -> Option<Arc<TerminalLease>> {
-        self.0
+        self.lease
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    /// Clear the slot before the lease's services stop.
+    /// Clear the slot before the lease's services stop. The caller settles the lease.
     pub fn retire(&self) -> Option<Arc<TerminalLease>> {
-        self.0
+        self.lease
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
@@ -45,6 +66,8 @@ impl TerminalHandle {
 pub struct TerminalLease {
     registry: Arc<Registry>,
     effects: Arc<dyn TerminalEffects>,
+    wire: Mutex<lifecycle::Stamp>,
+    connections: Mutex<HashMap<WsConnectionId, lifecycle::Connection>>,
     lifecycle: JoinHandle<()>,
 }
 
@@ -52,11 +75,14 @@ impl TerminalLease {
     /// Build the lease on the active Tokio runtime.
     pub fn new(effects: Arc<dyn TerminalEffects>) -> Arc<Self> {
         let (registry, mut events) = Registry::new(LIFECYCLE_CAPACITY);
-        // Keep the receiver alive until the WebSocket handlers add the lifecycle publisher.
+        // The handlers publish the wire events themselves. The registry faults when
+        // its own events have no receiver, so drain them.
         let lifecycle = tokio::spawn(async move { while events.recv().await.is_some() {} });
         Arc::new(Self {
+            wire: Mutex::new(lifecycle::Stamp::new(registry.epoch())),
             registry: Arc::new(registry),
             effects,
+            connections: Mutex::default(),
             lifecycle,
         })
     }
@@ -102,7 +128,15 @@ pub trait TerminalEffects: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<Snapshot, EffectUnavailable>>;
     fn create(&self, request: CreateTerminal) -> BoxFuture<'_, CreateOutcome>;
     fn kill<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, Result<bool, String>>;
+    /// How long a relay waits for an upgraded host to answer before a lost frame
+    /// stream ends its attachment.
+    fn reopen_window(&self) -> Duration {
+        HOST_UPGRADE_BUDGET
+    }
 }
+
+/// `HOST_BUDGET_SECONDS` in Python's `terminals/host_upgrade.py`.
+pub const HOST_UPGRADE_BUDGET: Duration = Duration::from_secs(15);
 
 /// A host frame connection after attachment.
 pub trait FrameStream: Send {

@@ -7,6 +7,8 @@ mod host_process_fixture;
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::stop::budget::by_end;
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
+use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend};
 use gobby_core::family::FamilyContext;
@@ -17,14 +19,16 @@ use gobby_core::postgres_pool::Pool;
 use gobby_terminals::control::Snapshot;
 use gobby_terminals::family::{RouteLatch, SupervisorMode};
 use gobby_terminals::frames::RenderEncoding;
+use gobby_terminals::host::HostOptions;
 use gobby_terminals::repository::{self, Terminal};
 use gobby_terminals::write::BoxFuture;
 use gobby_terminals::write_api::{Route, TokenSlot};
 use gobby_terminals::ws::{
-    AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream, Locator,
-    TerminalEffects, TerminalHandle, TerminalLease,
+    AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream,
+    HOST_UPGRADE_BUDGET, HostAttach, Locator, TerminalEffects, TerminalHandle, TerminalLease,
 };
-use std::{path::Path, sync::Arc};
+use serde_json::{Value, json};
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 use uuid::Uuid;
 
@@ -65,6 +69,8 @@ impl ActiveServices {
             terminal_ws: None,
             activated: Vec::new(),
         };
+        let terminal_ws = serves_terminal_ws(families, mode);
+        let mut host = None;
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
             let pools = crate::native_pools::build_set(url, mode == SupervisorMode::Owner)?;
@@ -81,6 +87,11 @@ impl ActiveServices {
                     &families.ctx,
                 )
                 .await?;
+            }
+            if terminal_ws {
+                host = HostOptions::from_pool(&pools.active, home, machine.clone())
+                    .await?
+                    .map(HostAttach::new);
             }
             services.retention = Some(tokio::spawn(crate::retention::run(
                 pools.active,
@@ -110,7 +121,9 @@ impl ActiveServices {
             }
         }
         services.activated = families.activation.clone();
-        services.terminal_ws = bind_terminal_ws(families, mode);
+        if terminal_ws {
+            services.terminal_ws = bind_terminal_ws(families, host);
+        }
         Ok(services)
     }
 
@@ -122,11 +135,9 @@ impl ActiveServices {
         let deadline = Instant::now() + FAMILY_STOP_BUDGET;
         let deadline = end.map_or(deadline, |end| deadline.min(end));
         if let Some(lease) = self.terminal_ws.as_ref().and_then(|handle| handle.retire())
-            && by_end(Some(deadline), lease.registry().close_admission())
-                .await
-                .is_none()
+            && by_end(Some(deadline), lease.settle()).await.is_none()
         {
-            left("the terminal WebSocket registry")?;
+            left("the terminal WebSocket lease")?;
         }
         let mode = if drain {
             StopMode::Drain
@@ -178,26 +189,38 @@ impl ActiveServices {
     }
 }
 
-fn bind_terminal_ws(
-    families: &ProcessFamilies,
-    mode: SupervisorMode,
-) -> Option<Arc<TerminalHandle>> {
-    if mode == SupervisorMode::Owner
-        || !families.activation.iter().any(|entry| {
+/// Whether this daemon serves the terminal WebSocket family beside Python's host owner.
+fn serves_terminal_ws(families: &ProcessFamilies, mode: SupervisorMode) -> bool {
+    mode != SupervisorMode::Owner
+        && families.activation.iter().any(|entry| {
             entry.backend == RouteBackend::Native
                 && entry.family.name() == gobby_terminals::FAMILY_NAME
         })
-    {
-        return None;
-    }
+}
+
+fn bind_terminal_ws(
+    families: &ProcessFamilies,
+    host: Option<HostAttach>,
+) -> Option<Arc<TerminalHandle>> {
     let handle = families.ctx.extension::<TerminalHandle>()?;
     let pool = families.ctx.serve_pool()?;
-    handle.bind(TerminalLease::new(Arc::new(TerminalWsEffects { pool })));
+    let ops = families.ctx.extension::<WorkerOps>();
+    handle.bind(TerminalLease::new(Arc::new(TerminalWsEffects {
+        pool,
+        host,
+        ops,
+    })));
     Some(handle)
 }
 
+/// `ATTACH_HISTORY_LINES` in Python's `config/terminals.py`.
+const ATTACH_HISTORY_LINES: usize = 500;
+
 struct TerminalWsEffects {
     pool: Arc<Pool>,
+    /// Absent when the terminal host is disabled.
+    host: Option<HostAttach>,
+    ops: Option<Arc<WorkerOps>>,
 }
 
 impl TerminalEffects for TerminalWsEffects {
@@ -230,42 +253,140 @@ impl TerminalEffects for TerminalWsEffects {
         })
     }
 
-    // Claims and the host and worker adapters land together after the effect tests.
     fn locate<'a>(
         &'a self,
-        _terminal: &'a Terminal,
+        terminal: &'a Terminal,
     ) -> BoxFuture<'a, Result<Locator, AttachFailure>> {
-        Box::pin(async { Err(AttachFailure::RuntimeUnavailable) })
+        Box::pin(async move {
+            let host = self
+                .host
+                .as_ref()
+                .ok_or(AttachFailure::RuntimeUnavailable)?;
+            host.locate(terminal).await
+        })
     }
 
     fn open<'a>(
         &'a self,
-        _locator: &'a Locator,
-        _encoding: RenderEncoding,
+        locator: &'a Locator,
+        encoding: RenderEncoding,
     ) -> BoxFuture<'a, Result<Box<dyn FrameStream>, AttachFailure>> {
-        Box::pin(async { Err(AttachFailure::ProxyUnavailable) })
+        Box::pin(async move {
+            let host = self.host.as_ref().ok_or(AttachFailure::ProxyUnavailable)?;
+            host.open(locator, encoding).await
+        })
     }
 
     fn history<'a>(
         &'a self,
-        _terminal: &'a Terminal,
+        terminal: &'a Terminal,
     ) -> BoxFuture<'a, Result<Snapshot, EffectUnavailable>> {
-        Box::pin(async { Err(EffectUnavailable) })
+        Box::pin(async move {
+            let host = self.host.as_ref().ok_or(EffectUnavailable)?;
+            let lines = self.history_lines().await.map_err(|_| EffectUnavailable)?;
+            host.history(terminal, lines).await
+        })
     }
 
-    fn create(&self, _request: CreateTerminal) -> BoxFuture<'_, CreateOutcome> {
-        Box::pin(async {
-            CreateOutcome {
-                terminal_id: None,
-                success: false,
-                error: Some("terminal_manager_unavailable".to_owned()),
-                error_detail: Some("terminal manager unavailable".to_owned()),
+    fn create(&self, request: CreateTerminal) -> BoxFuture<'_, CreateOutcome> {
+        Box::pin(async move {
+            let params = json!({
+                "project_id": request.project_id,
+                "rows": request.rows,
+                "cols": request.cols,
+                "cwd": request.cwd,
+                "command": request.command,
+                "terminal_theme": request.terminal_theme,
+            });
+            let answer = self.invoke("spawn_web_terminal", params).await;
+            let outcome = answer.and_then(|answer| {
+                serde_json::from_value::<Spawned>(answer).map_err(|_| UNREADABLE.to_owned())
+            });
+            match outcome {
+                Ok(spawned) => CreateOutcome {
+                    terminal_id: spawned.terminal_id,
+                    success: spawned.success,
+                    error: spawned.error,
+                    error_detail: spawned.error_detail,
+                },
+                Err(reason) => CreateOutcome {
+                    terminal_id: None,
+                    success: false,
+                    error: None,
+                    error_detail: Some(reason),
+                },
             }
         })
     }
 
-    fn kill<'a>(&'a self, _terminal: &'a Terminal) -> BoxFuture<'a, Result<bool, String>> {
-        Box::pin(async { Err("terminal manager unavailable".to_owned()) })
+    fn kill<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let params = json!({"terminal_id": terminal.id});
+            let answer = self.invoke("terminate_terminal", params).await?;
+            let killed: Killed =
+                serde_json::from_value(answer).map_err(|_| UNREADABLE.to_owned())?;
+            killed.error.map_or(Ok(killed.killed), Err)
+        })
+    }
+
+    fn reopen_window(&self) -> Duration {
+        self.host
+            .as_ref()
+            .map_or(HOST_UPGRADE_BUDGET, HostAttach::reopen_window)
+    }
+}
+
+const UNREADABLE: &str = "the worker's answer is unreadable";
+
+/// The answer of the `spawn_web_terminal` worker op.
+#[derive(serde::Deserialize)]
+struct Spawned {
+    success: bool,
+    terminal_id: Option<Uuid>,
+    error: Option<String>,
+    error_detail: Option<String>,
+}
+
+/// The answer of the `terminate_terminal` worker op.
+#[derive(serde::Deserialize)]
+struct Killed {
+    killed: bool,
+    error: Option<String>,
+}
+
+impl TerminalWsEffects {
+    /// Invokes a worker op. An error is the reason the client is told.
+    async fn invoke(&self, op: &str, params: Value) -> Result<Value, String> {
+        let ops = self.ops.as_ref().ok_or("the worker is unavailable")?;
+        ops.invoke(op, params, Instant::now() + INVOKE_DEADLINE)
+            .await
+            .map_err(|error| match error {
+                OpError::OpFailed(message) => message,
+                OpError::Deadline => "the worker did not answer in time".to_owned(),
+                OpError::NotServing
+                | OpError::UnknownCommand
+                | OpError::Unwritten
+                | OpError::Channel => "the worker is unavailable".to_owned(),
+            })
+    }
+
+    /// `terminals.attach_history_lines`, read for each attach because it can change.
+    async fn history_lines(&self) -> Result<usize> {
+        let stored: Option<String> = self
+            .pool
+            .transaction(None, async |tx| {
+                let row = tx
+                    .query_opt(
+                        "SELECT value FROM config_store WHERE key = 'terminals.attach_history_lines'",
+                        &[],
+                    )
+                    .await?;
+                anyhow::Ok(row.map(|row| row.try_get(0)).transpose()?)
+            })
+            .await?;
+        stored.map_or(Ok(ATTACH_HISTORY_LINES), |value| {
+            Ok(serde_json::from_str(&value)?)
+        })
     }
 }
 
@@ -328,6 +449,113 @@ mod tests {
 
         assert_eq!(line, "gdaemon terminal host: boom");
         assert!(ctx.degraded().contains("gterm_host"));
+    }
+
+    struct NoFrames;
+
+    impl gobby_core::family::FramePublisher for NoFrames {
+        fn publish_frames(
+            &self,
+            _: &Value,
+            _: Vec<String>,
+        ) -> std::result::Result<(), gobby_core::family::PublishRefused> {
+            Err(gobby_core::family::PublishRefused)
+        }
+    }
+
+    /// A process with a terminal handle, a serve pool that is never connected, and the
+    /// terminal family activated as `backend`.
+    fn terminal_process(backend: RouteBackend) -> Result<ProcessFamilies> {
+        use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+        let mut extensions = Extensions::new();
+        extensions.insert(TerminalHandle::default());
+        let pool = Pool::build(
+            "postgresql://fixture@127.0.0.1:1/fixture",
+            gobby_core::postgres_pool::PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-terminal-ws-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let family = crate::front_door::routes::FAMILIES
+            .iter()
+            .copied()
+            .find(|family| family.name() == gobby_terminals::FAMILY_NAME)
+            .context("the terminal family is registered")?;
+        Ok(ProcessFamilies {
+            ctx: FamilyContext::new(ContextParts {
+                publisher: Arc::new(NoFrames),
+                backend: None,
+                lease: None,
+                budget: None,
+                serve_pool: Some(Arc::new(pool)),
+                config,
+                home: std::path::PathBuf::new(),
+                degraded: Default::default(),
+                config_publisher,
+                startup: None,
+                extensions,
+            }),
+            activation: vec![ActivationEntry { family, backend }],
+            config_read: true,
+            start_warnings: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_terminal_lease_is_bound_at_start_and_settled_at_stop() -> Result<()> {
+        use gobby_terminals::family::WsRoutes;
+        use gobby_terminals::leases::{Error, Requester, Viewer};
+        use gobby_terminals::repository::Backend;
+        let home = tempfile::tempdir()?;
+        for (route, backend, bound) in [
+            (RouteBackend::Proxy, RouteBackend::Native, true),
+            (RouteBackend::Proxy, RouteBackend::Proxy, false),
+            // Python no longer owns the host, so the write route owns its registry.
+            (RouteBackend::Native, RouteBackend::Native, false),
+        ] {
+            let families = terminal_process(backend)?;
+            let handle = families
+                .ctx
+                .extension::<TerminalHandle>()
+                .context("the process has a terminal handle")?;
+            let mut bootstrap =
+                gobby_core::bootstrap::parse_hub_database_bootstrap("bind_host: 127.0.0.1\n")?
+                    .context("fixture bootstrap")?;
+            let name = gobby_terminals::FAMILY_NAME.to_owned();
+            bootstrap.front_door.routes.insert(name, route);
+            let latch = RouteLatch::new(route, WsRoutes::Registered)?;
+            let token = TokenSlot::default();
+            let services =
+                ActiveServices::start(&bootstrap, &latch, home.path(), token, &families).await?;
+            let lease = handle.current();
+            assert_eq!(lease.is_some(), bound, "{route:?} {backend:?}");
+            let requester = Requester {
+                connection: Uuid::from_u128(1),
+                caller: Uuid::nil(),
+            };
+            let attach = async |lease: &TerminalLease| {
+                let terminal = Uuid::from_u128(3);
+                lease
+                    .registry()
+                    .attach(terminal, requester, Viewer::Web, Backend::Native)
+                    .await
+            };
+            if let Some(lease) = &lease {
+                attach(lease).await?;
+            }
+            services.stop(false, None).await?;
+            assert!(handle.current().is_none(), "{route:?} {backend:?}");
+            if let Some(lease) = lease {
+                assert!(matches!(attach(&lease).await, Err(Error::AdmissionClosed)));
+                assert!(
+                    lease.registry().close_admission().await.is_empty(),
+                    "the stop finalized the live attachment"
+                );
+            }
+        }
+        Ok(())
     }
 
     struct EmptyAuthority;

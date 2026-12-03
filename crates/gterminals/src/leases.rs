@@ -154,6 +154,8 @@ struct Record {
     geometry: Option<(u16, u16)>,
     resize_sequence: u64,
     view: AttachmentView,
+    focused: bool,
+    message_seq: u64,
     writes: BTreeMap<u64, Write>,
     high_water: Option<u64>,
 }
@@ -170,7 +172,7 @@ fn increment(value: u64) -> Result<u64, Error> {
         Ok(value + 1)
     }
 }
-fn dimensions(rows: i64, cols: i64) -> Result<(u16, u16), Error> {
+pub(crate) fn dimensions(rows: i64, cols: i64) -> Result<(u16, u16), Error> {
     if !(1..=1024).contains(&rows) || !(1..=1024).contains(&cols) || rows * cols > MAX_CELLS {
         return Err(Error::InvalidDimensions);
     }
@@ -400,6 +402,8 @@ impl Registry {
                     viewport: None,
                     scroll_offset: 0,
                 },
+                focused: false,
+                message_seq: 0,
                 writes: BTreeMap::new(),
                 high_water: None,
             },
@@ -474,6 +478,7 @@ impl Registry {
         t.view.generation = generation;
         let r = t.record_mut(attachment)?;
         r.finalized = true;
+        r.focused = false;
         r.writes.clear();
         let sizing = t.elect();
         let sizing = if t.records.values().all(|r| r.finalized) {
@@ -490,6 +495,133 @@ impl Registry {
             sizing,
         }))
     }
+    /// Take the writer lease. A takeover publishes `lease_lost` for the displaced
+    /// holder in the same step that changes the holder.
+    pub async fn take_control(
+        &self,
+        attachment: Attachment,
+        requester: Requester,
+        takeover: bool,
+    ) -> Result<Control, Error> {
+        let _terminal = self.lock(attachment.terminal_id).await;
+        let mut state = self.state.lock().await;
+        state.healthy(self, None)?;
+        let t = state.terminal(attachment)?;
+        let viewer = t.record_owned(attachment, requester, false)?.viewer;
+        let answer = |granted, reason: Option<&str>| Control {
+            granted,
+            reason: reason.map(str::to_owned),
+            generation: t.view.generation,
+            displaced: None,
+            sizing: None,
+        };
+        if viewer != Viewer::Web {
+            return Ok(answer(false, Some("not_web_viewer")));
+        }
+        if t.view.holder == Some(attachment.id) {
+            return Ok(answer(true, None));
+        }
+        if t.view.holder.is_some() && !takeover {
+            return Ok(answer(false, Some("held")));
+        }
+        let displaced = t
+            .view
+            .holder
+            .and_then(|id| t.records.get(&id))
+            .map(|r| r.token);
+        let generation = increment(t.view.generation)?;
+        let lost = match displaced {
+            Some(token) => {
+                let sequence = increment(state.sequence)?;
+                Some((token, sequence, self.reserve(&mut state, None)?))
+            }
+            None => None,
+        };
+        let t = state.terminal_mut(attachment)?;
+        if let Some(token) = displaced {
+            t.record_mut(token)?.focused = false;
+        }
+        t.view.generation = generation;
+        t.view.holder = Some(attachment.id);
+        let sizing = t.elect();
+        if let Some((token, sequence, permit)) = lost {
+            let event = self.event(token, sequence, "lease_lost", &t.view, None);
+            state.sequence = sequence;
+            permit.send(event);
+        }
+        Ok(Control {
+            granted: true,
+            reason: None,
+            generation,
+            displaced: displaced.map(|token| token.id),
+            sizing,
+        })
+    }
+
+    /// Release the writer lease. A live attachment that does not hold it gets the
+    /// same `released` answer with nothing changed.
+    pub async fn release_control(
+        &self,
+        attachment: Attachment,
+        requester: Requester,
+    ) -> Result<Control, Error> {
+        let _terminal = self.lock(attachment.terminal_id).await;
+        let mut state = self.state.lock().await;
+        state.healthy(self, None)?;
+        let t = state.terminal_mut(attachment)?;
+        t.record_owned(attachment, requester, false)?;
+        let mut sizing = None;
+        if t.view.holder == Some(attachment.id) {
+            t.view.generation = increment(t.view.generation)?;
+            t.view.holder = None;
+            t.record_mut(attachment)?.focused = false;
+            sizing = t.elect();
+        }
+        Ok(Control {
+            granted: false,
+            reason: Some("released".into()),
+            generation: t.view.generation,
+            displaced: None,
+            sizing,
+        })
+    }
+
+    /// Record whether the viewer of `attachment` reports focus.
+    pub async fn set_focus(
+        &self,
+        attachment: Attachment,
+        requester: Requester,
+        focused: bool,
+    ) -> Result<(), Error> {
+        let _terminal = self.lock(attachment.terminal_id).await;
+        let mut state = self.state.lock().await;
+        state.healthy(self, None)?;
+        state
+            .terminal_mut(attachment)?
+            .record_owned_mut(attachment, requester)?
+            .focused = focused;
+        Ok(())
+    }
+
+    /// Whether any live attachment of `terminal` reports focus.
+    pub async fn focus_held(&self, terminal: Uuid) -> bool {
+        self.state
+            .lock()
+            .await
+            .terminals
+            .get(&terminal)
+            .is_some_and(|t| t.records.values().any(|r| !r.finalized && r.focused))
+    }
+
+    /// The next relayed message number of `attachment`, starting at 1.
+    pub async fn next_message_seq(&self, attachment: Attachment) -> Result<u64, Error> {
+        let mut state = self.state.lock().await;
+        state.healthy(self, None)?;
+        let r = state.terminal_mut(attachment)?.record_mut(attachment)?;
+        r.message_seq = increment(r.message_seq)?;
+        Ok(r.message_seq)
+    }
+
     /// Whether `attachment` is a live gclient record: it holds no lease, so its
     /// operator writes are admitted without a holder or generation check. A
     /// finalized record admits nothing, as in the Python registry.

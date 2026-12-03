@@ -286,6 +286,9 @@ def test_op_table_at_this_head() -> None:
         "restart_notice",
         "restart_start_proof",
         "admit_managed_activation",
+        # The terminal lifecycle ops of the native terminal WebSocket family.
+        "spawn_web_terminal",
+        "terminate_terminal",
     }
 
 

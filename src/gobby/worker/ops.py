@@ -23,7 +23,17 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Literal, Optional, Spec, Str, StrArray
+from gobby.worker.decode import (
+    Anything,
+    Bool,
+    Int,
+    JsonObject,
+    Literal,
+    Optional,
+    Spec,
+    Str,
+    StrArray,
+)
 
 
 class OpRegistrationError(Exception):
@@ -278,6 +288,24 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="periodic.poll",
         func="gobby.worker.periodic.runtime:periodic_poll",
         params={"group": Str(), "attempt": Str(), "segment": Int()},
+    ),
+    # Terminal lifecycle ops of the native terminal WebSocket family.
+    DomainOp(
+        name="spawn_web_terminal",
+        func="gobby.worker.terminal_ops:spawn_web_terminal",
+        params={
+            "project_id": Str(),
+            "rows": Int(),
+            "cols": Int(),
+            "cwd": Anything(),
+            "command": StrArray(),
+            "terminal_theme": Optional(JsonObject()),
+        },
+    ),
+    DomainOp(
+        name="terminate_terminal",
+        func="gobby.worker.terminal_ops:terminate_terminal",
+        params={"terminal_id": Str()},
     ),
 )
 

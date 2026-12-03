@@ -26,8 +26,10 @@ use bytes::Bytes;
 use futures_util::FutureExt;
 use gobby_core::admission::{Admission, Refusal};
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::route_family::{Credential, Gate, PathMatch, ProxiedCheck, RouteClaim};
 use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
+use gobby_terminals::ws::TerminalWs;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower_service::Service;
@@ -58,6 +60,9 @@ impl RouteFamily<FrontDoorState> for TerminalFamily {
     }
     fn router(&self) -> Router<FrontDoorState> {
         Router::new()
+    }
+    fn websocket(&self, state: &FrontDoorState) -> WsFamilyPorts {
+        TerminalWs::ports(Arc::clone(&state.context))
     }
 }
 
