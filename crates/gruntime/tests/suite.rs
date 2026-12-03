@@ -8,6 +8,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[path = "candidate.rs"]
+mod candidate;
+
 #[path = "capabilities.rs"]
 mod capabilities;
 
