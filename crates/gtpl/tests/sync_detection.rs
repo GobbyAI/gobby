@@ -1,0 +1,315 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use gobby_assets::BUNDLED;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_templates::sync::detection::{
+    DetectionFile, save_user_detection_manifest, sync_bundled_detection_manifests,
+};
+use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use postgres::Client;
+use serde_json::{Value, json};
+use tokio::runtime::{Builder, Runtime};
+
+const CATALOG: &str = include_str!("../../../tests/contracts/catalog/catalog_tpl/sync.json");
+type Tree = BTreeMap<String, String>;
+
+fn isolated_database() -> Option<RunDatabase> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let identity = schema_identity();
+    Some(
+        start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut client = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut client, "public")?.apply()?;
+                Ok(())
+            },
+        )
+        .expect("start an isolated migrated detection manifest database"),
+    )
+}
+
+struct Fixture {
+    client: Client,
+    pool: Pool,
+    runtime: Runtime,
+}
+
+impl Fixture {
+    fn new(database: &RunDatabase) -> Self {
+        Self {
+            client: connect_readwrite_without_grant(database.url()).unwrap(),
+            pool: Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-detection-test".to_owned(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .unwrap(),
+            runtime: Builder::new_current_thread().enable_all().build().unwrap(),
+        }
+    }
+
+    fn sync(&self, tree: &Tree) -> Value {
+        let files: Vec<_> = tree
+            .iter()
+            .map(|(path, contents)| DetectionFile {
+                relative_path: Path::new(path.strip_prefix("shared/").unwrap()),
+                contents: Ok(contents),
+            })
+            .collect();
+        let report = self
+            .runtime
+            .block_on(sync_bundled_detection_manifests(&self.pool, &files))
+            .unwrap();
+        json!({
+            "synced": report.synced, "updated": report.updated, "skipped": report.skipped,
+            "errors": report.errors,
+        })
+    }
+
+    fn save_user(&self, contents: &str) -> Result<String, String> {
+        self.runtime
+            .block_on(save_user_detection_manifest(&self.pool, contents))
+    }
+
+    fn rows(&mut self) -> Vec<Value> {
+        self.client
+            .query(
+                "SELECT (to_jsonb(m) - 'created_at' - 'updated_at')::text
+                 FROM detection_manifests m ORDER BY provider_id",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| serde_json::from_str(row.get(0)).unwrap())
+            .collect()
+    }
+}
+
+fn catalog_case(id: &str) -> Value {
+    let catalog: Value = serde_json::from_str(CATALOG).unwrap();
+    catalog["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+fn manifest(id: &str, version: &str) -> String {
+    format!(
+        "id = '{id}'\nversion = '{version}'\nengine = 1\n\n[[rules]]\n\
+         id = 'synthetic'\nstate = 'idle'\npriority = 5\nregion = 'whole_recent'\n\
+         contains = ['ready']\n"
+    )
+}
+
+#[test]
+fn bundled_detection_replays_python_publication_catalog() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let case = catalog_case("sync_detection_manifests_written");
+    let mut tree: Tree = serde_json::from_value(case["kwargs"]["tree"].clone()).unwrap();
+    let expected = &case["expect"]["result"];
+    for (index, step) in case["kwargs"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        if let Some(edits) = step["files"].as_object() {
+            for (path, contents) in edits {
+                if let Some(contents) = contents.as_str() {
+                    tree.insert(path.clone(), contents.to_owned());
+                } else {
+                    tree.remove(path);
+                }
+            }
+        } else {
+            assert_eq!(fixture.sync(&tree), expected["steps"][index]["result"]);
+        }
+    }
+    assert_eq!(
+        json!(fixture.rows()),
+        expected["rows"]["detection_manifests"]
+    );
+}
+
+#[test]
+fn user_detection_replays_python_ownership_catalog() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let case = catalog_case("sync_detection_user_manifest_saved");
+    let tree: Tree = serde_json::from_value(case["kwargs"]["tree"].clone()).unwrap();
+    let expected = &case["expect"]["result"];
+    let content = case["kwargs"]["steps"][0]["kwargs"]["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        fixture.save_user(content).unwrap(),
+        expected["steps"][0]["result"]
+    );
+    assert_eq!(fixture.sync(&tree), expected["steps"][1]["result"]);
+    let rows = fixture.rows();
+    assert_eq!(json!(&rows), expected["rows"]["detection_manifests"]);
+    assert_eq!(fixture.sync(&Tree::new())["errors"], json!([]));
+    assert_eq!(fixture.rows(), rows);
+}
+
+#[test]
+fn detection_scan_retains_invalid_present_stems_and_user_rows() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let kept = "shared/detection/kept.toml";
+    let stale = "shared/detection/stale.toml";
+    let first = Tree::from([
+        (kept.to_owned(), manifest("kept", "1")),
+        (stale.to_owned(), manifest("stale", "1")),
+        (
+            "shared/detection/custom.toml".to_owned(),
+            manifest("custom", "1"),
+        ),
+    ]);
+    assert_eq!(fixture.sync(&first)["synced"], 3);
+    assert_eq!(
+        fixture.save_user(&manifest("custom", "2")).unwrap(),
+        "custom"
+    );
+    let before = fixture.rows();
+    let next = Tree::from([
+        (kept.to_owned(), manifest("other", "2")),
+        (
+            "shared/detection/nested/stale.toml".to_owned(),
+            manifest("stale", "9"),
+        ),
+        (
+            "shared/detection/stale.TOML".to_owned(),
+            manifest("stale", "9"),
+        ),
+    ]);
+    assert_eq!(
+        fixture.sync(&next),
+        json!({"synced": 0, "updated": 0, "skipped": 0, "errors": [
+            "kept.toml: manifest id 'other' does not match filename 'kept.toml'"
+        ]})
+    );
+    assert_eq!(fixture.rows(), before[..2]);
+}
+
+#[test]
+fn detection_validation_refuses_invalid_candidates_in_file_order() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let valid = manifest("good", "1");
+    let unsupported = manifest("engine", "1").replace("engine = 1", "engine = 2");
+    let no_condition = manifest("rules", "1").replace("contains = ['ready']\n", "");
+    let malformed = "id = [";
+    let tree = Tree::from([
+        (
+            "shared/detection/engine.toml".to_owned(),
+            unsupported.clone(),
+        ),
+        ("shared/detection/good.toml".to_owned(), valid.clone()),
+        ("shared/detection/rules.toml".to_owned(), no_condition),
+        (
+            "shared/detection/syntax.toml".to_owned(),
+            malformed.to_owned(),
+        ),
+    ]);
+    let report = fixture.sync(&tree);
+    assert_eq!(report["synced"], 1);
+    assert_eq!(report["updated"], 0);
+    assert_eq!(report["skipped"], 0);
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 3);
+    for (error, (file, cause)) in errors.iter().zip([
+        (
+            "engine.toml",
+            "manifest engine 2 is newer than supported engine 1",
+        ),
+        (
+            "rules.toml",
+            "a match clause requires contains or line_regex",
+        ),
+        ("syntax.toml", "TOML"),
+    ]) {
+        let diagnostic = error.as_str().unwrap();
+        assert!(diagnostic.starts_with(file), "{diagnostic}");
+        assert!(diagnostic.contains(cause), "{diagnostic}");
+    }
+    assert!(
+        fixture
+            .save_user(&unsupported)
+            .unwrap_err()
+            .contains("newer than supported engine")
+    );
+    assert_eq!(
+        fixture.rows(),
+        [json!({
+            "provider_id": "good", "version": "1", "engine": 1, "content": valid, "source": "bundled",
+        })]
+    );
+}
+
+#[test]
+fn authored_detection_manifests_publish_as_bundled() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    let tree: Tree = BUNDLED
+        .under("detection")
+        .filter(|(path, _)| path.ends_with(".toml"))
+        .map(|(path, bytes)| {
+            (
+                format!("shared/{path}"),
+                std::str::from_utf8(bytes).unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(!tree.is_empty());
+    assert_eq!(
+        fixture.sync(&tree),
+        json!({
+            "synced": tree.len(), "updated": 0, "skipped": 0, "errors": [],
+        })
+    );
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), tree.len());
+    for row in rows {
+        let provider = row["provider_id"].as_str().unwrap();
+        assert_eq!(
+            row["content"],
+            tree[&format!("shared/detection/{provider}.toml")]
+        );
+        assert_eq!(row["source"], "bundled");
+    }
+}

@@ -1,6 +1,7 @@
 //! Bundled definition publishers.
 
 pub mod agents;
+pub mod detection;
 mod pipeline_store;
 pub mod pipelines;
 pub mod prompts;
