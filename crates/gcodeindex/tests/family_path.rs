@@ -161,10 +161,10 @@ fn path_replays_the_recorded_direction() {
     );
 
     let database = fixture.database();
-    if database.name().is_none() {
-        eprintln!("absent-extension replay requires a named run database");
-        return;
-    }
+    assert!(
+        database.name().is_some(),
+        "DDL requires an ephemeral run database"
+    );
     connect_readwrite_without_grant(database.url())
         .expect("isolated run database")
         .batch_execute("DROP EXTENSION pg_search CASCADE")

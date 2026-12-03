@@ -1,5 +1,5 @@
-//! Hub-side read entry points. A hub read answers from the database for the verified
-//! principal and never opens a path on the hub's own disk.
+//! Hub-side code-index entry points. A hub read answers from the database for the
+//! verified principal and never opens a path on the hub's own disk.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,6 +17,7 @@ use crate::node::{
     NodeScope, RouteError, SearchContentRequest, StatusReport, StatusRequest,
 };
 
+pub mod family_lifecycle;
 pub mod family_search;
 pub mod graph_views;
 

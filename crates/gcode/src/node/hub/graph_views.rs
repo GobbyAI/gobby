@@ -95,7 +95,7 @@ pub fn path(
     .map_err(|error| route_error("read_failed", error))
 }
 
-fn graph_context(
+pub(super) fn graph_context(
     hub: &HubScope,
     scope: &NodeScope,
     falkor: Option<FalkorConfig>,

@@ -226,9 +226,9 @@ fn rebuild_returns_the_cli_payload_and_400_on_failure() {
         runtime.block_on(post(&mut router, &uri)),
         (
             StatusCode::BAD_REQUEST,
-            json!({"detail": "util.py: db error"})
+            json!({"detail": {"kind": "sync_failed", "message": "util.py: db error"}})
         ),
-        "the route returns the CLI's per-file failure message",
+        "the route returns the CLI's structured error as detail",
     );
 }
 

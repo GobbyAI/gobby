@@ -40,7 +40,7 @@ async fn read(
         return Err(detail(StatusCode::NOT_FOUND, "Not Found"));
     }
     let args = GraphArgs::parse(query, &input)?;
-    let (pool, active) = graph_state(context).await?;
+    let (pool, active) = graph_state(context, "Code graph not available").await?;
     if matches!(input, Input::BlastRadius) && args.symbol_id.is_some() == args.file_path.is_some() {
         return Err(detail(
             StatusCode::BAD_REQUEST,
@@ -60,8 +60,9 @@ async fn read(
 
 pub(super) async fn graph_state(
     context: &FamilyContext,
+    unavailable_message: &str,
 ) -> Result<(Arc<Pool>, ActiveState), Response> {
-    let unavailable = || detail(StatusCode::SERVICE_UNAVAILABLE, "Code graph not available");
+    let unavailable = || detail(StatusCode::SERVICE_UNAVAILABLE, unavailable_message);
     let pool = context.serve_pool().ok_or_else(unavailable)?;
     let active = config::active_state(&pool, &deployment_token(context.home()))
         .await

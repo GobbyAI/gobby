@@ -3,7 +3,7 @@ use axum::Router;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{Method, StatusCode, request::Parts};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use gobby_core::admission::{self, CallerClass};
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::{
@@ -12,6 +12,7 @@ use gobby_core::route_family::{
 use serde_json::json;
 
 mod graph;
+mod lifecycle;
 mod path;
 mod search;
 
@@ -117,6 +118,32 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
                 get(
                     move |State(state): State<S>, RawQuery(query): RawQuery| async move {
                         path::serve(context(&state), query.as_deref()).await
+                    },
+                ),
+            )
+            .route(
+                "/api/code-index/graph/clear",
+                post(
+                    move |State(state): State<S>, RawQuery(query): RawQuery| async move {
+                        lifecycle::serve(
+                            context(&state),
+                            query.as_deref(),
+                            lifecycle::Action::Clear,
+                        )
+                        .await
+                    },
+                ),
+            )
+            .route(
+                "/api/code-index/graph/rebuild",
+                post(
+                    move |State(state): State<S>, RawQuery(query): RawQuery| async move {
+                        lifecycle::serve(
+                            context(&state),
+                            query.as_deref(),
+                            lifecycle::Action::Rebuild,
+                        )
+                        .await
                     },
                 ),
             )

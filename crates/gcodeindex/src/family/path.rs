@@ -41,7 +41,7 @@ async fn read(context: &FamilyContext, query: &str) -> Result<GraphPathResponse,
     if !errors.is_empty() {
         return Err(query_errors(errors));
     }
-    let (pool, active) = graph_state(context).await?;
+    let (pool, active) = graph_state(context, "Code graph not available").await?;
     let project_id = fields.get("project_id").map(|value| value.as_ref());
     let (hub, scope) = graph_project(context, &pool, &active, project_id).await?;
     for (name, value) in [("symbol_a", symbol_a), ("symbol_b", symbol_b)] {
