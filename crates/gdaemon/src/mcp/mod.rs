@@ -79,6 +79,7 @@ mod metrics;
 pub mod preflight;
 pub mod proxy_backend;
 mod py_text;
+pub mod registry_hook;
 pub mod rest;
 mod rest_shapes;
 pub mod routing;
