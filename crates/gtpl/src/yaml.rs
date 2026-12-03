@@ -13,6 +13,13 @@
 use serde_json::{Map, Number, Value};
 use serde_yaml::Value as Yaml;
 
+pub(crate) const NON_STRING_KEY: &str = "mapping keys must be strings";
+
+pub(crate) fn is_duplicate_key_error(reason: &str) -> bool {
+    // yaml_serde exposes the duplicate-key error through its Display text.
+    reason.starts_with("duplicate entry ") || reason.contains(": duplicate entry ")
+}
+
 pub(crate) fn decode(text: &str) -> Result<Value, String> {
     let document: Yaml = serde_yaml::from_str(text).map_err(|error| error.to_string())?;
     json(document)
@@ -53,7 +60,7 @@ fn mapping_json(mapping: serde_yaml::Mapping) -> Result<Map<String, Value>, Stri
         match key {
             Yaml::String(key) if key == "<<" => merged.extend(merge_sources(value)?),
             Yaml::String(key) => explicit.push((key, json(value)?)),
-            _ => return Err("mapping keys must be strings".to_owned()),
+            _ => return Err(NON_STRING_KEY.to_owned()),
         }
     }
     let mut out = Map::new();

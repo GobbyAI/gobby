@@ -2701,6 +2701,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "unicode-properties",
+ "uuid",
  "yaml_serde",
 ]
 

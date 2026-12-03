@@ -96,9 +96,13 @@ impl Fixture {
                 contents: Ok(contents),
             })
             .collect();
+        self.sync_files(&files)
+    }
+
+    fn sync_files(&self, files: &[PromptFile<'_>]) -> Value {
         let report = self
             .runtime
-            .block_on(sync_bundled_prompts(&self.pool, &files));
+            .block_on(sync_bundled_prompts(&self.pool, files));
         let errors: Vec<_> = report
             .errors
             .iter()
@@ -443,4 +447,118 @@ fn bundled_prompt_frontmatter_uses_supported_keys() {
     let report = fixture.sync(&tree);
     assert_eq!(report["errors"], json!([]));
     assert_eq!(report["synced"], tree.len());
+}
+
+#[test]
+fn prompt_sync_keeps_python_defaults_and_id_collision_behavior() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let oracle: Value = serde_json::from_str(ORACLE).unwrap();
+    let occupied = text(&oracle["id"]);
+    fixture
+        .client
+        .execute(
+            "INSERT INTO prompts (id, name, content, scope)
+         VALUES ($1::text::uuid, 'synth/occupied', 'custom', 'global')",
+            &[&occupied],
+        )
+        .unwrap();
+    let tree = Tree::from([(
+        "shared/prompts/synth/notice.md".to_owned(),
+        "--- \r\nversion: null\r\nvariables: {bare: 5}\r\nrequired_variables: [needed]\r\n --- \r\n  line\r\nsecond  \r\n".to_owned(),
+    )]);
+    assert_eq!(fixture.sync(&tree)["synced"], 1);
+    let prompt = fixture
+        .runtime
+        .block_on(load_prompt(&fixture.pool, NOTICE, None))
+        .unwrap();
+    assert_eq!(prompt.version, "None");
+    assert_eq!(prompt.content, "line\nsecond");
+    let renderer =
+        |_: &str, context: &Map<String, Value>| Ok(Value::Object(context.clone()).to_string());
+    let rendered = prompt.render(&Map::new(), true, Some(&renderer)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&rendered).unwrap(),
+        json!({"bare": 5, "needed": null})
+    );
+    let rows = fixture.rows();
+    let bundled = rows.iter().find(|row| row["scope"] == "bundled").unwrap();
+    assert_ne!(bundled["id"], occupied);
+    assert_eq!(text(&bundled["id"]).as_bytes().get(14), Some(&b'4'));
+    assert!(
+        rows.iter()
+            .any(|row| row["id"] == occupied && row["content"] == "custom")
+    );
+    assert_eq!(fixture.sync(&tree)["skipped"], 1);
+    assert_eq!(fixture.rows(), rows);
+}
+
+#[test]
+fn unreadable_prompt_preserves_previous_inventory() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let previous = Tree::from([(
+        "shared/prompts/synth/previous.md".to_owned(),
+        "previous".to_owned(),
+    )]);
+    assert_eq!(fixture.sync(&previous)["synced"], 1);
+    let rows = fixture.rows();
+    let path = fixture
+        .root
+        .path()
+        .join("shared/prompts/synth/unreadable.md");
+    let report = fixture.sync_files(&[PromptFile {
+        relative_path: Path::new("prompts/synth/unreadable.md"),
+        source_path: &path,
+        contents: Err("Permission denied"),
+    }]);
+    assert_eq!(
+        report,
+        json!({"success": true, "synced": 0, "updated": 0, "skipped": 0, "orphaned": 0,
+            "errors": ["Failed to sync prompt '<tree>/shared/prompts/synth/unreadable.md': Permission denied"]})
+    );
+    assert_eq!(fixture.rows(), rows);
+}
+
+#[test]
+fn prompt_descriptions_keep_python_database_coercions() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let file = |name, description| {
+        Tree::from([(
+            format!("shared/prompts/synth/{name}.md"),
+            format!("---\ndescription: {description}\n---\nbody"),
+        )])
+    };
+    assert_eq!(fixture.sync(&file("coercion", "1.0"))["synced"], 1);
+    assert_eq!(fixture.rows()[0]["description"], "1");
+    assert_eq!(
+        fixture.sync(&file("coercion", "[true, null, false]"))["updated"],
+        1
+    );
+    assert_eq!(fixture.rows()[0]["description"], "{t,NULL,f}");
+    assert_eq!(fixture.sync(&file("coercion", "null"))["updated"], 1);
+    let before = fixture.rows();
+    assert_eq!(before[0]["description"], "{t,NULL,f}");
+    let mixed = fixture.sync(&file("coercion", "[1, text]"));
+    assert_eq!(
+        mixed["errors"],
+        json!([
+            "Failed to sync prompt '<tree>/shared/prompts/synth/coercion.md': cannot dump lists of mixed types; got: int, str"
+        ])
+    );
+    let missing = fixture.sync(&file("new", "null"));
+    assert_eq!(
+        missing["errors"],
+        json!([
+            "Failed to sync prompt '<tree>/shared/prompts/synth/new.md': null value in column \"description\" of relation \"prompts\" violates not-null constraint"
+        ])
+    );
+    assert_eq!(fixture.rows(), before);
 }
