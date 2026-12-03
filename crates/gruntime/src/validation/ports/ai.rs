@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use num_bigint::BigInt;
 
-use super::{Port, field, map_text, set, text};
+use super::{Port, error, field, integer, map_text, number, set, str_field};
 use crate::json::{Json, py_eq};
 use crate::pystr::{casefold, lower, repr, strip};
 
@@ -39,32 +39,6 @@ pub(super) fn lookup(name: &str) -> Option<Port> {
         _ => return None,
     };
     Some(port)
-}
-
-fn error<T>(message: impl Into<String>) -> Result<T, String> {
-    Err(message.into())
-}
-
-/// A validated `str` field's text; empty for null.
-fn str_field<'a>(object: &'a Json, name: &str) -> &'a str {
-    text(field(object, name)).unwrap_or("")
-}
-
-/// A validated `float` (or `int`) field.
-fn number(object: &Json, name: &str) -> f64 {
-    match field(object, name) {
-        Json::Float(number) => *number,
-        Json::Int(digits) => digits.parse().unwrap_or(f64::NAN),
-        _ => f64::NAN,
-    }
-}
-
-/// A validated `int` field; `None` for null.
-fn integer(object: &Json, name: &str) -> Option<BigInt> {
-    match field(object, name) {
-        Json::Int(digits) => digits.parse().ok(),
-        _ => None,
-    }
 }
 
 /// `GenerationEndpointConfig.validate_endpoint`: endpoint URL and model are set.
@@ -157,7 +131,7 @@ fn validate_profile_defaults(defaults: &Json) -> Result<Json, String> {
 }
 
 /// `_dedupe_normalized_candidates`: the first of each normalized label.
-fn dedupe_normalized_candidates(candidates: &[Json]) -> Vec<Json> {
+pub(super) fn dedupe_normalized_candidates(candidates: &[Json]) -> Vec<Json> {
     let mut seen = BTreeSet::new();
     let mut kept = Vec::new();
     for candidate in candidates {

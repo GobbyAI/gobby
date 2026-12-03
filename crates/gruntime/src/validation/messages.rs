@@ -146,8 +146,8 @@ pub(crate) fn bound(value: &Json) -> String {
     }
 }
 
-/// Python's `repr` of a JSON scalar.
-fn value_repr(value: &Json) -> String {
+/// Python's `repr` of a JSON value.
+pub(super) fn value_repr(value: &Json) -> String {
     match value {
         Json::Null => "None".to_string(),
         Json::Bool(true) => "True".to_string(),
@@ -155,6 +155,16 @@ fn value_repr(value: &Json) -> String {
         Json::Int(digits) => digits.clone(),
         Json::Float(number) => crate::json::float_repr(*number),
         Json::Str(text) => pystr::repr(text),
-        other => crate::json::dumps(other),
+        Json::Array(items) => {
+            let items: Vec<String> = items.iter().map(value_repr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Json::Object(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|(key, value)| format!("{}: {}", pystr::repr(key), value_repr(value)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
     }
 }

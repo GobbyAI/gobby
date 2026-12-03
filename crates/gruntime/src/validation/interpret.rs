@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
 use super::messages::{self, ErrorKind, LineError, Loc};
-use super::ports;
+use super::ports::{self, Ported};
 use super::schema::{Bounds, Extra, Field, Node, Schema};
 use crate::json::Json;
 
@@ -175,12 +175,19 @@ impl Interpreter<'_> {
                     self.unported.borrow_mut().insert(name.clone());
                     return fail(ErrorKind::Unported(name.clone()));
                 };
-                if *before {
-                    let prepared = port(input).map_err(value_error)?;
-                    self.node(schema, &prepared, state)
-                } else {
-                    let valid = self.node(schema, input, state)?;
-                    port(&valid).map_err(value_error)
+                match port {
+                    Ported::Value(port) if *before => {
+                        let prepared = port(input).map_err(value_error)?;
+                        self.node(schema, &prepared, state)
+                    }
+                    Ported::Value(port) => {
+                        let valid = self.node(schema, input, state)?;
+                        port(&valid).map_err(value_error)
+                    }
+                    Ported::FieldsSet(port) => {
+                        let valid = self.node(schema, input, state)?;
+                        port(input, &valid)
+                    }
                 }
             }
             Node::Union(choices) => self.union(choices, input, state),
@@ -349,7 +356,7 @@ fn default_dump(schema: &Node, value: &Json) -> Json {
 }
 
 /// A validator's `ValueError` as pydantic reports it, at the function's position.
-fn value_error(message: String) -> Vec<LineError> {
+pub(super) fn value_error(message: String) -> Vec<LineError> {
     vec![LineError::new(ErrorKind::Value(message))]
 }
 
@@ -412,7 +419,7 @@ fn compare(left: &Json, right: &Json) -> Option<Ordering> {
     }
 }
 
-fn as_f64(value: &Json) -> Option<f64> {
+pub(super) fn as_f64(value: &Json) -> Option<f64> {
     match value {
         Json::Int(digits) => digits.parse().ok(),
         Json::Float(number) => Some(*number),
