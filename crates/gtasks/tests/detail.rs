@@ -608,11 +608,37 @@ fn git_refuses_outside_machine_and_project_before_spawn() -> Result<()> {
         "GOBBY_SPAWN_LOG".to_owned(),
         spawn_log.display().to_string(),
     ));
+    // Git's own per-process trace names the resolved binary and each process's runtime,
+    // so a deadline failure says which call was slow without adding a process.
+    let trace = root.join("trace2.json");
+    env.push(("GIT_TRACE2_EVENT".to_owned(), trace.display().to_string()));
     let git = DaemonGit::with_environment(env);
     let spawns = || {
         std::fs::read_to_string(&spawn_log)
             .map(|log| log.lines().count())
             .unwrap_or(0)
+    };
+    let timings = || {
+        let log = std::fs::read_to_string(&trace).unwrap_or_default();
+        let events: Vec<Value> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let mut report = String::from("git processes (sid, argv, exit t_abs seconds):");
+        for start in events.iter().filter(|event| event["event"] == "start") {
+            let exit = events
+                .iter()
+                .find(|event| event["event"] == "exit" && event["sid"] == start["sid"]);
+            report.push_str(&format!(
+                "\n  {} {} {}",
+                start["sid"],
+                start["argv"],
+                exit.map_or(Value::Null, |exit| exit["t_abs"].clone()),
+            ));
+        }
+        // The wrapper logs before it execs Git, so a wrapper count above the traced
+        // processes means a spawn stalled before Git's own start.
+        format!("wrapper spawns: {}\n{report}", spawns())
     };
     let text = |path: &Path| path.to_str().expect("utf-8 path").to_owned();
 
@@ -648,6 +674,7 @@ fn git_refuses_outside_machine_and_project_before_spawn() -> Result<()> {
         let leak = |path: &Path| -> &'static str { Box::leak(text(path).into_boxed_str()) };
 
         // A validated checkout reaches Git.
+        let started = std::time::Instant::now();
         let page = get_task_diff(
             &client,
             &git,
@@ -655,10 +682,23 @@ fn git_refuses_outside_machine_and_project_before_spawn() -> Result<()> {
             &DiffRequest::default(),
         )
         .await?;
-        assert_eq!(page["total_bytes"], 407, "{page}");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            page["total_bytes"],
+            407,
+            "{page}\ncall took {elapsed:?}\n{}",
+            timings()
+        );
         assert!(spawns() > 0, "a valid checkout must spawn Git");
+        let started = std::time::Instant::now();
         let page = get_task_diff(&client, &git, &scope(None), &DiffRequest::default()).await?;
-        assert_eq!(page["total_bytes"], 407, "{page}");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            page["total_bytes"],
+            407,
+            "{page}\ncall took {elapsed:?}\n{}",
+            timings()
+        );
         assert_eq!(
             resolve_task_repo_path(&client, &scope(Some(leak(&overlay)))).await?,
             Ok(overlay.clone()),
