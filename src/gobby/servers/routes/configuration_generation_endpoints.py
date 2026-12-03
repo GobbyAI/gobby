@@ -76,7 +76,7 @@ def register_generation_endpoint_routes(
             GenerationConfig(endpoints={endpoint_name: endpoint})
             probe_config = _probe_config(current_config, endpoint_name, endpoint)
         except ValueError as exc:
-            raise _unprocessable(exc) from exc
+            raise _unprocessable(exc, api_key) from exc
 
         try:
             if request.wire_api == "responses":
@@ -86,7 +86,7 @@ def register_generation_endpoint_routes(
                     endpoint_name, endpoint, probe_config
                 )
         except (EndpointActivationError, LocalModelError, ValueError) as exc:
-            raise _unprocessable(exc) from exc
+            raise _unprocessable(exc, api_key) from exc
 
         activated = probe_result.endpoint
         values: dict[str, object] = {
@@ -125,7 +125,7 @@ def register_generation_endpoint_routes(
         )
 
 
-def _unprocessable(exc: Exception) -> HTTPException:
+def _unprocessable(exc: Exception, api_key: str | None) -> HTTPException:
     if isinstance(exc, ValidationError):
         # Messages only: pydantic's input_value would echo the request, api_key included.
         detail = "; ".join(
@@ -133,6 +133,9 @@ def _unprocessable(exc: Exception) -> HTTPException:
         )
     else:
         detail = str(exc)
+    # Endpoint-supplied text (catalog ids, error bodies) can echo the credential sent to it.
+    if api_key:
+        detail = detail.replace(api_key, "[REDACTED]")
     return HTTPException(status_code=422, detail=detail)
 
 

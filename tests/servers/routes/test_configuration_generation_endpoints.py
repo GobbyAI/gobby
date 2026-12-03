@@ -143,3 +143,40 @@ def test_activate_local_model_error_is_422(monkeypatch: pytest.MonkeyPatch) -> N
     assert response.status_code == 422
     assert "vLLM model catalog is unreachable" in response.text
     assert service.calls == []
+
+
+def test_activate_catalog_error_redacts_api_key(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fixture catalog only: the endpoint echoes the credential into its served model ids, and
+    # the real model selection names those ids in the LocalModelError it raises.
+    synthetic_key = "sk-catalog-echo-5Kq"
+    service = _EndpointService()
+    seen_keys: list[str | None] = []
+
+    async def served_ids(_api_base: str, api_key: str | None) -> list[str]:
+        seen_keys.append(api_key)
+        return [f"model-a-{api_key}", "model-b"]
+
+    monkeypatch.setattr("gobby.agents.local_model.vllm_served_model_ids", served_ids)
+
+    response = _client(service).put(
+        "/api/config/generation-endpoints/local/activate",
+        json={
+            "expected_revision": 3,
+            "protocol": "vllm",
+            "wire_api": "chat-completions",
+            "api_base": "http://localhost:8321/v1",
+            "model": "auto",
+            "api_key": synthetic_key,
+        },
+    )
+
+    assert seen_keys == [synthetic_key]
+    assert response.status_code == 422
+    assert "model-b" in response.text
+    assert "[REDACTED]" in response.text
+    assert synthetic_key not in response.text
+    assert synthetic_key not in caplog.text
+    assert service.calls == []
