@@ -63,10 +63,7 @@ fn native_family_sees_worker_ops_before_bind() -> anyhow::Result<()> {
 
     let url = match database_url_for_tests() {
         Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("DATABASE_URL is unset; skipping pre-bind WorkerOps test");
-            return Ok(());
-        }
+        Err(DbUrlError::Unset) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
