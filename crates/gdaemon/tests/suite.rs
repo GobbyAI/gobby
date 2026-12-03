@@ -225,3 +225,6 @@ mod ws_envelope_golden;
 
 #[path = "ws_golden_proxy.rs"]
 mod ws_golden_proxy;
+
+#[path = "write_fence_scan.rs"]
+mod write_fence_scan;
