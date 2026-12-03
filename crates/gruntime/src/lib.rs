@@ -5,6 +5,7 @@ pub mod capabilities;
 pub mod config;
 mod grant;
 mod handshake;
+mod prompt_variables;
 pub mod prompts;
 pub mod secrets;
 mod verify;

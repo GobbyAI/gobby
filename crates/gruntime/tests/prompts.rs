@@ -14,6 +14,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, Caller};
 use gobby_runtime::RuntimeFamily;
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
@@ -749,6 +750,270 @@ async fn scalar_variables_rows_read_as_python() -> Result<()> {
                 project_id: None,
             }]
         );
+        Ok(())
+    })
+    .await
+}
+
+/// Seeds a global override `name` whose variables column is the jsonb `text`.
+async fn seed_variables(client: &Client, name: &str, text: &str) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO prompts (id, name, description, content, version, variables, scope) \
+             VALUES ($1, $2, $2, 'Body', '1.0', $3::text::jsonb, 'global')",
+            &[&Uuid::new_v4(), &name, &text],
+        )
+        .await?;
+    Ok(())
+}
+
+/// A route's status and body text.
+async fn send_text(
+    family: &RuntimeFamily,
+    method: Method,
+    uri: &str,
+    body: Option<&Value>,
+) -> Result<(StatusCode, String)> {
+    let response = call(family, prompt_request(method, uri, body)).await;
+    let status = response.status();
+    let bytes = response.into_body().collect().await?.to_bytes();
+    Ok((status, String::from_utf8(bytes.to_vec())?))
+}
+
+fn prompt_uri(name: &str) -> String {
+    format!("/api/config/prompts/{}", name.replace('/', "%2F"))
+}
+
+/// Python's detail body for a seeded override with these rendered variables.
+fn detail_text(name: &str, variables: &str) -> String {
+    format!(
+        r#"{{"path":"{name}","description":"{name}","content":"Body","source":"overridden","has_override":true,"bundled_content":null,"variables":{variables}}}"#
+    )
+}
+
+/// `PromptRecord.from_row` decodes what `json.loads` accepts beyond strict JSON: the
+/// `NaN`, `Infinity` and `-Infinity` literals, a float beyond the double range (as an
+/// infinity), a lone surrogate escape, and integers of up to 4,300 digits. The pool
+/// loader re-dumps a container with sorted keys first. Every route then answers as
+/// Python's: the list, a save with explicit variables and a reset 200. Detail renders
+/// with Starlette's `allow_nan=False` into UTF-8, so it fails when a non-finite float or
+/// a lone surrogate reaches the body. A body-only save fails when the inherited
+/// variables have no jsonb form (`json.dumps` writes `NaN`, `Infinity` or the escape).
+/// What `json.loads` refuses fails every route. Expectations are Python's own, from
+/// the loader, `from_row`, `_normalize_variable_spec` and `JSONResponse` over the same
+/// column texts.
+#[tokio::test]
+async fn python_decodable_variables_rows_read_as_python() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let digits = format!("1{}", "0".repeat(4299));
+        let wide = "100000000000000000000000000000";
+        let rows: Vec<(&str, String)> = vec![
+            ("area/nan", json!("NaN").to_string()),
+            ("area/infinity", json!(" Infinity ").to_string()),
+            ("area/negative", json!("-Infinity").to_string()),
+            ("area/overflow", json!("1.0e400").to_string()),
+            ("area/underflow", json!("1e-400").to_string()),
+            ("area/nested", json!(r#"{"a": {"default": NaN}}"#).to_string()),
+            (
+                "area/dropped",
+                json!(r#"{"a": {"type": "int", "note": Infinity}}"#).to_string(),
+            ),
+            ("area/surrogate", json!(r#""\ud800""#).to_string()),
+            ("area/surrogate-key", json!(r#"{"\ud800": null}"#).to_string()),
+            (
+                "area/repeated",
+                json!(r#"{"b": 1, "a": {"required": true}, "b": 3}"#).to_string(),
+            ),
+            ("area/digits", json!(digits).to_string()),
+            (
+                "area/wide",
+                format!(r#"{{"z": {{"default": {wide}}}, "a": null}}"#),
+            ),
+            (
+                "area/huge",
+                format!(r#"{{"x": {{"default": 1{}.5}}}}"#, "0".repeat(400)),
+            ),
+        ];
+        for (name, text) in &rows {
+            seed_variables(&client, name, text).await?;
+        }
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let failed = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"detail":"Internal server error"}"#.to_owned(),
+        );
+        let ok = (StatusCode::OK, r#"{"ok":true}"#.to_owned());
+
+        let (status, listed) = send(&family, Method::GET, "/api/config/prompts", None).await;
+        assert_eq!((status, &listed["total"]), (StatusCode::OK, &json!(rows.len())));
+
+        let rendered = |name: &str, variables: &str| (StatusCode::OK, detail_text(name, variables));
+        let mut details = Vec::new();
+        for (name, _) in &rows {
+            details.push((
+                *name,
+                send_text(&family, Method::GET, &prompt_uri(name), None).await?,
+            ));
+        }
+        let expected = vec![
+            ("area/nan", failed.clone()),
+            ("area/infinity", failed.clone()),
+            ("area/negative", failed.clone()),
+            ("area/overflow", failed.clone()),
+            ("area/underflow", rendered("area/underflow", "{}")),
+            ("area/nested", failed.clone()),
+            (
+                "area/dropped",
+                rendered(
+                    "area/dropped",
+                    r#"{"a":{"type":"int","required":false,"default":null}}"#,
+                ),
+            ),
+            ("area/surrogate", failed.clone()),
+            ("area/surrogate-key", failed.clone()),
+            (
+                "area/repeated",
+                rendered(
+                    "area/repeated",
+                    r#"{"b":{"type":"str","required":false,"default":3},"a":{"type":"str","required":true,"default":null}}"#,
+                ),
+            ),
+            ("area/digits", failed.clone()),
+            (
+                "area/wide",
+                rendered(
+                    "area/wide",
+                    &format!(
+                        r#"{{"a":{{"type":"str","required":false,"default":null}},"z":{{"type":"str","required":false,"default":{wide}}}}}"#
+                    ),
+                ),
+            ),
+            ("area/huge", failed.clone()),
+        ];
+        assert_eq!(details, expected);
+
+        // A body-only save inherits; a value with no jsonb form fails and leaves the row.
+        let body_only = json!({"content": "Kept"});
+        let mut saves = Vec::new();
+        for (name, _) in &rows {
+            let answer =
+                send_text(&family, Method::PUT, &prompt_uri(name), Some(&body_only)).await?;
+            saves.push((*name, answer.0));
+        }
+        let saved_names = [
+            "area/underflow",
+            "area/repeated",
+            "area/digits",
+            "area/wide",
+        ];
+        let expected_saves: Vec<_> = rows
+            .iter()
+            .map(|(name, _)| {
+                let status = if saved_names.contains(name) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (*name, status)
+            })
+            .collect();
+        assert_eq!(saves, expected_saves);
+        let stored = client
+            .query(
+                "SELECT name, content, variables::text FROM prompts ORDER BY name",
+                &[],
+            )
+            .await?;
+        let stored: Vec<(String, String, Option<String>)> = stored
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+            .collect::<Result<_>>()?;
+        let mut expected_stored: Vec<(String, String, Option<String>)> = rows
+            .iter()
+            .map(|(name, text)| {
+                let saved = saved_names.contains(name);
+                let content = if saved { "Kept" } else { "Body" };
+                let variables = match *name {
+                    "area/underflow" => None,
+                    "area/repeated" => Some(r#"{"a": {"required": true}, "b": 3}"#.to_owned()),
+                    "area/digits" => Some(digits.clone()),
+                    "area/wide" => Some(format!(r#"{{"a": null, "z": {{"default": {wide}}}}}"#)),
+                    _ => Some(text.clone()),
+                };
+                ((*name).to_owned(), content.to_owned(), variables)
+            })
+            .collect();
+        expected_stored.sort();
+        assert_eq!(stored, expected_stored);
+
+        // A save with explicit variables reads the override and replaces them.
+        client.execute("DELETE FROM prompts", &[]).await?;
+        for (name, text) in &rows {
+            seed_variables(&client, name, text).await?;
+        }
+        let explicit = json!({"content": "New", "variables": {"v": null}});
+        let mut answers = Vec::new();
+        for (name, _) in &rows {
+            answers.push((
+                *name,
+                send_text(&family, Method::PUT, &prompt_uri(name), Some(&explicit)).await?,
+            ));
+        }
+        let all_ok: Vec<_> = rows.iter().map(|(name, _)| (*name, ok.clone())).collect();
+        assert_eq!(answers, all_ok);
+
+        // Reset reads the override before deleting it.
+        client.execute("DELETE FROM prompts", &[]).await?;
+        for (name, text) in &rows {
+            seed_variables(&client, name, text).await?;
+        }
+        let mut resets = Vec::new();
+        for (name, _) in &rows {
+            resets.push((
+                *name,
+                send_text(&family, Method::DELETE, &prompt_uri(name), None).await?,
+            ));
+        }
+        assert_eq!(resets, all_ok);
+        let left: i64 = client
+            .query_one("SELECT COUNT(*) FROM prompts", &[])
+            .await?
+            .try_get(0)?;
+        assert_eq!(left, 0);
+
+        // `json.loads` refuses `-NaN` and an integer past 4,300 digits, in a string or
+        // a container, so every route reading such a row fails.
+        let refused = [
+            ("area/minus-nan", json!("-NaN").to_string()),
+            ("area/long", json!(format!("1{}", "0".repeat(4300))).to_string()),
+            ("area/long-member", format!(r#"{{"x": 1{}}}"#, "0".repeat(4300))),
+        ];
+        for (name, text) in &refused {
+            seed_variables(&client, name, text).await?;
+        }
+        let mut answers = vec![(
+            "list".to_owned(),
+            send_text(&family, Method::GET, "/api/config/prompts", None).await?,
+        )];
+        for (name, _) in &refused {
+            for (method, body) in [
+                (Method::GET, None),
+                (Method::PUT, Some(&explicit)),
+                (Method::DELETE, None),
+            ] {
+                let label = format!("{method} {name}");
+                answers.push((
+                    label,
+                    send_text(&family, method, &prompt_uri(name), body).await?,
+                ));
+            }
+        }
+        let expected: Vec<_> = answers
+            .iter()
+            .map(|(label, _)| (label.clone(), failed.clone()))
+            .collect();
+        assert_eq!(answers, expected);
         Ok(())
     })
     .await

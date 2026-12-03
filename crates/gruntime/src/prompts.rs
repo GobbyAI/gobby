@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{Response, StatusCode, Uri};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderValue, Response, StatusCode, Uri};
+use gobby_core::json::{self, Json};
 use openssl::sha::Sha1;
 use serde_json::{Map, Value, json};
 use tokio_postgres::GenericClient;
@@ -22,6 +24,7 @@ use uuid::Uuid;
 
 use crate::RuntimeState;
 use crate::config::json_response;
+use crate::prompt_variables::{self, PyJson};
 
 const DETAIL_PREFIX: &str = "/api/config/prompts/";
 
@@ -139,23 +142,10 @@ fn project_param(project: Option<&String>) -> &(dyn ToSql + Sync) {
     }
 }
 
-/// `PromptRecord.from_row`'s variables, read through Python's pool loader
-/// (`_JsonContainerTextLoader`), which hands a jsonb container on as JSON text but
-/// a jsonb scalar on decoded. So a container decodes once; a falsy scalar is no
-/// variables; a non-empty string is decoded again by `json.loads`, to whatever it
-/// holds, and fails when it holds no JSON; and a truthy number or `true` fails, as
-/// `json.loads` of a non-string raises `TypeError`.
-fn decode_variables(text: Option<String>) -> Result<Option<Value>, Failure> {
-    let Some(text) = text else {
-        return Ok(None);
-    };
-    let value: Value = serde_json::from_str(&text)?;
-    match value {
-        Value::Object(_) | Value::Array(_) => Ok(Some(value)),
-        scalar if !truthy(&scalar) => Ok(None),
-        Value::String(inner) => Ok(Some(serde_json::from_str(&inner)?)),
-        _ => Err("prompt variables hold a non-string scalar".into()),
-    }
+/// `PromptRecord.from_row`'s variables from the `variables::text` column at `index`.
+fn row_variables(row: &tokio_postgres::Row, index: usize) -> Result<Option<PyJson>, Failure> {
+    let text: Option<String> = row.try_get(index)?;
+    prompt_variables::decode(text.as_deref())
 }
 
 /// One stored prompt row, as the routes read it.
@@ -165,7 +155,7 @@ struct Record {
     description: String,
     content: String,
     version: String,
-    variables: Option<Value>,
+    variables: Option<PyJson>,
 }
 
 impl Record {
@@ -182,7 +172,7 @@ impl Record {
             version: version
                 .filter(|version| !version.is_empty())
                 .unwrap_or_else(|| "1.0".to_owned()),
-            variables: decode_variables(row.try_get(5)?)?,
+            variables: row_variables(row, 5)?,
         })
     }
 
@@ -407,7 +397,7 @@ async fn list_body(state: &RuntimeState, limit: i128, offset: i128) -> Result<Va
         let name: String = row.try_get(0)?;
         let scope: String = row.try_get(1)?;
         let description: String = row.try_get(2)?;
-        decode_variables(row.try_get(3)?)?;
+        row_variables(row, 3)?;
         let entry = seen.entry(name).or_insert((description, false));
         entry.1 |= matches!(scope.as_str(), "global" | "project");
     }
@@ -437,32 +427,26 @@ async fn list_body(state: &RuntimeState, limit: i128, offset: i128) -> Result<Va
     }))
 }
 
-/// `_normalize_variable_spec`: a member's absence, not its null, takes the default.
-fn variable_spec(spec: &Value) -> Value {
-    match spec {
-        Value::Null => json!({"type": "str", "required": false, "default": null}),
-        Value::Object(members) => json!({
-            "type": members.get("type").cloned().unwrap_or_else(|| json!("str")),
-            "required": members.get("required").cloned().unwrap_or(json!(false)),
-            "default": members.get("default").cloned().unwrap_or(Value::Null),
-        }),
-        other => json!({"type": "str", "required": false, "default": other}),
-    }
-}
-
 pub(crate) async fn detail_route(
     State(state): State<Arc<RuntimeState>>,
     uri: Uri,
 ) -> Response<Body> {
     let name = prompt_name(&uri);
     match detail_body(&state, &name).await {
-        Ok(Some(body)) => json_response(StatusCode::OK, body),
+        Ok(Some(body)) => {
+            let mut response = Response::new(Body::from(body));
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            response
+        }
         Ok(None) => detail(StatusCode::NOT_FOUND, &format!("Prompt '{name}' not found")),
         Err(error) => internal("get prompt", &error),
     }
 }
 
-async fn detail_body(state: &RuntimeState, name: &str) -> Result<Option<Value>, Failure> {
+/// The detail body as Starlette renders it, which refuses a non-finite float.
+async fn detail_body(state: &RuntimeState, name: &str) -> Result<Option<String>, Failure> {
     let client = state.pool.get().await?;
     let Some(record) = effective_record(&**client, name, state.project.as_ref()).await? else {
         return Ok(None);
@@ -475,25 +459,32 @@ async fn detail_body(state: &RuntimeState, name: &str) -> Result<Option<Value>, 
     } else {
         None
     };
-    // `(record.variables or {}).items()`: falsy is empty, and a non-empty list has no
-    // items, so it fails.
-    let variables: Map<String, Value> = match record.variables {
-        Some(Value::Object(members)) => members
-            .iter()
-            .map(|(key, spec)| (key.clone(), variable_spec(spec)))
-            .collect(),
-        Some(other) if truthy(&other) => return Err("prompt variables are not an object".into()),
-        _ => Map::new(),
-    };
-    Ok(Some(json!({
-        "path": name,
-        "description": record.description,
-        "content": record.content,
-        "source": if has_override { "overridden" } else { "bundled" },
-        "has_override": has_override,
-        "bundled_content": bundled_content,
-        "variables": variables,
-    })))
+    let text = |text: &str| Json::Str(text.to_owned());
+    let body = Json::Object(vec![
+        ("path".into(), text(name)),
+        ("description".into(), text(&record.description)),
+        ("content".into(), text(&record.content)),
+        (
+            "source".into(),
+            text(if has_override {
+                "overridden"
+            } else {
+                "bundled"
+            }),
+        ),
+        ("has_override".into(), Json::Bool(has_override)),
+        (
+            "bundled_content".into(),
+            bundled_content.map_or(Json::Null, Json::Str),
+        ),
+        (
+            "variables".into(),
+            prompt_variables::detail_member(record.variables.as_ref())?,
+        ),
+    ]);
+    json::dumps(&body, json::HTTP)
+        .map(Some)
+        .map_err(|error| format!("prompt detail does not render: {error:?}").into())
 }
 
 /// The JSON save body. An absent member is `None`; `variables: Some(None)` is an
@@ -603,14 +594,14 @@ async fn store(
         .or(inherited.map(|record| &record.version))
         .cloned()
         .unwrap_or_else(|| "1.0".to_owned());
-    let variables = match &request.variables {
-        Some(variables) => variables.clone(),
-        None => inherited.and_then(|record| record.variables.clone()),
-    };
     // `json.dumps(variables) if variables else None`.
-    let variables = variables
-        .filter(truthy)
-        .map(|variables| variables.to_string());
+    let variables = match &request.variables {
+        Some(variables) => variables
+            .as_ref()
+            .filter(|variables| truthy(variables))
+            .map(Value::to_string),
+        None => prompt_variables::stored(inherited.and_then(|record| record.variables.as_ref()))?,
+    };
 
     match existing {
         Some(record) => {
