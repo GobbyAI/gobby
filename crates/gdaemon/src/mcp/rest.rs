@@ -310,11 +310,11 @@ async fn list(
     };
     if let (Some(server), Some(parts)) = (observed, enforced) {
         let empty = json!({});
-        let session = match caller_context(state, ready.client, &parts, empty.clone(), &empty).await
-        {
-            Ok(reply) => reply.session_id,
-            Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => return answer,
-        };
+        let session =
+            match resolve_context(state, ready.client, &parts, empty.clone(), &empty).await {
+                Ok(reply) => reply.session_id,
+                Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => return answer,
+            };
         if let (Some(session), Some(leases)) = (session, ready.tools.leases()) {
             leases.observe_server(&session, server).await;
         }
@@ -490,10 +490,20 @@ enum NoContext {
     Unavailable(Response<Body>),
 }
 
+/// A hold inside context resolution, for tests: awaited after the endpoint's context reply
+/// arrives and before it is read, so a request parked there has asked for its context once
+/// and holds no pair yet. A test installs it in the family context; production installs
+/// none.
+pub trait ContextBarrier: Send + Sync {
+    /// Resolves when the request may read its context reply.
+    fn hold_context(&self) -> BoxFut<'_, ()>;
+}
+
 /// The caller context the endpoint derives for a REST request with `arguments` and `body`.
 /// A context that times out or arrives malformed never relays the call: the call would
-/// then run under Python's route without the gateway's pass and fence.
-async fn caller_context(
+/// then run under Python's route without the gateway's pass and fence. Nothing in a route
+/// runs until this resolves, the [`ContextBarrier`] included.
+async fn resolve_context(
     state: &FrontDoorState,
     client: &CompatClient,
     parts: &Parts,
@@ -507,7 +517,11 @@ async fn caller_context(
         session_id: None,
         project_id: None,
     };
-    match client.context(parts, request).await {
+    let reply = client.context(parts, request).await;
+    if let Some(barrier) = state.context.extension::<Arc<dyn ContextBarrier>>() {
+        barrier.hold_context().await;
+    }
+    match reply {
         Ok(reply) => Ok(reply),
         Err(CompatError::Status(status, refusal)) if status < 500 => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -624,7 +638,7 @@ async fn call(
     let contextual = backend != Backend::Proxy || pass_runs;
     let reply = if contextual || checked {
         let arguments = Value::Object(rest.arguments.clone());
-        match caller_context(state, ready.client, parts, arguments, &body).await {
+        match resolve_context(state, ready.client, parts, arguments, &body).await {
             Ok(reply) => Some(reply),
             // A failed verdict-only ask leaves the call as it stands without one.
             Err(_) if !contextual => None,
@@ -771,7 +785,7 @@ async fn schema(
         return Outcome::Compare(rest_shapes::described(registered, server));
     }
     let whole = Value::Object(body.clone());
-    let reply = match caller_context(state, ready.client, parts, whole.clone(), &whole).await {
+    let reply = match resolve_context(state, ready.client, parts, whole.clone(), &whole).await {
         Ok(reply) => reply,
         Err(NoContext::Refused(answer) | NoContext::Unavailable(answer)) => {
             return Outcome::Answer(answer);
