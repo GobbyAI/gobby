@@ -6806,6 +6806,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### CIX-1
 
 <!-- gport:kept found:CIX-1 -->
+- Change to another chunk's file (CIX-1, CIX-1.15): `crates/gdaemon/tests/admission_grant.rs` belongs to A1-RUNTIME. Its test that no production family binds the runtime-grant class now expects the code-index family's three rows, and none from any other family or surface (`only_the_code_index_family_binds_the_grant_class`).
 <!-- gport:end found:CIX-1 -->
 
 ### CIX-2
