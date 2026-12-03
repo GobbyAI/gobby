@@ -791,6 +791,31 @@ async fn native_leg_relays_frames_and_consumes_controls() {
 }
 
 #[tokio::test]
+async fn raw_browser_bridge_writes_welcome_before_subscription_reply() {
+    let mut h = Harness::start().await;
+    let generation = h.bind().await;
+    let ready = Message::text(ready_frame(&generation));
+    let (stream, head, rest, mut leg) = h.open(BROWSER, &[], Some(ready)).await;
+    let mut public = Public::upgraded(stream, head, rest).await;
+
+    public.send(Message::text(SUBSCRIBE_SESSION)).await;
+    // The pong confirms the bridge has read the preceding subscription.
+    public.send(Message::Ping("before welcome".into())).await;
+    let frame = within("pong before browser welcome", public.ws.next())
+        .await
+        .expect("public frame")
+        .expect("read public frame");
+    assert_eq!(frame, Message::Pong("before welcome".into()));
+
+    leg.welcome(&mut public).await;
+    assert_reply(
+        &public.text("subscription reply after welcome").await,
+        &json!({"ack": {"type": "subscribe_success", "events": ["session_event"]}}),
+        "browser subscription",
+    );
+}
+
+#[tokio::test]
 async fn bridge_readiness_is_one_time_and_entry_specific() {
     let mut h = Harness::start().await;
     let generation = h.bind().await;
