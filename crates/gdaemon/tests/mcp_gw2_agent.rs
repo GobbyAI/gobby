@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use gobby_daemon::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
 use serde_json::{Value, json};
 
@@ -27,9 +28,6 @@ const MARKS: &str = "fixture_marks";
 const OPEN_ERRORS: &str = "open_tool_errors";
 /// The text the counting rule matches in a payload.
 const MARKED_PAYLOAD: &str = "count this pass";
-/// How long the worker may take to finish an op whose caller was already answered: the
-/// daemon's own deadline on an invoked op.
-const OP_DEADLINE: Duration = Duration::from_secs(300);
 
 type Headers = Vec<(&'static str, String)>;
 
@@ -61,7 +59,7 @@ struct Counts {
     contexts: usize,
     /// Before-phase policy ops.
     ops: usize,
-    /// Calls sent to the compatibility endpoint that reached its dispatch.
+    /// Calls that reached the compatibility endpoint, the ones it refuses included.
     sends: usize,
     /// External calls Python's client manager made.
     dispatches: usize,
@@ -129,17 +127,14 @@ fn counts(harness: &GatewayHarness, mark: &Mark) -> Counts {
         .iter()
         .position(|record| record["event"] == "op_reply" && record["phase"] == "before")
         .unwrap_or(records.len());
-    let projects = |records: &[Value]| {
-        records
-            .iter()
-            .filter(|record| record["event"] == "endpoint_project")
-            .count()
-    };
     Counts {
         asked: events(harness, mark, "context_request").len(),
-        contexts: projects(&records[..decided]),
+        contexts: records[..decided]
+            .iter()
+            .filter(|record| record["event"] == "endpoint_project")
+            .count(),
         ops: events(harness, mark, "op").len(),
-        sends: projects(&records[decided..]),
+        sends: events(harness, mark, "call_request").len(),
         dispatches: events(harness, mark, "dispatch").len(),
         handled: harness.recorded_calls().len() - mark.handled,
     }
@@ -521,18 +516,25 @@ fn a_foreign_project_in_a_call_moves_no_effect_out_of_the_agents_project() {
             [json!({"payload": payload, "project_id": OTHER_PROJECT})],
             "the tool received the named project as its own input"
         );
+        let projects = |event: &str, field: &str| -> Vec<Value> {
+            events(&harness, &before, event)
+                .iter()
+                .map(|record| record[field].clone())
+                .collect()
+        };
+        assert_eq!(
+            projects("resolved_project", "project_id"),
+            [json!(SEED_PROJECT_ID)],
+            "the project the server was looked up in (native mount: {native_mount})"
+        );
         if native_mount {
-            let decided: Vec<Value> = events(&harness, &before, "op_reply")
-                .into_iter()
-                .map(|reply| reply["dispatch_project_id"].clone())
-                .collect();
-            assert_eq!(decided, [json!(SEED_PROJECT_ID)], "the decided project");
-            let dispatched: Vec<Value> = events(&harness, &before, "endpoint_project")
-                .into_iter()
-                .map(|record| record["project_id"].clone())
-                .collect();
             assert_eq!(
-                dispatched,
+                projects("op_reply", "dispatch_project_id"),
+                [json!(SEED_PROJECT_ID)],
+                "the decided project"
+            );
+            assert_eq!(
+                projects("endpoint_project", "project_id"),
                 [json!(SEED_PROJECT_ID), json!(SEED_PROJECT_ID)],
                 "the projects of the context and of the dispatch"
             );
@@ -603,6 +605,17 @@ fn an_agents_cli_internal_call_skips_only_the_discovery_rules() {
     const GATE: &str = "fixture-schema-gate";
     const OTHER_RULE: &str = "fixture-refuse-payload";
     const REFUSED_PAYLOAD: &str = "refused by another rule";
+    // What Python's rule engine records of a block in the caller's own session
+    // (`workflows/engine/evaluation.py` and `workflows/engine/blocked_tool_recovery.py`).
+    const BLOCK_RECORD: [&str; 7] = [
+        "_last_blocked_tool",
+        "_last_blocked_rule_name",
+        "_last_blocked_reason",
+        "_last_blocked_recovery_conditions",
+        "_last_blocked_batch_counted",
+        "_block_reasons_shown",
+        "consecutive_tool_blocks",
+    ];
     for native_mount in [true, false] {
         let harness = recording_harness(native_mount);
         create_rule(
@@ -661,6 +674,23 @@ fn an_agents_cli_internal_call_skips_only_the_discovery_rules() {
                 .len();
             assert_eq!(leases, 0, "the call took no schema lease: {case}");
 
+            // The agent's variables without the block record, and every other row and result.
+            let unrecorded = || -> (Value, Vec<String>) {
+                let rows = harness.query(
+                    "SELECT variables::text FROM session_variables
+                     WHERE session_id = $1::text::uuid",
+                    &[&agent.session_id],
+                );
+                let mut variables: Value =
+                    serde_json::from_str(rows[0].get(0)).expect("the variables are JSON");
+                variables
+                    .as_object_mut()
+                    .expect("the variables are an object")
+                    .retain(|key, _| !BLOCK_RECORD.contains(&key.as_str()));
+                let mut others = stored_state(&harness);
+                others.retain(|row| !row.starts_with(&agent.session_id));
+                (variables, others)
+            };
             for (headers, payload, rule) in [
                 (internal.clone(), REFUSED_PAYLOAD, OTHER_RULE),
                 (agent.headers(), "unmarked", GATE),
@@ -668,11 +698,22 @@ fn an_agents_cli_internal_call_skips_only_the_discovery_rules() {
                 (wrapper(internal), "from a wrapper as the CLI", GATE),
             ] {
                 let before = mark(&harness);
+                let state = unrecorded();
                 assert_blocked(&post(&harness, path, &headers, &body(payload)), rule);
                 assert_eq!(
                     counts(&harness, &before),
                     Counts::blocked(native_mount),
                     "{payload}: {case}"
+                );
+                assert_eq!(
+                    harness.stored_variable(&agent.session_id, "_last_blocked_rule_name"),
+                    Some(json!(rule)),
+                    "the block is recorded: {payload}: {case}"
+                );
+                assert_eq!(
+                    unrecorded(),
+                    state,
+                    "the blocked call wrote its block record only: {payload}: {case}"
                 );
             }
         }
@@ -691,7 +732,7 @@ fn an_agents_cli_internal_call_skips_only_the_discovery_rules() {
 fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_nothing() {
     let harness = recording_harness(true);
     create_counting_rule(&harness);
-    let agent = harness.bound_agent(SEED_PROJECT_ID);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
     let session = agent.session_id.as_str();
     let leases = json!(["fixture-other:leased_tool"]);
     harness.execute(
@@ -784,7 +825,8 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
         events(&harness, &before, "op_reply").is_empty(),
         "the op has not answered"
     );
-    let deadline = Instant::now() + OP_DEADLINE;
+    // The op was invoked after the call was sent, so its own deadline is no earlier than this.
+    let deadline = sent + INVOKE_DEADLINE;
     let recording = loop {
         let waiting = blocked_by_holder();
         if !waiting.is_empty() && waiting != blocked {
@@ -804,7 +846,6 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
     assert_eq!(row(), settled, "neither write is committed");
 
     holder.rollback().expect("release the row");
-    let deadline = Instant::now() + OP_DEADLINE;
     while events(&harness, &before, "op_reply").is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -853,7 +894,7 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
 
     // A whole later call, in a session of its own, gives a late send or write of the first one
     // time to show.
-    let other = harness.bound_agent(SEED_PROJECT_ID);
+    let other = harness.agent_session(SEED_PROJECT_ID);
     assert_completed(
         &call(&harness, &other, "after-release", "after the release"),
         "after the release",
@@ -869,9 +910,9 @@ fn a_pass_held_past_the_deadline_records_its_failure_once_and_the_call_runs_noth
         "the later call is the only dispatch"
     );
     assert_eq!(
-        events(&harness, &before, "endpoint_project").len(),
-        3,
-        "two contexts and the later call's send"
+        events(&harness, &before, "call_request").len(),
+        1,
+        "the later call is the only send"
     );
     assert_eq!(row(), released, "no second write reached the row");
     assert!(

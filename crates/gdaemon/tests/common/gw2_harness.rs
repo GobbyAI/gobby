@@ -659,20 +659,8 @@ impl GatewayHarness {
         AgentSession {
             session_id,
             project_id: project_id.to_owned(),
-            run_id: Some(run_id),
+            run_id,
             token,
-        }
-    }
-
-    /// An agent bound to a session of its own in `project_id`, with no agent run: its token is
-    /// the session-bound credential a SessionStart hook stores.
-    pub fn bound_agent(&self, project_id: &str) -> AgentSession {
-        let credential = self.session_credential(project_id);
-        AgentSession {
-            session_id: credential.session_id,
-            project_id: credential.project_id,
-            run_id: None,
-            token: credential.token,
         }
     }
 
@@ -689,12 +677,11 @@ impl GatewayHarness {
     /// binding names a new session in the same project, and the agent keeps its token. Answers
     /// the new session's id.
     pub fn clear(&self, agent: &AgentSession) -> String {
-        let run_id = agent.run_id.as_deref().expect("the agent owns a run");
         let successor = self.active_session(&agent.project_id);
-        self.bind_run(run_id, &successor);
+        self.bind_run(&agent.run_id, &successor);
         self.execute(
             "UPDATE agent_runs SET child_session_id = $1::text::uuid WHERE id = $2::text::uuid",
-            &[&successor, &run_id],
+            &[&successor, &agent.run_id],
         );
         self.execute(
             "UPDATE sessions SET status = 'expired' WHERE id = $1::text::uuid",
@@ -753,27 +740,24 @@ fn unix_now() -> i64 {
     i64::try_from(now).expect("the time fits in i64")
 }
 
-/// A seeded agent and its token. It has no `Debug` form, so no assertion can print the token.
+/// A spawned agent and its token. It has no `Debug` form, so no assertion can print the token.
 pub struct AgentSession {
     pub session_id: String,
     pub project_id: String,
-    /// The agent run that owns the session, when the agent was spawned.
-    pub run_id: Option<String>,
+    /// The agent run that owns the session.
+    pub run_id: String,
     token: String,
 }
 
 impl AgentSession {
     /// The headers the agent's pane sends: its token, project, session and owning run.
     pub fn headers(&self) -> Vec<(&'static str, String)> {
-        let mut headers = vec![
+        vec![
             ("authorization", format!("Bearer {}", self.token)),
             ("x-gobby-caller-project-id", self.project_id.clone()),
             ("x-gobby-session-id", self.session_id.clone()),
-        ];
-        if let Some(run_id) = &self.run_id {
-            headers.push(("x-gobby-agent-run-id", run_id.clone()));
-        }
-        headers
+            ("x-gobby-agent-run-id", self.run_id.clone()),
+        ]
     }
 }
 
