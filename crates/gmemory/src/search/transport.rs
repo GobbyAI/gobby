@@ -157,16 +157,20 @@ pub(super) async fn graph(
                         .ok_or(GraphQueryError::Unavailable)?,
                     cypher,
                     params,
+                    None,
                 )?
             } else {
                 let start = *traversal_start.get_or_insert_with(Instant::now);
-                let remaining = config
-                    .traversal_timeout
-                    .checked_sub(start.elapsed())
-                    .filter(|time| !time.is_zero())
-                    .ok_or(GraphQueryError::Timeout)?;
-                let mut client = open_graph(&config, remaining.min(GRAPH_SOCKET_TIMEOUT))?;
-                let rows = run_cypher(&mut client, cypher, params)?;
+                let remaining = || {
+                    config
+                        .traversal_timeout
+                        .checked_sub(start.elapsed())
+                        .filter(|time| !time.is_zero())
+                        .map(|time| time.min(GRAPH_SOCKET_TIMEOUT))
+                        .ok_or(GraphQueryError::Timeout)
+                };
+                let mut client = open_graph(&config, remaining()?)?;
+                let rows = run_cypher(&mut client, cypher, params, Some(remaining()?))?;
                 if start.elapsed() >= config.traversal_timeout {
                     return Err(GraphQueryError::Timeout);
                 }
@@ -189,15 +193,24 @@ pub(super) async fn graph(
     }
 }
 
-fn open_graph(config: &GraphRead, timeout: Duration) -> Result<GraphClient, GraphQueryError> {
-    GraphClient::from_config_with_timeouts(&config.config, &config.name, timeout, timeout)
-        .map_err(|error| graph_error(&error))
+fn open_graph(
+    config: &GraphRead,
+    connect_timeout: Duration,
+) -> Result<GraphClient, GraphQueryError> {
+    GraphClient::from_config_with_timeouts(
+        &config.config,
+        &config.name,
+        connect_timeout,
+        GRAPH_SOCKET_TIMEOUT,
+    )
+    .map_err(|error| graph_error(&error))
 }
 
 fn run_cypher(
     client: &mut GraphClient,
     cypher: &str,
     params: &Value,
+    socket_budget: Option<Duration>,
 ) -> Result<Vec<Value>, GraphQueryError> {
     let params = params
         .as_object()
@@ -205,14 +218,15 @@ fn run_cypher(
         .iter()
         .map(|(key, value)| (key.clone(), value.to_string()))
         .collect();
-    client
-        .query(cypher, Some(params))
-        .map_err(|error| graph_error(&error))
-        .map(|rows| {
-            rows.into_iter()
-                .map(|row| Value::Object(row.into_iter().collect()))
-                .collect()
-        })
+    let rows = match socket_budget {
+        Some(budget) => client.query_with_socket_budget(cypher, Some(params), budget),
+        None => client.query(cypher, Some(params)),
+    };
+    rows.map_err(|error| graph_error(&error)).map(|rows| {
+        rows.into_iter()
+            .map(|row| Value::Object(row.into_iter().collect()))
+            .collect()
+    })
 }
 
 fn graph_error(error: &impl std::fmt::Display) -> GraphQueryError {

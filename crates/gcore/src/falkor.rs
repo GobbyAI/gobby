@@ -103,6 +103,18 @@ impl GraphClient {
         parse_compact_response(response)
     }
 
+    /// Set the connection's I/O budget while keeping its configured server query timeout.
+    pub fn query_with_socket_budget(
+        &mut self,
+        cypher: &str,
+        params: Option<HashMap<String, String>>,
+        socket_budget: Duration,
+    ) -> anyhow::Result<Vec<Row>> {
+        self.connection.set_read_timeout(Some(socket_budget))?;
+        self.connection.set_write_timeout(Some(socket_budget))?;
+        self.query(cypher, params)
+    }
+
     /// The underlying Redis connection, for store commands outside `GRAPH.QUERY`.
     pub(crate) fn redis(&mut self) -> &mut Connection {
         &mut self.connection
