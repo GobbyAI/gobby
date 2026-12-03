@@ -545,11 +545,17 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
     let mut expected = Vec::new();
     for row in NATIVE_ROUTES {
         let route = format!("{} {}", row.method, row.path);
+        // Written out here, so a widened manifest row fails this test.
+        let callers: &[CallerClass] = match row.path {
+            "/api/config/effective" | "/api/runtime/config" => &[CallerClass::ApiKey],
+            "/api/runtime/handshake" => &[CallerClass::ApiKey, CallerClass::Agent],
+            path => panic!("no caller classes pinned for {path}"),
+        };
         for caller in admitted_callers() {
             let class = caller.class();
             let presented = admitted_parts(row, false, Some(Admission::Admitted(caller)));
             actual.push((format!("{route} {class:?}"), claims(&family, &presented)));
-            expected.push((format!("{route} {class:?}"), row.callers.contains(&class)));
+            expected.push((format!("{route} {class:?}"), callers.contains(&class)));
         }
         // The handshake claims a refused admission, so the door answers it (R25).
         let handshake = row.path == "/api/runtime/handshake";
@@ -574,7 +580,7 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
                 "key header, an agent admitted",
                 true,
                 Some(Admission::Admitted(agent.clone())),
-                row.callers.contains(&CallerClass::Agent),
+                callers.contains(&CallerClass::Agent),
             ),
         ];
         for (label, key_header, admitted, claimed) in unadmitted {
