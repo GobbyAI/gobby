@@ -380,6 +380,20 @@ impl FilesHome {
         }
     }
 
+    #[cfg(test)]
+    fn write_stream_before_publish(
+        &self,
+        rel: &RelPath,
+        src: impl Read,
+        limit: u64,
+        cancel: &Cancel,
+        before_publish: impl FnOnce(Identity) -> Result<(), FilesHomeError>,
+    ) -> Result<Published, FilesHomeError> {
+        let published = self.write_stream(rel, src, limit, cancel)?;
+        before_publish(published.identity)?;
+        Ok(published)
+    }
+
     /// Unlinks `rel` only when it still names the object `expected` identifies.
     pub fn unlink_if(&self, rel: &RelPath, expected: Identity) -> Result<Unlinked, FilesHomeError> {
         #[cfg(unix)]

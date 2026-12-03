@@ -766,6 +766,52 @@ fn a_name_replaced_after_the_rename_reports_replaced() {
     );
 }
 
+#[test]
+fn publication_interrupted_at_rename_has_a_durable_identity_receipt() -> Result<(), FilesHomeError>
+{
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let raw = rel("output.raw");
+    let receipt = rel("output.identity");
+    let writer = FilesHome::hold(&root)?;
+    let interrupted = FilesHome::hold_hooked(
+        &root,
+        once_at(Point::AfterRename, || {
+            std::panic::resume_unwind(Box::new(()))
+        }),
+    )?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        interrupted.write_stream_before_publish(
+            &raw,
+            NEW_BYTES,
+            LIMIT,
+            &Cancel::new(),
+            |identity| {
+                let record = format!("{}:{}", identity.dev, identity.ino);
+                let published =
+                    writer.write_stream(&receipt, record.as_bytes(), LIMIT, &Cancel::new())?;
+                assert_eq!(published.durability, Durability::Complete);
+                Ok(())
+            },
+        )
+    }));
+    assert!(result.is_err(), "fixture must stop after the raw rename");
+
+    let recovered = FilesHome::hold(&root)?;
+    let raw_file = recovered.open_read(&raw)?;
+    let recorded = recovered.open_read(&receipt);
+    assert!(
+        recorded.is_ok(),
+        "renamed raw file must already have its receipt: {recorded:?}"
+    );
+    let mut text = String::new();
+    recorded?.get().read_to_string(&mut text)?;
+    let identity = raw_file.identity();
+    assert_eq!(text, format!("{}:{}", identity.dev, identity.ino));
+    assert_eq!(recovered.unlink_if(&raw, identity)?, Unlinked::Removed);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Symlinks, special files and hard links.
 // ---------------------------------------------------------------------------------------------
