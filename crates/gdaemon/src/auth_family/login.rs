@@ -79,7 +79,9 @@ where
         if let Some(retry_after) = self.limiter.retry_after(&client_id) {
             return lockout_response(retry_after);
         }
-        let user_id = match self.verify(&request.email, &request.password).await {
+        let verified =
+            verify_password(&self.pool, &self.kdf, &request.email, &request.password).await;
+        let user_id = match verified {
             Ok(Some(user_id)) => user_id,
             Ok(None) => {
                 self.limiter.record_failure(&client_id);
@@ -117,54 +119,63 @@ where
         );
         response
     }
+}
 
-    /// `AuthService.verify_password`: the id of the user whose stored hash `password`
-    /// matches. An email `normalize_user_email` refuses, or one no user holds, is checked
-    /// against the dummy hash, so it costs the same derivation as a wrong password.
-    ///
-    /// # Errors
-    ///
-    /// The user lookup failed.
-    async fn verify(&self, email: &str, password: &str) -> anyhow::Result<Option<String>> {
-        let user = match normalize_user_email(email) {
-            Some(email) => self.user_by_email(email).await?,
-            None => None,
-        };
-        let stored_hash = user
-            .as_ref()
-            .map_or(DUMMY_PASSWORD_HASH, |(_, hash)| hash.as_str())
-            .to_owned();
-        let kdf = Arc::clone(&self.kdf);
-        let password = password.to_owned();
-        // Argon2id is CPU-bound work, as Python runs it in `run_db`'s thread.
-        let matches = tokio::task::spawn_blocking(move || {
-            verify_password_hash_with(kdf.as_ref(), &password, &stored_hash)
-        })
-        .await?;
-        Ok(user.filter(|_| matches).map(|(user_id, _)| user_id))
-    }
+/// `AuthService.verify_password` (`src/gobby/servers/auth_service.py:739-747`), which login
+/// and `keys/bootstrap` both call: the id of the user whose stored hash `password` matches.
+/// An email `normalize_user_email` refuses, or one no user holds, is checked against the
+/// dummy hash, so it costs the same derivation as a wrong password.
+///
+/// # Errors
+///
+/// The user lookup failed.
+pub(super) async fn verify_password<K>(
+    pool: &Pool,
+    kdf: &Arc<K>,
+    email: &str,
+    password: &str,
+) -> anyhow::Result<Option<String>>
+where
+    K: PasswordKdf + Send + Sync + 'static,
+{
+    let user = match normalize_user_email(email) {
+        Some(email) => user_by_email(pool, email).await?,
+        None => None,
+    };
+    let stored_hash = user
+        .as_ref()
+        .map_or(DUMMY_PASSWORD_HASH, |(_, hash)| hash.as_str())
+        .to_owned();
+    let kdf = Arc::clone(kdf);
+    let password = password.to_owned();
+    // Argon2id is CPU-bound work, as Python runs it in `run_db`'s thread.
+    let matches = tokio::task::spawn_blocking(move || {
+        verify_password_hash_with(kdf.as_ref(), &password, &stored_hash)
+    })
+    .await?;
+    Ok(user.filter(|_| matches).map(|(user_id, _)| user_id))
+}
 
-    /// `LocalUserManager.get_by_email` after normalization: the id and stored hash of the
-    /// user whose email matches case-insensitively (`src/gobby/storage/users.py:113-119`).
-    async fn user_by_email(&self, email: &str) -> anyhow::Result<Option<(String, String)>> {
-        let client = self.pool.get().await?;
-        let row = tokio::time::timeout(
-            STATEMENT_TIMEOUT,
-            client.query_opt(
-                "SELECT id::text, password_hash FROM users WHERE lower(email) = lower($1) LIMIT 1",
-                &[&email],
-            ),
-        )
-        .await??;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let user_id: String = row.try_get(0)?;
-        // `User.from_row` stores `str(row["password_hash"])`, so a NULL is the text `None`,
-        // which no verification matches.
-        let hash: Option<String> = row.try_get(1)?;
-        Ok(Some((user_id, hash.unwrap_or_else(|| "None".to_owned()))))
-    }
+/// `LocalUserManager.get_by_email` after normalization: the id and stored hash of the user
+/// whose email matches case-insensitively (`src/gobby/storage/users.py:113-119`).
+async fn user_by_email(pool: &Pool, email: &str) -> anyhow::Result<Option<(String, String)>> {
+    let client = pool.get().await?;
+    let row = tokio::time::timeout(
+        STATEMENT_TIMEOUT,
+        client.query_opt(
+            "SELECT id::text, password_hash FROM users WHERE lower(email) = lower($1) LIMIT 1",
+            &[&email],
+        ),
+    )
+    .await??;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let user_id: String = row.try_get(0)?;
+    // `User.from_row` stores `str(row["password_hash"])`, so a NULL is the text `None`,
+    // which no verification matches.
+    let hash: Option<String> = row.try_get(1)?;
+    Ok(Some((user_id, hash.unwrap_or_else(|| "None".to_owned()))))
 }
 
 /// `normalize_user_email` (`src/gobby/identity.py:40-47`): the email stripped of Python's

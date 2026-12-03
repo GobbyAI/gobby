@@ -159,8 +159,8 @@ impl AuthSessions {
     }
 }
 
-/// `time` cut to whole microseconds.
-fn whole_micros(time: SystemTime) -> anyhow::Result<SystemTime> {
+/// `time` cut to whole microseconds, as a Python `datetime` holds it.
+pub(super) fn whole_micros(time: SystemTime) -> anyhow::Result<SystemTime> {
     let since = time.duration_since(UNIX_EPOCH)?;
     let micros = u64::try_from(since.as_micros())?;
     Ok(UNIX_EPOCH + Duration::from_micros(micros))

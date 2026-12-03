@@ -111,7 +111,7 @@ struct KeyList {
 /// `_issued_response`'s body (`src/gobby/servers/routes/api_keys.py:84-94`), in Python's key
 /// order.
 #[derive(Serialize)]
-struct Issued {
+pub(super) struct Issued {
     key: String,
     key_id: String,
     hint: Option<String>,
@@ -170,22 +170,13 @@ impl KeyRoutes {
             Err(answer) => return *answer,
         };
         let issued = match mint_owned(pool, &principal, &model.label).await {
-            Ok(Minted::Issued(issued)) => serde_json::to_string(&issued).map_err(Into::into),
+            Ok(Minted::Issued(issued)) => issued_response(&issued),
             Ok(Minted::NotOwned) => {
                 return json_response(StatusCode::FORBIDDEN, NOT_OWNED_BODY.to_owned());
             }
             Err(error) => Err(error),
         };
-        match issued {
-            Ok(text) => {
-                let mut response = json_response(StatusCode::OK, text);
-                response
-                    .headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                response
-            }
-            Err(error) => global_handler_answer("POST", KEYS_PATH, &error),
-        }
+        issued.unwrap_or_else(|error| global_handler_answer("POST", KEYS_PATH, &error))
     }
 
     /// Answer one `DELETE /api/auth/keys/{key_id}` for the decoded path segment `key_id`:
@@ -261,7 +252,7 @@ impl Unresolved {
 }
 
 /// `str(uuid.UUID(text.strip()))`, with Python's `ValueError` as an error.
-fn canonical_uuid(text: &str) -> anyhow::Result<String> {
+pub(super) fn canonical_uuid(text: &str) -> anyhow::Result<String> {
     python_uuid(py_strip(text)).context("badly formed hexadecimal UUID string")
 }
 
@@ -333,9 +324,27 @@ async fn mint_owned(pool: &Pool, principal: &Principal, label: &str) -> anyhow::
     if owner != principal.user_id {
         return Ok(Minted::NotOwned);
     }
+    mint_key(&client, &principal.user_id, &machine, label)
+        .await
+        .map(Minted::Issued)
+}
+
+/// `ApiKeyManager.mint` (`src/gobby/storage/api_keys.py:71-91`) as one autocommit statement:
+/// a new key for `user_id` on `machine_id`, storing the key's hash and hint, never the key.
+///
+/// # Errors
+///
+/// An id that is not a UUID, or a statement that fails.
+pub(super) async fn mint_key(
+    client: &deadpool_postgres::Client,
+    user_id: &str,
+    machine_id: &str,
+    label: &str,
+) -> anyhow::Result<Issued> {
     let plaintext = api_key_format::generate();
     let id = Uuid::new_v4().to_string();
-    let user = canonical_uuid(&principal.user_id)?;
+    let user = canonical_uuid(user_id)?;
+    let machine = canonical_uuid(machine_id)?;
     let row = tokio::time::timeout(
         STATEMENT_TIMEOUT,
         client.query_one(
@@ -353,13 +362,27 @@ async fn mint_owned(pool: &Pool, principal: &Principal, label: &str) -> anyhow::
         ),
     )
     .await??;
-    Ok(Minted::Issued(Issued {
+    Ok(Issued {
         key: plaintext,
         key_id: row.try_get(0)?,
         hint: row.try_get(1)?,
         user_id: row.try_get(2)?,
         machine_id: row.try_get(3)?,
-    }))
+    })
+}
+
+/// `_issued_response` (`src/gobby/servers/routes/api_keys.py:84-94`): 200 with the issued
+/// body and `Cache-Control: no-store`.
+///
+/// # Errors
+///
+/// The body did not serialize.
+pub(super) fn issued_response(issued: &Issued) -> anyhow::Result<Response<Body>> {
+    let mut response = json_response(StatusCode::OK, serde_json::to_string(issued)?);
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// `ApiKeyManager.revoke` (`src/gobby/storage/api_keys.py:100-113`) for a canonical `key_id`:
