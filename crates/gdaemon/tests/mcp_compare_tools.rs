@@ -692,15 +692,17 @@ async fn whole_family_comparison_has_no_per_tool_ledger_key() {
 
 #[tokio::test]
 async fn rest_reads_take_one_admit_and_skip_the_policy_for_an_unmarked_key() {
-    rest_read(false).await;
+    assert_eq!(rest_read(false).await, Outcome::Diff);
 }
 
 #[tokio::test]
 async fn rest_answers_while_the_native_read_is_hanging() {
-    rest_read(true).await;
+    assert_eq!(rest_read(true).await, Outcome::NativeError);
 }
 
-async fn rest_read(hangs: bool) {
+/// One unmarked REST read of the Compare tool through the call entry, then the same call id
+/// again. Returns the read's recorded outcome.
+async fn rest_read(hangs: bool) -> Outcome {
     let fixture = Fixture::with_hanging_native(hangs).await;
     let mut request = axum::http::Request::post("/api/mcp/tools/call")
         .header("authorization", bearer_key())
@@ -755,14 +757,6 @@ async fn rest_read(hangs: bool) {
     .expect("REST must serve the Python answer while the native read hangs");
     assert_eq!(answer.result, json!({"ok": "python answer"}));
     let record = fixture.wait_for_record().await;
-    assert_eq!(
-        record.outcome,
-        if hangs {
-            Outcome::NativeError
-        } else {
-            Outcome::Diff
-        }
-    );
     let mut events = fixture.trace.take();
     events[1..].sort_by_key(|(name, _)| *name == "complete");
     assert_eq!(
@@ -786,6 +780,7 @@ async fn rest_read(hangs: bool) {
     assert_eq!(duplicate.result["error_code"], "DUPLICATE_CALL_ID");
     assert!(fixture.trace.take().is_empty());
     assert_eq!(registry.held(&scope), 1);
+    record.outcome
 }
 
 /// Each record's outcome and detail, sorted.
