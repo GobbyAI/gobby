@@ -8,7 +8,7 @@
 //! next verification. [`ensure_capability_signing_key`] creates an absent key and
 //! never replaces an existing one.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// File name of the signing key inside Gobby home.
 pub const CAPABILITY_SIGNING_KEY_FILENAME: &str = "capability_signing_key";
@@ -83,7 +83,8 @@ pub fn read_capability_signing_key(
 /// refused instead of silently rotating live credentials. Concurrent creators all
 /// return the one published key. `gobby_home` itself is never created, and no key is
 /// created in a home that another user owns, that group or other can write to, or that
-/// another user could move.
+/// another user could move. A `gobby_home` that is relative or contains `..` is refused even
+/// when it holds a key.
 pub fn ensure_capability_signing_key(
     gobby_home: &Path,
 ) -> Result<CapabilitySigningKey, SigningKeyUnavailable> {
@@ -96,6 +97,15 @@ fn ensure_capability_signing_key_with(
     gobby_home: &Path,
     after_check: impl FnOnce(),
 ) -> Result<CapabilitySigningKey, SigningKeyUnavailable> {
+    // The sandbox policy removes `..` before it resolves symlinks and leaves a relative path
+    // relative, so it could deny another directory than the one the key is in.
+    if !gobby_home.is_absolute()
+        || gobby_home
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
+        return Err(SigningKeyUnavailable);
+    }
     #[cfg(unix)]
     {
         // A dangling symlink counts as present, and a failed lookup is not an absent key.
@@ -158,7 +168,8 @@ fn open_home(gobby_home: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(home)
 }
 
-/// Refuse a path that a user other than root and `uid` could make name something else.
+/// Refuse an absolute path that a user other than root and `uid` could make name something
+/// else.
 ///
 /// Every step from `/` down is checked before the next is resolved through it, and a
 /// symlink's target is checked the same way, so a checked step stays what it was.
@@ -168,9 +179,9 @@ fn refuse_movable(path: &Path, uid: libc::uid_t) -> std::io::Result<()> {
 
     use crate::files_home::{check_ancestor, sys};
 
-    let path = std::path::absolute(path)?;
-    let steps: Vec<&Path> = path.ancestors().collect();
-    for step in steps.into_iter().rev() {
+    let mut step = PathBuf::new();
+    for component in path.components() {
+        step.push(component);
         let name = sys::c_name(step.as_os_str().as_bytes())?;
         let mut status = sys::stat_at(libc::AT_FDCWD, &name)?;
         let is_symlink = status.st_mode & libc::S_IFMT == libc::S_IFLNK;
@@ -180,8 +191,8 @@ fn refuse_movable(path: &Path, uid: libc::uid_t) -> std::io::Result<()> {
         }
         check_ancestor(&status, uid).map_err(|_| std::io::ErrorKind::PermissionDenied)?;
         if is_symlink {
-            let directory = step.parent().unwrap_or(step);
-            refuse_movable(&directory.join(std::fs::read_link(step)?), uid)?;
+            let directory = step.parent().unwrap_or(&step);
+            refuse_movable(&directory.join(std::fs::read_link(&step)?), uid)?;
         }
     }
     Ok(())
@@ -192,23 +203,26 @@ fn refuse_movable(path: &Path, uid: libc::uid_t) -> std::io::Result<()> {
 #[cfg(unix)]
 fn open_staging_directory(home: &std::os::fd::OwnedFd) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::PermissionsExt as _;
 
     use crate::files_home::sys;
 
     let home = home.as_raw_fd();
-    let created = match sys::mkdir_at(home, STAGING_DIRECTORY) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(error) => return Err(error),
-    };
+    match sys::mkdir_at(home, STAGING_DIRECTORY) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    // A restrictive umask can take owner bits from the directory, and one left without them
+    // would refuse every later call. It gets them back, or is removed when it cannot be opened.
     let staging = sys::open_at(home, STAGING_DIRECTORY, sys::DIRECTORY_FLAGS, 0);
-    if created && staging.is_err() {
-        // A restrictive umask made it unusable; left behind, it would refuse every later call.
+    if matches!(&staging, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied) {
         let _ = sys::unlink_at(home, STAGING_DIRECTORY, libc::AT_REMOVEDIR);
     }
     let staging = staging?;
     refuse_shared(&staging, 0o077)?;
-    Ok(staging)
+    let staging = std::fs::File::from(staging);
+    staging.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    Ok(staging.into())
 }
 
 /// Refuse a directory that another user owns or that has any of the `shared` mode bits.
