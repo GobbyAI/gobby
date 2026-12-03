@@ -893,6 +893,28 @@ async fn bridged_binary_claim_and_unclaimed_opcode() {
 }
 
 #[tokio::test]
+async fn bridged_binary_subscription_controls_get_broker_replies() {
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
+    let (mut public, mut leg) = fixture.keyed(false).await;
+    let cases = [
+        ("subscribe", "subscribe_success", json!(["fixture_event"])),
+        ("unsubscribe", "unsubscribe_success", json!([])),
+    ];
+    for (kind, reply_type, reply_events) in cases {
+        let request = json!({"type": kind, "events": ["fixture_event"]});
+        public
+            .send(Message::binary(request.to_string().into_bytes()))
+            .await;
+        let reply = tokio::select! {
+            reply = public.text("binary subscription reply") => reply,
+            _ = leg.next("unexpected subscription relay") => panic!("subscription control reached the private connection"),
+        };
+        let reply: Value = serde_json::from_str(&reply).expect("subscription reply JSON");
+        assert_eq!(reply, json!({"type": reply_type, "events": reply_events}));
+    }
+}
+
+#[tokio::test]
 async fn bridged_broadcast_starts_after_welcome() {
     let mut fixture = BridgeFixture::start(RouteBackend::Native, false).await;
     let (mut public, mut leg) = fixture.keyed_before_welcome().await;
