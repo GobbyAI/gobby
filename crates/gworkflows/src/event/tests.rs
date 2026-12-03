@@ -1,0 +1,241 @@
+use std::fs;
+use std::path::Path;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use time::{Date, Month};
+
+use super::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
+use crate::definitions::{ElicitationAction, PermissionDecision};
+
+fn field<T: DeserializeOwned>(value: &Value, key: &str) -> T {
+    serde_json::from_value(value[key].clone()).unwrap_or_else(|error| panic!("{key}: {error}"))
+}
+
+fn event_from(
+    spec: &Value,
+    platform_session: Option<&str>,
+    project: Option<&str>,
+    cwd: Option<&str>,
+) -> HookEvent {
+    let event = spec["type"].as_str().expect("event type");
+    let source = spec["source"].as_str().unwrap_or("claude");
+    let mut metadata: Map<String, Value> = field::<Option<_>>(spec, "metadata").unwrap_or_default();
+    if let Some(id) = platform_session {
+        metadata.insert("_platform_session_id".into(), json!(id));
+    }
+    HookEvent {
+        event_type: HookEventType::from_wire(event)
+            .unwrap_or_else(|| panic!("unknown event {event}")),
+        session_id: "11111111-1111-4111-8111-111111111111".into(),
+        source: SessionSource::from_wire(source)
+            .unwrap_or_else(|| panic!("unknown source {source}")),
+        timestamp: Date::from_calendar_date(2026, Month::November, 19)
+            .unwrap()
+            .with_hms(12, 0, 0)
+            .unwrap()
+            .assume_utc(),
+        data: field::<Option<_>>(spec, "data").unwrap_or_default(),
+        metadata,
+        machine_id: None,
+        cwd: cwd.map(str::to_owned),
+        user_id: None,
+        project_id: project.map(str::to_owned),
+        task_id: None,
+        workflow_id: None,
+    }
+}
+
+fn response_from(value: &Value) -> HookResponse {
+    assert!(value.is_object(), "expected a response object: {value}");
+    let decision = value["decision"].as_str().unwrap_or("allow");
+    HookResponse {
+        decision: HookDecision::from_wire(decision).expect("response decision"),
+        context: field(value, "context"),
+        reason: field(value, "reason"),
+        display_content: field(value, "display_content"),
+        modified_input: field(value, "modified_input"),
+        auto_approve: field::<Option<_>>(value, "auto_approve").unwrap_or_default(),
+        permission_decision: match value["permission_decision"].as_str() {
+            Some("allow") => Some(PermissionDecision::Allow),
+            Some("deny") => Some(PermissionDecision::Deny),
+            None => None,
+            other => panic!("unknown permission decision {other:?}"),
+        },
+        updated_permissions: field(value, "updated_permissions"),
+        retry: field::<Option<_>>(value, "retry").unwrap_or_default(),
+        watch_paths: field(value, "watch_paths"),
+        worktree_path: field(value, "worktree_path"),
+        elicitation_action: match value["elicitation_action"].as_str() {
+            Some("accept") => Some(ElicitationAction::Accept),
+            Some("decline") => Some(ElicitationAction::Decline),
+            Some("cancel") => Some(ElicitationAction::Cancel),
+            None => None,
+            other => panic!("unknown elicitation action {other:?}"),
+        },
+        elicitation_content: field(value, "elicitation_content"),
+        elicitation_error: field(value, "elicitation_error"),
+        metadata: field::<Option<_>>(value, "metadata").unwrap_or_default(),
+        context_parts: field::<Option<_>>(value, "context_parts").unwrap_or_default(),
+        ..HookResponse::default()
+    }
+}
+
+fn response_fields(response: &HookResponse) -> Map<String, Value> {
+    let Value::Object(fields) = json!({
+        "decision": response.decision.as_str(),
+        "context": response.context,
+        "context_parts": response.context_parts,
+        "metadata": response.metadata,
+        "modified_input": response.modified_input,
+        "display_content": response.display_content,
+        "reason": response.reason,
+        "permission_decision": response.permission_decision.map(|value| match value {
+            PermissionDecision::Allow => "allow", PermissionDecision::Deny => "deny",
+        }),
+        "retry": response.retry,
+        "watch_paths": response.watch_paths,
+        "worktree_path": response.worktree_path,
+        "elicitation_action": response.elicitation_action.map(|value| match value {
+            ElicitationAction::Accept => "accept", ElicitationAction::Decline => "decline", ElicitationAction::Cancel => "cancel",
+        }),
+        "elicitation_content": response.elicitation_content,
+        "elicitation_error": response.elicitation_error,
+        "auto_approve": response.auto_approve,
+        "updated_permissions": response.updated_permissions,
+    }) else {
+        unreachable!("projection is an object")
+    };
+    fields
+}
+
+fn assert_response(raw: &Value, defaults: &Map<String, Value>, case_id: &Value) {
+    let mut fields = response_fields(&response_from(raw));
+    fields.retain(|key, value| defaults.get(key) != Some(value));
+    assert_eq!(Value::Object(fields), *raw, "case {case_id}");
+}
+
+#[test]
+fn corpus_events_round_trip() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/rules/cases");
+    let mut paths: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    let defaults = response_fields(&HookResponse::default());
+    let (mut events, mut sequences, mut finals, mut passes) = (0, 0, 0, 0);
+    for path in paths {
+        let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let cases = document["cases"].as_array().expect("rule corpus cases");
+        for case in cases {
+            let sequence = case["sequence"].as_array().into_iter().flatten();
+            for (index, spec) in std::iter::once(&case["event"]).chain(sequence).enumerate() {
+                let event = event_from(spec, None, None, None);
+                assert_eq!(
+                    json!(event.event_type.as_str()),
+                    spec["type"],
+                    "case {}",
+                    case["id"]
+                );
+                assert_eq!(
+                    event.source.as_str(),
+                    spec["source"].as_str().unwrap_or("claude")
+                );
+                assert_eq!(
+                    json!(event.data),
+                    spec.get("data").cloned().unwrap_or_else(|| json!({}))
+                );
+                assert_eq!(
+                    json!(event.metadata),
+                    spec.get("metadata").cloned().unwrap_or_else(|| json!({}))
+                );
+                events += 1;
+                sequences += usize::from(index > 0);
+            }
+            assert_response(&case["expect"]["response"], &defaults, &case["id"]);
+            finals += 1;
+            for pass in case["expect"]["passes"].as_array().into_iter().flatten() {
+                if let Some(response) = pass.get("response") {
+                    assert_response(response, &defaults, &case["id"]);
+                    passes += 1;
+                }
+            }
+        }
+    }
+    assert!(events > 0 && finals > 0 && sequences > 0 && passes > 0);
+}
+
+#[test]
+fn rejects_invalid_wire_discriminants() {
+    assert_eq!(
+        HookEventType::from_wire("before_tool"),
+        Some(HookEventType::BeforeTool)
+    );
+    assert_eq!(
+        HookEventType::from_wire("pre_model_switch"),
+        Some(HookEventType::PreModelSwitch)
+    );
+    assert_eq!(
+        SessionSource::from_wire("unknown"),
+        Some(SessionSource::Unknown)
+    );
+    assert_eq!(HookDecision::from_wire("ask"), Some(HookDecision::Ask));
+    assert_eq!(HookEventType::from_wire("BeforeTool"), None);
+    assert_eq!(SessionSource::from_wire("fixture-unknown-source"), None);
+    assert_eq!(HookDecision::from_wire("approve"), None);
+}
+
+#[test]
+fn event_context_and_response_contributors_preserve_the_base_contract() {
+    let part = |label: &str, text: &str| (label.to_owned(), text.to_owned());
+    let mut response = HookResponse {
+        context: Some("original".into()),
+        ..HookResponse::default()
+    };
+    response.add_context([part("tail", "last"), part("empty", "")], false);
+    response.add_context([part("head", "first")], true);
+    assert_eq!(
+        response.context.as_deref(),
+        Some("first\n\noriginal\n\nlast")
+    );
+    assert_eq!(
+        response.context_contributors(),
+        [
+            part("head", "first"),
+            part("response.context", "original"),
+            part("tail", "last")
+        ]
+    );
+    let same_context = HookResponse {
+        context: response.context.clone(),
+        ..HookResponse::default()
+    };
+    assert_eq!(
+        response, same_context,
+        "contributor metadata is outside semantic equality"
+    );
+    response.context = Some("replaced directly".into());
+    assert_eq!(
+        response.context_contributors(),
+        [part("response.context", "replaced directly")]
+    );
+
+    let event = event_from(
+        &json!({"type": "setup", "metadata": {"fixture": 1}}),
+        Some("platform"),
+        Some("project"),
+        Some("/checkout"),
+    );
+    assert_eq!(event.session_id, "11111111-1111-4111-8111-111111111111");
+    assert_eq!(event.metadata["fixture"], json!(1));
+    assert_eq!(event.metadata["_platform_session_id"], json!("platform"));
+    assert_eq!(event.project_id.as_deref(), Some("project"));
+    assert_eq!(event.cwd.as_deref(), Some("/checkout"));
+    assert_eq!(
+        event.timestamp.to_calendar_date(),
+        (2026, Month::November, 19)
+    );
+    assert_eq!(event.timestamp.hour(), 12);
+}
