@@ -23,6 +23,8 @@ time = "0.3"
 
 [dev-dependencies]
 serde = "1"
+gobby-assets = { path = "../gassets" }
+gobby-templates = { path = "../gtpl" }
 gobby-test-support = { path = "../gtest-support" }
 tokio = { version = "1", features = ["macros", "rt"] }
 tracing-subscriber = "0.3"

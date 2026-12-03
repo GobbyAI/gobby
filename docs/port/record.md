@@ -4262,6 +4262,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   - worker-safety/no-quoted-ps-shim.yaml: `rules.no-quoted-ps-shim.effects[0].command_pattern`
 - Shared file changed, approved by the coordinator (gobby#23088, 2026-12-03): .config/nextest.toml runs `every_rule_pattern_compiles` and `changed_patterns_preserve_consumer_observables` with no sibling test (`threads-required`). Each runs the Python proof generator for longer than the 10 s `leak-timeout`, so on macOS a test spawned beside one could read as leaky. No timeout is raised. Remove the override with the proof harness.
 - Remove the generated `docs/port/regex-prepared-baseline.json` and its proof harness with the regex audit at the end of the port. The fixture header records the original base SHA and regeneration command. For a deliberate rule-pattern change, refresh the audit from the intended baseline checkout and regenerate the fixture.
+- The coordinator accepted TPL's public rule and variable publication APIs and full-agent YAML validation for the pair 7–8 loader and parser pins in plan lines 15, 37, 61 and 89 (gobby#23088, Dec 3 2026). The independently verified TPL pin is `ac3cd717f37483234cf59d0128af822d5a370ffc`. The tests observe persisted rows after publication and nested `step_workflow` and selector validation through the full agent schema.
 
 <!-- gport:end debt:RULE-1A -->
 
@@ -7439,7 +7440,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### RULE-1A
 
 <!-- gport:kept found:RULE-1A -->
-- Not fixed, by the operator's order to stop fixing Python: `_positional_checkout_is_path` (src/gobby/hooks/_normalization_git.py:198) gives its `git ls-files` call 1 second and returns `None` when the call times out, where a completed call returns `true` or `false`. This is the suspected cause, not proven, of one `test_python_normalizer_replays_fixture_vectors` failure on a loaded host on 2026-12-03 (vector `fixture-_normalization_git._positional_checkout_is_path-missing`, expected `false`). The test passed alone and in the next run of the file.
+- Not fixed, by the operator's order to stop fixing Python: `_positional_checkout_is_path` (src/gobby/hooks/_normalization_git.py:198) gives its `git ls-files` call 1 second and returns `None` when the call times out. Git exit statuses 0 and 1 yield `true` and `false` respectively. This is the suspected cause, not proven, of one `test_python_normalizer_replays_fixture_vectors` failure on a loaded host on 2026-12-03 (vector `fixture-_normalization_git._positional_checkout_is_path-missing`, expected `false`). The test passed alone and in the next run of the file.
 <!-- gport:end found:RULE-1A -->
 
 ### RULE-N1

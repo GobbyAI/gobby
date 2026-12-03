@@ -2788,7 +2788,9 @@ name = "gobby-workflows"
 version = "0.5.0"
 dependencies = [
  "fancy-regex",
+ "gobby-assets",
  "gobby-core",
+ "gobby-templates",
  "gobby-test-support",
  "regex",
  "serde",
