@@ -61,6 +61,9 @@ pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {
 #[cfg(feature = "ai")]
 pub mod ai;
 
+#[cfg(feature = "hook-ledger")]
+pub mod hook_ledger;
+
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
