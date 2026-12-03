@@ -602,7 +602,8 @@ impl Dialer {
     /// process's calls (stdio_proxy.py:245-280). A call that waited behind a recovery
     /// which already renewed the credential reuses it without another handshake. Returns
     /// the renewed credential headers for one resend, or the final answer: the typed
-    /// blocker, or the cancelled answer.
+    /// blocker (including a renewed credential that cannot be reloaded), or the
+    /// cancelled answer.
     fn rehandshake(
         &self,
         base: &str,
@@ -652,11 +653,15 @@ impl Dialer {
                     Err(error) => {
                         transport_failure(ureq::ErrorKind::Io, is_timeout(&error)).to_owned()
                     }
-                    Ok(_) if status == 200 => {
-                        let renewed = auth_headers()?;
-                        self.cached()?.auth = renewed.clone();
-                        return Ok(Ok(renewed));
-                    }
+                    // A failed reload is typed and bounded: the answer names no cause or path,
+                    // and no credential falls back for the resend.
+                    Ok(_) if status == 200 => match auth_headers() {
+                        Ok(renewed) => {
+                            self.cached()?.auth = renewed.clone();
+                            return Ok(Ok(renewed));
+                        }
+                        Err(_) => "CredentialReloadError".to_owned(),
+                    },
                     Ok(text) => error_code(&text).unwrap_or_else(|| format!("HTTP {status}")),
                 }
             }
