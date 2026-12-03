@@ -12586,6 +12586,14 @@
         "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
       },
       {
+        "config": "{\"enabled\": Infinity, \"enabled\": true}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"enabled\": -Infinity, \"enabled\": true}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
         "config": "{\"enabled\": 1e999, \"enabled\": true}",
         "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
       }

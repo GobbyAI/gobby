@@ -472,24 +472,40 @@ fn config_reads_the_values_python_accepts() -> Result<()> {
 
 /// Python reads a lone surrogate escape in a string, and never checks a repeated key's
 /// earlier value. Native refuses the JSON text itself: a lone surrogate has no UTF-8 form,
-/// and `NaN` and an overflowing float are no numbers it reads, wherever they stand.
+/// and `NaN`, an infinity and an overflowing float are no numbers it reads, wherever they
+/// stand. Each refusal gives that reason and stands at that text.
 #[test]
 fn config_refuses_lone_surrogates_and_non_finite_numbers_python_accepts() -> Result<()> {
     let cases = vectors()?.python_config.accepted_only_by_python;
+    // The quote after the escape is where the reader misses the second surrogate.
+    let refusals = [
+        (r#"\ud800""#, "unexpected end of hex escape"),
+        ("NaN", "expected value"),
+        ("Infinity", "expected value"),
+        ("-Infinity", "invalid number"),
+        ("1e999", "number out of range"),
+    ];
     ensure!(
-        cases.len() == 3,
-        "a lone surrogate, NaN and an overflowing float are recorded"
+        cases.len() == refusals.len(),
+        "a lone surrogate, NaN, both infinities and an overflowing float are recorded"
     );
-    let differences: Vec<String> = cases
-        .into_iter()
-        .filter_map(|AcceptedConfig { config, normalized }| {
-            match serde_json::from_str::<ValidationDetectionConfig>(&config) {
-                Ok(_) => Some(format!("native accepts {config}, as Python: {normalized}")),
-                Err(error) if error.is_syntax() => None,
-                Err(error) => Some(format!("native reads {config}, then refuses it: {error}")),
-            }
-        })
-        .collect();
+    let mut differences = Vec::new();
+    for (AcceptedConfig { config, normalized }, (refused, reason)) in cases.iter().zip(refusals) {
+        let start = config
+            .find(refused)
+            .with_context(|| format!("{config} has no {refused}"))?;
+        match serde_json::from_str::<ValidationDetectionConfig>(config) {
+            Ok(_) => differences.push(format!("native accepts {config}, as Python: {normalized}")),
+            // Columns count from 1.
+            Err(error)
+                if error.to_string().starts_with(reason)
+                    && error.line() == 1
+                    && (start + 1..=start + refused.len()).contains(&error.column()) => {}
+            Err(error) => differences.push(format!(
+                "native refuses {config}: {error}, not {reason} at {refused}"
+            )),
+        }
+    }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
     Ok(())
 }

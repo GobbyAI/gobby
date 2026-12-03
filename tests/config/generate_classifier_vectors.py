@@ -722,6 +722,8 @@ REPEATED_KEY_CONFIGS: tuple[str, ...] = (
 PYTHON_ONLY_CONFIGS: tuple[str, ...] = (
     '{"recognized_wrappers": ["\\ud800"]}',
     '{"enabled": NaN, "enabled": true}',
+    '{"enabled": Infinity, "enabled": true}',
+    '{"enabled": -Infinity, "enabled": true}',
     '{"enabled": 1e999, "enabled": true}',
 )
 
