@@ -226,6 +226,65 @@ fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|index| (index % 251) as u8).collect()
 }
 
+#[test]
+fn directory_scan_pages_are_bounded_and_exact() {
+    let (_scratch, base) = scratch();
+    let root = private_root(&base);
+    let home = FilesHome::hold(&root).expect("trusted root");
+    let subtree = rel("cron");
+    home.ensure_dir(&subtree).expect("create cron directory");
+    for name in ["first", "second", "third", "fourth", "fifth"] {
+        fs::create_dir(root.join("cron").join(name)).expect("fixture directory");
+    }
+    let mut scan = home.scan_directory(&subtree).expect("hold scan");
+    let limit = std::num::NonZeroUsize::new(2).expect("nonzero page limit");
+    let first = home
+        .next_directory_page(&mut scan, limit)
+        .expect("first page");
+    assert_eq!(first.names.len(), 2);
+    assert!(!first.complete);
+    let second = home
+        .next_directory_page(&mut scan, limit)
+        .expect("second page");
+    assert_eq!(second.names.len(), 2);
+    assert!(!second.complete);
+    let last = home
+        .next_directory_page(&mut scan, limit)
+        .expect("last page");
+    assert_eq!(last.names.len(), 1);
+    assert!(last.complete);
+    let mut names = [first.names, second.names, last.names].concat();
+    names.sort();
+    assert_eq!(names, ["fifth", "first", "fourth", "second", "third"]);
+}
+
+#[test]
+fn directory_scan_refuses_replaced_anchors() {
+    for replace_root in [false, true] {
+        let (_scratch, base) = scratch();
+        let root = private_root(&base);
+        let home = FilesHome::hold(&root).expect("trusted root");
+        let subtree = rel("cron");
+        home.ensure_dir(&subtree).expect("create cron directory");
+        let mut scan = home.scan_directory(&subtree).expect("hold scan");
+        let directory = if replace_root {
+            root.clone()
+        } else {
+            root.join("cron")
+        };
+        fs::rename(&directory, directory.with_extension("original")).expect("move original");
+        dir_with_mode(&directory, 0o700);
+        if replace_root {
+            dir_with_mode(&root.join("cron"), 0o700);
+        }
+        let limit = std::num::NonZeroUsize::new(1).expect("nonzero page limit");
+        assert!(matches!(
+            home.next_directory_page(&mut scan, limit),
+            Err(FilesHomeError::IdentityChanged)
+        ));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The writer boundary at hold.
 // ---------------------------------------------------------------------------------------------

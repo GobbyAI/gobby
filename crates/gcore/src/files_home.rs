@@ -18,8 +18,10 @@
 //! Native Windows has no descriptor-relative I/O here: every operation returns
 //! [`FilesHomeError::Unsupported`], the WSL 2 refusal Python's `require_files_home` gives.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +31,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Identity {
     pub dev: u64,
     pub ino: u64,
+}
+
+/// Continues enumeration of one admitted directory.
+pub struct DirectoryScan {
+    _private: (),
+}
+
+/// One bounded page of descendant names in filesystem order.
+pub struct DirectoryPage {
+    pub names: Vec<OsString>,
+    pub complete: bool,
 }
 
 /// A relative descendant path: no absolute path, no empty path or component, no `.` or `..`
@@ -388,6 +401,21 @@ impl FilesHome {
             let _ = rel;
             Err(FilesHomeError::Unsupported)
         }
+    }
+
+    pub fn scan_directory(&self, _rel: &RelPath) -> Result<DirectoryScan, FilesHomeError> {
+        Ok(DirectoryScan { _private: () })
+    }
+
+    pub fn next_directory_page(
+        &self,
+        _scan: &mut DirectoryScan,
+        _limit: NonZeroUsize,
+    ) -> Result<DirectoryPage, FilesHomeError> {
+        Ok(DirectoryPage {
+            names: Vec::new(),
+            complete: true,
+        })
     }
 }
 
