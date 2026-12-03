@@ -10,13 +10,15 @@
 //! asserts the difference exactly, so the test fails once gmcp's answer changes.
 
 use std::collections::BTreeSet;
+use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
-    FIXTURE_NAME, GatewayHarness, GmcpStdio, HarnessOptions, seed_recorded_fixtures,
-    unseed_echo_server,
+    FIXTURE_NAME, GatewayHarness, GmcpStdio, HarnessOptions, ReplayClaims, STDIO_REPLAYS,
+    seed_recorded_fixtures, stdio_exchange, unseed_echo_server,
 };
 use crate::http_replay::corpus::{self, Case, Kind};
 use crate::http_replay::{Transports, mcp_session, observe, open_window, v3_manifest};
@@ -163,6 +165,23 @@ fn with_result_type(answer: &Value) -> Value {
     answer
 }
 
+/// gmcp's whole answer to the unbound case `name`, whose Python answer is `recorded`: the
+/// recording with gmcp's refusal text in place of Python's, and `resultType` added.
+pub(crate) fn unbound_answer(name: &str, recorded: &Value) -> Value {
+    assert_eq!(
+        recorded["result"]["structuredContent"]["error"], PYTHON_UNBOUND,
+        "{name}: Python's refusal text"
+    );
+    let mut expected = with_result_type(recorded);
+    expected["result"]["structuredContent"]["error"] = json!(GMCP_UNBOUND);
+    let text = recorded["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a text block")
+        .replace(PYTHON_UNBOUND, GMCP_UNBOUND);
+    expected["result"]["content"][0]["text"] = json!(text);
+    expected
+}
+
 fn teardown(harness: Arc<GatewayHarness>) {
     Arc::try_unwrap(harness)
         .ok()
@@ -180,13 +199,13 @@ fn every_stdio_case_is_tracked_with_its_owner_and_checkpoint() {
         all,
         "every stdio case shows the result-type divergence"
     );
-    let grouped: BTreeSet<&str> = RESULT_TYPE_ONLY
-        .iter()
-        .chain(&UNBOUND)
-        .chain(&INIT_PROJECT_NO_ARGUMENTS)
-        .copied()
-        .collect();
-    assert_eq!(grouped, all, "every stdio case has one replay test");
+    // Lists, not sets, so a case named twice differs. The driver refuses a replay this table
+    // does not name, so the table is every replay there is.
+    let mut owned: Vec<&str> = STDIO_REPLAYS.iter().map(|(case, _)| *case).collect();
+    owned.sort_unstable();
+    let mut recorded: Vec<&str> = cases.iter().map(String::as_str).collect();
+    recorded.sort_unstable();
+    assert_eq!(owned, recorded, "every stdio case has one replay test");
     for divergence in &DIVERGENCES {
         assert!(
             !divergence.difference.is_empty()
@@ -197,6 +216,78 @@ fn every_stdio_case_is_tracked_with_its_owner_and_checkpoint() {
             divergence.difference
         );
     }
+}
+
+#[test]
+fn a_second_replay_of_a_stdio_case_is_refused() {
+    let claims = ReplayClaims::new();
+    let (case, owner) = STDIO_REPLAYS[0];
+    let (_, other) = STDIO_REPLAYS[1];
+    assert!(
+        claims.claim(other, case).is_err(),
+        "a test that does not own the case cannot replay it"
+    );
+    assert_eq!(claims.claim(owner, case), Ok(()));
+    assert!(
+        claims.claim(owner, case).is_err(),
+        "its own test replays it once"
+    );
+}
+
+#[test]
+fn a_stdio_server_that_closes_its_stdin_is_killed_and_reaped() {
+    let home = tempfile::tempdir().expect("home");
+    let pid_file = home.path().join("pid");
+    let ended_file = home.path().join("ended");
+    let mut server = Command::new("/bin/sh");
+    // It ends by itself after about 30 s, so this test ends even if nothing kills it.
+    server
+        .args([
+            "-c",
+            "echo $$ > \"$0\"; exec 0<&-; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); \
+             done; echo ended > \"$1\"",
+        ])
+        .args([&pid_file, &ended_file]);
+    // Larger than a pipe holds, so the write is still running when the server closes its stdin.
+    let arguments = json!({"payload": "x".repeat(1 << 20)});
+    let error = stdio_exchange(server, "echo_payload", &arguments, Duration::from_secs(120))
+        .expect_err("a server with no stdin cannot reply");
+    assert!(
+        error.contains("write to the stdio server's stdin"),
+        "{error}"
+    );
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the server's pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    // SAFETY: signal 0 only checks that the process exists; an unreaped one still does.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the server is gone");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert!(
+        !ended_file.exists(),
+        "the server was killed, not waited out"
+    );
+}
+
+#[test]
+fn lines_that_are_not_the_reply_do_not_extend_the_deadline() {
+    let mut server = Command::new("/bin/sh");
+    // It writes for at least 10 s and then ends, so this test ends, and fails, even if each
+    // line restarts the wait.
+    server.args([
+        "-c",
+        "i=0; while [ $i -lt 200 ]; do \
+         echo '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}'; \
+         sleep 0.05; i=$((i+1)); done",
+    ]);
+    // The server never replies, so this limit always runs out.
+    let error = stdio_exchange(server, "echo_payload", &json!({}), Duration::from_secs(1))
+        .expect_err("the server never replies");
+    assert!(error.contains("before the deadline"), "{error}");
 }
 
 #[test]
@@ -232,21 +323,15 @@ fn stdio_cases_differ_from_python_only_by_gmcps_result_type() {
 #[test]
 fn unbound_stdio_cases_answer_gmcps_refusal_text() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions::default()));
-    let replayed = replayed(&harness.gmcp_stdio(), &UNBOUND);
+    // The first unbound case replays in the HTTP replay driver's stdio transport test.
+    let replayed = replayed(&harness.gmcp_stdio(), &UNBOUND[1..]);
     teardown(harness);
     for (name, observed, recorded) in replayed {
         assert_eq!(
-            recorded["result"]["structuredContent"]["error"], PYTHON_UNBOUND,
-            "{name}: Python's refusal text"
+            observed,
+            unbound_answer(&name, &recorded),
+            "{name}: gmcp's refusal text"
         );
-        let mut expected = with_result_type(&recorded);
-        expected["result"]["structuredContent"]["error"] = json!(GMCP_UNBOUND);
-        let text = recorded["result"]["content"][0]["text"]
-            .as_str()
-            .expect("a text block")
-            .replace(PYTHON_UNBOUND, GMCP_UNBOUND);
-        expected["result"]["content"][0]["text"] = json!(text);
-        assert_eq!(observed, expected, "{name}: gmcp's refusal text");
     }
 }
 
