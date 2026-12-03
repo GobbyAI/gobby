@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use gobby_core::degradation::redact_database_url;
 use gobby_core::postgres::connect_readwrite;
 use gobby_core::schema::{SchemaRunner, sweep_test_schemas as sweep_orphaned_test_schemas};
+use gobby_core::write_fence::WriteFence;
 use time::OffsetDateTime;
 use tokio::process::Child;
 
@@ -68,16 +69,19 @@ pub struct SweepLauncher {
     pub args: Vec<OsString>,
     /// The daemon's own database URL, which the child is pinned to.
     pub database_url: String,
+    /// The lease lifetime's write fence, which the child's drops run under.
+    pub fence: Option<WriteFence>,
 }
 
 impl SweepLauncher {
     /// The production launcher: [`sweep_program`] with [`sweep_args`], pinned to the
-    /// daemon's own `database_url`.
-    pub fn production(database_url: &str) -> io::Result<Self> {
+    /// daemon's own `database_url` and the lease lifetime's `fence`.
+    pub fn production(database_url: &str, fence: Option<WriteFence>) -> io::Result<Self> {
         Ok(Self {
             program: sweep_program()?,
             args: sweep_args(),
             database_url: database_url.to_owned(),
+            fence,
         })
     }
 
