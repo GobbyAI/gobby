@@ -227,3 +227,44 @@ def test_explicit_project_is_unresolvable_when_it_cannot_be_verified() -> None:
         json={"server_name": "github", "tool_name": "ping", "arguments": {}, "scope": "global"},
     )
     assert global_ok.status_code == 200
+
+
+def test_call_route_server_precheck_at_the_callers_scope() -> None:
+    """The call route answers a server its scope neither resolves nor holds as internal with
+    its 200 unknown body before dispatch, and dispatches a resolved server by its name."""
+    manager = RecordingManager(scoped_github_configs(), project_id=PROJECT_ID)
+    proxy = MagicMock()
+    proxy.call_tool = AsyncMock(return_value={"success": True, "result": {}})
+    internal = MagicMock()
+    internal.is_internal.side_effect = lambda name: name == "internal-only"
+    server = MagicMock()
+    server.mcp_manager = as_mcp(manager)
+    server.tool_proxy = proxy
+    server._internal_manager = internal
+    server._tools_handler = None
+    server._mcp_db_manager = None
+    server.session_manager = None
+    server.services = MagicMock()
+    server.services.database = None
+    client = _client(server)
+
+    def call(**names: str) -> dict[str, Any]:
+        body = {**names, "tool_name": "ping", "arguments": {}, "scope": "global"}
+        response = client.post("/api/mcp/tools/call", json=body)
+        assert response.status_code == 200
+        return cast(dict[str, Any], response.json())
+
+    assert call(server_name="missing") == {
+        "success": False,
+        "error": "Unknown MCP server: 'missing'",
+    }
+    assert call(server_id=FOREIGN_SERVER_ID) == {
+        "success": False,
+        "error": f"Unknown MCP server: '{FOREIGN_SERVER_ID}'",
+    }
+    proxy.call_tool.assert_not_awaited()
+
+    call(server_name="GitHub")
+    call(server_name="internal-only")
+    dispatched = [(c.args[0], c.kwargs["project_id"]) for c in proxy.call_tool.await_args_list]
+    assert dispatched == [("github", GLOBAL_PROJECT_ID), ("internal-only", GLOBAL_PROJECT_ID)]
