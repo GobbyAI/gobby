@@ -43,6 +43,7 @@ use crate::mcp_intercept::{
     CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, Probe, SESSION, api_key_owner, auth,
     bearer_key, json_response, send,
 };
+use crate::mcp_rest::{AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 const SERVER: &str = "fixture-compare";
@@ -50,6 +51,8 @@ const KEY: &str = "fixture-compare-key";
 const READ: &str = "read_sample";
 const WRITE: &str = "write_sample";
 const DEFAULT: &str = "default_sample";
+/// A read-only tool whose answer is the principal it runs under.
+const PRINCIPAL: &str = "principal_sample";
 
 #[derive(Default)]
 struct Trace(Mutex<Vec<(&'static str, Value)>>, bool);
@@ -69,7 +72,27 @@ struct Input {
     sample: String,
 }
 
-struct Family(Arc<Trace>);
+/// The fixture tools, with [`PRINCIPAL`] among them when the flag is set.
+struct Family(Arc<Trace>, bool);
+
+impl Family {
+    /// The read-only tool that answers with the principal its handler is given.
+    fn principal(&self) -> ToolDefinition {
+        let trace = Arc::clone(&self.0);
+        ToolDefinition::new(
+            PRINCIPAL,
+            "Native description.",
+            move |context: ToolContext, _input: Input| {
+                let trace = Arc::clone(&trace);
+                async move {
+                    trace.push("native", json!({"principal": context.principal}));
+                    Ok(json!({"principal": context.principal}))
+                }
+            },
+        )
+        .read_only(true)
+    }
+}
 
 impl ToolFamily for Family {
     fn server(&self) -> ToolServer {
@@ -93,11 +116,14 @@ impl ToolFamily for Family {
         ToolServer::new(
             SERVER,
             "Compare fixtures",
-            vec![
+            [
                 tool(READ).brief("Native description.").read_only(true),
                 tool(WRITE).read_only(false),
                 tool(DEFAULT),
-            ],
+            ]
+            .into_iter()
+            .chain(self.1.then(|| self.principal()))
+            .collect(),
         )
     }
 }
@@ -161,13 +187,19 @@ impl WorkerChannel for Worker {
 async fn endpoint_call(State(trace): State<Arc<Trace>>, bytes: Bytes) -> Response {
     let request: Value = serde_json::from_slice(&bytes).unwrap();
     trace.push("endpoint", request.clone());
+    // Python's request principal reads an API key as the operator.
+    let result = if request["tool_name"] == PRINCIPAL {
+        json!({"principal": "operator"})
+    } else {
+        json!({"ok": "python answer"})
+    };
     json_response(
         200,
         &json!({
             "compat": 1, "dispatched": true, "outcome_class": "executed", "result_type": "dict",
             "server_name": request["server_name"], "tool_name": request["tool_name"],
             "arguments": request["arguments"], "effective_session_id": CALLER_SESSION,
-            "project_id": CALLER_PROJECT, "result": {"ok": "python answer"},
+            "project_id": CALLER_PROJECT, "result": result,
         }),
     )
 }
@@ -264,16 +296,27 @@ struct Fixture {
     _worker: ExchangeDriver,
     _endpoint: tokio::task::JoinHandle<()>,
     _status: watch::Sender<BackendStatus>,
+    _credentials: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn new() -> Self {
-        Self::with_hanging_native(false).await
+        Self::built(false, false).await
     }
 
     async fn with_hanging_native(hangs: bool) -> Self {
+        Self::built(hangs, false).await
+    }
+
+    /// The fixture with [`PRINCIPAL`] registered and compared too.
+    async fn with_principal_tool() -> Self {
+        Self::built(false, true).await
+    }
+
+    async fn built(hangs: bool, principal: bool) -> Self {
         let trace = Arc::new(Trace(Mutex::default(), hangs));
-        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&trace)))]).unwrap();
+        let registry =
+            ToolRegistry::new(vec![Box::new(Family(Arc::clone(&trace), principal))]).unwrap();
         let read_schema = registry.tool(SERVER, READ).unwrap().input_schema().clone();
         // One stand-in serves the endpoint and Python's own routes; the door relays to it.
         let router = Router::new()
@@ -327,9 +370,13 @@ impl Fixture {
         let (_publish, current) = watch::channel(Some(exchange));
         let proxy = serve_proxy(WorkerHandle::new(current), client);
         let home = tempfile::tempdir().unwrap();
+        let credentials = credential_home();
         let log = Arc::new(CompareLog::open(home.path()).unwrap());
+        let compared = [READ, WRITE, DEFAULT]
+            .into_iter()
+            .chain(principal.then_some(PRINCIPAL));
         let table = BackendTable::new(
-            [READ, WRITE, DEFAULT].map(|tool| (ToolKey::new(SERVER, tool), Backend::Compare)),
+            compared.map(|tool| (ToolKey::new(SERVER, tool), Backend::Compare)),
             None,
         )
         .unwrap();
@@ -368,7 +415,9 @@ impl Fixture {
             context: Arc::new(context),
             compare_log: Some(log),
             ..FrontDoorState::new(address, BackendState::Down, auth)
-        };
+        }
+        .with_credential_home(credentials.path().to_owned())
+        .with_agent_authority(Arc::new(EveryAgentLive));
         let routes = RouteTable::new(
             &GatewayMount::Native.families(FAMILIES),
             &BTreeMap::from([("health".into(), RouteBackend::Compare)]),
@@ -383,6 +432,7 @@ impl Fixture {
             _worker: worker,
             _endpoint: endpoint,
             _status: status,
+            _credentials: credentials,
         }
     }
 
@@ -408,11 +458,36 @@ impl Fixture {
 
     /// A REST request `method path` with JSON `body`, as an API key: its status and body.
     async fn rest(&self, method: Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        let key = [("authorization", bearer_key())];
+        self.rest_as(&key, method, path, body).await
+    }
+
+    /// The same request from the agent bearer bound to [`AGENT_SESSION`], with the identity
+    /// headers the REST routes bind.
+    async fn rest_as_agent(&self, method: Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        let agent = [
+            ("authorization", agent_bearer(&SIGNING_KEY)),
+            ("x-gobby-session-id", AGENT_SESSION.to_owned()),
+            ("x-gobby-caller-project-id", CALLER_PROJECT.to_owned()),
+        ];
+        self.rest_as(&agent, method, path, body).await
+    }
+
+    /// A REST request `method path` with JSON `body` and `headers`: its status and body.
+    async fn rest_as(
+        &self,
+        headers: &[(&str, String)],
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let mut request = axum::http::Request::builder()
             .method(method)
             .uri(path)
-            .header("host", "127.0.0.1:60887")
-            .header("authorization", bearer_key());
+            .header("host", "127.0.0.1:60887");
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
         let body = match body {
             Some(body) => {
                 let text = body.to_string();
@@ -452,10 +527,17 @@ impl Fixture {
     }
 
     async fn wait_for_record(&self) -> Record {
+        self.wait_for_records(1).await.remove(0)
+    }
+
+    /// The first `count` records, once that many are written.
+    async fn wait_for_records(&self, count: usize) -> Vec<Record> {
         tokio::time::timeout(CONNECT_TIMEOUT * 2, async {
             loop {
-                if let Some(record) = self.records().into_iter().next() {
-                    break record;
+                let mut records = self.records();
+                if records.len() >= count {
+                    records.truncate(count);
+                    break records;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -806,4 +888,54 @@ async fn an_unmarked_rest_read_takes_the_caller_context_and_no_policy() {
         Some("HTTP POST /api/mcp/tools/call")
     );
     assert_eq!(record.outcome, Outcome::Diff);
+}
+
+/// A Compare read's native leg runs under the caller's principal, mapped as a Native call's
+/// is. An API key reads as the operator on REST and on `/mcp`, so the leg agrees with
+/// Python's answer; an agent bearer's leg has no principal.
+#[tokio::test]
+async fn the_compare_shadow_carries_the_callers_principal() {
+    let fixture = Fixture::with_principal_tool().await;
+    let body =
+        json!({"server_name": SERVER, "tool_name": PRINCIPAL, "arguments": {"sample": "original"}});
+    let (status, answer) = fixture
+        .rest(Method::POST, "/api/mcp/tools/call", Some(body.clone()))
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    fixture.wait_for_records(1).await;
+    fixture
+        .mcp(
+            "call_tool",
+            json!({"tool_name": PRINCIPAL, "arguments": {"sample": "original"}}),
+        )
+        .await;
+    let by_key = fixture.wait_for_records(2).await;
+    assert_eq!(
+        by_key
+            .iter()
+            .map(|row| (row.ledger_key.as_deref(), row.outcome))
+            .collect::<Vec<_>>(),
+        [
+            (Some("HTTP POST /api/mcp/tools/call"), Outcome::Match),
+            (Some("MCP HTTP gobby:call_tool"), Outcome::Match),
+        ],
+        "an API-key Compare read's native leg runs as the operator"
+    );
+    let (status, answer) = fixture
+        .rest_as_agent(Method::POST, "/api/mcp/tools/call", Some(body))
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    fixture.wait_for_records(3).await;
+    let principals: Vec<Value> = fixture
+        .trace
+        .take()
+        .into_iter()
+        .filter(|(event, _)| *event == "native")
+        .map(|(_, handed)| handed["principal"].clone())
+        .collect();
+    assert_eq!(
+        principals,
+        [json!("operator"), json!("operator"), Value::Null],
+        "an agent bearer's native leg has no principal"
+    );
 }
