@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_build_root_refused",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:12d0f7fa2feb45b2faa2e7758be003181626fdd3"
+  ],
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "agent_build.build_root": "corpus/relative"
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "validation_error",
+        "message": "agent build root must be absolute: corpus/relative",
+        "path": [
+          "values",
+          "agent_build.build_root"
+        ],
+        "retryable": false
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

@@ -1,0 +1,13 @@
+{
+  "family": "a1_config",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "export": [
+      {
+        "method": "POST",
+        "route": "/api/config/export"
+      }
+    ]
+  }
+}

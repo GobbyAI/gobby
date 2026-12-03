@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_export_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/config/export",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/export",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": [],
+  "normalizers": {
+    "/response/body/content": {
+      "name": "pattern",
+      "pattern": "(?m)/(?:[A-Za-z0-9_.-]+/)*g[0-9a-f]{3}$",
+      "sample": "/tmp/g012"
+    }
+  }
+}

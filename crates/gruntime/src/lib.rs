@@ -12,6 +12,7 @@ pub mod secret_write;
 pub mod secrets;
 pub mod validation;
 mod verify;
+pub mod yaml;
 
 use std::future::Future;
 use std::path::PathBuf;

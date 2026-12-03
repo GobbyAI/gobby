@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_patch_managed_key_422",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:12d0f7fa2feb45b2faa2e7758be003181626fdd3"
+  ],
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "ai.embeddings.model": "corpus-a1-model"
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "managed_activation_required",
+        "message": "Configuration key requires managed activation",
+        "path": [
+          "values",
+          "ai.embeddings.model"
+        ],
+        "retryable": false,
+        "action": "/api/embeddings/switch/start"
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

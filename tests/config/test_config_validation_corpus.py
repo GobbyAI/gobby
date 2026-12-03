@@ -45,6 +45,7 @@ from gobby.config.ai import (
 )
 from gobby.config.app import DaemonConfig, McpExposureConfig
 from gobby.config.bin_freshness import BinFreshnessConfig
+from gobby.config.code_index import CodeIndexConfig
 from gobby.config.communications import CommunicationsConfig
 from gobby.config.cron import CronConfig
 from gobby.config.database_concurrency import DatabaseConcurrencyConfig
@@ -320,6 +321,7 @@ PORT_FUNCTIONS: dict[str, tuple[str, ...]] = {
     ),
     # V43, the context-limit floor, lands at pair 43-44; no case here goes below it.
     "hooks": ("gobby.config.hooks.HookTimeoutConfig.normalize_additional_context_limits",),
+    "code_index": ("gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_timezone",),
 }
 # Validators that never raise: their cases show the effect instead of a refusal.
 # validate_profile_defaults only sees items FeatureCandidateConfig already accepted.
@@ -1611,6 +1613,50 @@ def _hooks_cases() -> list[PortCase]:
     ]
 
 
+def _code_index_cases() -> list[PortCase]:
+    """Names every host answers alike.
+
+    ``ZoneInfo`` reads the host's zone files, so names that depend on them (``utc`` on a
+    case-insensitive filesystem, ``posixrules``, the links some distributions leave out)
+    are in gruntime's own test.
+    """
+    timezone = "gobby.config.code_index.CodeIndexConfig.validate_nightly_repair_timezone"
+    accepted = (None, "UTC", "America/New_York")
+    refused = (
+        "Not/AZone",
+        "UTC ",
+        "America",
+        "a\x00b",
+        "",
+        "/UTC",
+        "America//New_York",
+        "America/New_York/",
+        "./UTC",
+        "America/../UTC",
+        ".",
+        "..",
+        "../etc/passwd",
+        "../../UTC",
+        "../_/UTC",
+    )
+    rows: tuple[tuple[Expectation, tuple[str | None, ...]], ...] = (
+        ("accept", accepted),
+        ("reject", refused),
+    )
+    return [
+        PortCase(
+            "code_index",
+            timezone,
+            expect,
+            {"nightly_repair_timezone": name},
+            CodeIndexConfig,
+            scope=("nightly_repair_timezone",),
+        )
+        for expect, names in rows
+        for name in names
+    ]
+
+
 PORT_CASES: tuple[PortCase, ...] = (
     *_url_cases(),
     *_generation_cases(),
@@ -1621,6 +1667,7 @@ PORT_CASES: tuple[PortCase, ...] = (
     *_daemon_cases(),
     *_misc_model_cases(),
     *_hooks_cases(),
+    *_code_index_cases(),
 )
 
 

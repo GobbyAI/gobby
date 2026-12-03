@@ -46,8 +46,7 @@ pub fn normalize_and_validate_secret_name(name: &str) -> Result<String, SecretWr
     Ok(name)
 }
 
-/// The plaintext of the global secret `name`, as `tx` sees it. The [`set`] rule about
-/// [`SecretStore::ensure_ready`] applies.
+/// The plaintext of the global secret `name`, as `tx` sees it.
 pub async fn get(
     tx: &Transaction<'_>,
     store: &SecretStore,
@@ -64,13 +63,11 @@ pub async fn get(
         return Ok(None);
     };
     let encrypted: String = row.try_get(0).map_err(TransactionError::from)?;
-    Ok(Some(store.decrypt(&encrypted).await?))
+    Ok(Some(store.decrypt_in(tx, &encrypted).await?))
 }
 
-/// Encrypts and upserts the global secret `name`.
-///
-/// Call [`SecretStore::ensure_ready`] before opening `tx`: loading the key material
-/// takes a second connection from the pool.
+/// Encrypts and upserts the global secret `name`. On a hub with no key material, `tx`
+/// creates that too.
 pub async fn set(
     tx: &Transaction<'_>,
     store: &SecretStore,
@@ -86,7 +83,7 @@ pub async fn set(
         )));
     }
     let name = normalize_and_validate_secret_name(name)?;
-    let encrypted = store.encrypt(plaintext).await?;
+    let encrypted = store.encrypt_in(tx, plaintext).await?;
     tx.execute(
         "INSERT INTO secrets (id, name, encrypted_value, category, description, project_id) \
          VALUES (gen_random_uuid(), $1, $2, $3, $4, \

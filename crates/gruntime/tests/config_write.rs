@@ -52,11 +52,18 @@ struct Hub {
     application: String,
     store: SecretStore,
     admin: Client,
-    _home: TempDir,
+    home: TempDir,
 }
 
 impl Hub {
     async fn at_revision(db: &TestDb, revision: i64) -> Result<Self> {
+        let hub = Self::without_key(db, revision).await?;
+        hub.store.ensure_ready().await?;
+        Ok(hub)
+    }
+
+    /// A hub with no key material.
+    async fn without_key(db: &TestDb, revision: i64) -> Result<Self> {
         let home = TempDir::new()?;
         let application = format!("gobby-gdaemon-{}", Uuid::new_v4().simple());
         let pool = Arc::new(Pool::build(
@@ -68,7 +75,6 @@ impl Hub {
             },
         )?);
         let store = SecretStore::new(pool.clone(), home.path().to_path_buf());
-        store.ensure_ready().await?;
         let (admin, _) = connect(&db.url).await?;
         admin
             .execute("UPDATE config_state SET revision = $1", &[&revision])
@@ -78,8 +84,17 @@ impl Hub {
             application,
             store,
             admin,
-            _home: home,
+            home,
         })
+    }
+
+    /// Whether the hub has a key row, and whether the home has a key file.
+    async fn key_material(&self) -> Result<(bool, bool)> {
+        let row = self
+            .admin
+            .query_opt("SELECT 1 FROM secret_key_material", &[])
+            .await?;
+        Ok((row.is_some(), self.home.path().join(".secret_kek").exists()))
     }
 
     async fn seed(&self, key: &str, value: &str) -> Result<()> {
@@ -384,6 +399,10 @@ async fn admission_sees_the_scoped_patch_before_authorization() -> Result<()> {
             ),
             (r#"{"run_id": ""}"#, "Malformed embedding switch journal"),
             (r#"{"run_id": 1}"#, "Malformed embedding switch journal"),
+            (
+                r#"{"run_id": "unknown"}"#,
+                "Malformed embedding switch journal",
+            ),
             (r#""run-1""#, "Malformed embedding switch journal"),
         ] {
             hub.admin
@@ -880,6 +899,101 @@ async fn only_a_write_that_meets_a_secret_needs_the_key() -> Result<()> {
             "{outcome:?}"
         );
         assert_eq!(hub.revision().await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn only_a_secret_write_creates_the_key() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::without_key(db, 0).await?;
+        let no_op = hub
+            .user(&patch(&[("logging.backup_count", "5")], &[])?, 0)
+            .await?;
+        assert_eq!(no_op.changed, strings(&[]));
+        let change = patch(&[("logging.level", r#""debug""#)], &[])?;
+        let outcome = hub.user(&change, 9).await;
+        assert!(
+            matches!(outcome, Err(ConfigWriteError::Conflict { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(hub.user(&change, 0).await?.revision, 1);
+        assert_eq!(hub.key_material().await?, (false, false));
+
+        let mut sealed = patch(&[], &[])?;
+        sealed.secrets = vec![secret(QDRANT, "plaintext", Some("first"))];
+        hub.user(&sealed, 1).await?;
+        assert_eq!(hub.key_material().await?, (true, true));
+        assert_eq!(
+            hub.store.secret("first").await?.as_deref(),
+            Some("plaintext")
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_first_secret_write_needs_one_connection() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::without_key(db, 0).await?;
+        // The pool's smallest size is two, so this leaves one.
+        let _held = hub.pool.get().await?;
+        let outcome: Result<()> = hub
+            .pool
+            .transaction(None, async |tx| {
+                secret_write::set(tx, &hub.store, "first", "lost", "general", None).await?;
+                let read = secret_write::get(tx, &hub.store, "first").await?;
+                ensure!(read.as_deref() == Some("lost"));
+                bail!("roll back")
+            })
+            .await;
+        assert_eq!(
+            outcome.expect_err("the closure fails").to_string(),
+            "roll back"
+        );
+        // The key file stays, as it does in Python; the key it wrapped is gone.
+        assert_eq!(hub.key_material().await?, (false, true));
+
+        hub.set_secret("first", "kept").await?;
+        // A store that never saw the lost key reads the kept one.
+        let fresh = SecretStore::new(hub.pool.clone(), hub.home.path().to_path_buf());
+        for store in [&hub.store, &fresh] {
+            assert_eq!(store.secret("first").await?.as_deref(), Some("kept"));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_unreadable_secret_is_refused_in_its_turn() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 0).await?;
+        hub.set_secret("broken", "plaintext").await?;
+        hub.admin
+            .execute("UPDATE secrets SET encrypted_value = 'broken'", &[])
+            .await?;
+        let reference = (QDRANT, r#""$secret:broken""#);
+
+        let invalid_value = patch(&[("logging.backup_count", r#""x""#), reference], &[])?;
+        assert_eq!(
+            invalid(hub.user(&invalid_value, 0).await)?.1.as_deref(),
+            Some("logging.backup_count")
+        );
+        let managed_unset = patch(&[reference], &[MODEL])?;
+        assert_eq!(
+            invalid(hub.user(&managed_unset, 0).await)?.1.as_deref(),
+            Some(MODEL)
+        );
+
+        let reference_first = patch(&[reference, ("logging.backup_count", r#""x""#)], &[])?;
+        let outcome = hub.user(&reference_first, 0).await;
+        assert!(
+            matches!(outcome, Err(ConfigWriteError::Secret(_))),
+            "{outcome:?}"
+        );
         Ok(())
     })
     .await

@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_patch_managed_key_422",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "ai.embeddings.model": "corpus-a1-model"
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}
