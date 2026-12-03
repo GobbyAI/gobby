@@ -20,8 +20,11 @@ workspace = true
 base64 = "0.22"
 fernet = { version = "0.2.2", features = ["fernet_danger_timestamps"] }
 icu_casemap = "~2.1.1"
+icu_locale_core = "~2.1.1"
+icu_normalizer = { version = "~2.1.1", default-features = false, features = ["compiled_data"] }
 icu_properties = "~2.1.2"
 log = "0.4"
+num-bigint = "0.4"
 openssl = { version = "0.10", features = ["vendored"] }
 rand = "0.8"
 regex = "1"

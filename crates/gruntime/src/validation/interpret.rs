@@ -1,10 +1,12 @@
 //! pydantic-core 2.41.5's strict JSON validation over carrier nodes, returning what
 //! `dump_python(mode="json")` would store.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::messages::{self, ErrorKind, LineError, Loc};
+use super::ports;
 use super::schema::{Bounds, Extra, Field, Node, Schema};
 use crate::json::Json;
 
@@ -37,20 +39,50 @@ impl State {
     }
 }
 
-/// Validates `input` against `schema` as `TypeAdapter.validate_json(..., strict=True)`
+/// Why validation produced no answer to compare with Python's.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    /// Python's validation errors.
+    Invalid(Vec<LineError>),
+    /// The validation executed validator functions with no port; any answer
+    /// would be a guess.
+    Unported(BTreeSet<String>),
+}
+
+/// Validates `input` against `root` as `TypeAdapter.validate_json(..., strict=True)`
 /// followed by `dump_python(mode="json")`.
-pub(crate) fn validate(schema: &Schema, input: &Json) -> Result<Json, Vec<LineError>> {
-    Interpreter { refs: &schema.refs }.node(&schema.root, input, &mut State::default())
+pub(crate) fn validate_node(schema: &Schema, root: &Node, input: &Json) -> Result<Json, Refusal> {
+    let interpreter = Interpreter {
+        refs: &schema.refs,
+        unported: RefCell::default(),
+    };
+    let outcome = interpreter.node(root, input, &mut State::default());
+    let unported = interpreter.unported.into_inner();
+    if !unported.is_empty() {
+        return Err(Refusal::Unported(unported));
+    }
+    outcome.map_err(Refusal::Invalid)
+}
+
+/// [`validate_node`] from the schema's root.
+pub(crate) fn validate(schema: &Schema, input: &Json) -> Result<Json, Refusal> {
+    validate_node(schema, &schema.root, input)
 }
 
 struct Interpreter<'a> {
     refs: &'a HashMap<String, Node>,
+    /// Functions without a port that this validation executed.
+    unported: RefCell<BTreeSet<String>>,
 }
 
 impl Interpreter<'_> {
     fn node(&self, node: &Node, input: &Json, state: &mut State) -> Outcome {
         match node {
-            Node::Any => Ok(input.clone()),
+            // pydantic-core ranks `Any` below exact matches in a union.
+            Node::Any => {
+                state.floor(Exactness::Strict);
+                Ok(input.clone())
+            }
             Node::Bool => match input {
                 Json::Bool(_) => Ok(input.clone()),
                 _ => fail(ErrorKind::BoolType),
@@ -134,7 +166,23 @@ impl Interpreter<'_> {
                     .expect("Schema::parse proved every ref resolves");
                 self.node(target, input, state)
             }
-            Node::Function { name, .. } => fail(ErrorKind::Unported(name.clone())),
+            Node::Function {
+                name,
+                before,
+                schema,
+            } => {
+                let Some(port) = ports::lookup(name) else {
+                    self.unported.borrow_mut().insert(name.clone());
+                    return fail(ErrorKind::Unported(name.clone()));
+                };
+                if *before {
+                    let prepared = port(input).map_err(value_error)?;
+                    self.node(schema, &prepared, state)
+                } else {
+                    let valid = self.node(schema, input, state)?;
+                    port(&valid).map_err(value_error)
+                }
+            }
             Node::Union(choices) => self.union(choices, input, state),
         }
     }
@@ -143,6 +191,11 @@ impl Interpreter<'_> {
         let Json::Object(entries) = input else {
             return fail(ErrorKind::ObjectType);
         };
+        // Fits the pydantic-core 2.41.5 union probes (session notes): an empty dict
+        // is an exact match, a dict with an entry is strict.
+        if !entries.is_empty() {
+            state.floor(Exactness::Strict);
+        }
         let mut output = Vec::with_capacity(entries.len());
         let mut errors = Vec::new();
         for (key, value) in entries {
@@ -197,7 +250,7 @@ impl Interpreter<'_> {
                     }
                 }
                 None => match &field.schema {
-                    Node::Default { value, .. } => value.clone(),
+                    Node::Default { value, schema } => default_dump(schema, value),
                     _ => {
                         let name = field.lookups.first().unwrap_or(&field.name);
                         errors.push(
@@ -221,7 +274,9 @@ impl Interpreter<'_> {
             }
         }
         if errors.is_empty() {
-            state.floor(Exactness::Lax);
+            // Fits the same probes: a model or dataclass validated from a JSON object
+            // is strict, and the union ranks it by fields set first.
+            state.floor(Exactness::Strict);
             state.fields_set = Some(used.len());
         }
         finish(Json::Object(output), errors)
@@ -276,6 +331,26 @@ impl Interpreter<'_> {
             None => Err(errors),
         }
     }
+}
+
+/// An unvalidated default as `dump_python(mode="json")` writes it: a `float` field
+/// serializes an integer default (`60`) as a float (`60.0`).
+fn default_dump(schema: &Node, value: &Json) -> Json {
+    match (schema, value) {
+        (Node::Float(_), Json::Int(digits)) => {
+            digits.parse().map_or_else(|_| value.clone(), Json::Float)
+        }
+        // Validators never run on a default; only the serializer applies.
+        (Node::Nullable(inner) | Node::Function { schema: inner, .. }, _) => {
+            default_dump(inner, value)
+        }
+        _ => value.clone(),
+    }
+}
+
+/// A validator's `ValueError` as pydantic reports it, at the function's position.
+fn value_error(message: String) -> Vec<LineError> {
+    vec![LineError::new(ErrorKind::Value(message))]
 }
 
 fn within(lines: Vec<LineError>, outer: Loc) -> impl Iterator<Item = LineError> {

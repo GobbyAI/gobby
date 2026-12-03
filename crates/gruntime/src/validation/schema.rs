@@ -120,8 +120,11 @@ pub(crate) enum Node {
         extra: Extra,
     },
     Ref(String),
+    /// A validator function around `schema`: a before function sees the raw input,
+    /// an after function the validated value.
     Function {
         name: String,
+        before: bool,
         schema: Box<Node>,
     },
     Union(Vec<(String, Node)>),
@@ -195,7 +198,7 @@ fn walk(
             }
             Ok(())
         }
-        Node::Function { name, schema } => {
+        Node::Function { name, schema, .. } => {
             functions.insert(name.clone());
             walk(schema, refs, seen, functions)
         }
@@ -275,6 +278,7 @@ fn node(json: &Json, refs: &mut HashMap<String, Node>) -> Result<Node, SchemaErr
         "definition-ref" => Node::Ref(text(json, "schema_ref")?.to_string()),
         "function-before" | "function-after" => Node::Function {
             name: text(json, "function")?.to_string(),
+            before: kind == "function-before",
             schema: child(json, "schema", refs)?,
         },
         "union" => Node::Union(
@@ -313,16 +317,22 @@ fn object(
 ) -> Result<Node, SchemaError> {
     let mut inner = required(json, "schema")?;
     let mut wrappers = Vec::new();
-    while matches!(text(inner, "type")?, "function-before" | "function-after") {
-        wrappers.push(text(inner, "function")?.to_string());
+    loop {
+        let before = match text(inner, "type")? {
+            "function-before" => true,
+            "function-after" => false,
+            _ => break,
+        };
+        wrappers.push((text(inner, "function")?.to_string(), before));
         inner = required(inner, "schema")?;
     }
     let fields = object_fields(json, inner, inner_kind, refs)?;
     Ok(wrappers
         .into_iter()
         .rev()
-        .fold(fields, |schema, name| Node::Function {
+        .fold(fields, |schema, (name, before)| Node::Function {
             name,
+            before,
             schema: Box::new(schema),
         }))
 }

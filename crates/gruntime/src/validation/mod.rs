@@ -2,17 +2,19 @@
 //! carrier (`assets/runtime_config_validation.json`), which serializes every registry
 //! spec's pydantic core schema and `DaemonConfig`'s.
 //!
-//! A schema that reaches a validator function is refused as [`ValueError::Unported`]
-//! until that function's port lands.
+//! Validator functions run as hand ports (`ports`). A validation that executes a
+//! function with no port yet is refused as [`ValueError::Unported`].
 
 mod interpret;
 mod messages;
+mod ports;
 mod schema;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use gobby_core::config::decode_dynamic_segment;
+use interpret::Refusal;
 pub use schema::SchemaError;
 use schema::{Schema, items, member, text};
 
@@ -177,16 +179,17 @@ impl Carrier {
         self.candidate.functions.clone()
     }
 
-    /// The functions per-key validation can reach: every spec's schema, and each
-    /// pattern spec's field schemas.
+    /// The functions per-key validation can reach: each spec's schema, except that a
+    /// field-scoped pattern spec validates only through its field schemas.
     pub fn per_key_functions(&self) -> BTreeSet<String> {
         let mut functions = BTreeSet::new();
         for spec in &self.specs {
-            functions.extend(spec.schema.functions.iter().cloned());
-            if spec.pattern {
+            if spec.pattern && !spec.fields.is_empty() {
                 for (_, schema) in &spec.fields {
                     functions.extend(schema.functions.iter().cloned());
                 }
+            } else {
+                functions.extend(spec.schema.functions.iter().cloned());
             }
         }
         functions
@@ -251,15 +254,47 @@ pub fn validate_value(key: &str, value: &Json) -> Result<Json, ValueError> {
     if !finite(value) {
         return Err(ValueError::NonFinite(key.to_string()));
     }
-    if !schema.functions.is_empty() {
-        return Err(ValueError::Unported {
+    interpret::validate(schema, value).map_err(|refusal| match refusal {
+        Refusal::Invalid(errors) => ValueError::Invalid {
             key: key.to_string(),
-            functions: schema.functions.iter().cloned().collect(),
-        });
-    }
-    interpret::validate(schema, value).map_err(|errors| ValueError::Invalid {
-        key: key.to_string(),
-        detail: messages::detail(&errors),
+            detail: messages::detail(&errors),
+        },
+        Refusal::Unported(functions) => ValueError::Unported {
+            key: key.to_string(),
+            functions: functions.into_iter().collect(),
+        },
+    })
+}
+
+/// Why a value is refused for a model.
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    #[error("the candidate schema names no model {}", repr(.0))]
+    UnknownModel(String),
+    /// `ConfigMutations._validation_detail` of the validation error.
+    #[error("{0}")]
+    Invalid(String),
+    #[error("model {} reaches validator functions not ported yet: {}", repr(.model), .functions.join(", "))]
+    Unported {
+        model: String,
+        functions: Vec<String>,
+    },
+}
+
+/// `Model.model_validate_json(text, strict=True).model_dump(mode="json")` for the
+/// model the candidate schema names `reference` (`module.QualName`).
+pub fn validate_model(reference: &str, value: &Json) -> Result<Json, ModelError> {
+    let candidate = &carrier().candidate;
+    let root = candidate
+        .refs
+        .get(reference)
+        .ok_or_else(|| ModelError::UnknownModel(reference.to_string()))?;
+    interpret::validate_node(candidate, root, value).map_err(|refusal| match refusal {
+        Refusal::Invalid(errors) => ModelError::Invalid(messages::detail(&errors)),
+        Refusal::Unported(functions) => ModelError::Unported {
+            model: reference.to_string(),
+            functions: functions.into_iter().collect(),
+        },
     })
 }
 

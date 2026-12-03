@@ -3,12 +3,32 @@
 use std::fmt::Write;
 
 use icu_casemap::CaseMapper;
+use icu_locale_core::LanguageIdentifier;
 use icu_properties::CodePointMapData;
 use icu_properties::props::GeneralCategory;
 
 /// Python's `str.casefold`: full Unicode case folding (`ß` folds to `ss`).
 pub fn casefold(value: &str) -> String {
     CaseMapper::new().fold_string(value).to_string()
+}
+
+/// Python's `str.lower`: full Unicode lowercasing (`İ` lowers to `i̇`).
+pub fn lower(value: &str) -> String {
+    // The root locale: Python's mapping is language-independent.
+    CaseMapper::new()
+        .lowercase_to_string(value, &LanguageIdentifier::UNKNOWN)
+        .to_string()
+}
+
+/// Python's `str.isspace` for one code point: Unicode `White_Space` plus the
+/// information separators U+001C to U+001F, which Python counts as whitespace.
+pub fn isspace(character: char) -> bool {
+    character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
+}
+
+/// Python's `str.strip()` with no argument.
+pub fn strip(value: &str) -> &str {
+    value.trim_matches(isspace)
 }
 
 /// Python's `repr` of a string.
@@ -67,7 +87,32 @@ fn is_printable(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::repr;
+    use super::{isspace, lower, repr, strip};
+
+    #[test]
+    fn isspace_matches_python_on_every_code_point() {
+        // `[chr(c) for c in range(0x110000) if chr(c).isspace()]` under CPython 3.14.
+        let python: Vec<u32> = [0x09..=0x0d, 0x1c..=0x20]
+            .into_iter()
+            .flatten()
+            .chain([0x85, 0xa0, 0x1680])
+            .chain(0x2000..=0x200a)
+            .chain([0x2028, 0x2029, 0x202f, 0x205f, 0x3000])
+            .collect();
+        let native: Vec<u32> = (0..=0x10ffff)
+            .filter_map(char::from_u32)
+            .filter(|character| isspace(*character))
+            .map(u32::from)
+            .collect();
+        assert_eq!(native, python);
+    }
+
+    #[test]
+    fn strip_and_lower_match_python() {
+        assert_eq!(strip("\u{3000} a b\u{1c}\u{85}"), "a b");
+        assert_eq!(strip("\u{200b}x\u{200b}"), "\u{200b}x\u{200b}");
+        assert_eq!(lower("İHIGH ΣΑΣ"), "i\u{307}high σας");
+    }
 
     #[test]
     fn repr_matches_python_quoting_and_escapes() {

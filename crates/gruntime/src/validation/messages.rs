@@ -40,6 +40,8 @@ pub(crate) enum ErrorKind {
     PatternMismatch(String),
     /// `enum` and `literal_error`: the expected values, rendered.
     Expected(String),
+    /// `value_error`: a validator function raised `ValueError` with this text.
+    Value(String),
     /// A validator function this port does not run yet.
     Unported(String),
 }
@@ -78,6 +80,7 @@ impl fmt::Display for ErrorKind {
                 write!(formatter, "String should match pattern '{pattern}'")
             }
             ErrorKind::Expected(expected) => write!(formatter, "Input should be {expected}"),
+            ErrorKind::Value(message) => write!(formatter, "Value error, {message}"),
             ErrorKind::Unported(function) => {
                 write!(formatter, "validator function {function} is not ported")
             }
