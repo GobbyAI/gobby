@@ -226,17 +226,27 @@ impl GatewayHarness {
         if let Some(session) = session {
             headers.push_str(&format!("mcp-session-id: {session}\r\n"));
         }
-        self.post("/mcp", &headers, body)
+        self.post("/mcp", &headers, body, None)
     }
 
     /// One operator JSON POST of `body` to `path` through the front door, with the extra header
-    /// lines `headers`, each ending in CRLF.
+    /// lines `headers`, each ending in CRLF. The read waits 120 s, or only until `deadline`
+    /// when that comes first; a `deadline` already passed panics.
     fn post(
         &self,
         path: &str,
         headers: &str,
         body: &Value,
+        deadline: Option<Instant>,
     ) -> (u16, Vec<(String, String)>, String) {
+        let mut read_timeout = Duration::from_secs(120);
+        if let Some(deadline) = deadline {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .unwrap_or_else(|| panic!("POST {path} would start after its deadline"));
+            read_timeout = read_timeout.min(remaining);
+        }
         let front_door = self.daemon.front_door();
         let authority = front_door
             .strip_prefix("http://")
@@ -253,7 +263,7 @@ impl GatewayHarness {
         );
         let mut stream = TcpStream::connect(&authority).expect("connect to the front door");
         stream
-            .set_read_timeout(Some(Duration::from_secs(120)))
+            .set_read_timeout(Some(read_timeout))
             .expect("a read timeout");
         stream
             .write_all(request.as_bytes())
@@ -267,7 +277,7 @@ impl GatewayHarness {
 
     /// Adds the fixture stdio server through the MCP add route, which connects it before it
     /// answers. The front door is ready before the backend, so the add is retried while it
-    /// answers 503, for at most [`BACKEND_READY`].
+    /// answers 503. Every attempt, retries and reads included, ends by [`BACKEND_READY`].
     fn connect_fixture(&self) {
         let repo_root = Path::new(REPO_ROOT);
         let (command, args) = stdio_fixture(&checkout_python(repo_root), repo_root);
@@ -280,11 +290,14 @@ impl GatewayHarness {
         });
         let deadline = Instant::now() + BACKEND_READY;
         let (status, _, body) = loop {
-            let answered = self.post("/api/mcp/servers", "", &add);
-            if answered.0 != 503 || Instant::now() >= deadline {
+            let answered = self.post("/api/mcp/servers", "", &add, Some(deadline));
+            if answered.0 != 503 {
                 break answered;
             }
             std::thread::sleep(Duration::from_millis(500));
+            if Instant::now() >= deadline {
+                break answered;
+            }
         };
         assert_eq!(status, 200, "adding the fixture server answered {body}");
         let added: Value = serde_json::from_str(&body).expect("a JSON add answer");
