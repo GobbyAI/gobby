@@ -1,22 +1,28 @@
 //! Per-tool comparisons on the native gateway with an isolated compatibility endpoint.
 
 use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::http::Method;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, Method};
 use axum::routing::get;
 use axum::{Router, extract::State, response::Response, routing::post};
-use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
+use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest, py_strip};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::auth::AuthState;
-use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record};
+use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::InternalCaller;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
@@ -29,6 +35,7 @@ use gobby_daemon::mcp::compare::CompareBackend;
 use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CONNECT_TIMEOUT, CompatClient};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PostDispatch};
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Served, WorkerHandle};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
@@ -36,6 +43,7 @@ use gobby_daemon::mcp::serve_proxy;
 use gobby_daemon::mcp::surface::GatewayMount;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::unix::AsyncFd;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
@@ -253,6 +261,60 @@ fn python_schema(request: &Value, read_schema: &Value) -> Value {
     })
 }
 
+/// Python's answer to a schema lookup with an integer serde_json cannot hold, so the
+/// gateway serves it unread.
+const UNREAD_SCHEMA: &str = r#"{"success": true, "size": 123456789012345678901234567890}"#;
+
+/// Rust's lease writes, noted in the order they are made.
+struct LeaseTrace(Arc<Trace>);
+
+impl LeaseStore for LeaseTrace {
+    fn append<'a>(
+        &'a self,
+        session_id: &'a str,
+        entry: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            self.0
+                .push("rust", json!({"session": session_id, "entry": entry}));
+            Ok(())
+        })
+    }
+}
+
+/// Makes the compare log of `home` a FIFO and opens its read end, so a record's arrival is
+/// an event and a full pipe holds the next write.
+fn piped_log(home: &Path) -> AsyncFd<File> {
+    let path = log_path(home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated string that outlives the call.
+    let status = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+    assert_eq!(status, 0, "create the fifo");
+    let reader = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap();
+    AsyncFd::new(reader).unwrap()
+}
+
+/// A full compare log. Dropping it, on a panic too, drains the pipe and so releases the
+/// write it holds; the emptied pipe has room for every record of one request.
+struct LogHold<'a>(&'a Fixture);
+
+impl Drop for LogHold<'_> {
+    fn drop(&mut self) {
+        self.0.records();
+    }
+}
+
+/// One discovery request.
+enum Ask {
+    Rest(Method, &'static str, Option<Value>),
+    Mcp(&'static str, Value),
+}
+
 struct NoUpstream;
 
 impl Upstream for NoUpstream {
@@ -293,6 +355,14 @@ struct Fixture {
     trace: Arc<Trace>,
     /// Every schema request the stand-in served, Python's route and the endpoint's, in order.
     schemas: Arc<Trace>,
+    /// Every schema lease written, by Rust's store and where Python's route writes its own.
+    leases: Arc<Trace>,
+    /// Python's answer to the per-server list route.
+    python_list: Arc<Mutex<(u16, Value)>>,
+    /// The read end of the compare log's FIFO.
+    log_reader: AsyncFd<File>,
+    /// The bytes read after the log's last whole line, and every record read so far.
+    read: Mutex<(Vec<u8>, Vec<Record>)>,
     tools: Arc<NativeTools>,
     state: FrontDoorState,
     _worker: ExchangeDriver,
@@ -322,6 +392,10 @@ impl Fixture {
         let read_schema = registry.tool(SERVER, READ).unwrap().input_schema().clone();
         let schemas = Arc::new(Trace(Mutex::default(), false));
         let (python_schemas, endpoint_schemas) = (Arc::clone(&schemas), Arc::clone(&schemas));
+        let leases = Arc::new(Trace(Mutex::default(), false));
+        let python_leases = Arc::clone(&leases);
+        let python_list = Arc::new(Mutex::new((200, listed())));
+        let server_list = Arc::clone(&python_list);
         // One stand-in serves the endpoint and Python's own routes; the door relays to it.
         let router = Router::new()
             .route(COMPAT_CALL_PATH, post(endpoint_call))
@@ -342,7 +416,10 @@ impl Fixture {
             )
             .route(
                 "/api/mcp/fixture-compare/tools",
-                get(|| async { json_response(200, &listed()) }),
+                get(move || async move {
+                    let (status, answer) = server_list.lock().unwrap().clone();
+                    json_response(status, &answer)
+                }),
             )
             .route(
                 "/api/mcp/tools",
@@ -350,10 +427,27 @@ impl Fixture {
             )
             .route(
                 "/api/mcp/tools/schema",
-                post(move |bytes: Bytes| async move {
+                post(move |headers: HeaderMap, bytes: Bytes| async move {
                     let request: Value = serde_json::from_slice(&bytes).unwrap();
                     python_schemas.push("python", request.clone());
-                    json_response(200, &python_schema(&request, &read_schema))
+                    // Python looks a wrapped or padded name up as the tool it names.
+                    let tool = py_strip(request["tool_name"].as_str().unwrap());
+                    let tool = tool.rsplit("__").next().unwrap();
+                    let named = json!({"server_name": SERVER, "tool_name": tool});
+                    // Python's route writes a lease for a session-bound caller alone.
+                    let header = |name: &str| headers.get(name).and_then(|it| it.to_str().ok());
+                    if header("authorization").is_some_and(|it| it == agent_bearer(&SIGNING_KEY)) {
+                        let entry = format!("{SERVER}:{tool}");
+                        let session = header("x-gobby-session-id");
+                        python_leases.push("python", json!({"session": session, "entry": entry}));
+                    }
+                    if tool == DEFAULT {
+                        return Response::builder()
+                            .header("content-type", "application/json")
+                            .body(Body::from(UNREAD_SCHEMA))
+                            .unwrap();
+                    }
+                    json_response(200, &python_schema(&named, &read_schema))
                 }),
             )
             .fallback(|| async { json_response(200, &json!({})) })
@@ -379,6 +473,7 @@ impl Fixture {
         let proxy = serve_proxy(WorkerHandle::new(current), client);
         let home = tempfile::tempdir().unwrap();
         let credentials = credential_home();
+        let log_reader = piped_log(home.path());
         let log = Arc::new(CompareLog::open(home.path()).unwrap());
         let compared = [READ, WRITE, DEFAULT]
             .into_iter()
@@ -404,6 +499,9 @@ impl Fixture {
         let tools = NativeTools::new(registry, table, Arc::new(Sessions(Arc::clone(&pool))))
             .with_proxy(proxy)
             .with_compare(CompareBackend::new(Arc::clone(&log)))
+            .with_leases(Arc::new(Leases::new(Arc::new(LeaseTrace(Arc::clone(
+                &leases,
+            ))))))
             .with_post_dispatch(Arc::new(Completion(Arc::clone(&trace))));
         let mut extensions = Extensions::new();
         extensions.insert(tools);
@@ -436,6 +534,10 @@ impl Fixture {
             home,
             trace,
             schemas,
+            leases,
+            python_list,
+            log_reader,
+            read: Mutex::default(),
             tools,
             state,
             _worker: worker,
@@ -522,17 +624,58 @@ impl Fixture {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
+    /// Sends `ask` and returns its answer's body.
+    async fn ask(&self, ask: Ask) -> Value {
+        match ask {
+            Ask::Rest(method, path, body) => self.rest(method, path, body).await.1,
+            Ask::Mcp(method, arguments) => self.mcp(method, arguments).await,
+        }
+    }
+
+    /// Fills the compare log's pipe with blank lines, so the next record's write blocks
+    /// until the returned hold is dropped.
+    fn hold_log(&self) -> LogHold<'_> {
+        let mut writer = File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(log_path(self.home.path()))
+            .unwrap();
+        let hold = LogHold(self);
+        while writer.write(&[b'\n'; 512]).is_ok() {}
+        let full = loop {
+            if let Err(error) = writer.write(b"\n") {
+                break error;
+            }
+        };
+        assert_eq!(full.kind(), ErrorKind::WouldBlock, "the pipe is full");
+        hold
+    }
+
+    /// Every record written so far.
     fn records(&self) -> Vec<Record> {
-        let file = self
-            .home
-            .path()
-            .join("logs")
-            .join(gobby_daemon::front_door::compare::LOG_FILE);
-        std::fs::read_to_string(file)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        let mut read = self.read.lock().unwrap();
+        let (pending, records) = &mut *read;
+        let mut chunk = [0; 4096];
+        loop {
+            match self.log_reader.get_ref().read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => pending.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("read the compare log: {error}"),
+            }
+        }
+        let whole = pending
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |end| end + 1);
+        let lines: Vec<u8> = pending.drain(..whole).collect();
+        records.extend(
+            lines
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<Record>(line).unwrap()),
+        );
+        records.clone()
     }
 
     async fn wait_for_record(&self) -> Record {
@@ -548,11 +691,12 @@ impl Fixture {
                     records.truncate(count);
                     break records;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                // Cleared before the next read, so a write after that read wakes this again.
+                self.log_reader.readable().await.unwrap().clear_ready();
             }
         })
         .await
-        .expect("the native leg records its outcome by the call deadline")
+        .expect("every comparison is recorded by the call deadline")
     }
 }
 
@@ -642,9 +786,11 @@ async fn schema_and_list_serve_python_and_compare_by_tool_name() {
         schema["structuredContent"]["tool"]["description"],
         "Python description."
     );
+    fixture.wait_for_records(1).await;
     let list = fixture.mcp("list_tools", json!({})).await;
     assert_eq!(list["structuredContent"], listed());
     assert!(fixture.trace.take().is_empty());
+    fixture.wait_for_records(4).await;
     let records = fixture.records();
     assert_eq!(records.len(), 4);
     assert_eq!(
@@ -684,6 +830,7 @@ async fn whole_family_comparison_has_no_per_tool_ledger_key() {
         .handle(request, "127.0.0.1:31337".parse().unwrap(), false)
         .await;
     assert_eq!(response.status(), 200);
+    fixture.wait_for_records(1).await;
     let records = fixture.records();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].family, "health");
@@ -801,9 +948,11 @@ async fn rest_list_routes_serve_python_and_compare_by_tool_name() {
     let one = fixture
         .rest(Method::GET, "/api/mcp/fixture-compare/tools", None)
         .await;
+    fixture.wait_for_records(3).await;
     let all = fixture.rest(Method::GET, "/api/mcp/tools", None).await;
     assert_eq!((one, all), ((200, listed()), (200, listed_all())));
     assert!(fixture.trace.take().is_empty());
+    fixture.wait_for_records(6).await;
     let records = fixture.records();
     let keys: Vec<Option<&str>> = records
         .iter()
@@ -828,8 +977,184 @@ async fn rest_list_routes_serve_python_and_compare_by_tool_name() {
     assert_eq!(outcomes(&records[3..]), expected);
 }
 
+/// Every discovery answer that is compared reaches its caller while the comparison's ledger
+/// write is held: the REST list routes, the REST schema route, its answer only Python reads,
+/// and both `/mcp` discovery tools.
+///
+/// The requests run on a runtime of their own. A handler that blocks in the write stops the
+/// timers and I/O of the runtime it runs on, and the test's must go on to time it out.
+#[test]
+fn discovery_answers_while_the_ledger_write_is_held() {
+    let runtime = |builder: &mut tokio::runtime::Builder| builder.enable_all().build().unwrap();
+    let requests = runtime(tokio::runtime::Builder::new_multi_thread().worker_threads(1));
+    let test = runtime(&mut tokio::runtime::Builder::new_current_thread());
+    let blocked = test.block_on(answers_waiting_for_the_ledger(requests.handle()));
+    assert_eq!(
+        blocked,
+        Vec::<&str>::new(),
+        "these answers waited for the ledger write"
+    );
+}
+
+/// The discovery surfaces whose answer, asked on `requests`, waits for a held ledger write.
+/// Every held write is released and every request joined before this returns.
+async fn answers_waiting_for_the_ledger(requests: &tokio::runtime::Handle) -> Vec<&'static str> {
+    let fixture = Arc::new(Fixture::new().await);
+    let schema = |tool: &str| {
+        let body = json!({"server_name": SERVER, "tool_name": tool});
+        Ask::Rest(Method::POST, "/api/mcp/tools/schema", Some(body))
+    };
+    let one = Ask::Rest(Method::GET, "/api/mcp/fixture-compare/tools", None);
+    let every = Ask::Rest(Method::GET, "/api/mcp/tools", None);
+    let mcp_schema = Ask::Mcp("get_tool_schema", json!({"tool_name": READ}));
+    let mut blocked = Vec::new();
+    let mut written = 0;
+    for (surface, records, ask) in [
+        ("one server's list", 3, one),
+        ("every server's list", 3, every),
+        ("schema", 1, schema(READ)),
+        ("unread schema", 1, schema(DEFAULT)),
+        ("mcp schema", 1, mcp_schema),
+        ("mcp list", 3, Ask::Mcp("list_tools", json!({}))),
+    ] {
+        let hold = fixture.hold_log();
+        let asking = Arc::clone(&fixture);
+        let mut answer = requests.spawn(async move { asking.ask(ask).await });
+        let held = tokio::time::timeout(CONNECT_TIMEOUT / 2, &mut answer).await;
+        drop(hold);
+        written += records;
+        fixture.wait_for_records(written).await;
+        let answer = match held {
+            Ok(answer) => answer,
+            Err(_) => {
+                blocked.push(surface);
+                answer.await
+            }
+        };
+        assert!(answer.unwrap().is_object(), "{surface}");
+    }
+    blocked
+}
+
+/// A per-server list Python answers with either of its not-found shapes stands, and every
+/// Compare entry of the server is recorded as missing. No other failure is read so.
+#[tokio::test]
+async fn a_server_python_does_not_know_records_every_entry_missing() {
+    let fixture = Fixture::new().await;
+    let path = "/api/mcp/fixture-compare/tools";
+    let unknown = |server: &str| {
+        let error = format!("Unknown MCP server: '{server}'");
+        json!({"detail": {"success": false, "error": error}})
+    };
+    let internal = format!("Internal server '{SERVER}' not found");
+    let failed = json!({"success": false, "error": "Failed to list tools: gone"});
+    let mut written = 0;
+    for answer in [
+        (404, unknown(SERVER)),
+        (200, json!({"success": false, "error": internal})),
+    ] {
+        *fixture.python_list.lock().unwrap() = answer.clone();
+        assert_eq!(fixture.rest(Method::GET, path, None).await, answer);
+        let records = fixture.wait_for_records(written + 3).await;
+        assert_eq!(
+            outcomes(&records[written..]),
+            [(Outcome::Diff, Some("endpoint entry missing")); 3]
+        );
+        let key = Some("HTTP GET /api/mcp/{server_name}/tools");
+        assert!(records.iter().all(|row| row.ledger_key.as_deref() == key));
+        written += 3;
+    }
+    for answer in [
+        (404, unknown("another")),
+        (404, json!({"detail": "Not Found"})),
+        (200, failed),
+        (500, unknown(SERVER)),
+    ] {
+        *fixture.python_list.lock().unwrap() = answer.clone();
+        assert_eq!(fixture.rest(Method::GET, path, None).await, answer);
+    }
+    *fixture.python_list.lock().unwrap() = (200, listed());
+    fixture.rest(Method::GET, path, None).await;
+    fixture.wait_for_records(written + 3).await;
+    let records = fixture.records();
+    assert_eq!(records.len(), written + 3, "only the last list is compared");
+    let matched = |row: &Record| row.outcome == Outcome::Match;
+    assert!(records[written..].iter().any(matched));
+}
+
+/// `include_metrics` read as false, as FastAPI reads it and by its last value, leaves the
+/// ordinary list, which is compared. One read as true, or refused, is Python's alone.
+#[tokio::test]
+async fn a_list_that_declines_metrics_is_compared() {
+    let fixture = Fixture::new().await;
+    let mut written = 0;
+    for flag in [
+        "false",
+        "0",
+        "OFF",
+        "n",
+        "No",
+        "f",
+        "true&include_metrics=false",
+    ] {
+        let path = format!("/api/mcp/tools?include_metrics={flag}");
+        let answer = fixture.rest(Method::GET, &path, None).await;
+        assert_eq!(answer, (200, listed_all()));
+        written += 3;
+        fixture.wait_for_records(written).await;
+    }
+    for flag in ["true", "1", "", "2", "false&include_metrics=true"] {
+        let path = format!("/api/mcp/tools?include_metrics={flag}");
+        fixture.rest(Method::GET, &path, None).await;
+    }
+    fixture.rest(Method::GET, "/api/mcp/tools", None).await;
+    fixture.wait_for_records(written + 3).await;
+    assert_eq!(fixture.records().len(), written + 3);
+}
+
+/// A schema lookup is compared under every name Python resolves to the Compare tool: a
+/// wrapped tool name, with the server of its own it keeps or the wrapped one it takes, and
+/// padded names. A name Python resolves elsewhere or refuses is not.
+#[tokio::test]
+async fn a_schema_lookup_is_compared_by_the_tool_python_resolves() {
+    let fixture = Fixture::new().await;
+    let path = "/api/mcp/tools/schema";
+    let wrapped = "mcp__fixture-compare__read_sample";
+    let mut written = 0;
+    for (server, tool) in [
+        (SERVER, wrapped),
+        ("gobby", wrapped),
+        ("?", wrapped),
+        (SERVER, "mcp__another__read_sample"),
+        (" fixture-compare ", " read_sample\u{1f}"),
+    ] {
+        let request = json!({"server_name": server, "tool_name": tool});
+        let (status, answer) = fixture.rest(Method::POST, path, Some(request)).await;
+        assert_eq!((status, &answer["name"]), (200, &json!(READ)));
+        let records = fixture.wait_for_records(written + 1).await;
+        let outcome = records[written].outcome;
+        assert_eq!(outcome, Outcome::Match, "{server}:{tool}");
+        written += 1;
+    }
+    for (server, tool) in [
+        ("another", wrapped),
+        ("", wrapped),
+        (SERVER, "mcp__read_sample"),
+    ] {
+        let request = json!({"server_name": server, "tool_name": tool});
+        fixture.rest(Method::POST, path, Some(request)).await;
+    }
+    let request = json!({"server_name": SERVER, "tool_name": READ});
+    fixture.rest(Method::POST, path, Some(request)).await;
+    fixture.wait_for_records(written + 1).await;
+    assert_eq!(fixture.records().len(), written + 1);
+}
+
 /// The REST schema route answers Python's own schema as it stands and compares it with the
-/// registered definition in the route's shape, under the route's own ledger key.
+/// registered definition in the route's shape, under the route's own ledger key. A
+/// session-bound caller's lookup reaches Python's route once, where its one lease is written,
+/// and Rust writes none beside it. The stand-in notes the lease where Python's route writes
+/// one; that Python writes it is for Python's own tests.
 #[tokio::test]
 async fn rest_schema_serves_python_and_compares_the_registered_definition() {
     let fixture = Fixture::new().await;
@@ -840,18 +1165,24 @@ async fn rest_schema_serves_python_and_compares_the_registered_definition() {
         .unwrap()
         .input_schema()
         .clone();
-    for tool in [READ, WRITE] {
+    for (index, tool) in [READ, WRITE].into_iter().enumerate() {
         let request = json!({"server_name": SERVER, "tool_name": tool});
         let answer = fixture
-            .rest(Method::POST, "/api/mcp/tools/schema", Some(request.clone()))
+            .rest_as_agent(Method::POST, "/api/mcp/tools/schema", Some(request.clone()))
             .await;
         assert_eq!(answer, (200, python_schema(&request, &read_schema)));
-        // Python's route, which writes the call's one schema lease, is the only schema
-        // request: the comparison reads its answer and sends no endpoint request of its own.
+        fixture.wait_for_records(index + 1).await;
+        // The comparison reads Python's answer and sends no endpoint request of its own.
         assert_eq!(
             fixture.schemas.take(),
             [("python", request)],
             "one Python schema request per call"
+        );
+        let entry = format!("{SERVER}:{tool}");
+        assert_eq!(
+            fixture.leases.take(),
+            [("python", json!({"session": AGENT_SESSION, "entry": entry}))],
+            "one schema lease per call, written by Python's route"
         );
     }
     assert!(fixture.trace.take().is_empty());
@@ -866,6 +1197,14 @@ async fn rest_schema_serves_python_and_compares_the_registered_definition() {
             (Some("HTTP POST /api/mcp/tools/schema"), Outcome::Diff),
         ],
         "the read tool's schema matches and the write tool's differs"
+    );
+    // The store that noted no lease above notes the one `/mcp` writes itself.
+    let arguments = json!({"tool_name": READ});
+    fixture.mcp("get_tool_schema", arguments).await;
+    let entry = format!("{SERVER}:{READ}");
+    assert_eq!(
+        fixture.leases.take(),
+        [("rust", json!({"session": CALLER_SESSION, "entry": entry}))]
     );
 }
 
