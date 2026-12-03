@@ -787,3 +787,17 @@ pub(super) fn sse(id: &Value, session: &str, result: Value) -> Response<Body> {
     }
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call with no authorized scope and no authority is never the operator.
+    #[test]
+    fn a_context_with_no_scope_and_no_authority_has_no_principal() {
+        let context = CallContext::new("fixture-session", Some("fixture-project".into()));
+        assert!(context.authorized_scope.get().is_none());
+        assert!(context.effect_authority.is_none());
+        assert_eq!(handler_principal(&context), None);
+    }
+}
