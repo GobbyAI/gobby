@@ -10,16 +10,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+use axum::Router;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use gobby_core::admission::{self, Admission, AgentClaims, Caller, Confinement, Refusal};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::PathMatch;
+use gobby_core::route_family::{PathMatch, RouteFamily};
+use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::admission::grant_route::{GRANT_ROUTES, match_grant_route};
 use gobby_daemon::front_door::admission::local::{
     BreakGlassRequest, break_glass_admits, presents_session_selector,
 };
 use gobby_daemon::front_door::registry::{selectable, surfaces};
 
-use super::{BREAK_GLASS, CredentialHome, REMOTE};
+use super::{BREAK_GLASS, CredentialHome, REMOTE, request, summary};
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -309,6 +313,135 @@ fn prefix_covers(prefix: &str, path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// One admission of every caller class, an unauthenticated one and a refused one.
+fn admissions() -> Vec<Admission> {
+    let callers = [
+        Caller::ApiKey {
+            user_id: "user-1".into(),
+            machine_id: "machine-1".into(),
+            key_id: "key-1".into(),
+        },
+        Caller::BreakGlass,
+        Caller::Browser {
+            user_id: "user-1".into(),
+        },
+        Caller::BrowserConfined(Confinement {
+            user_id: "user-1".into(),
+            project_id: "proj-a".into(),
+            session_id: None,
+            run_id: None,
+            expires_at: 1_700_003_600,
+        }),
+        Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: "sess-1".into(),
+            project_id: "proj-a".into(),
+            machine_id: "machine-1".into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 1_700_000_000,
+            exp: 1_700_003_600,
+        }),
+        Caller::Internal {
+            family: "grant_claimer",
+            on_behalf: None,
+        },
+        Caller::daemon_owned(None, None, None),
+    ];
+    callers
+        .into_iter()
+        .map(Admission::Admitted)
+        .chain([
+            Admission::Unauthenticated,
+            Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth"))),
+        ])
+        .collect()
+}
+
+/// Every claim on a grant route, as the claimant, the route's method and path, and what
+/// claims it: the admission a family of the routing table claims it for, or a claim row of
+/// a family or surface.
+fn grant_claims(
+    families: &[&'static dyn RouteFamily<FrontDoorState>],
+    surfaces: &[&'static dyn RouteFamily<FrontDoorState>],
+) -> Vec<(&'static str, &'static str, &'static str, String)> {
+    let mut claimed = Vec::new();
+    for route in GRANT_ROUTES {
+        let method = Method::from_bytes(route.method.as_bytes()).expect("a grant method");
+        let path = route.route.replace('*', "segment");
+        for family in families {
+            // The routing table asks a family only about requests under its prefixes.
+            if !family
+                .prefixes()
+                .iter()
+                .any(|prefix| prefix_covers(prefix, &path))
+            {
+                continue;
+            }
+            for admission in admissions() {
+                let caller = summary(&admission);
+                let (mut parts, _) = request(method.clone(), &path, &[]).into_parts();
+                parts.extensions.insert(admission);
+                if family.claims(&parts) {
+                    claimed.push((family.name(), route.method, route.route, caller));
+                }
+            }
+        }
+        for family in families.iter().chain(surfaces) {
+            for claim in family.route_claims() {
+                // An upgrade row that names no path takes every WebSocket upgrade; a grant
+                // route is never one, so only a row naming a path is read for upgrades.
+                let names_path = !matches!(claim.path, PathMatch::Any);
+                if claim.matches(&method, &path, false)
+                    || (names_path && claim.matches(&method, &path, true))
+                {
+                    let row = "claim row".to_owned();
+                    claimed.push((family.name(), route.method, route.route, row));
+                }
+            }
+        }
+    }
+    claimed
+}
+
+/// A family over the code-index routes that claims a request for one admission only.
+struct GrantClaimer(Admission);
+
+impl RouteFamily<FrontDoorState> for GrantClaimer {
+    fn name(&self) -> &'static str {
+        "grant_claimer"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api/code-index"]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn claims(&self, parts: &Parts) -> bool {
+        admission::of(parts) == &self.0
+    }
+}
+
+#[test]
+fn a_grant_route_claimed_for_any_one_admission_is_reported() {
+    for admission in admissions() {
+        let caller = summary(&admission);
+        let family: &'static GrantClaimer = Box::leak(Box::new(GrantClaimer(admission)));
+        let expected: Vec<_> = [
+            "/api/code-index/graph/clear",
+            "/api/code-index/graph/rebuild",
+            "/api/code-index/invalidate",
+        ]
+        .into_iter()
+        .map(|route| ("grant_claimer", "POST", route, caller.clone()))
+        .collect();
+        assert_eq!(grant_claims(&[family], &[]), expected);
+    }
+}
+
 #[test]
 fn no_registered_family_or_surface_claims_a_grant_route() {
     let home = Path::new("/nonexistent/gobby-home");
@@ -326,32 +459,6 @@ fn no_registered_family_or_surface_claims_a_grant_route() {
     let families = selectable(Some(&pool), home);
     let names: Vec<&str> = families.iter().map(|family| family.name()).collect();
     assert!(names.contains(&"runtime"), "the pool selects every family");
-    let surfaces = surfaces();
 
-    let mut claimed = Vec::new();
-    for route in GRANT_ROUTES {
-        let method = Method::from_bytes(route.method.as_bytes()).expect("a grant method");
-        let path = route.route.replace('*', "segment");
-        for family in &families {
-            for prefix in family.prefixes() {
-                if prefix_covers(prefix, &path) {
-                    claimed.push((family.name(), route.method, route.route, "prefix"));
-                }
-            }
-        }
-        for family in families.iter().chain(&surfaces) {
-            for claim in family.route_claims() {
-                // An upgrade row that names no path takes every WebSocket upgrade; a grant
-                // route is never one, so only a row naming a path is read for upgrades.
-                let names_path = !matches!(claim.path, PathMatch::Any);
-                if claim.matches(&method, &path, false)
-                    || (names_path && claim.matches(&method, &path, true))
-                {
-                    claimed.push((family.name(), route.method, route.route, "claim row"));
-                }
-            }
-        }
-    }
-
-    assert_eq!(claimed, Vec::new());
+    assert_eq!(grant_claims(&families, &surfaces()), Vec::new());
 }
