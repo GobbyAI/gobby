@@ -37,3 +37,6 @@ mod validation;
 
 #[path = "verify.rs"]
 mod verify;
+
+#[path = "yaml12.rs"]
+mod yaml12;
