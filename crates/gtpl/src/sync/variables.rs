@@ -6,6 +6,7 @@ use std::path::Path;
 use gobby_assets::BUNDLED;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value};
+use tokio_postgres::error::SqlState;
 
 use crate::rule_normalization::truthy;
 use crate::yaml;
@@ -121,7 +122,7 @@ pub async fn sync_bundled_variables(pool: &Pool, files: &[VariableFile<'_>]) -> 
             let result = match prepare(name, entry, &tags) {
                 Ok(template) => variable_store::publish(&mut client, &template)
                     .await
-                    .map_err(|error| database_error(&error)),
+                    .map_err(|error| publication_error(name, &error)),
                 Err(error) => Err(error.to_owned()),
             };
             match result {
@@ -199,4 +200,14 @@ fn file_error(path: &Path, error: &str) -> String {
         "Failed to parse variable file '{}': {error}",
         path.display()
     )
+}
+
+fn publication_error(name: &str, error: &tokio_postgres::Error) -> String {
+    if error.as_db_error().is_some_and(|error| {
+        error.code() == &SqlState::UNIQUE_VIOLATION
+            && error.constraint() == Some("uq_session_var_defs_live_name")
+    }) {
+        return format!("Session variable default '{name}' already exists in global");
+    }
+    database_error(error)
 }

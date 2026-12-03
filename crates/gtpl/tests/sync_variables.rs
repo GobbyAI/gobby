@@ -476,3 +476,32 @@ fn variable_restore_collision_reports_python_conflict_and_preserves_rows() {
     assert_eq!(fixture.revision(), revision);
     assert!(fixture.notifications().is_empty());
 }
+
+#[test]
+fn variable_sync_keeps_large_float_idempotent() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let files = BTreeMap::from([(
+        "shared/workflows/variables/fixture.yaml".to_owned(),
+        "variables: {synth_large: {value: 1.0e+300}}".to_owned(),
+    )]);
+    assert_eq!(fixture.sync(&files)["synced"], 1);
+    let before = fixture.rows();
+    assert_eq!(before[0]["default_value"].as_f64(), Some(1.0e+300));
+    assert_eq!(fixture.revision(), 1);
+    assert_eq!(fixture.notifications(), ["variables:1"]);
+    for _ in 0..2 {
+        assert_eq!(
+            fixture.sync(&files),
+            json!({
+                "success": true, "synced": 0, "updated": 0, "skipped": 1, "orphaned": 0,
+                "errors": [],
+            })
+        );
+        assert_eq!(fixture.rows(), before);
+        assert_eq!(fixture.revision(), 1);
+        assert!(fixture.notifications().is_empty());
+    }
+}
