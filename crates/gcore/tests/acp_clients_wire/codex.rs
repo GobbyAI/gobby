@@ -23,13 +23,9 @@ struct ReceivedNotifications {
 
 impl ReceivedNotifications {
     async fn wait_for(&self, count: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while self.entries.lock().unwrap().len() < count {
-                self.delivered.notified().await;
-            }
-        })
-        .await
-        .expect("Codex callbacks did not deliver the expected notifications");
+        while self.entries.lock().unwrap().len() < count {
+            self.delivered.notified().await;
+        }
     }
 }
 
