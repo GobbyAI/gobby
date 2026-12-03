@@ -810,8 +810,9 @@ The four D7 read/history surface waivers from 1.1 cover changed output and new
 metadata; ordinary output text remains exact.
 
 D6 deliberately strengthens Python's timeout terminate-without-wait behavior.
-Timeout/cancellation kills and awaits the owned process, escalating to a force
-kill if TERM is ignored, then drains the bounded pipe before terminalization.
+Timeout sends TERM followed by group KILL without a timed grace. Cancellation
+sends group KILL immediately. Await the owned leader, then drain the pipe's
+buffered bytes without waiting for any surviving writer before terminalization.
 Use the existing runtime process/cancellation facility; do not leave an owned
 child alive when a terminal run is reported. Cite `cron.run-job.timeout-reap`,
 `cron.mcp-run-job.timeout-reap` and `cron.cli-run.timeout-reap`; preserve the

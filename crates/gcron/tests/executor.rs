@@ -105,10 +105,8 @@ mod unix {
             timed_out.action.error.as_deref(),
             Some("Shell command timed out after 1s")
         );
-        let pid: u32 = timed_out
-            .action
-            .output
-            .context("captured fixture output")?
+        assert_eq!(timed_out.action.output, None);
+        let pid: u32 = std::fs::read_to_string(root.path().join(timed_out.capture.reference))?
             .parse()
             .context("owned fixture child PID")?;
         assert_reaped(pid)
@@ -152,6 +150,35 @@ mod unix {
             .expect_err("lease cancellation must not finish the run");
         assert_eq!(cancelled.message(), "cron_shell_cancelled");
         assert_reaped(pid)
+    }
+
+    #[tokio::test]
+    async fn shell_timeout_values_match_python() -> Result<()> {
+        let (_root, files) = output_root()?;
+        let (_stop, go) = watch::channel(false);
+        for (seconds, expected) in [
+            (json!(0), "Shell command timed out after 0s"),
+            (json!(-1), "Shell command timed out after -1s"),
+            (json!(false), "Shell command timed out after Falses"),
+            (json!(true), "Shell command timed out after Trues"),
+            (
+                json!("1"),
+                "'<=' not supported between instances of 'str' and 'int'",
+            ),
+        ] {
+            let config =
+                json!({"command": "/bin/sleep", "args": ["2"], "timeout_seconds": seconds});
+            let result = run_shell(&config, &files, Uuid::new_v4(), go.clone()).await?;
+            assert_eq!(result.action.status, RunStatus::Failed, "{seconds}");
+            assert_eq!(result.action.error.as_deref(), Some(expected), "{seconds}");
+            assert_eq!(result.action.output, None, "{seconds}");
+        }
+        let config = json!({"command": "/bin/echo", "args": ["done"], "timeout_seconds": null});
+        let result = run_shell(&config, &files, Uuid::new_v4(), go).await?;
+        assert_eq!(result.action.status, RunStatus::Completed);
+        assert_eq!(result.action.error, None);
+        assert_eq!(result.action.output.as_deref(), Some("done\n"));
+        Ok(())
     }
 
     #[tokio::test]
