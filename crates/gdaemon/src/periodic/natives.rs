@@ -19,8 +19,11 @@ pub struct NativeEntry {
     pub hub_only: bool,
     /// Builds the step over the daemon's own database URL and the lease lifetime's write
     /// fence, which its writes run under.
-    pub construct: fn(&str, Option<&WriteFence>) -> io::Result<Arc<dyn NativeStep>>,
+    pub construct: ConstructNative,
 }
+
+/// Builds one native step over a database URL and an optional write fence.
+pub type ConstructNative = fn(&str, Option<&WriteFence>) -> io::Result<Arc<dyn NativeStep>>;
 
 fn sweep_step(database_url: &str, fence: Option<&WriteFence>) -> io::Result<Arc<dyn NativeStep>> {
     Ok(Arc::new(SweepStep::new(SweepLauncher::production(
