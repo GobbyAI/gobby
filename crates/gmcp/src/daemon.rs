@@ -352,18 +352,43 @@ impl Dialer {
             .map_err(|_| anyhow::anyhow!("dialer cache lock poisoned"))
     }
 
+    /// Reread the managed credential and publish it to other calls once `admit` accepts an
+    /// attempt that presents it. None for a cancelled call, which publishes nothing. The
+    /// cache lock spans the read and the publication, so an older read never replaces a
+    /// newer credential; no request is sent under it.
+    fn refresh_auth(
+        &self,
+        dispatch: Option<&CallDispatch>,
+        admit: impl FnOnce(&Headers) -> bool,
+    ) -> anyhow::Result<Option<Headers>> {
+        let mut state = self.cached()?;
+        if dispatch.is_some_and(CallDispatch::is_cancelled) {
+            return Ok(None);
+        }
+        let fresh = auth_headers()?;
+        if !admit(&fresh) {
+            return Ok(None);
+        }
+        state.auth = fresh.clone();
+        Ok(Some(fresh))
+    }
+
     /// The credential for `thread`, cached or exchanged from the daemon. None until the
-    /// thread's start has registered it to this worker and its session row exists.
+    /// thread's start has registered it to this worker and its session row exists, and for
+    /// a call cancelled before the exchange.
     fn thread_binding(
         &self,
         base: &str,
         thread: &str,
-        _dispatch: Option<&CallDispatch>,
+        dispatch: Option<&CallDispatch>,
     ) -> Option<SessionCredential> {
         if let Some(credential) = self.thread_credentials.lock().ok()?.get(thread) {
             return Some(credential.clone());
         }
         let machine_key = local_token::read_api_key().ok()?;
+        if dispatch.is_some_and(CallDispatch::is_cancelled) {
+            return None;
+        }
         let credential = exchange_thread_credential(&self.agent, base, &machine_key, thread)?;
         self.thread_credentials
             .lock()
@@ -397,6 +422,9 @@ impl Dialer {
                 .and_then(|thread| self.thread_binding(&base, thread, options.dispatch));
         }
         if !managed && binding.is_none() {
+            if options.dispatch.is_some_and(CallDispatch::is_cancelled) {
+                return Ok(Answer::Final(cancelled_call()));
+            }
             return Ok(Answer::Final(unbound_refusal()));
         }
         if options.preflight {
@@ -477,17 +505,6 @@ impl Dialer {
         if let Some(run) = env_value("GOBBY_AGENT_RUN_ID") {
             headers.insert("X-Gobby-Agent-Run-Id".into(), run);
         }
-        if std::env::var_os("GOBBY_MANAGED_EXECUTION_BOOTSTRAP").is_some() {
-            let fresh = auth_headers()?;
-            self.cached()?.auth = fresh;
-        }
-        let mut auth = match &binding {
-            Some(record) => Headers::from([(
-                "Authorization".into(),
-                local_token::authorization_bearer(&record.token),
-            )]),
-            None => self.cached()?.auth.clone(),
-        };
         // Publish the context of the attempt being dispatched; a cancelled call sends nothing.
         // The cancel carries the caller headers without the call's own id header.
         let cancel_headers = headers.clone();
@@ -504,9 +521,23 @@ impl Dialer {
                 })
             })
         };
-        if !admit(&auth) {
+        let admitted = match &binding {
+            Some(record) => {
+                let bearer = local_token::authorization_bearer(&record.token);
+                let auth = Headers::from([("Authorization".into(), bearer)]);
+                admit(&auth).then_some(auth)
+            }
+            None if std::env::var_os("GOBBY_MANAGED_EXECUTION_BOOTSTRAP").is_some() => {
+                self.refresh_auth(options.dispatch, admit)?
+            }
+            None => {
+                let auth = self.cached()?.auth.clone();
+                admit(&auth).then_some(auth)
+            }
+        };
+        let Some(auth) = admitted else {
             return Ok(Answer::Final(cancelled_call()));
-        }
+        };
         if let Some(call_id) = options.call_id {
             headers.insert(CALL_ID_HEADER.into(), call_id.into());
         }
@@ -522,14 +553,9 @@ impl Dialer {
             && matches!(&first, Ok(response) if response.status() == 401)
         {
             // A cancelled call neither rereads the credential nor publishes it to other calls.
-            if options.dispatch.is_some_and(CallDispatch::is_cancelled) {
+            let Some(auth) = self.refresh_auth(options.dispatch, admit)? else {
                 return Ok(Answer::Final(cancelled_call()));
-            }
-            auth = auth_headers()?;
-            if !admit(&auth) {
-                return Ok(Answer::Final(cancelled_call()));
-            }
-            self.cached()?.auth = auth.clone();
+            };
             match attempt(&auth)? {
                 // An expired capability gets one re-handshake and one resend.
                 Ok((_, text)) if error_code(&text).as_deref() == Some(CAPABILITY_EXPIRED) => {
@@ -686,12 +712,10 @@ impl Dialer {
                     }
                     // A failed reload is typed and bounded: the answer names no cause or path,
                     // and no credential falls back for the resend.
-                    Ok(_) if status == 200 => match auth_headers() {
-                        Ok(renewed) => {
-                            self.cached()?.auth = renewed.clone();
-                            return Ok(Ok(renewed));
-                        }
-                        Err(_) => "CredentialReloadError".to_owned(),
+                    // The handshake was admitted, so a later cancel does not withhold its result.
+                    Ok(_) if status == 200 => match self.refresh_auth(None, |_| true) {
+                        Ok(Some(renewed)) => return Ok(Ok(renewed)),
+                        _ => "CredentialReloadError".to_owned(),
                     },
                     Ok(text) => error_code(&text).unwrap_or_else(|| format!("HTTP {status}")),
                 }

@@ -192,7 +192,9 @@ fn a_call_cancelled_during_setup_does_not_publish_the_bootstrap_credential() -> 
                     dialer.request("POST", "/call", None, options)
                 });
                 // The health check puts the call past its entry check and before its credential.
-                let (mut health, _) = listener.accept()?;
+                let (send, accepted) = mpsc::sync_channel(1);
+                thread::spawn(move || send.send(listener.accept()));
+                let (mut health, _) = accepted.recv_timeout(Duration::from_secs(10))??;
                 let mut head = Vec::new();
                 let mut byte = [0_u8; 1];
                 while !head.ends_with(b"\r\n\r\n") {
