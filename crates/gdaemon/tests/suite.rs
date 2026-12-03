@@ -52,6 +52,10 @@ mod admission_renewal;
 #[cfg(unix)]
 mod admission_runtime_public;
 
+#[path = "admission_signed.rs"]
+#[cfg(unix)]
+mod admission_signed;
+
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 

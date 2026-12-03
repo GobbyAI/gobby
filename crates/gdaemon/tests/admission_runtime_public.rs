@@ -131,12 +131,12 @@ fn managed_vector() -> (Value, String) {
 }
 
 /// What the backend saw: each forwarded path and body.
-type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 /// What the backend answers next: the status and the body.
 type Script = Arc<Mutex<(u16, Vec<u8>)>>;
 
-async fn recording_backend() -> (SocketAddr, Seen) {
+pub(super) async fn recording_backend() -> (SocketAddr, Seen) {
     let script = Arc::new(Mutex::new((200, BACKEND.as_bytes().to_vec())));
     scripted_backend(script).await
 }
@@ -181,7 +181,7 @@ async fn scripted_backend(script: Script) -> (SocketAddr, Seen) {
     (addr, seen)
 }
 
-fn take_forwarded(seen: &Seen) -> Vec<(String, Vec<u8>)> {
+pub(super) fn take_forwarded(seen: &Seen) -> Vec<(String, Vec<u8>)> {
     std::mem::take(&mut *seen.lock().expect("backend record"))
 }
 
@@ -202,7 +202,7 @@ fn unreachable_pool() -> Arc<Pool> {
 
 /// A Gobby home with the machine identity, a bootstrap carrying the API key the interactive
 /// surface derives its proof key from, and the vector's capability signing key.
-fn home() -> tempfile::TempDir {
+pub(super) fn home() -> tempfile::TempDir {
     let home = tempfile::tempdir().expect("a temporary gobby home");
     std::fs::write(
         home.path().join("machine_id"),
@@ -227,12 +227,12 @@ fn runtime(home: &tempfile::TempDir) -> &'static RuntimeFamily {
     )))
 }
 
-/// The production door over the runtime family routed `backend`, plus the native surfaces. A
-/// Compare door logs under `home`.
-fn door(
+/// The production door over `family` routed `backend`, plus the native surfaces. A Compare door
+/// logs under `home`.
+pub(super) fn door(
     target: SocketAddr,
     home: &tempfile::TempDir,
-    runtime: &'static RuntimeFamily,
+    family: &'static dyn RouteFamily<FrontDoorState>,
     backend: RouteBackend,
 ) -> FrontDoor {
     let auth = Arc::new(
@@ -250,9 +250,8 @@ fn door(
             CompareLog::open(home.path()).expect("compare log"),
         ));
     }
-    let routes = BTreeMap::from([("runtime".to_owned(), backend)]);
-    let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [runtime];
-    let table = RouteTable::new(&families, &routes, &state);
+    let routes = BTreeMap::from([(family.name().to_owned(), backend)]);
+    let table = RouteTable::new(&[family], &routes, &state);
     FrontDoor::new(state, table)
 }
 

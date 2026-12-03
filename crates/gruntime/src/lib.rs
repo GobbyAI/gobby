@@ -13,7 +13,10 @@ pub mod notice;
 mod presentation;
 pub mod secrets;
 pub mod signed;
+mod signed_family;
 mod verify;
+
+pub use signed_family::{RUNTIME_SIGNED, RuntimeSignedFamily};
 
 use std::future::Future;
 use std::path::PathBuf;
