@@ -7,7 +7,10 @@ use super::{
     CapturedEmbeddingConfig, EmbeddingGenerationError, EmbeddingGenerationSnapshot,
     EmbeddingServingBinding, ProjectionSourceKind,
 };
-use crate::config::embedding_keys::{AI_API_BASE, AI_DIM, AI_MODEL, AI_QUERY_PREFIX};
+use crate::config::{
+    CapturedConfig, CapturedConfigRow, EffectiveValue, classify_effective_values,
+    embedding_keys::{AI_API_BASE, AI_DIM, AI_MODEL, AI_QUERY_PREFIX},
+};
 
 const CATALOG_KEY: &str = "ai.embeddings.catalog_key";
 const JOURNAL_KEY: &str = "ai.embeddings.switch_run";
@@ -43,7 +46,9 @@ impl EmbeddingGenerationSnapshot {
             || self
                 .rows
                 .iter()
-                .any(|row| !(0..=self.revision).contains(&row.revision))
+                .map(|row| row.revision)
+                .chain(self.excluded_rows.iter().map(|row| row.revision))
+                .any(|revision| !(0..=self.revision).contains(&revision))
         {
             return Err(EmbeddingGenerationError::InvalidSnapshot);
         }
@@ -98,10 +103,31 @@ impl Completion {
             (AI_QUERY_PREFIX, proof.target_query_prefix.clone()),
             (AI_API_BASE, proof.target_api_base.clone()),
         ];
+        let keys = expected.each_ref().map(|(key, _)| *key);
+        let captured = CapturedConfig {
+            revision: snapshot.revision,
+            rows: snapshot
+                .rows
+                .iter()
+                .filter(|row| keys.contains(&row.key.as_str()))
+                .map(|row| CapturedConfigRow {
+                    key: row.key.clone(),
+                    value: row.value.to_string(),
+                    is_secret: false,
+                    revision: row.revision,
+                })
+                .chain(snapshot.excluded_rows.iter().cloned())
+                .collect(),
+        };
+        let effective = classify_effective_values(&captured, snapshot.revision, &keys)
+            .map_err(|_| InvalidCompletion)?;
         for (key, value) in expected {
-            match snapshot.rows.iter().find(|row| row.key == key) {
-                Some(row) if row.revision <= proof.committed_revision && row.value == value => (),
-                None if value.is_null() => (),
+            match effective.get(key) {
+                Some(EffectiveValue::Override {
+                    value: stored,
+                    revision,
+                }) if *revision <= proof.committed_revision && stored == &value => (),
+                Some(EffectiveValue::Default(default)) if default == &value => (),
                 _ => return Err(InvalidCompletion),
             }
         }
