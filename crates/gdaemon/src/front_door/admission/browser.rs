@@ -517,3 +517,100 @@ pub fn unauthenticated_status() -> Response<Body> {
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every answer is Python 3.14.3's `is_loopback_host` (`src/gobby/config/bootstrap.py:298-306`)
+    /// for the same text: either bracket is dropped by itself, then `ipaddress.ip_address` reads
+    /// the rest, with an IPv6 scope that is not empty and holds no `%` and no `/`.
+    #[test]
+    fn is_loopback_host_reads_scopes_brackets_and_mapped_addresses_as_python_does() {
+        let cases = [
+            // A scoped IPv6 loopback.
+            ("::1%x", true),
+            ("::1%25x", true),
+            ("::1%lo0", true),
+            ("::1%1", true),
+            ("::1% x", true),
+            ("::1%\u{e9}", true),
+            ("[::1%x]", true),
+            ("[::1%25x]", true),
+            ("[::1%[]", true),
+            ("::1%x]", true),
+            (" [::1%x] ", true),
+            ("::ffff:127.0.0.1%x", true),
+            // A malformed scope, or one on an address that takes none.
+            ("::1%", false),
+            ("[::1%]", false),
+            ("::1%]", false),
+            ("::1% ", false),
+            ("::1%%", false),
+            ("::1%%x", false),
+            ("::1%x%y", false),
+            ("::1%x/64", false),
+            ("[::1]%x", false),
+            ("%x", false),
+            ("127.0.0.1%x", false),
+            ("[127.0.0.1%x]", false),
+            ("localhost%x", false),
+            // A scope on an address that is not loopback.
+            ("::2%x", false),
+            ("fe80::1%x", false),
+            ("::ffff:10.0.0.5%x", false),
+            // Names, addresses and brackets with no scope.
+            ("localhost", true),
+            ("LocalHost", true),
+            ("127.0.0.1", true),
+            ("127.9.8.7", true),
+            ("::1", true),
+            ("0:0:0:0:0:0:0:1", true),
+            ("[127.0.0.1]", true),
+            ("[::1]", true),
+            ("[::1", true),
+            ("::1]", true),
+            ("::ffff:127.0.0.1", true),
+            ("::ffff:7f00:1", true),
+            ("[::ffff:127.0.0.1]", true),
+            ("[localhost]", false),
+            ("localhost.", false),
+            ("[[::1]]", false),
+            ("[ ::1 ]", false),
+            ("::1/128", false),
+            ("127.0.0.01", false),
+            ("127.1", false),
+            ("127.0.0.1, 127.0.0.1", false),
+            ("::ffff:10.0.0.5", false),
+            ("::127.0.0.1", false),
+            ("::", false),
+            ("0.0.0.0", false),
+            ("10.0.0.5", false),
+            ("128.0.0.1", false),
+            ("gobby.example", false),
+            ("[]", false),
+            (" ", false),
+            ("", false),
+        ];
+        let native = cases.map(|(host, _)| (host, is_loopback_host(host)));
+        assert_eq!(native, cases);
+    }
+
+    /// The characters around an address that `is_loopback_host` (`src/gobby/config/bootstrap.py:300`)
+    /// drops are those `str.strip` drops, as Python 3.14.3 answers for every code point. They are
+    /// Unicode's `White_Space`, which `str::trim` drops, and U+001C to U+001F, which it keeps.
+    #[test]
+    fn is_loopback_host_strips_the_whitespace_python_str_strip_does() {
+        let python: Vec<u32> = (0x09..=0x0d)
+            .chain(0x1c..=0x20)
+            .chain([0x85, 0xa0, 0x1680])
+            .chain(0x2000..=0x200a)
+            .chain([0x2028, 0x2029, 0x202f, 0x205f, 0x3000])
+            .collect();
+        let native: Vec<u32> = ('\0'..=char::MAX)
+            .filter(|space| is_loopback_host(&format!("{space}127.0.0.1{space}")))
+            .map(u32::from)
+            .collect();
+        assert_eq!(native, python);
+    }
+}
