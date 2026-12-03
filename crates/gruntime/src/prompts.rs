@@ -15,7 +15,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Response, StatusCode, Uri};
-use gobby_core::json::{self, Json};
+use gobby_core::json;
 use openssl::sha::Sha1;
 use serde_json::{Map, Value, json};
 use tokio_postgres::GenericClient;
@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::RuntimeState;
 use crate::config::json_response;
-use crate::prompt_variables::{self, PyJson};
+use crate::prompt_variables::{self, DigitLimit, Grammar, Member, PyJson};
 
 const DETAIL_PREFIX: &str = "/api/config/prompts/";
 
@@ -459,32 +459,22 @@ async fn detail_body(state: &RuntimeState, name: &str) -> Result<Option<String>,
     } else {
         None
     };
-    let text = |text: &str| Json::Str(text.to_owned());
-    let body = Json::Object(vec![
-        ("path".into(), text(name)),
-        ("description".into(), text(&record.description)),
-        ("content".into(), text(&record.content)),
-        (
-            "source".into(),
-            text(if has_override {
-                "overridden"
-            } else {
-                "bundled"
-            }),
-        ),
-        ("has_override".into(), Json::Bool(has_override)),
-        (
-            "bundled_content".into(),
-            bundled_content.map_or(Json::Null, Json::Str),
-        ),
-        (
-            "variables".into(),
-            prompt_variables::detail_member(record.variables.as_ref())?,
-        ),
-    ]);
-    json::dumps(&body, json::HTTP)
-        .map(Some)
-        .map_err(|error| format!("prompt detail does not render: {error:?}").into())
+    let quoted = |text: &str| json::quote(text, false);
+    let variables = prompt_variables::detail_member(record.variables.as_ref())?;
+    let source = if has_override {
+        "overridden"
+    } else {
+        "bundled"
+    };
+    Ok(Some(format!(
+        r#"{{"path":{},"description":{},"content":{},"source":"{source}","has_override":{has_override},"bundled_content":{},"variables":{variables}}}"#,
+        quoted(name),
+        quoted(&record.description),
+        quoted(&record.content),
+        bundled_content
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), quoted),
+    )))
 }
 
 /// The JSON save body. An absent member is `None`; `variables: Some(None)` is an
@@ -493,38 +483,47 @@ struct SaveRequest {
     content: String,
     description: Option<String>,
     version: Option<String>,
-    variables: Option<Option<Value>>,
+    variables: Option<Option<PyJson>>,
 }
 
-/// Parses strict UTF-8 JSON: `content` a string, `description` and `version` strings
-/// when present, `variables` an object or null when present, unknown members ignored.
-fn parse_save(body: &[u8]) -> Option<SaveRequest> {
-    let text = std::str::from_utf8(body).ok()?;
-    let Value::Object(mut members) = serde_json::from_str::<Value>(text).ok()? else {
-        return None;
+/// Parses strict UTF-8 JSON, nested to any depth and with integers of any width up to
+/// Python's digit limit: `content` a string, `description` and `version` strings when
+/// present, `variables` an object or null when present, unknown members ignored.
+/// `Ok(None)` is a body to refuse with 422. An integer past the digit limit is an
+/// error, as `int()` raising `ValueError` in Python's frontmatter read is its 500.
+fn parse_save(body: &[u8]) -> Result<Option<SaveRequest>, Failure> {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Ok(None);
     };
-    let Some(Value::String(content)) = members.remove("content") else {
-        return None;
+    let body = match prompt_variables::loads(text, Grammar::Strict) {
+        Ok(body) if body.is_object() => body,
+        Err(error) if error.is::<DigitLimit>() => return Err(error),
+        _ => return Ok(None),
     };
-    let mut text_member = |key: &str| match members.remove(key) {
-        None => Some(None),
-        Some(Value::String(text)) => Some(Some(text)),
-        Some(_) => None,
+    let Member::Text(content) = body.member("content") else {
+        return Ok(None);
     };
-    let description = text_member("description")?;
-    let version = text_member("version")?;
-    let variables = match members.remove("variables") {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(object @ Value::Object(_)) => Some(Some(object)),
-        Some(_) => return None,
+    let text_member = |key: &str| match body.member(key) {
+        Member::Absent => Some(None),
+        Member::Text(text) => Some(Some(text)),
+        _ => None,
     };
-    Some(SaveRequest {
+    let (Some(description), Some(version)) = (text_member("description"), text_member("version"))
+    else {
+        return Ok(None);
+    };
+    let variables = match body.member("variables") {
+        Member::Absent => None,
+        Member::Null => Some(None),
+        Member::Object(object) => Some(Some(object)),
+        _ => return Ok(None),
+    };
+    Ok(Some(SaveRequest {
         content,
         description,
         version,
         variables,
-    })
+    }))
 }
 
 pub(crate) async fn save(
@@ -532,8 +531,10 @@ pub(crate) async fn save(
     uri: Uri,
     body: Bytes,
 ) -> Response<Body> {
-    let Some(request) = parse_save(&body) else {
-        return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid prompt request");
+    let request = match parse_save(&body) {
+        Ok(Some(request)) => request,
+        Ok(None) => return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid prompt request"),
+        Err(error) => return internal("save prompt override", &error),
     };
     if opens_with_frontmatter(&request.content) {
         return detail(StatusCode::BAD_REQUEST, FRONTMATTER_REFUSAL);
@@ -594,14 +595,12 @@ async fn store(
         .or(inherited.map(|record| &record.version))
         .cloned()
         .unwrap_or_else(|| "1.0".to_owned());
-    // `json.dumps(variables) if variables else None`.
-    let variables = match &request.variables {
-        Some(variables) => variables
-            .as_ref()
-            .filter(|variables| truthy(variables))
-            .map(Value::to_string),
-        None => prompt_variables::stored(inherited.and_then(|record| record.variables.as_ref()))?,
-    };
+    // `json.dumps(variables) if variables else None`, of the body's variables when it
+    // has the member, else of the inherited record's.
+    let variables = prompt_variables::stored(match &request.variables {
+        Some(variables) => variables.as_ref(),
+        None => inherited.and_then(|record| record.variables.as_ref()),
+    })?;
 
     match existing {
         Some(record) => {
@@ -688,7 +687,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        list_page, opens_with_frontmatter, override_id, parse_int, percent_decode, python_strip,
+        list_page, opens_with_frontmatter, override_id, parse_int, parse_save, percent_decode,
+        python_strip,
     };
 
     #[test]
@@ -776,6 +776,59 @@ mod tests {
                 },
             ]})
         );
+    }
+
+    /// A save body is strict JSON nested to any depth. Integers keep every digit up to
+    /// Python's limit; past it the save fails as Python's `int()` does in its
+    /// frontmatter read, while what strict JSON refuses is a 422.
+    #[test]
+    fn save_bodies_read_strict_json_without_a_depth_limit() {
+        let wide = "123456789012345678901234567890";
+        let deep = format!("{}{}", "[".repeat(1000), "]".repeat(1000));
+        let body = format!(
+            r#"{{"content":"Body","version":"2","variables":{{"v":{{"default":[{wide},{deep}]}}}}}}"#
+        );
+        let request = parse_save(body.as_bytes()).ok().flatten();
+        let saved = request.as_ref().map(|request| {
+            let variables = request.variables.as_ref().and_then(Option::as_ref);
+            (
+                request.content.as_str(),
+                request.description.as_deref(),
+                request.version.as_deref(),
+                crate::prompt_variables::stored(variables).ok().flatten(),
+            )
+        });
+        assert_eq!(
+            saved,
+            Some((
+                "Body",
+                None,
+                Some("2"),
+                Some(format!(r#"{{"v": {{"default": [{wide}, {deep}]}}}}"#))
+            ))
+        );
+        let cleared = parse_save(br#"{"content":"x","variables":null}"#)
+            .ok()
+            .flatten();
+        assert!(cleared.is_some_and(|request| matches!(request.variables, Some(None))));
+
+        for refused in [
+            &br#"{"content":"x","variables":{"v":NaN}}"#[..],
+            br#"{"content":"x","variables":{"v":"\ud800"}}"#,
+            br#"{"content":"x","variables":[]}"#,
+            br#"{"content":"x","version":2}"#,
+            br#"{"description":"x"}"#,
+            br#"["content"]"#,
+            b"{\"content\":\"\xff\"}",
+        ] {
+            assert!(
+                matches!(parse_save(refused), Ok(None)),
+                "{}",
+                String::from_utf8_lossy(refused)
+            );
+        }
+        let past_limit = format!(r#"{{"content":"x","n":1{}}}"#, "0".repeat(4300));
+        assert!(parse_save(past_limit.as_bytes()).is_err());
     }
 
     #[test]

@@ -1,0 +1,218 @@
+use super::{DigitLimit, Grammar, Member, PyJson, decode, detail_member, loads, stored};
+
+/// `json.dumps(value)` of a parsed value, whatever its truth value.
+fn dumped(value: &PyJson) -> String {
+    let mut out = String::new();
+    super::write(value, value.root, super::Style::Python, &mut out).expect("json.dumps writes");
+    out
+}
+
+fn shape(text: &str, grammar: Grammar) -> String {
+    match loads(text, grammar) {
+        Ok(value) => dumped(&value),
+        Err(_) => "refused".to_owned(),
+    }
+}
+
+fn nested_arrays(depth: usize) -> String {
+    format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+}
+
+fn nested_objects(depth: usize) -> String {
+    format!("{}{{}}{}", r#"{"a": "#.repeat(depth), "}".repeat(depth))
+}
+
+/// Each answer is `json.dumps(json.loads(text))` on Python 3.14: what it accepts and
+/// how it reads it, and what it refuses.
+#[test]
+fn loads_accepts_what_python_accepts() {
+    let cases = [
+        (" NaN ", "NaN"),
+        ("-Infinity", "-Infinity"),
+        ("1.0e400", "Infinity"),
+        ("1e-400", "0.0"),
+        ("-0", "0"),
+        ("-0.0", "-0.0"),
+        ("[NaN]", "[NaN]"),
+        (r#""\ud800""#, r#""\ud800""#),
+        // An escaped pair, a raw astral character and a low surrogate left alone.
+        (
+            "\"\\ud83d\\ude00\u{1f600}\\udc00\u{e9}\"",
+            r#""\ud83d\ude00\ud83d\ude00\udc00\u00e9""#,
+        ),
+        (r#"{"a": 1, "b": 2, "a": 3}"#, r#"{"a": 3, "b": 2}"#),
+        (
+            "123456789012345678901234567890",
+            "123456789012345678901234567890",
+        ),
+        (
+            "[1.5, 1e20, 100.0, 1e16, 0.0001, 1e-05]",
+            "[1.5, 1e+20, 100.0, 1e+16, 0.0001, 1e-05]",
+        ),
+        (
+            r#""\u0000\u001f\u007f\"\\/\b\f\n\r\t""#,
+            r#""\u0000\u001f\u007f\"\\/\b\f\n\r\t""#,
+        ),
+        ("nan", "refused"),
+        ("-NaN", "refused"),
+        ("+1", "refused"),
+        ("01", "refused"),
+        ("1.", "refused"),
+        ("1e", "refused"),
+        ("Infinityx", "refused"),
+        ("[1,]", "refused"),
+        (r#"{"a": 1,}"#, "refused"),
+        ("\u{feff}{}", "refused"),
+        ("\"\u{1}\"", "refused"),
+        (r#""\x""#, "refused"),
+        (r#""\u12g4""#, "refused"),
+        ("\"open", "refused"),
+        ("\u{a0}1", "refused"),
+    ];
+    let answers: Vec<_> = cases
+        .iter()
+        .map(|(text, _)| (*text, shape(text, Grammar::Python)))
+        .collect();
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|(text, answer)| (*text, (*answer).to_owned()))
+        .collect();
+    assert_eq!(answers, expected);
+}
+
+/// A save body is strict JSON: the non-finite literals, a float beyond the double
+/// range and a lone surrogate, in a value or a key, are refused, while integers keep
+/// every digit and a repeated key keeps its last value.
+#[test]
+fn strict_grammar_refuses_what_strict_json_refuses() {
+    let cases = [
+        ("NaN", "refused"),
+        ("[Infinity]", "refused"),
+        (r#"{"a": -Infinity}"#, "refused"),
+        ("[1.0e400]", "refused"),
+        (r#"["\ud800"]"#, "refused"),
+        (r#"{"\udc00": 1}"#, "refused"),
+        (r#""\ud83d\ude00""#, r#""\ud83d\ude00""#),
+        (
+            "[123456789012345678901234567890, -98765432109876543210987654321]",
+            "[123456789012345678901234567890, -98765432109876543210987654321]",
+        ),
+        ("[-0, 1e-400]", "[0, 0.0]"),
+        (r#"{"a": 1, "b": 2, "a": 3}"#, r#"{"a": 3, "b": 2}"#),
+    ];
+    let answers: Vec<_> = cases
+        .iter()
+        .map(|(text, _)| (*text, shape(text, Grammar::Strict)))
+        .collect();
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|(text, answer)| (*text, (*answer).to_owned()))
+        .collect();
+    assert_eq!(answers, expected);
+}
+
+#[test]
+fn integers_stop_at_python_digit_limit() {
+    let at_limit = format!("-1{}", "0".repeat(4299));
+    for grammar in [Grammar::Python, Grammar::Strict] {
+        assert_eq!(shape(&at_limit, grammar), at_limit);
+        let past = loads(&format!("[1{}]", "0".repeat(4300)), grammar);
+        assert!(past.is_err_and(|error| error.is::<DigitLimit>()));
+    }
+    // A float literal has no digit limit.
+    let long_float = format!("1{}.0", "0".repeat(5000));
+    assert_eq!(shape(&long_float, Grammar::Python), "Infinity");
+    let strict = loads(&long_float, Grammar::Strict);
+    assert!(strict.is_err_and(|error| !error.is::<DigitLimit>()));
+}
+
+/// Values nested as deep as the save route's 2 MiB body allows read, sort, render,
+/// store and drop on a thread with a 256 KiB stack.
+#[test]
+fn nesting_has_no_depth_limit() -> std::thread::Result<()> {
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(|| {
+            let arrays = nested_arrays(1_000_000);
+            let deep = decode(Some(&arrays)).ok().flatten();
+            assert_eq!(stored(deep.as_ref()).ok().flatten().as_ref(), Some(&arrays));
+            assert!(detail_member(deep.as_ref()).is_err());
+            drop(deep);
+
+            let objects = nested_objects(300_000);
+            let deep = decode(Some(&objects)).ok().flatten();
+            assert_eq!(
+                detail_member(deep.as_ref()).ok().as_deref(),
+                Some(r#"{"a":{"type":"str","required":false,"default":null}}"#)
+            );
+            assert_eq!(
+                stored(deep.as_ref()).ok().flatten().as_ref(),
+                Some(&objects)
+            );
+            drop(deep);
+
+            let spec = format!(r#"{{"v": {{"default": {arrays}}}}}"#);
+            let rendered = decode(Some(&spec))
+                .ok()
+                .flatten()
+                .and_then(|variables| detail_member(Some(&variables)).ok());
+            assert_eq!(
+                rendered,
+                Some(format!(
+                    r#"{{"v":{{"type":"str","required":false,"default":{arrays}}}}}"#
+                ))
+            );
+
+            let body = format!(r#"{{"content": "Body", "variables": {spec}}}"#);
+            let saved = match loads(&body, Grammar::Strict).map(|body| body.member("variables")) {
+                Ok(Member::Object(variables)) => stored(Some(&variables)).ok().flatten(),
+                _ => None,
+            };
+            assert_eq!(saved, Some(spec));
+        })
+        .expect("a test thread starts")
+        .join()
+}
+
+/// The loader then `from_row` on Python 3.14, as `json.dumps` of the result: a
+/// container reads with every object's keys sorted, a string-held value as written, a
+/// falsy scalar as no variables, and a truthy non-string scalar fails.
+#[test]
+fn containers_read_sorted_and_strings_read_as_written() {
+    let read = |text: &str| decode(Some(text)).map(|value| value.as_ref().map(dumped));
+    assert_eq!(
+        read(r#"{"é": 1, "z": 2, "a": {"y": 3, "b": 4}}"#).ok(),
+        Some(Some(
+            r#"{"a": {"b": 4, "y": 3}, "z": 2, "\u00e9": 1}"#.to_owned()
+        ))
+    );
+    assert_eq!(
+        read(r#""{\"z\": 1, \"a\": 2}""#).ok(),
+        Some(Some(r#"{"z": 1, "a": 2}"#.to_owned()))
+    );
+    assert_eq!(read("\"\"").ok(), Some(None));
+    assert_eq!(read("0").ok(), Some(None));
+    assert!(read("5").is_err());
+    assert!(read("true").is_err());
+}
+
+/// Python's inheriting save writes `json.dumps` of what it read, the non-finite floats
+/// and lone surrogate escapes included, for PostgreSQL to refuse; Starlette's render
+/// refuses them itself.
+#[test]
+fn stored_text_keeps_what_the_render_refuses() {
+    let row = |text: &str| decode(Some(text)).ok().flatten();
+    let nan = row(r#""{\"v\": {\"default\": NaN}}""#);
+    assert_eq!(
+        stored(nan.as_ref()).ok().flatten().as_deref(),
+        Some(r#"{"v": {"default": NaN}}"#)
+    );
+    assert!(detail_member(nan.as_ref()).is_err());
+    let surrogate = row(r#""{\"\\ud800\": null}""#);
+    assert_eq!(
+        stored(surrogate.as_ref()).ok().flatten().as_deref(),
+        Some(r#"{"\ud800": null}"#)
+    );
+    assert!(detail_member(surrogate.as_ref()).is_err());
+    assert_eq!(detail_member(None).ok().as_deref(), Some("{}"));
+}

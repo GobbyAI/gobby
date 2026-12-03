@@ -1,103 +1,147 @@
 //! Prompt variables as Python reads them: the pool's jsonb loader
 //! (`_JsonContainerTextLoader`), then `PromptRecord.from_row`'s `json.loads`, then the
-//! detail route's `_normalize_variable_spec` under Starlette's render, and the
-//! inheriting save's `json.dumps`.
+//! detail route's `_normalize_variable_spec` under Starlette's render, and the save's
+//! `json.dumps`. The save body is read here too, as strict JSON.
 //!
 //! `json.loads` accepts more than strict JSON: the `NaN`, `Infinity` and `-Infinity`
 //! literals, a float literal beyond the double range (read as an infinity), a lone
 //! surrogate escape, and integers of any width up to Python's 4,300-digit conversion
 //! limit. [`PyJson`] holds all of them, so a row reads wherever Python's does, and the
 //! render fails where Python's does.
+//!
+//! Nesting has no depth limit. A value is a flat arena of nodes that refer to their
+//! children by index, and reading, sorting, writing and dropping it are loops over that
+//! arena, so a value nested a million levels deep takes no more stack than a flat one.
 
-use std::collections::HashMap;
-
-use gobby_core::json::{self, Json};
+use gobby_core::json;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// `sys.int_info.default_max_str_digits`: `int()` of a longer decimal raises.
 const MAX_INT_DIGITS: usize = 4300;
 
-/// Containers nested past this depth are refused. Python's limit is its C stack; this
-/// bound keeps the recursive decode, render and drop within half a runtime worker's
-/// 2 MiB stack, even unoptimized.
-const MAX_DEPTH: usize = 256;
+/// An integer literal longer than Python's conversion limit, which `int()` refuses
+/// with a `ValueError`.
+#[derive(Debug)]
+pub(crate) struct DigitLimit;
 
-/// A value as `json.loads` returns it. A string is UTF-16 code units, since a Python
-/// `str` decoded from JSON can hold a lone surrogate; an object keeps its first
-/// position and last value per key.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PyJson {
+impl std::fmt::Display for DigitLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "an integer is longer than {MAX_INT_DIGITS} digits"
+        )
+    }
+}
+
+impl std::error::Error for DigitLimit {}
+
+/// Which text [`loads`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Grammar {
+    /// What `json.loads` accepts.
+    Python,
+    /// Strict JSON: no `NaN` or infinity literal, no float literal beyond the double
+    /// range, and no lone surrogate escape. Integers keep every digit.
+    Strict,
+}
+
+/// One value in a [`PyJson`] arena. A string is UTF-16 code units, since a Python
+/// `str` decoded from JSON can hold a lone surrogate; an array and an object hold the
+/// arena indices of their items.
+#[derive(Debug, Clone)]
+enum Node {
     Null,
     Bool(bool),
     /// An integer, as its decimal digits.
     Int(String),
     Float(f64),
     Str(Vec<u16>),
-    Array(Vec<PyJson>),
-    Object(Vec<(Vec<u16>, PyJson)>),
+    Array(Vec<usize>),
+    /// Members in order, each key once: its first position and its last value.
+    Object(Vec<(Vec<u16>, usize)>),
+}
+
+impl Node {
+    /// Python's truth value.
+    fn truthy(&self) -> bool {
+        match self {
+            Node::Null => false,
+            Node::Bool(flag) => *flag,
+            Node::Int(digits) => digits != "0",
+            Node::Float(number) => *number != 0.0,
+            Node::Str(units) => !units.is_empty(),
+            Node::Array(items) => !items.is_empty(),
+            Node::Object(members) => !members.is_empty(),
+        }
+    }
+}
+
+/// A value as `json.loads` returns it: the node at `root` of its arena.
+#[derive(Debug, Clone)]
+pub(crate) struct PyJson {
+    nodes: Vec<Node>,
+    root: usize,
+}
+
+/// One member of an object, as a save reads its body.
+pub(crate) enum Member {
+    Absent,
+    Null,
+    Text(String),
+    Object(PyJson),
+    Other,
 }
 
 impl PyJson {
+    fn node(&self, at: usize) -> &Node {
+        &self.nodes[at]
+    }
+
     /// Python's truth value.
     pub(crate) fn truthy(&self) -> bool {
-        match self {
-            PyJson::Null => false,
-            PyJson::Bool(flag) => *flag,
-            PyJson::Int(digits) => digits != "0",
-            PyJson::Float(number) => *number != 0.0,
-            PyJson::Str(units) => !units.is_empty(),
-            PyJson::Array(items) => !items.is_empty(),
-            PyJson::Object(members) => !members.is_empty(),
-        }
+        self.node(self.root).truthy()
     }
 
-    /// The value as `json.dumps` sees it, or `None` when a string holds a lone
-    /// surrogate, which neither UTF-8 nor jsonb can carry.
-    fn to_json(&self) -> Option<Json> {
-        Some(match self {
-            PyJson::Null => Json::Null,
-            PyJson::Bool(flag) => Json::Bool(*flag),
-            PyJson::Int(digits) => Json::Int(digits.clone()),
-            PyJson::Float(number) => Json::Float(*number),
-            PyJson::Str(units) => Json::Str(String::from_utf16(units).ok()?),
-            PyJson::Array(items) => {
-                Json::Array(items.iter().map(PyJson::to_json).collect::<Option<_>>()?)
-            }
-            PyJson::Object(members) => Json::Object(
-                members
-                    .iter()
-                    .map(|(key, item)| Some((String::from_utf16(key).ok()?, item.to_json()?)))
-                    .collect::<Option<_>>()?,
-            ),
-        })
+    pub(crate) fn is_object(&self) -> bool {
+        matches!(self.node(self.root), Node::Object(_))
     }
 
-    /// The loader's `json.dumps(sort_keys=True)` read back: every object's members in
-    /// code point order of their keys.
-    fn sorted(self) -> PyJson {
-        match self {
-            PyJson::Array(items) => PyJson::Array(items.into_iter().map(PyJson::sorted).collect()),
-            PyJson::Object(members) => {
-                let mut members: Vec<_> = members
-                    .into_iter()
-                    .map(|(key, item)| (key, item.sorted()))
-                    .collect();
-                members.sort_by_cached_key(|(key, _)| code_points(key));
-                PyJson::Object(members)
-            }
-            other => other,
-        }
-    }
-
-    fn member(&self, name: &str) -> Option<&PyJson> {
-        let PyJson::Object(members) = self else {
+    /// The index of member `name` of the object at `at`.
+    fn member_at(&self, at: usize, name: &str) -> Option<usize> {
+        let Node::Object(members) = self.node(at) else {
             return None;
         };
         members
             .iter()
             .find(|(key, _)| key.iter().copied().eq(name.encode_utf16()))
-            .map(|(_, item)| item)
+            .map(|(_, item)| *item)
+    }
+
+    /// Member `name` of this object.
+    pub(crate) fn member(&self, name: &str) -> Member {
+        let Some(at) = self.member_at(self.root, name) else {
+            return Member::Absent;
+        };
+        match self.node(at) {
+            Node::Null => Member::Null,
+            Node::Str(units) => String::from_utf16(units).map_or(Member::Other, Member::Text),
+            Node::Object(_) => Member::Object(PyJson {
+                nodes: self.nodes.clone(),
+                root: at,
+            }),
+            _ => Member::Other,
+        }
+    }
+
+    /// The loader's `json.dumps(sort_keys=True)` read back: every object's members in
+    /// code point order of their keys.
+    fn sort_objects(&mut self) {
+        for node in &mut self.nodes {
+            if let Node::Object(members) = node {
+                members.sort_by_cached_key(|(key, _)| code_points(key));
+            }
+        }
     }
 }
 
@@ -107,19 +151,16 @@ fn code_points(units: &[u16]) -> Vec<u32> {
         .collect()
 }
 
-/// `json.loads(text)`.
-pub(crate) fn loads(text: &str) -> Result<PyJson, Failure> {
-    let mut parser = Parser {
+/// `json.loads(text)` under `grammar`. An integer past Python's digit limit fails with
+/// [`DigitLimit`].
+pub(crate) fn loads(text: &str, grammar: Grammar) -> Result<PyJson, Failure> {
+    Parser {
         text: text.as_bytes(),
         at: 0,
-    };
-    parser.skip_space();
-    let value = parser.value(0)?;
-    parser.skip_space();
-    if parser.at != parser.text.len() {
-        return Err(format!("extra data at byte {}", parser.at).into());
+        grammar,
+        nodes: Vec::new(),
     }
-    Ok(value)
+    .document()
 }
 
 /// `PromptRecord.from_row`'s variables, from the column's jsonb text as the pool loader
@@ -131,72 +172,210 @@ pub(crate) fn decode(text: Option<&str>) -> Result<Option<PyJson>, Failure> {
     let Some(text) = text else {
         return Ok(None);
     };
-    match loads(text)? {
-        container @ (PyJson::Array(_) | PyJson::Object(_)) => Ok(Some(container.sorted())),
+    let mut value = loads(text, Grammar::Python)?;
+    let root = value.node(value.root);
+    if matches!(root, Node::Array(_) | Node::Object(_)) {
+        value.sort_objects();
+        return Ok(Some(value));
+    }
+    match root {
         scalar if !scalar.truthy() => Ok(None),
-        PyJson::Str(units) => Ok(Some(loads(&String::from_utf16(&units)?)?)),
+        Node::Str(units) => Ok(Some(loads(&String::from_utf16(units)?, Grammar::Python)?)),
         _ => Err("prompt variables hold a non-string scalar".into()),
     }
 }
 
-/// The detail route's `variables` member: `(record.variables or {}).items()`, each spec
-/// through `_normalize_variable_spec`, where a member's absence, not its null, takes
-/// the default. A truthy non-object has no `items()` and fails, as does a lone
-/// surrogate that reaches the body; a non-finite float fails at the render.
-pub(crate) fn detail_member(variables: Option<&PyJson>) -> Result<Json, Failure> {
-    let members = match variables {
-        Some(PyJson::Object(members)) => members.as_slice(),
-        Some(other) if other.truthy() => return Err("prompt variables are not an object".into()),
+/// The detail route's `variables` member as Starlette renders it:
+/// `(record.variables or {}).items()`, each spec through `_normalize_variable_spec`,
+/// where a member's absence, not its null, takes the default. A truthy non-object has
+/// no `items()` and fails, as does a lone surrogate or a non-finite float that reaches
+/// the render.
+pub(crate) fn detail_member(variables: Option<&PyJson>) -> Result<String, Failure> {
+    let mut out = String::from("{");
+    let Some(tree) = variables else {
+        out.push('}');
+        return Ok(out);
+    };
+    let members = match tree.node(tree.root) {
+        Node::Object(members) => members.as_slice(),
+        other if other.truthy() => return Err("prompt variables are not an object".into()),
         _ => &[],
     };
-    let spec = |kind: PyJson, required: PyJson, default: PyJson| {
-        PyJson::Object(vec![
-            ("type".encode_utf16().collect(), kind),
-            ("required".encode_utf16().collect(), required),
-            ("default".encode_utf16().collect(), default),
-        ])
-    };
-    let str_kind = || PyJson::Str("str".encode_utf16().collect());
-    let normalized = members
-        .iter()
-        .map(|(name, item)| {
-            let normalized = match item {
-                PyJson::Null => spec(str_kind(), PyJson::Bool(false), PyJson::Null),
-                PyJson::Object(_) => spec(
-                    item.member("type").cloned().unwrap_or_else(str_kind),
-                    item.member("required")
-                        .cloned()
-                        .unwrap_or(PyJson::Bool(false)),
-                    item.member("default").cloned().unwrap_or(PyJson::Null),
-                ),
-                other => spec(str_kind(), PyJson::Bool(false), other.clone()),
-            };
-            (name.clone(), normalized)
-        })
-        .collect();
-    PyJson::Object(normalized)
-        .to_json()
-        .ok_or_else(|| "prompt variables hold a lone surrogate".into())
+    for (index, (name, item)) in members.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        write_string(name, Style::Http, &mut out)?;
+        let (kind, required, default) = match tree.node(*item) {
+            Node::Null => (None, None, None),
+            Node::Object(_) => (
+                tree.member_at(*item, "type"),
+                tree.member_at(*item, "required"),
+                tree.member_at(*item, "default"),
+            ),
+            _ => (None, None, Some(*item)),
+        };
+        for (label, member, absent) in [
+            (r#":{"type":"#, kind, r#""str""#),
+            (r#","required":"#, required, "false"),
+            (r#","default":"#, default, "null"),
+        ] {
+            out.push_str(label);
+            match member {
+                Some(at) => write(tree, at, Style::Http, &mut out)?,
+                None => out.push_str(absent),
+            }
+        }
+        out.push('}');
+    }
+    out.push('}');
+    Ok(out)
 }
 
-/// The inheriting save's `json.dumps(variables) if variables else None`, refused where
-/// PostgreSQL's jsonb refuses Python's text: a non-finite float or a lone surrogate.
+/// A save's `json.dumps(variables) if variables else None`, as Python writes it. The
+/// text keeps what jsonb refuses, a non-finite float or a lone surrogate escape, so
+/// the save fails in PostgreSQL where Python's does.
 pub(crate) fn stored(variables: Option<&PyJson>) -> Result<Option<String>, Failure> {
     let Some(variables) = variables.filter(|variables| variables.truthy()) else {
         return Ok(None);
     };
-    let value = variables
-        .to_json()
-        .ok_or("prompt variables hold a lone surrogate")?;
-    json::dumps(&value, json::HTTP)
-        .map(Some)
-        .map_err(|error| format!("prompt variables have no jsonb form: {error:?}").into())
+    let mut out = String::new();
+    write(variables, variables.root, Style::Python, &mut out)?;
+    Ok(Some(out))
 }
 
-/// Python's `json` scanner (`Modules/_json.c`) over UTF-8 text, strict mode.
+/// How a value is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    /// `json.dumps(value)`: ASCII with `\uXXXX` escapes, `", "` and `": "`, and the
+    /// non-finite floats as `NaN`, `Infinity` and `-Infinity`.
+    Python,
+    /// Starlette's render: UTF-8, `","` and `":"`, and a non-finite float or a lone
+    /// surrogate refused.
+    Http,
+}
+
+/// Writes the node at `at` and everything under it, in member order.
+fn write(tree: &PyJson, at: usize, style: Style, out: &mut String) -> Result<(), Failure> {
+    enum Step<'a> {
+        Value(usize),
+        Text(&'static str),
+        Key(&'a [u16]),
+    }
+    let (item_separator, key_separator) = match style {
+        Style::Python => (", ", ": "),
+        Style::Http => (",", ":"),
+    };
+    let mut steps = vec![Step::Value(at)];
+    while let Some(step) = steps.pop() {
+        let at = match step {
+            Step::Text(text) => {
+                out.push_str(text);
+                continue;
+            }
+            Step::Key(units) => {
+                write_string(units, style, out)?;
+                continue;
+            }
+            Step::Value(at) => at,
+        };
+        match tree.node(at) {
+            Node::Null => out.push_str("null"),
+            Node::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+            Node::Int(digits) => out.push_str(digits),
+            Node::Float(number) => write_float(*number, style, out)?,
+            Node::Str(units) => write_string(units, style, out)?,
+            Node::Array(items) => {
+                out.push('[');
+                steps.push(Step::Text("]"));
+                for (index, item) in items.iter().enumerate().rev() {
+                    steps.push(Step::Value(*item));
+                    if index != 0 {
+                        steps.push(Step::Text(item_separator));
+                    }
+                }
+            }
+            Node::Object(members) => {
+                out.push('{');
+                steps.push(Step::Text("}"));
+                for (index, (key, item)) in members.iter().enumerate().rev() {
+                    steps.push(Step::Value(*item));
+                    steps.push(Step::Text(key_separator));
+                    steps.push(Step::Key(key));
+                    if index != 0 {
+                        steps.push(Step::Text(item_separator));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_float(number: f64, style: Style, out: &mut String) -> Result<(), Failure> {
+    if number.is_finite() {
+        out.push_str(&json::python_float_repr(number));
+        return Ok(());
+    }
+    if style == Style::Http {
+        return Err("a non-finite float does not render".into());
+    }
+    out.push_str(if number.is_nan() {
+        "NaN"
+    } else if number > 0.0 {
+        "Infinity"
+    } else {
+        "-Infinity"
+    });
+    Ok(())
+}
+
+/// A string with its quotes. `json.dumps` escapes `"`, `\` and every unit outside
+/// printable ASCII, a lone surrogate included; the render writes UTF-8, which a lone
+/// surrogate cannot be.
+fn write_string(units: &[u16], style: Style, out: &mut String) -> Result<(), Failure> {
+    if style == Style::Http {
+        out.push_str(&json::quote(&String::from_utf16(units)?, false));
+        return Ok(());
+    }
+    out.push('"');
+    for &unit in units {
+        match unit {
+            0x22 => out.push_str("\\\""),
+            0x5c => out.push_str("\\\\"),
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            0x20..=0x7e => out.push(char::from(unit as u8)),
+            _ => out.push_str(&format!("\\u{unit:04x}")),
+        }
+    }
+    out.push('"');
+    Ok(())
+}
+
+/// An open container while its members are read.
+enum Frame {
+    Array {
+        at: usize,
+        items: Vec<usize>,
+    },
+    Object {
+        at: usize,
+        members: Vec<(Vec<u16>, usize)>,
+        key: Vec<u16>,
+    },
+}
+
+/// Python's `json` scanner (`Modules/_json.c`) over UTF-8 text, strict mode, with its
+/// open containers on a heap stack.
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
+    grammar: Grammar,
+    nodes: Vec<Node>,
 }
 
 impl Parser<'_> {
@@ -226,39 +405,138 @@ impl Parser<'_> {
         Err(format!("{what} at byte {}", self.at).into())
     }
 
-    fn value(&mut self, depth: usize) -> Result<PyJson, Failure> {
-        match self.peek_at(0) {
-            Some(b'"') => {
-                self.at += 1;
-                return self.string().map(PyJson::Str);
+    /// The whole text as one value, with only whitespace around it.
+    fn document(mut self) -> Result<PyJson, Failure> {
+        let mut frames: Vec<Frame> = Vec::new();
+        self.skip_space();
+        loop {
+            // A value starts here: a scalar, or a container whose first item follows.
+            let at = self.nodes.len();
+            match self.peek_at(0) {
+                Some(b'[') => {
+                    self.at += 1;
+                    self.skip_space();
+                    self.nodes.push(Node::Array(Vec::new()));
+                    if !self.eat(b']') {
+                        let items = Vec::new();
+                        frames.push(Frame::Array { at, items });
+                        continue;
+                    }
+                }
+                Some(b'{') => {
+                    self.at += 1;
+                    self.skip_space();
+                    self.nodes.push(Node::Object(Vec::new()));
+                    if !self.eat(b'}') {
+                        let key = self.key()?;
+                        let members = Vec::new();
+                        frames.push(Frame::Object { at, members, key });
+                        continue;
+                    }
+                }
+                _ => {
+                    let scalar = self.scalar()?;
+                    self.nodes.push(scalar);
+                }
             }
-            Some(b'{') => return self.object(depth + 1),
-            Some(b'[') => return self.array(depth + 1),
-            _ => {}
+            // The value is complete: hand it to its container, closing each container
+            // it completes, until one expects another item.
+            let mut value = at;
+            loop {
+                let Some(frame) = frames.last_mut() else {
+                    self.skip_space();
+                    if self.at != self.text.len() {
+                        return self.fail("extra data");
+                    }
+                    return Ok(PyJson {
+                        nodes: self.nodes,
+                        root: value,
+                    });
+                };
+                let close = match frame {
+                    Frame::Array { items, .. } => {
+                        items.push(value);
+                        b']'
+                    }
+                    Frame::Object { members, key, .. } => {
+                        members.push((std::mem::take(key), value));
+                        b'}'
+                    }
+                };
+                self.skip_space();
+                if self.eat(close) {
+                    value = match frames.pop() {
+                        Some(Frame::Array { at, items }) => {
+                            self.nodes[at] = Node::Array(items);
+                            at
+                        }
+                        Some(Frame::Object { at, members, .. }) => {
+                            self.nodes[at] = Node::Object(last_value_per_key(members));
+                            at
+                        }
+                        None => return self.fail("no open container"),
+                    };
+                    continue;
+                }
+                if !self.eat(b',') {
+                    return self.fail("expecting ',' delimiter");
+                }
+                self.skip_space();
+                if let Frame::Object { key, .. } = frame {
+                    *key = self.key()?;
+                }
+                break;
+            }
         }
-        self.literal().map_or_else(|| self.number(), Ok)
     }
 
-    fn literal(&mut self) -> Option<PyJson> {
-        const LITERALS: [(&str, PyJson); 6] = [
-            ("null", PyJson::Null),
-            ("true", PyJson::Bool(true)),
-            ("false", PyJson::Bool(false)),
-            ("NaN", PyJson::Float(f64::NAN)),
-            ("Infinity", PyJson::Float(f64::INFINITY)),
-            ("-Infinity", PyJson::Float(f64::NEG_INFINITY)),
+    /// A member's key and its `:`, with the whitespace after it.
+    fn key(&mut self) -> Result<Vec<u16>, Failure> {
+        if !self.eat(b'"') {
+            return self.fail("expecting property name enclosed in double quotes");
+        }
+        let key = self.string()?;
+        self.skip_space();
+        if !self.eat(b':') {
+            return self.fail("expecting ':' delimiter");
+        }
+        self.skip_space();
+        Ok(key)
+    }
+
+    fn scalar(&mut self) -> Result<Node, Failure> {
+        if self.eat(b'"') {
+            return self.string().map(Node::Str);
+        }
+        match self.literal() {
+            Some(node) => Ok(node),
+            None => self.number(),
+        }
+    }
+
+    fn literal(&mut self) -> Option<Node> {
+        const LITERALS: [(&str, Node); 6] = [
+            ("null", Node::Null),
+            ("true", Node::Bool(true)),
+            ("false", Node::Bool(false)),
+            ("NaN", Node::Float(f64::NAN)),
+            ("Infinity", Node::Float(f64::INFINITY)),
+            ("-Infinity", Node::Float(f64::NEG_INFINITY)),
         ];
         let rest = &self.text[self.at..];
-        let (word, value) = LITERALS
+        let (word, node) = LITERALS
             .into_iter()
             .find(|(word, _)| rest.starts_with(word.as_bytes()))?;
+        if self.grammar == Grammar::Strict && matches!(node, Node::Float(_)) {
+            return None;
+        }
         self.at += word.len();
-        Some(value)
+        Some(node)
     }
 
     /// `-?(0|[1-9][0-9]*)`, then `.[0-9]+` and `[eE][-+]?[0-9]+` when complete; either
     /// makes a float.
-    fn number(&mut self) -> Result<PyJson, Failure> {
+    fn number(&mut self) -> Result<Node, Failure> {
         let start = self.at;
         self.eat(b'-');
         match self.peek_at(0) {
@@ -286,13 +564,17 @@ impl Parser<'_> {
         let token = std::str::from_utf8(&self.text[start..self.at])?;
         if float {
             // Rust rounds correctly and, as `float()` does, overflows to an infinity.
-            return Ok(PyJson::Float(token.parse()?));
+            let number: f64 = token.parse()?;
+            if self.grammar == Grammar::Strict && !number.is_finite() {
+                return self.fail("number out of range");
+            }
+            return Ok(Node::Float(number));
         }
         let digits = token.trim_start_matches('-');
         if digits.len() > MAX_INT_DIGITS {
-            return self.fail("integer past the digit limit");
+            return Err(Box::new(DigitLimit));
         }
-        Ok(PyJson::Int(
+        Ok(Node::Int(
             if digits == "0" { digits } else { token }.to_owned(),
         ))
     }
@@ -314,7 +596,7 @@ impl Parser<'_> {
             };
             self.at += 1;
             match byte {
-                b'"' => return Ok(units),
+                b'"' => break,
                 b'\\' => {}
                 _ => return self.fail("invalid control character"),
             }
@@ -336,6 +618,12 @@ impl Parser<'_> {
             };
             units.push(unit);
         }
+        if self.grammar == Grammar::Strict
+            && char::decode_utf16(units.iter().copied()).any(|decoded| decoded.is_err())
+        {
+            return self.fail("lone surrogate");
+        }
+        Ok(units)
     }
 
     fn hex_unit(&mut self) -> Result<u16, Failure> {
@@ -349,202 +637,28 @@ impl Parser<'_> {
         self.at += 4;
         Ok(u16::from_str_radix(std::str::from_utf8(hex)?, 16)?)
     }
+}
 
-    fn object(&mut self, depth: usize) -> Result<PyJson, Failure> {
-        if depth > MAX_DEPTH {
-            return self.fail("nesting too deep");
-        }
-        self.at += 1;
-        self.skip_space();
-        let mut members: Vec<(Vec<u16>, PyJson)> = Vec::new();
-        let mut positions: HashMap<Vec<u16>, usize> = HashMap::new();
-        if self.eat(b'}') {
-            return Ok(PyJson::Object(members));
-        }
-        loop {
-            if !self.eat(b'"') {
-                return self.fail("expecting property name enclosed in double quotes");
+/// An object's members as a `dict` keeps them: each key at its first position, with
+/// its last value.
+fn last_value_per_key(members: Vec<(Vec<u16>, usize)>) -> Vec<(Vec<u16>, usize)> {
+    if members.len() < 2 {
+        return members;
+    }
+    let mut kept: Vec<(Vec<u16>, usize)> = Vec::with_capacity(members.len());
+    let mut positions: std::collections::HashMap<Vec<u16>, usize> = Default::default();
+    for (key, value) in members {
+        match positions.get(&key) {
+            Some(&position) => kept[position].1 = value,
+            None => {
+                positions.insert(key.clone(), kept.len());
+                kept.push((key, value));
             }
-            let key = self.string()?;
-            self.skip_space();
-            if !self.eat(b':') {
-                return self.fail("expecting ':' delimiter");
-            }
-            self.skip_space();
-            let value = self.value(depth)?;
-            match positions.get(&key) {
-                Some(&position) => members[position].1 = value,
-                None => {
-                    positions.insert(key.clone(), members.len());
-                    members.push((key, value));
-                }
-            }
-            self.skip_space();
-            if self.eat(b'}') {
-                return Ok(PyJson::Object(members));
-            }
-            if !self.eat(b',') {
-                return self.fail("expecting ',' delimiter");
-            }
-            self.skip_space();
         }
     }
-
-    fn array(&mut self, depth: usize) -> Result<PyJson, Failure> {
-        if depth > MAX_DEPTH {
-            return self.fail("nesting too deep");
-        }
-        self.at += 1;
-        self.skip_space();
-        let mut items = Vec::new();
-        if self.eat(b']') {
-            return Ok(PyJson::Array(items));
-        }
-        loop {
-            items.push(self.value(depth)?);
-            self.skip_space();
-            if self.eat(b']') {
-                return Ok(PyJson::Array(items));
-            }
-            if !self.eat(b',') {
-                return self.fail("expecting ',' delimiter");
-            }
-            self.skip_space();
-        }
-    }
+    kept
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{PyJson, decode, detail_member, loads, stored};
-
-    fn shape(text: &str) -> String {
-        match loads(text) {
-            Ok(value) => format!("{value:?}"),
-            Err(_) => "refused".to_owned(),
-        }
-    }
-
-    /// Each answer is `json.loads`'s on Python 3.14: what it accepts, and what it
-    /// refuses.
-    #[test]
-    fn loads_accepts_what_python_accepts() {
-        let cases = [
-            (" NaN ", "Float(NaN)"),
-            ("-Infinity", "Float(-inf)"),
-            ("1.0e400", "Float(inf)"),
-            ("1e-400", "Float(0.0)"),
-            ("-0", "Int(\"0\")"),
-            ("-0.0", "Float(-0.0)"),
-            ("[NaN]", "Array([Float(NaN)])"),
-            (r#""\ud800""#, "Str([55296])"),
-            // An escaped pair, a raw astral character and a low surrogate left alone.
-            (
-                "\"\\ud83d\\ude00\u{1f600}\\udc00\u{e9}\"",
-                "Str([55357, 56832, 55357, 56832, 56320, 233])",
-            ),
-            (
-                r#"{"a": 1, "b": 2, "a": 3}"#,
-                "Object([([97], Int(\"3\")), ([98], Int(\"2\"))])",
-            ),
-            ("nan", "refused"),
-            ("-NaN", "refused"),
-            ("+1", "refused"),
-            ("01", "refused"),
-            ("1.", "refused"),
-            ("1e", "refused"),
-            ("Infinityx", "refused"),
-            ("[1,]", "refused"),
-            (r#"{"a": 1,}"#, "refused"),
-            ("\u{feff}{}", "refused"),
-            ("\"\u{1}\"", "refused"),
-            (r#""\x""#, "refused"),
-            (r#""\u12g4""#, "refused"),
-            ("\"open", "refused"),
-            ("\u{a0}1", "refused"),
-        ];
-        let answers: Vec<_> = cases.iter().map(|(text, _)| (*text, shape(text))).collect();
-        let expected: Vec<_> = cases
-            .iter()
-            .map(|(text, answer)| (*text, (*answer).to_owned()))
-            .collect();
-        assert_eq!(answers, expected);
-    }
-
-    #[test]
-    fn integers_stop_at_python_digit_limit() {
-        let at_limit = format!("-1{}", "0".repeat(4299));
-        assert_eq!(loads(&at_limit).ok(), Some(PyJson::Int(at_limit.clone())));
-        assert!(loads(&format!("1{}", "0".repeat(4300))).is_err());
-        // A float literal has no digit limit.
-        assert_eq!(
-            loads(&format!("1{}.0", "0".repeat(5000))).ok(),
-            Some(PyJson::Float(f64::INFINITY))
-        );
-    }
-
-    /// The deepest accepted value decodes, sorts, renders and drops on a 1 MiB stack,
-    /// half a runtime worker's.
-    #[test]
-    fn nesting_is_bounded() -> std::thread::Result<()> {
-        std::thread::Builder::new()
-            .stack_size(1 << 20)
-            .spawn(|| {
-                let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
-                assert!(loads(&nested(257)).is_err());
-                let deep = decode(Some(&nested(256))).ok().flatten();
-                assert_eq!(
-                    stored(deep.as_ref()).ok().flatten().map(|text| text.len()),
-                    Some(512)
-                );
-                assert!(detail_member(deep.as_ref()).is_err());
-                // As a variable's default, the deepest value reaches the detail render.
-                let spec = format!(r#"{{"v": {{"default": {}}}}}"#, nested(254));
-                let rendered = decode(Some(&spec))
-                    .ok()
-                    .flatten()
-                    .and_then(|variables| detail_member(Some(&variables)).ok())
-                    .and_then(|member| {
-                        gobby_core::json::dumps(&member, gobby_core::json::HTTP).ok()
-                    });
-                assert_eq!(
-                    rendered,
-                    Some(format!(
-                        r#"{{"v":{{"type":"str","required":false,"default":{}}}}}"#,
-                        nested(254)
-                    ))
-                );
-            })
-            .expect("a test thread starts")
-            .join()
-    }
-
-    #[test]
-    fn containers_read_sorted_and_strings_read_as_written() {
-        let container = decode(Some(r#"{"é": 1, "z": 2, "a": {"y": 3, "b": 4}}"#))
-            .ok()
-            .flatten();
-        let keys = |value: &PyJson| match value {
-            PyJson::Object(members) => members
-                .iter()
-                .map(|(key, _)| String::from_utf16_lossy(key))
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        };
-        let container = container.expect("a container decodes");
-        assert_eq!(keys(&container), ["a", "z", "é"]);
-        assert_eq!(
-            container.member("a").map(keys),
-            Some(vec!["b".to_owned(), "y".to_owned()])
-        );
-        let held = decode(Some(r#""{\"z\": 1, \"a\": 2}""#)).ok().flatten();
-        assert_eq!(
-            held.as_ref().map(keys),
-            Some(vec!["z".to_owned(), "a".to_owned()])
-        );
-        assert_eq!(decode(Some("\"\"")).ok(), Some(None));
-        assert_eq!(decode(Some("0")).ok(), Some(None));
-        assert!(decode(Some("5")).is_err());
-        assert!(decode(Some("true")).is_err());
-    }
-}
+#[path = "prompt_variables/tests.rs"]
+mod tests;

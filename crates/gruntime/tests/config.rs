@@ -549,9 +549,9 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
             let class = caller.class();
             let presented = admitted_parts(row, false, Some(Admission::Admitted(caller)));
             actual.push((format!("{route} {class:?}"), claims(&family, &presented)));
-            // Every row serves API keys; the prompt rows also serve unconfined browsers
-            // (S22.2). Every other class, confined browsers and agents included, is
-            // refused on every row, whatever key header is presented.
+            // Every row serves API keys; the prompt rows also serve unconfined browsers.
+            // Every other class, confined browsers and agents included, is refused on
+            // every row, whatever key header is presented.
             let served = class == CallerClass::ApiKey
                 || (class == CallerClass::Browser && row.path.starts_with("/api/config/prompts"));
             expected.push((format!("{route} {class:?}"), served));
