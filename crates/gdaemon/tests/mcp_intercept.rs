@@ -472,9 +472,9 @@ pub(crate) fn stub_body(method: &Method, body: &[u8]) -> String {
 /// One request the stub backend received.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Relayed {
-    method: Method,
-    target: String,
-    body: Bytes,
+    pub(crate) method: Method,
+    pub(crate) target: String,
+    pub(crate) body: Bytes,
 }
 
 /// A backend standing in for Python: it answers by [`stub_body`], a DELETE with its
