@@ -1,6 +1,7 @@
 //! Claude Code stream-json session client: the pinned Claude Agent SDK 0.2.144
 //! transport and control protocol, driven without the SDK.
 
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,8 @@ use super::launch::SandboxCleanup;
 use super::transport::{ShutdownStep, StderrDrain, Writer, stop_ladder};
 use super::{CallbackFuture, ChildEnvironment, ClientError, PromptInput, SandboxLaunch, SessionId};
 
+#[cfg(test)]
+mod deadlines;
 mod launch;
 mod reader;
 
@@ -146,7 +149,11 @@ impl ClaudeClient {
             .hooks
             .filter(|hooks| hooks.as_object().is_some_and(|hooks| !hooks.is_empty()));
         let initialize = json!({"subtype": "initialize", "hooks": hooks});
-        if let Err(error) = client.shared.request(initialize).await {
+        let initialize_override = options
+            .parent_env
+            .get(OsStr::new("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"))
+            .map(OsString::as_os_str);
+        if let Err(error) = client.shared.request(initialize, initialize_override).await {
             let _ = client.disconnect().await;
             return Err(error);
         }
@@ -174,20 +181,25 @@ impl ClaudeClient {
     }
 
     pub async fn interrupt(&self) -> Result<(), ClientError> {
-        self.shared.request(json!({"subtype": "interrupt"})).await?;
+        self.shared
+            .request(json!({"subtype": "interrupt"}), None)
+            .await?;
         Ok(())
     }
 
     pub async fn set_model(&self, model: Option<&str>) -> Result<(), ClientError> {
         self.shared
-            .request(json!({"subtype": "set_model", "model": model}))
+            .request(json!({"subtype": "set_model", "model": model}), None)
             .await?;
         Ok(())
     }
 
     pub async fn set_permission_mode(&self, mode: &str) -> Result<(), ClientError> {
         self.shared
-            .request(json!({"subtype": "set_permission_mode", "mode": mode}))
+            .request(
+                json!({"subtype": "set_permission_mode", "mode": mode}),
+                None,
+            )
             .await?;
         Ok(())
     }
@@ -214,7 +226,7 @@ impl ClaudeClient {
         let writer = &self.shared.writer;
         let mut child = self.child.lock().await;
         if matches!(child.try_wait(), Ok(None)) {
-            stop_ladder(async |step| match step {
+            stop_claude(async |step| match step {
                 ShutdownStep::CloseStdin => {
                     writer.close().await;
                     false
@@ -293,4 +305,8 @@ fn terminate(child: &mut Child) {
         return;
     }
     let _ = child.start_kill();
+}
+
+async fn stop_claude(advance: impl AsyncFnMut(ShutdownStep) -> bool) {
+    stop_ladder(advance).await;
 }

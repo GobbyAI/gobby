@@ -94,7 +94,7 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 tempfile = "3"
 serial_test = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 gobby-test-support = { path = "../gtest-support" }
 [[test]]
 name = "suite"

@@ -2,6 +2,8 @@
 //! ported from SDK 0.2.144 `query.py:297-643` and `subprocess_cli.py:191-213,1081-1142`.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -257,7 +259,11 @@ impl Shared {
 
     /// `_send_control_request` (`query.py:598-643`) without a wait deadline: the
     /// reader or `disconnect` retires every waiter.
-    pub(super) async fn request(&self, request: Value) -> Result<Value, ClientError> {
+    pub(super) async fn request(
+        &self,
+        request: Value,
+        initialize_override: Option<&OsStr>,
+    ) -> Result<Value, ClientError> {
         let counter = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
         let random = uuid::Uuid::new_v4().simple().to_string();
         let request_id = format!("req_{counter}_{}", &random[..8]);
@@ -274,7 +280,13 @@ impl Shared {
             }
             return Err(ClientError::Io(error));
         }
-        let response = receiver.await.unwrap_or_else(|_| Err(closed()))?;
+        let subtype = request.get("subtype").and_then(Value::as_str).unwrap_or("");
+        let response = await_control_response(
+            async { receiver.await.unwrap_or_else(|_| Err(closed())) },
+            subtype,
+            initialize_override,
+        )
+        .await?;
         Ok(match response {
             Value::Object(_) => response,
             _ => json!({}),
@@ -417,6 +429,14 @@ fn handler_key(request_id: &Value) -> String {
     request_id
         .as_str()
         .map_or_else(|| request_id.to_string(), str::to_owned)
+}
+
+pub(super) async fn await_control_response(
+    reply: impl Future<Output = Result<Value, ClientError>>,
+    _subtype: &str,
+    _initialize_override: Option<&OsStr>,
+) -> Result<Value, ClientError> {
+    reply.await
 }
 
 fn closed() -> ClientError {
