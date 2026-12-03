@@ -1,13 +1,13 @@
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
@@ -47,8 +47,8 @@ const BACKEND_READY: Duration = Duration::from_secs(240);
 const PROTOCOL: &str = "2025-06-18";
 /// The JSON-RPC id of the gmcp driver's one `tools/call`, the recorder's call id.
 const STDIO_CALL_ID: u64 = 2;
-/// How long the gmcp driver waits for each line gmcp writes.
-const STDIO_REPLY: Duration = Duration::from_secs(120);
+/// How long one whole gmcp driver exchange may take, from the spawn to the reply.
+pub const STDIO_REPLY: Duration = Duration::from_secs(120);
 /// How long a session token the gmcp driver mints stays valid, in seconds.
 const SESSION_TOKEN_TTL: i64 = 3600;
 /// The Gobby home's store of session-bound credentials, which gmcp reads for its CLI process.
@@ -511,9 +511,10 @@ impl GatewayHarness {
         assert!(!report.processes_alive_at_drop);
     }
 
-    /// The gmcp stdio driver over this harness.
+    /// The gmcp stdio driver over this harness, for the test on the calling thread.
     pub fn gmcp_stdio(self: &Arc<Self>) -> GmcpStdio {
-        GmcpStdio(Arc::clone(self))
+        let test = std::thread::current().name().unwrap_or_default().to_owned();
+        GmcpStdio(Arc::clone(self), test)
     }
 
     /// The daemon's Gobby home.
@@ -619,10 +620,81 @@ pub struct BoundSession {
     pub checkout: PathBuf,
 }
 
+/// Each recorded stdio case and the one test that replays it.
+pub const STDIO_REPLAYS: [(&str, &str); 10] = [
+    (
+        "mcp_stdio_gobby_list_tools",
+        "http_replay::mcp_session_tests::a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http",
+    ),
+    (
+        "projects_stdio_init_project",
+        "mcp_gw2_stdio::init_project_without_arguments_answers_gmcps_refusal",
+    ),
+    (
+        "projects_stdio_init_project_named",
+        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+    ),
+    (
+        "mux_stdio_list_mcp_servers",
+        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+    ),
+    (
+        "mux_stdio_add_mcp_server",
+        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+    ),
+    (
+        "mux_stdio_remove_mcp_server",
+        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+    ),
+    (
+        "mux_stdio_import_mcp_server",
+        "mcp_gw2_stdio::stdio_cases_differ_from_python_only_by_gmcps_result_type",
+    ),
+    (
+        "mux_stdio_add_mcp_server_unbound",
+        "mcp_gw2_stdio::unbound_stdio_cases_answer_gmcps_refusal_text",
+    ),
+    (
+        "mux_stdio_remove_mcp_server_unbound",
+        "mcp_gw2_stdio::unbound_stdio_cases_answer_gmcps_refusal_text",
+    ),
+    (
+        "mux_stdio_import_mcp_server_unbound",
+        "mcp_gw2_stdio::unbound_stdio_cases_answer_gmcps_refusal_text",
+    ),
+];
+
+/// The recorded stdio cases this process has replayed.
+static REPLAYED: ReplayClaims = ReplayClaims::new();
+
+/// Holds each recorded stdio case to one replay: by its [`STDIO_REPLAYS`] test only, so no
+/// other test or test process replays it, and once within that test.
+#[derive(Default)]
+pub struct ReplayClaims(Mutex<BTreeSet<String>>);
+
+impl ReplayClaims {
+    pub const fn new() -> Self {
+        Self(Mutex::new(BTreeSet::new()))
+    }
+
+    /// Claims the one replay of `case` for `test`.
+    pub fn claim(&self, test: &str, case: &str) -> Result<(), String> {
+        if !STDIO_REPLAYS.contains(&(case, test)) {
+            return Err(format!("{case}: {test:?} is not the test that replays it"));
+        }
+        let mut claimed = self.0.lock().expect("the claimed replays");
+        if !claimed.insert(case.to_owned()) {
+            return Err(format!("{case}: {test} replays it a second time"));
+        }
+        Ok(())
+    }
+}
+
 /// The gmcp stdio driver: the workspace-built `gmcp` run as a stdio MCP server against one
-/// harness daemon, spawned as the contract recorder spawns its stdio wrapper.
+/// harness daemon, spawned as the contract recorder spawns its stdio wrapper. It names the
+/// test it drives gmcp for, which decides the recorded cases it replays.
 #[derive(Clone)]
-pub struct GmcpStdio(Arc<GatewayHarness>);
+pub struct GmcpStdio(Arc<GatewayHarness>, String);
 
 impl std::fmt::Debug for GmcpStdio {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -692,7 +764,7 @@ impl GmcpStdio {
             None => project_dir.as_path(),
         };
         let mut command = match server {
-            StdioServer::Gmcp => self.stdio_command(gmcp_binary(), cwd),
+            StdioServer::Gmcp => self.stdio_command(&gmcp_binary(), cwd),
             StdioServer::Python => {
                 let python = checkout_python(Path::new(REPO_ROOT));
                 let mut command = self.stdio_command(&python, cwd);
@@ -705,27 +777,18 @@ impl GmcpStdio {
         if let Some(binding) = binding {
             command.env("GOBBY_PROJECT_ID", &binding.credential.project_id);
         }
-        stdio_exchange(command, name, arguments)
+        stdio_exchange(command, name, arguments, STDIO_REPLY)
+            .unwrap_or_else(|error| panic!("the {name} call: {error}"))
     }
 
-    /// `program` as a stdio MCP server of this harness, started in `cwd`: an environment of
-    /// the daemon's home, the test fence and the daemon's front door only, as the contract
-    /// recorder starts its stdio wrapper.
+    /// `program` as a stdio MCP server of this harness, started in `cwd`.
     fn stdio_command(&self, program: &Path, cwd: &Path) -> Command {
-        let home = self.0.gobby_home();
-        let mut command = Command::new(program);
-        command
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &home)
-            .env("GOBBY_HOME", &home)
-            .env("GOBBY_TEST_PROTECT", "1")
-            .env("GOBBY_DAEMON_URL", self.0.daemon.front_door())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command
+        stdio_server(
+            program,
+            &self.0.gobby_home(),
+            cwd,
+            &self.0.daemon.front_door(),
+        )
     }
 
     /// Replays one recorded stdio case, given as its raw JSON, as the contract recorder sent
@@ -733,10 +796,12 @@ impl GmcpStdio {
     /// `session:<label>` credential names. An `operator` case binds none, as the recorder's
     /// does. A session principal is seeded in the case's own project, an aliased project is
     /// named `<case>-<alias>`, and an HTTP seed is sent as the operator with its `project_id`
-    /// naming the aliased project. Any other seed or credential is refused.
+    /// naming the aliased project. Any other seed or credential is refused, and so is a case
+    /// this driver's test does not own or has already replayed.
     pub fn replay(&self, case: &Value) -> Result<Value, String> {
         let harness = &self.0;
         let name = case["name"].as_str().ok_or("a case names itself")?;
+        REPLAYED.claim(&self.1, name)?;
         let mut case_project: Option<SeededProject> = None;
         let mut aliases = BTreeMap::new();
         let mut principals = BTreeMap::new();
@@ -812,23 +877,85 @@ impl GmcpStdio {
     }
 }
 
+/// `program` as a stdio MCP server of the daemon at `daemon_url`, started in `cwd`: an
+/// environment of the Gobby home `home`, the test fence and the daemon's front door only, as
+/// the contract recorder starts its stdio wrapper.
+pub fn stdio_server(program: &Path, home: &Path, cwd: &Path, daemon_url: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("GOBBY_HOME", home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("GOBBY_DAEMON_URL", daemon_url);
+    command
+}
+
+/// A stdio server's process, killed and reaped when dropped.
+struct StdioChild(Child);
+
+impl Drop for StdioChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Starts `command` as a stdio MCP server, sends it `initialize`, the initialized notification
 /// and one `tools/call` of `name` with `arguments`, and answers its JSON-RPC reply to the call.
-/// The server is killed once it has replied, or once it has written nothing for
-/// [`STDIO_REPLY`].
-fn stdio_exchange(mut command: Command, name: &str, arguments: &Value) -> Value {
-    let mut child = command.spawn().expect("spawn the stdio server");
+/// The whole exchange, the writes included, has `limit` from the spawn. The server is killed
+/// and reaped however the exchange ends; a failure carries what it wrote to stderr.
+pub fn stdio_exchange(
+    mut command: Command,
+    name: &str,
+    arguments: &Value,
+    limit: Duration,
+) -> Result<Value, String> {
+    // A file, because a pipe can fill while the reply is awaited, and a descendant holding its
+    // write end can outlive the server.
+    let mut stderr = tempfile::tempfile().expect("the stdio server's stderr file");
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr.try_clone().expect("share the stderr file"));
+    let deadline = Instant::now() + limit;
+    let mut child = StdioChild(command.spawn().expect("spawn the stdio server"));
+    let reply = stdio_reply(&mut child.0, name, arguments, deadline);
+    drop(child);
+    reply.map_err(|error| {
+        let mut written = Vec::new();
+        let _ = stderr.rewind();
+        let _ = stderr.read_to_end(&mut written);
+        format!("{error}:\n{}", String::from_utf8_lossy(&written))
+    })
+}
+
+/// Sends `child` the messages of one [`stdio_exchange`] and answers its reply by `deadline`.
+/// The writes and reads run on their own threads, which end once the child is killed, so
+/// neither can hold the exchange past the deadline.
+fn stdio_reply(
+    child: &mut Child,
+    name: &str,
+    arguments: &Value,
+    deadline: Instant,
+) -> Result<Value, String> {
     let stdout = child.stdout.take().expect("the stdio server's stdout");
+    let mut stdin = child.stdin.take().expect("the stdio server's stdin");
     let (lines, received) = mpsc::channel();
+    let write_failed = lines.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
-            if lines.send(line).is_err() {
+            if lines
+                .send(line.map_err(|error| format!("read the stdio server's stdout: {error}")))
+                .is_err()
+            {
                 break;
             }
         }
     });
-    let mut stdin = child.stdin.take().expect("the stdio server's stdin");
-    for message in [
+    let messages = [
         json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {
@@ -842,57 +969,54 @@ fn stdio_exchange(mut command: Command, name: &str, arguments: &Value) -> Value 
             "jsonrpc": "2.0", "id": STDIO_CALL_ID, "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         }),
-    ] {
-        writeln!(stdin, "{message}").expect("write to the stdio server's stdin");
-    }
-    stdin.flush().expect("flush the stdio server's stdin");
-    let reply = loop {
-        match received.recv_timeout(STDIO_REPLY) {
-            Ok(Ok(line)) => {
-                let message = serde_json::from_str::<Value>(line.trim()).ok();
+    ];
+    // The thread's result keeps stdin open after the last write, because a stdio server may
+    // exit without replying once its stdin closes.
+    let _open_stdin = std::thread::spawn(move || {
+        let written = messages
+            .iter()
+            .try_for_each(|message| writeln!(stdin, "{message}"))
+            .and_then(|()| stdin.flush());
+        if let Err(error) = written {
+            let _ = write_failed.send(Err(format!("write to the stdio server's stdin: {error}")));
+        }
+        stdin
+    });
+    let time_left = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("the stdio server sent no reply before the deadline".to_owned());
+        }
+        Ok(left)
+    };
+    loop {
+        // Checked on every line: a receive with no time left still answers a queued line.
+        match received.recv_timeout(time_left()?) {
+            Ok(line) => {
+                let message = serde_json::from_str::<Value>(line?.trim()).ok();
                 if let Some(message) = message.filter(|m| m["id"] == json!(STDIO_CALL_ID)) {
-                    break Some(message);
+                    // Receiving and parsing the reply can themselves pass the deadline.
+                    time_left()?;
+                    return Ok(message);
                 }
             }
-            Ok(Err(_)) | Err(_) => break None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("the stdio server closed its stdout without a reply".to_owned());
+            }
         }
-    };
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
     }
-    reply.unwrap_or_else(|| panic!("the stdio server sent no reply to the {name} call:\n{stderr}"))
 }
 
-/// The workspace-built `gmcp`, built once per test process with the cargo that built this
-/// test binary, into the same target directory.
-fn gmcp_binary() -> &'static Path {
-    static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    BUILT.get_or_init(|| {
-        let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args([
-                "build",
-                "-p",
-                "gobby-mcp",
-                "--bin",
-                "gmcp",
-                "--message-format=json",
-            ])
-            .current_dir(REPO_ROOT)
-            .stderr(Stdio::inherit())
-            .output()
-            .expect("run cargo to build gmcp");
-        assert!(output.status.success(), "cargo could not build gmcp");
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|message| message["target"]["name"] == "gmcp")
-            .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-            .expect("cargo names the gmcp executable")
-    })
+/// The workspace-built `gmcp` beside this run's `gdaemon`. It is built before the tests run,
+/// because a build inside a test waits on the target directory's lock.
+pub fn gmcp_binary() -> PathBuf {
+    let gmcp = Path::new(GDAEMON).with_file_name("gmcp");
+    assert!(
+        gmcp.is_file(),
+        "build gmcp first: cargo build -p gobby-mcp --bin gmcp"
+    );
+    gmcp
 }
 
 /// Seeds one active agent session row `session_id` on `machine_id` in `project_id`.

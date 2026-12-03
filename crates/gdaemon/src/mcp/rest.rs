@@ -211,16 +211,17 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
             let Some(compare) = &ready.tools.compare else {
                 return response;
             };
-            match read_answer(state, response).await {
+            let (response, answer) = match read_answer(state, response).await {
                 Ok((head, bytes, trailers, answer)) => {
-                    compare.record(&compare::REST_SCHEMA, Some(&native), Some(&answer));
-                    Response::from_parts(head, resend(bytes, trailers))
+                    let response = Response::from_parts(head, resend(bytes, trailers));
+                    (response, Some(answer))
                 }
-                Err(response) => {
-                    compare.record(&compare::REST_SCHEMA, Some(&native), None);
-                    response
-                }
-            }
+                Err(response) => (response, None),
+            };
+            compare.detach(move |compare| {
+                compare.record(&compare::REST_SCHEMA, Some(&native), answer.as_ref());
+            });
+            response
         }
     }
 }
@@ -230,7 +231,8 @@ pub(super) async fn serve(state: &FrontDoorState, request: Request<Body>) -> Res
 /// it concerns overlaid. Under enforcement, a server listed by its Native entries alone is
 /// recorded for the caller's session, asked for only then, as Python records a server it lists
 /// (`execution.py:278-282`). Each Compare entry the listing concerns is compared by name with
-/// Python's list, which answers as it stands. Python's answer stands for:
+/// Python's list, which answers as it stands, off the reply path; every entry of a server
+/// Python does not know is missing from it. Python's answer stands for:
 /// - a listing with no Native entry, or one asking for metrics;
 /// - a caller with no outbound form;
 /// - any answer that is not the list or not-found shape.
@@ -281,21 +283,30 @@ async fn list(
         Err(response) => return response,
     };
     let status = head.status.as_u16();
-    if let Some((compare, servers)) = compared
-        && status == 200
-        && answer.get("success") == Some(&Value::Bool(true))
-    {
-        for server in &servers {
-            let (listed, ledger) = if per_server {
-                (answer.get("tools"), &compare::REST_LIST_SERVER)
-            } else {
-                (
-                    answer.get("tools").and_then(|tools| tools.get(server)),
-                    &compare::REST_LIST,
-                )
-            };
-            let listed = listed.and_then(Value::as_array).map(Vec::as_slice);
-            compare.listed(ready.tools, server, listed, ledger);
+    let answer = Arc::new(answer);
+    if let Some((compare, servers)) = compared {
+        let listed = status == 200 && answer.get("success") == Some(&Value::Bool(true));
+        // A server Python no longer knows lists none of its Compare entries.
+        let unknown = per_server
+            && servers
+                .iter()
+                .all(|server| rest_shapes::unknown_server(status, &answer, server));
+        if listed || unknown {
+            let (tools, answer) = (Arc::clone(ready.tools), Arc::clone(&answer));
+            compare.detach(move |compare| {
+                for server in &servers {
+                    let (listed, ledger) = if per_server {
+                        (answer.get("tools"), &compare::REST_LIST_SERVER)
+                    } else {
+                        (
+                            answer.get("tools").and_then(|tools| tools.get(server)),
+                            &compare::REST_LIST,
+                        )
+                    };
+                    let listed = listed.and_then(Value::as_array).map(Vec::as_slice);
+                    compare.listed(&tools, server, listed, ledger);
+                }
+            });
         }
     }
     if native.is_empty() {
@@ -325,14 +336,22 @@ async fn list(
     rest_shapes::ok(&listed)
 }
 
+/// The query texts FastAPI reads as a false flag, in any ASCII case.
+const FALSE_FLAGS: [&str; 6] = ["0", "off", "f", "false", "n", "no"];
+
 /// The server a list route concerns, `Some(None)` for every one. None for a listing that
-/// asks for metrics, which only Python composes.
+/// asks for metrics, which only Python composes, or whose metrics flag Python refuses.
 fn listed_server(parts: &Parts, path: &str) -> Option<Option<String>> {
     if path == TOOLS_PATH {
-        if query_pairs(parts)
-            .iter()
-            .any(|(name, _)| name == "include_metrics")
-        {
+        // The last value stands, as Starlette reads a repeated parameter.
+        let metrics = query_pairs(parts)
+            .into_iter()
+            .rfind(|(name, _)| name == "include_metrics");
+        if metrics.is_some_and(|(_, flag)| {
+            !FALSE_FLAGS
+                .iter()
+                .any(|text| flag.eq_ignore_ascii_case(text))
+        }) {
             return None;
         }
         return Some(query_param(parts, "server_filter"));
@@ -774,9 +793,9 @@ fn too_large(state: &FrontDoorState, answer: &Value) -> Response<Body> {
 }
 
 /// Serves `POST /api/mcp/tools/schema` for a Native tool named as written, with Python's
-/// shape and the schema lease under enforcement. A Compare tool named as written relays
-/// whole, and Python's answer, which writes its own lease, is compared with the registered
-/// definition in that shape. Every other lookup relays whole.
+/// shape and the schema lease under enforcement. A Compare tool, by any name Python resolves
+/// to it, relays whole, and Python's answer, which writes its own lease, is compared with
+/// the registered definition in that shape. Every other lookup relays whole.
 async fn schema(
     state: &FrontDoorState,
     ready: &Ready<'_>,
@@ -800,21 +819,21 @@ async fn schema(
     else {
         return Outcome::Relay;
     };
-    let plain = |name: &str| !name.is_empty() && name.trim() == name;
-    let backend = ready.tools.table().backend(server, tool);
-    if body.get("server_id").is_some_and(truthy)
-        || !plain(server)
-        || !plain(tool)
-        || tool.starts_with("mcp__")
-        || backend == Backend::Proxy
-    {
+    // Python refuses an empty name before it reads either one.
+    if body.get("server_id").is_some_and(truthy) || server.is_empty() || tool.is_empty() {
         return Outcome::Relay;
     }
-    let Some(registered) = ready.tools.registry().tool(server, tool) else {
+    let (named_server, named_tool) = rest_shapes::schema_ref(server, tool);
+    let backend = ready.tools.table().backend(named_server, named_tool);
+    let Some(registered) = ready.tools.registry().tool(named_server, named_tool) else {
         return Outcome::Relay;
     };
-    if backend == Backend::Compare {
-        return Outcome::Compare(rest_shapes::described(registered, server));
+    match backend {
+        Backend::Compare => {
+            return Outcome::Compare(rest_shapes::described(registered, named_server));
+        }
+        Backend::Native if (named_server, named_tool) == (server.as_str(), tool.as_str()) => {}
+        Backend::Native | Backend::Proxy => return Outcome::Relay,
     }
     let whole = Value::Object(body.clone());
     let reply = match resolve_context(state, ready.client, parts, whole.clone(), &whole).await {

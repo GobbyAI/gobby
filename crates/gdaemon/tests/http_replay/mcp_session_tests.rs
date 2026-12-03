@@ -48,6 +48,7 @@ use super::{
     open_window, v3_case,
 };
 use crate::common::gw2_harness::{GatewayHarness, HarnessOptions};
+use crate::mcp_gw2_stdio::unbound_answer;
 
 /// The session id the backend issues in its `initialize` answer.
 const SESSION_ID: &str = "session-under-test";
@@ -409,7 +410,7 @@ fn a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions::default()));
     let gmcp = harness.gmcp_stdio();
     let (_, case) = v3_case(STDIO_CASE);
-    let invocation = case.invocation.clone().expect("an invocation");
+    let recorded = case.response.clone().expect("a recording");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -427,8 +428,6 @@ fn a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http() {
         let sent = log.lock().expect("session log").len();
         (driven, refused, sent)
     });
-    let tool = invocation["tool"].as_str().expect("a tool");
-    let direct = gmcp.call(tool, &invocation["arguments"], None);
     drop(gmcp);
     Arc::try_unwrap(harness)
         .ok()
@@ -436,10 +435,10 @@ fn a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http() {
         .teardown();
     let driven = driven.expect("a stdio case is observed through gmcp");
     assert_eq!(
-        driven.response, direct,
-        "the observation is gmcp's own stdio answer to the case's call"
+        driven.response,
+        unbound_answer(&case.name, &recorded),
+        "the observation is gmcp's whole stdio answer to the case's call"
     );
-    assert_eq!(driven.response["id"], json!(2), "the call's JSON-RPC reply");
     assert!(
         matches!(
             &refused,

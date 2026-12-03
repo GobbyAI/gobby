@@ -67,6 +67,7 @@ impl Ledger {
 }
 
 /// Test-table binding for per-tool Compare. The compiled table has no Compare entries.
+#[derive(Clone)]
 pub struct CompareBackend {
     log: Arc<CompareLog>,
 }
@@ -74,6 +75,13 @@ pub struct CompareBackend {
 impl CompareBackend {
     pub fn new(log: Arc<CompareLog>) -> Self {
         Self { log }
+    }
+
+    /// Runs `compare` off the reply path, on a blocking task: a comparison ends in a write
+    /// to the ledger file, and the caller already holds Python's answer.
+    pub(super) fn detach(&self, compare: impl FnOnce(&Self) + Send + 'static) {
+        let backend = self.clone();
+        drop(tokio::task::spawn_blocking(move || compare(&backend)));
     }
 
     pub(super) async fn discovery(
@@ -154,35 +162,38 @@ impl CompareBackend {
     /// Serve Python's schema while comparing it with the registered definition.
     pub async fn schema(
         &self,
-        tools: &NativeTools,
+        tools: &Arc<NativeTools>,
         inbound: &Parts,
         request: SchemaReq,
-        ledger: &Ledger,
+        ledger: &'static Ledger,
     ) -> Result<Value, CompatError> {
-        let registered = tools
-            .registry()
-            .tool(&request.server_name, &request.tool_name);
+        let (server, tool) = (request.server_name.clone(), request.tool_name.clone());
         let proxy = tools.proxy().ok_or(CompatError::Unavailable)?;
         let answer = proxy.client().schema(inbound, request).await?;
-        let native = registered.map(discovery::schema);
-        self.record(ledger, native.as_ref(), answer.get("tool"));
+        let python = answer.get("tool").cloned();
+        let tools = Arc::clone(tools);
+        self.detach(move |compare| {
+            let native = tools.registry().tool(&server, &tool).map(discovery::schema);
+            compare.record(ledger, native.as_ref(), python.as_ref());
+        });
         Ok(answer)
     }
 
     /// Serve Python's list unchanged, comparing Compare entries by server and tool name.
     pub async fn list(
         &self,
-        tools: &NativeTools,
+        tools: &Arc<NativeTools>,
         inbound: &Parts,
         request: ListReq,
-        ledger: &Ledger,
+        ledger: &'static Ledger,
     ) -> Result<Value, CompatError> {
         let server = request.server_name.clone();
         let proxy = tools.proxy().ok_or(CompatError::Unavailable)?;
         let answer = proxy.client().list(inbound, request).await?;
         if let Some(server) = server {
-            let listed = answer.get("tools").and_then(Value::as_array);
-            self.listed(tools, &server, listed.map(Vec::as_slice), ledger);
+            let listed = answer.get("tools").and_then(Value::as_array).cloned();
+            let tools = Arc::clone(tools);
+            self.detach(move |compare| compare.listed(&tools, &server, listed.as_deref(), ledger));
         }
         Ok(answer)
     }

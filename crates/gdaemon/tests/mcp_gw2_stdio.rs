@@ -1,25 +1,49 @@
 #![cfg(unix)]
 
-//! gmcp, the stdio MCP server, against the full-daemon harness on the all-Proxy mount.
+//! gmcp, the stdio MCP server, against the full-daemon harness and the REST routes' fixture.
 //!
 //! gmcp reaches the daemon only through the REST routes, so a stdio call exercises them
 //! end to end. Its three meta-tools are checked against Python's stdio server, the server it
-//! replaces, on the same daemon and session. The corpus's stdio MCP cases replay through the
-//! same workspace-built gmcp driver over the stdio transport. No stdio case replays equal yet:
-//! each difference from the Python recording is a tracked divergence below, and its test
-//! asserts the difference exactly, so the test fails once gmcp's answer changes.
+//! replaces, on the same all-Proxy daemon and session, and answer the same for the same Proxy
+//! server on the native mount. The full daemon compiles no Native tool, so gmcp reaches one
+//! through the REST routes' fixture door instead, whose Python is a stand-in.
+//!
+//! The corpus's stdio MCP cases replay through the same workspace-built gmcp driver over the
+//! stdio transport. No stdio case replays equal yet: each difference from the Python recording
+//! is a tracked divergence below, and its test asserts the difference exactly, so the test
+//! fails once gmcp's answer changes.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::convert::Infallible;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use axum::body::Body;
+use axum::http::Request;
+use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
+use gobby_daemon::front_door::FrontDoor;
+use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_test_support::listeners::{bind_loopback, local_addr};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
 
 use crate::common::gw2_harness::{
-    FIXTURE_NAME, GatewayHarness, GmcpStdio, HarnessOptions, seed_recorded_fixtures,
+    FIXTURE_NAME, GatewayHarness, GmcpStdio, HarnessOptions, POLICY_PROBE_BOOTSTRAP, ReplayClaims,
+    STDIO_REPLAYS, STDIO_REPLY, gmcp_binary, seed_recorded_fixtures, stdio_exchange, stdio_server,
     unseed_echo_server,
+};
+use crate::common::rest_fixture::{
+    AGENT_SESSION, Ctx, DISPATCH_PROJECT, Ep, Fixture, Handed, Hub, NATIVE, NATIVE_BRIEF, REMOTE,
+    SIGNING_KEY, TICKET, agent_bearer, allow,
 };
 use crate::http_replay::corpus::{self, Case, Kind};
 use crate::http_replay::{Transports, mcp_session, observe, open_window, v3_manifest};
+use crate::mcp_intercept::CALLER_PROJECT;
 
 /// A difference between gmcp's stdio answer and Python's recorded one, tracked until gmcp's
 /// answer changes.
@@ -163,6 +187,23 @@ fn with_result_type(answer: &Value) -> Value {
     answer
 }
 
+/// gmcp's whole answer to the unbound case `name`, whose Python answer is `recorded`: the
+/// recording with gmcp's refusal text in place of Python's, and `resultType` added.
+pub(crate) fn unbound_answer(name: &str, recorded: &Value) -> Value {
+    assert_eq!(
+        recorded["result"]["structuredContent"]["error"], PYTHON_UNBOUND,
+        "{name}: Python's refusal text"
+    );
+    let mut expected = with_result_type(recorded);
+    expected["result"]["structuredContent"]["error"] = json!(GMCP_UNBOUND);
+    let text = recorded["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a text block")
+        .replace(PYTHON_UNBOUND, GMCP_UNBOUND);
+    expected["result"]["content"][0]["text"] = json!(text);
+    expected
+}
+
 fn teardown(harness: Arc<GatewayHarness>) {
     Arc::try_unwrap(harness)
         .ok()
@@ -180,13 +221,13 @@ fn every_stdio_case_is_tracked_with_its_owner_and_checkpoint() {
         all,
         "every stdio case shows the result-type divergence"
     );
-    let grouped: BTreeSet<&str> = RESULT_TYPE_ONLY
-        .iter()
-        .chain(&UNBOUND)
-        .chain(&INIT_PROJECT_NO_ARGUMENTS)
-        .copied()
-        .collect();
-    assert_eq!(grouped, all, "every stdio case has one replay test");
+    // Lists, not sets, so a case named twice differs. The driver refuses a replay this table
+    // does not name, so the table is every replay there is.
+    let mut owned: Vec<&str> = STDIO_REPLAYS.iter().map(|(case, _)| *case).collect();
+    owned.sort_unstable();
+    let mut recorded: Vec<&str> = cases.iter().map(String::as_str).collect();
+    recorded.sort_unstable();
+    assert_eq!(owned, recorded, "every stdio case has one replay test");
     for divergence in &DIVERGENCES {
         assert!(
             !divergence.difference.is_empty()
@@ -197,6 +238,86 @@ fn every_stdio_case_is_tracked_with_its_owner_and_checkpoint() {
             divergence.difference
         );
     }
+}
+
+#[test]
+fn a_second_replay_of_a_stdio_case_is_refused() {
+    let claims = ReplayClaims::new();
+    let (case, owner) = STDIO_REPLAYS[0];
+    let (_, other) = STDIO_REPLAYS[1];
+    assert!(
+        claims.claim(other, case).is_err(),
+        "a test that does not own the case cannot replay it"
+    );
+    assert_eq!(claims.claim(owner, case), Ok(()));
+    assert!(
+        claims.claim(owner, case).is_err(),
+        "its own test replays it once"
+    );
+}
+
+#[test]
+fn a_stdio_server_that_closes_its_stdin_is_killed_and_reaped() {
+    let home = tempfile::tempdir().expect("home");
+    let pid_file = home.path().join("pid");
+    let ended_file = home.path().join("ended");
+    let mut server = Command::new("/bin/sh");
+    // It ends by itself after about 30 s, so this test ends even if nothing kills it.
+    server
+        .args([
+            "-c",
+            "echo $$ > \"$0\"; exec 0<&-; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); \
+             done; echo ended > \"$1\"",
+        ])
+        .args([&pid_file, &ended_file]);
+    // Larger than a pipe holds, so the write is still running when the server closes its stdin.
+    let arguments = json!({"payload": "x".repeat(1 << 20)});
+    let error = stdio_exchange(server, "echo_payload", &arguments, Duration::from_secs(120))
+        .expect_err("a server with no stdin cannot reply");
+    assert!(
+        error.contains("write to the stdio server's stdin"),
+        "{error}"
+    );
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the server's pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    // SAFETY: signal 0 only checks that the process exists; an unreaped one still does.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the server is gone");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert!(
+        !ended_file.exists(),
+        "the server was killed, not waited out"
+    );
+}
+
+#[test]
+fn lines_that_are_not_the_reply_do_not_extend_the_deadline() {
+    let home = tempfile::tempdir().expect("home");
+    let ended_file = home.path().join("ended");
+    let mut server = Command::new("/bin/sh");
+    // It writes for at least 10 s and then ends, so this test ends, and fails, even if each
+    // line restarts the wait.
+    server
+        .args([
+            "-c",
+            "i=0; while [ $i -lt 200 ]; do \
+             echo '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}'; \
+             sleep 0.05; i=$((i+1)); done; echo ended > \"$0\"",
+        ])
+        .arg(&ended_file);
+    // The server never replies, so this limit always runs out.
+    let error = stdio_exchange(server, "echo_payload", &json!({}), Duration::from_secs(1))
+        .expect_err("the server never replies");
+    assert!(error.contains("before the deadline"), "{error}");
+    assert!(
+        !ended_file.exists(),
+        "the deadline ended the exchange, not the server's last line"
+    );
 }
 
 #[test]
@@ -232,21 +353,15 @@ fn stdio_cases_differ_from_python_only_by_gmcps_result_type() {
 #[test]
 fn unbound_stdio_cases_answer_gmcps_refusal_text() {
     let harness = Arc::new(GatewayHarness::start(HarnessOptions::default()));
-    let replayed = replayed(&harness.gmcp_stdio(), &UNBOUND);
+    // The first unbound case replays in the HTTP replay driver's stdio transport test.
+    let replayed = replayed(&harness.gmcp_stdio(), &UNBOUND[1..]);
     teardown(harness);
     for (name, observed, recorded) in replayed {
         assert_eq!(
-            recorded["result"]["structuredContent"]["error"], PYTHON_UNBOUND,
-            "{name}: Python's refusal text"
+            observed,
+            unbound_answer(&name, &recorded),
+            "{name}: gmcp's refusal text"
         );
-        let mut expected = with_result_type(&recorded);
-        expected["result"]["structuredContent"]["error"] = json!(GMCP_UNBOUND);
-        let text = recorded["result"]["content"][0]["text"]
-            .as_str()
-            .expect("a text block")
-            .replace(PYTHON_UNBOUND, GMCP_UNBOUND);
-        expected["result"]["content"][0]["text"] = json!(text);
-        assert_eq!(observed, expected, "{name}: gmcp's refusal text");
     }
 }
 
@@ -288,21 +403,19 @@ fn init_project_without_arguments_answers_gmcps_refusal() {
     );
 }
 
-#[test]
-fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
-    let harness = Arc::new(GatewayHarness::start(HarnessOptions {
-        connect_fixture: true,
-        ..HarnessOptions::default()
-    }));
-    let gmcp = harness.gmcp_stdio();
-    let session = gmcp.bound_session_in("gmcp-stdio-meta-tools");
-    let wait_tool =
-        serde_json::from_str::<Value>(include_str!("../../gmcp/contracts/mcp_wrapper.v1.json"))
-            .expect("the wrapper contract")["wait_tool_names"][0]
-            .as_str()
-            .expect("a wait tool")
-            .to_owned();
-    let calls = [
+/// A tool the wrapper contract names as a wait tool.
+fn wait_tool() -> String {
+    serde_json::from_str::<Value>(include_str!("../../gmcp/contracts/mcp_wrapper.v1.json"))
+        .expect("the wrapper contract")["wait_tool_names"][0]
+        .as_str()
+        .expect("a wait tool")
+        .to_owned()
+}
+
+/// The three meta-tools' calls on the connected fixture server, the last naming `wait_tool`,
+/// which that server does not have.
+fn meta_tool_calls(wait_tool: &str) -> [(&'static str, Value); 4] {
+    [
         ("list_tools", json!({"server_name": FIXTURE_NAME})),
         (
             "get_tool_schema",
@@ -317,7 +430,85 @@ fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
             "call_tool",
             json!({"server_name": FIXTURE_NAME, "tool_name": wait_tool, "arguments": {}}),
         ),
-    ];
+    ]
+}
+
+/// What each of [`meta_tool_calls`] answers on either mount.
+fn meta_tool_answers(wait_tool: &str) -> [Value; 4] {
+    let server_info = json!({"io.modelcontextprotocol/serverInfo": {
+        "name": FIXTURE_NAME, "version": "",
+    }});
+    let unknown = format!("Unknown tool: {wait_tool}");
+    [
+        json!({
+            "success": true,
+            "tools": [
+                {"name": "echo_payload", "brief": "Return the supplied payload."},
+                {"name": "repeat_payload",
+                 "brief": "Return the supplied payload repeated count times."},
+                {"name": "fail_when",
+                 "brief": "Raise for path when fail is true, and answer otherwise."},
+            ],
+            "tool_count": 3,
+        }),
+        json!({"success": true, "tool": {
+            "name": "echo_payload",
+            "description": "Return the supplied payload.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"payload": {"title": "Payload", "type": "string"}},
+                "required": ["payload"],
+                "title": "echo_payloadArguments",
+            },
+        }}),
+        json!({"success": true, "result": {
+            "_meta": server_info,
+            "content": [{"type": "text", "text": "gmcp-stdio", "annotations": null, "_meta": null}],
+            "structuredContent": {"result": "gmcp-stdio"},
+            "isError": false,
+            "resultType": "complete",
+        }}),
+        // A wait tool's call reaches the connected server, which answers it.
+        json!({"success": false, "error": unknown, "result": {
+            "_meta": server_info,
+            "content": [{"type": "text", "text": unknown, "annotations": null, "_meta": null}],
+            "structuredContent": null,
+            "isError": true,
+            "resultType": "complete",
+        }}),
+    ]
+}
+
+/// The tool answer gmcp's whole JSON-RPC `reply` carries, the same as text and as structured
+/// content.
+fn tool_answer(reply: &Value) -> Value {
+    let text = reply["result"]["content"][0]["text"].clone();
+    let answer: Value = text
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| panic!("gmcp answers JSON text: {reply}"));
+    assert_eq!(
+        *reply,
+        json!({"jsonrpc": "2.0", "id": 2, "result": {
+            "resultType": "complete",
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": answer,
+            "isError": false,
+        }})
+    );
+    answer
+}
+
+#[test]
+fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
+    let harness = Arc::new(GatewayHarness::start(HarnessOptions {
+        connect_fixture: true,
+        ..HarnessOptions::default()
+    }));
+    let gmcp = harness.gmcp_stdio();
+    let session = gmcp.bound_session_in("gmcp-stdio-meta-tools");
+    let wait_tool = wait_tool();
+    let calls = meta_tool_calls(&wait_tool);
     let answers: Vec<(Value, Value)> = calls
         .iter()
         .map(|(name, arguments)| {
@@ -340,71 +531,268 @@ fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
             with_result_type(python_answer),
             "{name} {arguments}: gmcp answers as Python's stdio server plus its resultType"
         );
-        assert_eq!(gmcp_answer["id"], json!(2), "{name}: the call's own id");
-        assert_eq!(
-            gmcp_answer["result"]["isError"],
-            json!(false),
-            "{name}: {gmcp_answer}"
+    }
+    let answers: Vec<Value> = answers.iter().map(|(gmcp, _)| tool_answer(gmcp)).collect();
+    assert_eq!(answers, meta_tool_answers(&wait_tool));
+}
+
+/// On the full daemon's native mount each meta-tool answers for the Proxy fixture server what
+/// the all-Proxy mount answers, and only `call_tool` asks the worker for a decision, once.
+#[test]
+fn meta_tools_answer_on_the_native_mount_as_on_the_proxy_mount() {
+    let harness = Arc::new(GatewayHarness::start(HarnessOptions {
+        backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+        native_mount: true,
+        connect_fixture: true,
+        ..HarnessOptions::default()
+    }));
+    let gmcp = harness.gmcp_stdio();
+    let session = gmcp.bound_session_in("gmcp-stdio-native-mount");
+    let wait_tool = wait_tool();
+    let mut replies = Vec::new();
+    let mut decided = Vec::new();
+    for (name, arguments) in meta_tool_calls(&wait_tool) {
+        let mark = harness.policy_log().len();
+        replies.push(gmcp.call(name, &arguments, Some(&session)));
+        decided.push(
+            harness.policy_log()[mark..]
+                .iter()
+                .filter(|record| record["event"] == "op" && record["phase"] == "before")
+                .map(|op| json!([op["server_name"], op["tool_name"]]))
+                .collect::<Vec<_>>(),
         );
     }
+    drop(gmcp);
+    teardown(harness);
 
-    let structured = |index: usize| answers[index].0["result"]["structuredContent"].clone();
-    let listed = structured(0);
-    assert_eq!(listed["success"], json!(true), "{listed}");
+    let answers: Vec<Value> = replies.iter().map(tool_answer).collect();
+    assert_eq!(answers, meta_tool_answers(&wait_tool));
     assert_eq!(
-        listed["tools"]
-            .as_array()
-            .expect("the listed tools")
-            .iter()
-            .map(|tool| tool["name"].clone())
-            .collect::<Vec<_>>(),
-        vec![
-            json!("echo_payload"),
-            json!("repeat_payload"),
-            json!("fail_when")
+        decided,
+        [
+            vec![],
+            vec![],
+            vec![json!([FIXTURE_NAME, "echo_payload"])],
+            vec![json!([FIXTURE_NAME, wait_tool])],
         ],
-        "{listed}"
+        "only call_tool runs a before op, and it runs one"
     );
-    assert_eq!(listed["tool_count"], json!(3), "{listed}");
+}
 
-    assert_eq!(
-        structured(1),
-        json!({"success": true, "tool": {
-            "name": "echo_payload",
-            "description": "Return the supplied payload.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"payload": {"title": "Payload", "type": "string"}},
-                "required": ["payload"],
-                "title": "echo_payloadArguments",
-            },
-        }})
-    );
+/// Serves `door` on `listener`, one connection at a time, and notes each request it is sent as
+/// `METHOD target`.
+async fn serve_door(listener: TcpListener, door: &FrontDoor, sent: &Mutex<Vec<String>>) {
+    while let Ok((stream, peer)) = listener.accept().await {
+        let service = service_fn(|request: Request<Incoming>| {
+            let noted = format!("{} {}", request.method(), request.uri());
+            sent.lock().expect("the request log").push(noted);
+            async move { Ok::<_, Infallible>(door.handle(request.map(Body::new), peer, false).await) }
+        });
+        // One request a connection, so an idle one never holds up the next. The connection's
+        // own error is gmcp's to report.
+        let _ = http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    }
+}
 
-    let server_info = json!({"io.modelcontextprotocol/serverInfo": {
-        "name": FIXTURE_NAME, "version": "",
-    }});
-    assert_eq!(
-        structured(2),
-        json!({"success": true, "result": {
-            "_meta": server_info,
-            "content": [{"type": "text", "text": "gmcp-stdio", "annotations": null, "_meta": null}],
-            "structuredContent": {"result": "gmcp-stdio"},
-            "isError": false,
-            "resultType": "complete",
-        }})
-    );
+/// Calls meta-tool `name` with `arguments` through one gmcp process against `fixture`'s door,
+/// bound to [`AGENT_SESSION`]. Answers the tool answer and the POSTs gmcp sent the door.
+async fn gmcp_through(fixture: &Fixture, name: &str, arguments: Value) -> (Value, Vec<String>) {
+    let client = tempfile::tempdir().expect("gmcp's directories");
+    let (home, checkout) = (client.path().join("home"), client.path().join("project"));
+    std::fs::create_dir_all(checkout.join(".gobby")).expect("create the project checkout");
+    std::fs::write(
+        checkout.join(".gobby").join("project.json"),
+        json!({"id": CALLER_PROJECT, "name": "fixture-caller"}).to_string(),
+    )
+    .expect("write the checkout's project marker");
+    let bearer = agent_bearer(&SIGNING_KEY);
+    let credential = SessionCredential {
+        token: bearer
+            .strip_prefix("Bearer ")
+            .expect("a bearer credential")
+            .to_owned(),
+        session_id: AGENT_SESSION.to_owned(),
+        project_id: CALLER_PROJECT.to_owned(),
+        provider_session_id: String::new(),
+    };
+    session_credential::store(&home, &[cli_pid_key(std::process::id())], &credential)
+        .expect("bind the session credential to this process");
 
-    let unknown = format!("Unknown tool: {wait_tool}");
-    assert_eq!(
-        structured(3),
-        json!({"success": false, "error": unknown, "result": {
-            "_meta": server_info,
-            "content": [{"type": "text", "text": unknown, "annotations": null, "_meta": null}],
-            "structuredContent": null,
-            "isError": true,
-            "resultType": "complete",
-        }}),
-        "a wait tool's call reaches the connected server, which answers it"
+    let listener = bind_loopback(0).await.expect("bind the fixture door");
+    let address = local_addr(&listener).expect("the fixture door's address");
+    let mut command = stdio_server(
+        &gmcp_binary(),
+        &home,
+        &checkout,
+        &format!("http://{address}"),
     );
+    command.env("GOBBY_PROJECT_ID", CALLER_PROJECT);
+    fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+    let called = name.to_owned();
+    let exchange = tokio::task::spawn_blocking(move || {
+        stdio_exchange(command, &called, &arguments, STDIO_REPLY)
+    });
+    let sent = Mutex::new(Vec::new());
+    let reply = tokio::select! {
+        reply = exchange => reply.expect("the gmcp exchange runs"),
+        () = serve_door(listener, &fixture.door, &sent) => panic!("the fixture door closed"),
+    };
+    let reply = reply.unwrap_or_else(|error| panic!("the {name} call: {error}"));
+    let mut sent = sent.into_inner().expect("the request log");
+    sent.retain(|request| request.starts_with("POST "));
+    (tool_answer(&reply), sent)
+}
+
+/// The POSTs `fixture`'s door relayed to Python's own routes, as `METHOD target`.
+fn relayed_posts(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .log
+        .relays()
+        .into_iter()
+        .filter(|(method, _, _)| method == "POST")
+        .map(|(method, target, _)| format!("{method} {target}"))
+        .collect()
+}
+
+/// gmcp's three meta-tools reach a Native tool through the native mount's REST routes. Python
+/// is asked for its own list, which the Native entries are laid over, and for no schema and no
+/// call; `call_tool` runs one before op.
+#[test]
+fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        // Python knows no Native server, so the Native entries are the whole list.
+        fixture.route(
+            &format!("GET /api/mcp/{NATIVE}/tools"),
+            404,
+            json!({"detail": {
+                "success": false, "error": format!("Unknown MCP server: '{NATIVE}'"),
+            }}),
+        );
+        let listed = gmcp_through(&fixture, "list_tools", json!({"server_name": NATIVE})).await;
+        let schema = gmcp_through(
+            &fixture,
+            "get_tool_schema",
+            json!({"server_name": NATIVE, "tool_name": "native_tool"}),
+        )
+        .await;
+        assert_eq!(
+            fixture.log.phases(),
+            Vec::<String>::new(),
+            "discovery runs no op"
+        );
+        fixture.decide(allow(
+            NATIVE,
+            "native_tool",
+            json!({"a": 1}),
+            json!({"effective_session_id": AGENT_SESSION}),
+        ));
+        let called = gmcp_through(
+            &fixture,
+            "call_tool",
+            json!({"server_name": NATIVE, "tool_name": "native_tool", "arguments": {"a": 1}}),
+        )
+        .await;
+
+        let tool = |name: &str| json!({"name": name, "brief": NATIVE_BRIEF});
+        assert_eq!(
+            listed,
+            (
+                json!({
+                    "success": true,
+                    "tools": [tool("native_tool"), tool("large_tool"), tool("failing_tool")],
+                    "tool_count": 3,
+                }),
+                vec![]
+            )
+        );
+        assert_eq!(
+            schema,
+            (
+                json!({"success": true, "tool": {
+                    "name": "native_tool", "description": NATIVE_BRIEF, "inputSchema": {},
+                }}),
+                vec!["POST /api/mcp/tools/schema".to_owned()]
+            )
+        );
+        assert_eq!(
+            called,
+            (
+                json!({"success": true, "echo": {"a": 1}}),
+                vec![format!("POST /api/mcp/{NATIVE}/tools/native_tool")]
+            )
+        );
+        assert_eq!(
+            fixture.log.handed(),
+            [(
+                Some(AGENT_SESSION.to_owned()),
+                Some(DISPATCH_PROJECT.to_owned()),
+                json!({"a": 1})
+            )],
+            "the Native handler ran once"
+        );
+        assert_eq!(fixture.log.phases(), ["before", "after"], "one op a phase");
+        assert_eq!(
+            (fixture.log.sends(), relayed_posts(&fixture)),
+            (vec![], vec![]),
+            "no dispatch reached Python"
+        );
+    });
+}
+
+/// The same Native tool's call on the all-Proxy mount is Python's: it is relayed once, and
+/// neither the worker nor the Native handler sees it.
+#[test]
+fn the_proxy_mount_relays_gmcps_call_of_the_same_tool_to_python() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::mounted(&hub, GatewayMount::Proxy).await;
+        let call = format!("POST /api/mcp/{NATIVE}/tools/native_tool");
+        let called = gmcp_through(
+            &fixture,
+            "call_tool",
+            json!({"server_name": NATIVE, "tool_name": "native_tool", "arguments": {"a": 1}}),
+        )
+        .await;
+        assert_eq!(called, (json!({"relayed": call}), vec![call.clone()]));
+        assert_eq!(relayed_posts(&fixture), [call]);
+        assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
+        assert_eq!(fixture.log.phases(), Vec::<String>::new());
+    });
+}
+
+/// gmcp sends a wait tool's call to the call route, which names the server and the tool in its
+/// body, and the native mount sends it on to Python's endpoint once, decided.
+#[test]
+fn the_native_mount_takes_gmcps_wait_tool_call_on_the_call_route() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let wait_tool = wait_tool();
+        fixture.decide(allow(
+            REMOTE,
+            &wait_tool,
+            json!({}),
+            json!({"effective_session_id": AGENT_SESSION, "ticket": TICKET}),
+        ));
+        fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true, "n": 1})));
+        let body = json!({"server_name": REMOTE, "tool_name": wait_tool, "arguments": {}});
+        let called = gmcp_through(&fixture, "call_tool", body.clone()).await;
+        assert_eq!(
+            called,
+            (
+                json!({"success": true, "n": 1}),
+                vec!["POST /api/mcp/tools/call".to_owned()]
+            )
+        );
+        let sends = fixture.log.sends();
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0]["body"], body);
+        assert_eq!(fixture.log.phases(), ["before", "after"], "one op a phase");
+        assert_eq!(relayed_posts(&fixture), Vec::<String>::new());
+    });
 }

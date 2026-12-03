@@ -786,7 +786,7 @@ async fn c_g_another_sessions_cancel_touches_only_its_own_namespace() {
 #[tokio::test]
 async fn c_h_a_call_with_no_namespace_or_no_id_registers_nothing() {
     let fixture = Fixture::new().await;
-    let scope = Scope::new(SESSION_A);
+    assert_eq!(fixture.registry.buckets(), 0);
     for column in COLUMNS {
         let (effects, sends) = column.admitted();
         for (who, call_id, ops) in [(Who::ApiKey, Some("h-key"), 0), (Who::AgentA, None, 1)] {
@@ -799,7 +799,11 @@ async fn c_h_a_call_with_no_namespace_or_no_id_registers_nothing() {
                 (1, ops, effects, sends),
                 "{column:?}"
             );
-            assert_eq!(fixture.registry.held(&scope), 0, "{column:?}");
+            assert_eq!(
+                fixture.registry.buckets(),
+                0,
+                "{column:?}: no namespace holds an entry"
+            );
         }
     }
 }
