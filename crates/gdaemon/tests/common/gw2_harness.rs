@@ -468,6 +468,21 @@ impl GatewayHarness {
         SocketAddr::from(([127, 0, 0, 1], http))
     }
 
+    /// The sealed daemon's HTTP URL, WebSocket port, home, project directory and PID.
+    pub fn replay_target(&self) -> (String, u16, PathBuf, PathBuf, u32) {
+        let root = self.daemon.run_root();
+        let home = root.join("home");
+        let bootstrap = gobby_daemon::serve::load_enabled_bootstrap(&home.join("bootstrap.yaml"))
+            .expect("read the sealed bootstrap");
+        (
+            self.daemon.front_door(),
+            bootstrap.websocket_port,
+            home,
+            root.join("project"),
+            self.daemon.daemon_pid(),
+        )
+    }
+
     /// Runs `statement` on the run database and answers how many rows it changed.
     pub fn execute(&self, statement: &str, params: &[&(dyn postgres::types::ToSql + Sync)]) -> u64 {
         connect(&self.database_url)
