@@ -98,6 +98,11 @@ path = "tests/embedding_generation_binding.rs"
 required-features = ["postgres-pool"]
 
 [[test]]
+name = "embedding_generation_state"
+path = "tests/embedding_generation_state.rs"
+required-features = ["postgres-pool"]
+
+[[test]]
 name = "catalog_manifest_freshness"
 path = "tests/catalog_manifest_freshness.rs"
 
