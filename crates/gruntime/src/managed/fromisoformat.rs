@@ -1,13 +1,16 @@
-//! The instant Python 3.13's `datetime.fromisoformat` names (Modules/_datetimemodule.c:
-//! `_find_isoformat_datetime_separator`, `parse_isoformat_date`, `parse_hh_mm_ss_ff` and
-//! `parse_isoformat_time`, mirrored by Lib/_pydatetime.py), for the reuse fence's expiry comparison
-//! (managed_credentials.py:526, R46).
+//! The instant CPython 3.14's `datetime.fromisoformat` names, the interpreter the daemon runs
+//! (Lib/_pydatetime.py: `_find_isoformat_datetime_separator`, `_parse_isoformat_date`,
+//! `_parse_hh_mm_ss_ff`, `_parse_isoformat_time` and `datetime.fromisoformat`, whose C
+//! counterparts in Modules/_datetimemodule.c are what actually run), for the reuse fence's expiry
+//! comparison (managed_credentials.py:526, R46). Expectations were read from CPython 3.14.3.
 //!
 //! The grammar is CPython's, quirks included: basic and extended calendar and ISO week dates, any
-//! single separator character, `HH[:MM[:SS]]` with a `.`/`,` fraction truncated to microseconds,
-//! and a `Z` or `±HH[[:]MM[[:]SS[.ffffff]]]` offset strictly inside ±24 hours. Only the separator
-//! may be non-ASCII. A value without an offset is naive and never equals an aware expiry (Python's
-//! `!=` answers True), so it yields no instant, as does every string Python refuses.
+//! single separator character, `HH[:MM[:SS[{.,}fraction]]]` with the fraction truncated to
+//! microseconds and allowed only after the seconds, `T24:00` (all lower fields zero) as midnight
+//! of the next day, and a `Z` or `±HH[[:]MM[[:]SS[{.,}ffffff]]]` offset strictly inside ±24 hours.
+//! Only the separator may be non-ASCII. A value without an offset is naive and never equals an
+//! aware expiry (Python's `!=` answers True), so it yields no instant, as does every string Python
+//! refuses.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +29,10 @@ pub(super) fn fromisoformat_instant(text: &str) -> Option<SystemTime> {
     let time = ascii(chars.get(at + 1..)?)?;
     let days = parse_date(&date)?;
     let (of_day, offset) = parse_time(&time)?;
+    // `T24:00` rolls to the next day, which the constructor still bounds by 9999-12-31.
+    if of_day == MICROS_PER_DAY && days >= days_from_civil(9_999, 12, 31) {
+        return None;
+    }
     let micros = days * MICROS_PER_DAY + of_day - offset;
     Some(UNIX_EPOCH + Duration::from_micros(u64::try_from(micros).ok()?))
 }
@@ -173,13 +180,18 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// `parse_isoformat_time` with the constructor's checks: the microseconds into the day and the
-/// UTC offset in microseconds, or `None` for a naive or refused time.
+/// `parse_isoformat_time` with the constructor's checks: the microseconds into the day (a whole
+/// day for `T24:00`) and the UTC offset in microseconds, or `None` for a naive or refused time.
 fn parse_time(time: &[u8]) -> Option<(i64, i64)> {
     let zone = time.iter().position(|&c| matches!(c, b'Z' | b'+' | b'-'))?;
     let clock = parse_hh_mm_ss_ff(time, 0, zone)?;
     let [hour, minute, second, micro] = clock.fields;
-    if hour >= 24 || minute >= 60 || second >= 60 {
+    if hour == 24 {
+        // "minute, second, and microsecond must be 0 when hour is 24".
+        if minute != 0 || second != 0 || micro != 0 {
+            return None;
+        }
+    } else if hour > 24 || minute >= 60 || second >= 60 {
         return None;
     }
     let of_day = (hour * 3_600 + minute * 60 + second) * MICROS_PER_SECOND + micro;
@@ -211,7 +223,8 @@ struct Clock {
     trailing: bool,
 }
 
-/// `parse_hh_mm_ss_ff` over `text[start..end]` (3.13, without 3.14's decimal-mark checks).
+/// `parse_hh_mm_ss_ff` over `text[start..end]`, with 3.14's checks: a decimal mark only after the
+/// seconds, and no separator after them.
 fn parse_hh_mm_ss_ff(text: &[u8], start: usize, end: usize) -> Option<Clock> {
     let mut fields = [0_i64; 4];
     let mut at = start;
@@ -231,9 +244,15 @@ fn parse_hh_mm_ss_ff(text: &[u8], start: usize, end: usize) -> Option<Clock> {
             });
         }
         if separated && next == b':' {
+            if index == 2 {
+                return None;
+            }
             continue;
         }
         if next == b'.' || next == b',' {
+            if index < 2 {
+                return None;
+            }
             break;
         }
         if separated {
@@ -346,12 +365,15 @@ mod tests {
             ("2026-12-02T2400Z", instant(1_796_256_000, 0)),
             ("2026-12-02T24:00:00,000000Z", instant(1_796_256_000, 0)),
             ("2026-12-02T24:00:00-05:00", instant(1_796_274_000, 0)),
+            ("2026-12-02T24:00:00.Z", instant(1_796_256_000, 0)),
+            ("2026-02-28T24:00:00Z", instant(1_772_323_200, 0)),
         ];
         for (text, expected) in accepted {
             assert_eq!(fromisoformat_instant(text), *expected, "{text}");
         }
         for text in [
             "9999-12-31T24:00:00Z",
+            "2026-02-30T24:00:00Z",
             "2026-12-02T24:00:00.000001Z",
             "2026-12-02T24:00:01Z",
             "2026-12-02T24:01Z",
@@ -391,6 +413,10 @@ mod tests {
             ("2026-12-02T10:00:00.+00:00", instant(BASE, 0)),
             ("2026-12-02T10:00:00x+00:00", instant(BASE, 0)),
             ("2026-12-02T10Q+00:00", instant(BASE, 0)),
+            // The mark or separator is the field's last character, so the end check wins.
+            ("2026-12-02T10.Z", instant(BASE, 0)),
+            ("2026-12-02T10:00.Z", instant(BASE, 0)),
+            ("2026-12-02T10:00:00:Z", instant(BASE, 0)),
         ];
         for (text, expected) in accepted {
             assert_eq!(fromisoformat_instant(text), *expected, "{text}");
