@@ -698,6 +698,7 @@ Targets:
 - `crates/gcron/src/output_files.rs`
 - `crates/gcron/src/runs.rs` — edit the file created by 2.1 to couple all run deletion to owned-output cleanup
 - `crates/gcron/src/jobs.rs` — edit the file created by 1.3 to retain output cleanup on job deletion/cascade
+- `crates/gcron/src/jobs/deletion.rs::*` — scope-reason: job deletion and post-commit capture cleanup
 - `crates/gcron/tests/scheduler.rs`
 - `crates/gdaemon/Cargo.toml`
 - `Cargo.lock`
@@ -739,10 +740,12 @@ unpublished reference, prevents orphan deletion. Never unlink another object's
 replacement or rely on a removed DB reference to rediscover its path. Bound
 each namespace scan to 500 entries with continuation in the existing lease-
 owned cleanup loop; this is deletion recovery, not an independent TTL/queue.
-At crash recovery preserve any partial raw bytes for the failed owned run,
-finish safe publication where provable, and record capture failure explicitly
-otherwise. Stop writers before lease transfer. Test DB commit/unlink failures,
-process loss between commit and unlink, and active/foreign locator protection.
+At crash recovery preserve admitted raw bytes. Report the identity of a
+receipted stage for an interrupted run and keep the stage until run deletion.
+Leave unreceipted temporary bytes on disk and report capture as unproven for an
+interrupted shell that started. Stop writers before lease transfer. Test DB
+commit/unlink failures, process loss between commit and unlink, and
+active/foreign locator protection.
 Planned: `cargo test -p gobby-cron --test scheduler`, with frozen time,
 two-machine fixtures, injected transaction/callback failures and crash restart.
 
@@ -1661,8 +1664,8 @@ Targets:
 - `src/gobby/runner.py::*` — scope-reason: remove Python scheduler/nightly fields and their type imports
 - `src/gobby/runner_cron_client.py`
 - `src/gobby/runner_init/servers.py::*` — scope-reason: route retained Python callers through the native service client and drop executor/event wiring
-- `src/gobby/runner_lifecycle_subsystems.py::*` — operation: delete-lines — base-blob: e37cc910330a11e0df8f3bf9c606fa5113bb54ba — lines: 52, 338-339, 746 — scope-reason: remove only the Python Cron startup phase and function
-- `src/gobby/runner_lifecycle_shutdown.py::*` — operation: delete-lines — base-blob: b2aca3939c682863c87789d2f67d9a6f84d17afd — lines: 355-364 — scope-reason: remove only the Python Cron shutdown block
+- `src/gobby/runner_lifecycle_subsystems.py::*` — operation: delete-lines — base-blob: 96ec8fb38576e6897fdf84b5722ae2b2a704f7da — lines: 57, 343-344, 751 — scope-reason: remove only the Python Cron startup phase and function
+- `src/gobby/runner_lifecycle_shutdown.py::*` — operation: delete-lines — base-blob: d933e2c7b6de5ed719a7f0824f96a639c2038bac — lines: 372-381 — scope-reason: remove only the Python Cron shutdown block
 - `src/gobby/runner_broadcasting.py::*` — scope-reason: remove only Cron completion wiring now emitted by the native broker
 - `src/gobby/servers/_app_routes.py::*` — scope-reason: remove the deleted Cron router import/registration
 - `src/gobby/servers/routes/admin/_lifecycle.py::*` — scope-reason: native protected-run query and guard replace Python Cron references
