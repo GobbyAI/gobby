@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.90"
+version = "0.9.91"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
