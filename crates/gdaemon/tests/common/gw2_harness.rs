@@ -958,16 +958,21 @@ fn stdio_reply(
         }
         stdin
     });
-    loop {
-        // Checked on every line: a receive with no time left still answers a queued line.
+    let time_left = || {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err("the stdio server sent no reply before the deadline".to_owned());
         }
-        match received.recv_timeout(left) {
+        Ok(left)
+    };
+    loop {
+        // Checked on every line: a receive with no time left still answers a queued line.
+        match received.recv_timeout(time_left()?) {
             Ok(line) => {
                 let message = serde_json::from_str::<Value>(line?.trim()).ok();
                 if let Some(message) = message.filter(|m| m["id"] == json!(STDIO_CALL_ID)) {
+                    // Receiving and parsing the reply can themselves pass the deadline.
+                    time_left()?;
                     return Ok(message);
                 }
             }

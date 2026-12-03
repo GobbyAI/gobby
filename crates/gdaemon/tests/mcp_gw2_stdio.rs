@@ -275,19 +275,27 @@ fn a_stdio_server_that_closes_its_stdin_is_killed_and_reaped() {
 
 #[test]
 fn lines_that_are_not_the_reply_do_not_extend_the_deadline() {
+    let home = tempfile::tempdir().expect("home");
+    let ended_file = home.path().join("ended");
     let mut server = Command::new("/bin/sh");
     // It writes for at least 10 s and then ends, so this test ends, and fails, even if each
     // line restarts the wait.
-    server.args([
-        "-c",
-        "i=0; while [ $i -lt 200 ]; do \
-         echo '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}'; \
-         sleep 0.05; i=$((i+1)); done",
-    ]);
+    server
+        .args([
+            "-c",
+            "i=0; while [ $i -lt 200 ]; do \
+             echo '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}'; \
+             sleep 0.05; i=$((i+1)); done; echo ended > \"$0\"",
+        ])
+        .arg(&ended_file);
     // The server never replies, so this limit always runs out.
     let error = stdio_exchange(server, "echo_payload", &json!({}), Duration::from_secs(1))
         .expect_err("the server never replies");
     assert!(error.contains("before the deadline"), "{error}");
+    assert!(
+        !ended_file.exists(),
+        "the deadline ended the exchange, not the server's last line"
+    );
 }
 
 #[test]
