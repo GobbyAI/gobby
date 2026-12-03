@@ -293,7 +293,8 @@ and it fails only the call that hit it.
   have exactly the keys the op declares; any other key set is `invalid_request`.
 - The op table `OPS` is built from one `DomainOp(...)` line per op. Names are unique. R0
   registered no op. R3 registers the recovery ops of `gobby.worker.recovery` (see Recovery
-  ops below).
+  ops below). GW-2 registers `mcp_tool_policy` (`gobby.worker.mcp_policy`), the MCP gateway's
+  before and after phases, with one JSON object parameter, `request`.
 - Resolution is lazy: the `"module:qualname"` path is resolved on first invoke, so importing
   `ops.py` loads no module an op names.
 - Each parameter has a decoder: `Str`, `Int`, `Bool`, `Optional`, `IsoDatetime`,
@@ -319,8 +320,8 @@ slashes on POSIX; a set or
   non-str keys, a dataclass field or dict key named `_type`) is `op_failed`. So is a value
   whose canonical text cannot be written as UTF-8 (a lone surrogate) or that nests past the
   recursion limit. The facade probes the canonical writer before it answers.
-- A worker op binds no caller and no daemon-owned execution. The caller-ownership facts
-  below apply to every op.
+- The facade binds no caller and no daemon-owned execution for a worker op. The
+  caller-ownership facts below apply to every op; `mcp_tool_policy` is the exception they name.
 - Op signatures. The convention is that an op's parameters are keyword-only and named exactly
   as its registration's `params` keys, and an op with no params takes none. The facade calls
   `function(**decoded)`. The signature checker in `src/gobby/worker/ops.py` enforces less than
@@ -853,7 +854,9 @@ supervisor runs it at shutdown and on lease loss.
 ## Caller-ownership facts
 
 - `require_machine_owned` returns at once for a worker op, because no caller scope is bound
-  (`src/gobby/hub/caller_scope.py`).
+  (`src/gobby/hub/caller_scope.py`). `mcp_tool_policy` is the exception: for each phase it binds
+  the scope user that its request's typed `authority` carries, so machine ownership is checked
+  under that user.
 - `is_daemon_execution()` reads `False` for a worker op, because no daemon-execution scope is
   set (`src/gobby/utils/session_context.py`).
 - A native route that exposes a worker op must check machine ownership itself before it
