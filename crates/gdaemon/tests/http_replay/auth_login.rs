@@ -24,6 +24,7 @@ use axum::routing::post;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::database_concurrency::MIN_EXECUTOR_WORKERS;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
@@ -35,6 +36,7 @@ use gobby_daemon::front_door::browser_testing::ObservedPeer;
 use gobby_daemon::ui_serving::config::UiSettings;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use super::backend::{Backends, start_listener_task, stub_target_task};
 use super::corpus::{Case, parse_case};
@@ -156,11 +158,13 @@ fn stand_in_hash(password: &str) -> String {
     )
 }
 
-/// A fresh test family over `pool`, with a limiter of its own, leaked for the registry slice.
+/// A fresh test family over `pool`, with verification permits sized as the smallest executor
+/// the resolver admits and a limiter of its own, leaked for the registry slice.
 fn family(pool: &Arc<Pool>) -> &'static LoginFamily {
     Box::leak(Box::new(LoginFamily {
         login: Arc::new(Login::new(
             Arc::clone(pool),
+            Arc::new(Semaphore::new(MIN_EXECUTOR_WORKERS as usize)),
             Arc::new(LoginLimiter::with_clock(FrozenClock(Instant::now()))),
             Arc::new(StandInKdf),
         )),

@@ -15,6 +15,7 @@ use axum::http::header::{CONTENT_TYPE, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
+use gobby_core::database_concurrency::MIN_EXECUTOR_WORKERS;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::auth_family::limiter::{KeyConfig, LoginLimiter, MonotonicClock};
@@ -26,6 +27,7 @@ use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
 
 use crate::fixture_database::ready_database;
 
@@ -155,7 +157,8 @@ impl Fixture {
         self.runtime.block_on(future)
     }
 
-    /// Login over this database with `kdf` and a limiter on `clock`.
+    /// Login over this database with `kdf`, the smallest executor the resolver admits, and a
+    /// limiter on `clock`.
     fn login<K: PasswordKdf + Send + Sync + 'static>(
         &self,
         kdf: Arc<K>,
@@ -163,6 +166,7 @@ impl Fixture {
     ) -> Login<K, TestClock> {
         Login::new(
             Arc::clone(&self.pool),
+            Arc::new(Semaphore::new(MIN_EXECUTOR_WORKERS as usize)),
             Arc::new(LoginLimiter::with_clock(clock)),
             kdf,
         )

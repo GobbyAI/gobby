@@ -16,6 +16,7 @@ use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use gobby_core::admission::{Refusal, py_strip};
 use gobby_core::postgres_pool::Pool;
+use tokio::sync::Semaphore;
 
 use super::body::{LoginRequest, read_request_body};
 use super::limiter::{
@@ -36,10 +37,12 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest email `normalize_user_email` accepts (`src/gobby/identity.py:44`).
 const MAX_EMAIL_LEN: usize = 254;
 
-/// What login reads besides the request: the hub's users and sessions, the failed-login
-/// limiter it shares with `keys/bootstrap`, and the password derivation.
+/// What login reads besides the request: the hub's users and sessions, the verification
+/// permits and failed-login limiter it shares with `keys/bootstrap`, and the password
+/// derivation.
 pub struct Login<K = Argon2idKdf, C = SystemClock> {
     pool: Arc<Pool>,
+    verifications: Arc<Semaphore>,
     limiter: Arc<LoginLimiter<C>>,
     kdf: Arc<K>,
 }
@@ -49,9 +52,20 @@ where
     K: PasswordKdf + Send + Sync + 'static,
     C: MonotonicClock + 'static,
 {
-    /// Login over the hub `pool`, counting failures in `limiter` and verifying with `kdf`.
-    pub fn new(pool: Arc<Pool>, limiter: Arc<LoginLimiter<C>>, kdf: Arc<K>) -> Self {
-        Self { pool, limiter, kdf }
+    /// Login over the hub `pool`, verifying with `kdf` under one of `verifications`' permits
+    /// and counting failures in `limiter`.
+    pub fn new(
+        pool: Arc<Pool>,
+        verifications: Arc<Semaphore>,
+        limiter: Arc<LoginLimiter<C>>,
+        kdf: Arc<K>,
+    ) -> Self {
+        Self {
+            pool,
+            verifications,
+            limiter,
+            kdf,
+        }
     }
 
     /// Answer one login request from `peer`, keyed under `config` as Python keys it.
@@ -79,8 +93,14 @@ where
         if let Some(retry_after) = self.limiter.retry_after(&client_id) {
             return lockout_response(retry_after);
         }
-        let verified =
-            verify_password(&self.pool, &self.kdf, &request.email, &request.password).await;
+        let verified = verify_password(
+            &self.pool,
+            &self.verifications,
+            &self.kdf,
+            &request.email,
+            &request.password,
+        )
+        .await;
         let user_id = match verified {
             Ok(Some(user_id)) => user_id,
             Ok(None) => {
@@ -126,11 +146,16 @@ where
 /// An email `normalize_user_email` refuses, or one no user holds, is checked against the
 /// dummy hash, so it costs the same derivation as a wrong password.
 ///
+/// Python runs it on the database executor (`src/gobby/servers/http.py:587-589`), whose
+/// `executor_max_workers` threads bound how many run at once; the rest queue. `permits` is
+/// that bound here.
+///
 /// # Errors
 ///
 /// The user lookup failed.
 pub(super) async fn verify_password<K>(
     pool: &Pool,
+    _permits: &Semaphore,
     kdf: &Arc<K>,
     email: &str,
     password: &str,

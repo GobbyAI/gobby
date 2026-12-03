@@ -22,6 +22,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use gobby_core::admission::py_strip;
 use gobby_core::postgres_pool::Pool;
+use tokio::sync::Semaphore;
 
 use super::body::{BootstrapKeyRequest, read_request_body};
 use super::keys::{Issued, canonical_uuid, issued_response, mint_key};
@@ -85,9 +86,11 @@ WHERE id = $1::text::uuid
 LIMIT 1";
 
 /// What bootstrap reads besides the request: the hub's users, machines and keys, the
-/// failed-login limiter it shares with login, and the password derivation.
+/// verification permits and failed-login limiter it shares with login, and the password
+/// derivation.
 pub struct Bootstrap<K = Argon2idKdf, C = SystemClock> {
     pool: Arc<Pool>,
+    verifications: Arc<Semaphore>,
     limiter: Arc<LoginLimiter<C>>,
     kdf: Arc<K>,
 }
@@ -104,9 +107,20 @@ where
     K: PasswordKdf + Send + Sync + 'static,
     C: MonotonicClock + 'static,
 {
-    /// Bootstrap over the hub `pool`, counting failures in `limiter` and verifying with `kdf`.
-    pub fn new(pool: Arc<Pool>, limiter: Arc<LoginLimiter<C>>, kdf: Arc<K>) -> Self {
-        Self { pool, limiter, kdf }
+    /// Bootstrap over the hub `pool`, verifying with `kdf` under one of `verifications`'
+    /// permits and counting failures in `limiter`.
+    pub fn new(
+        pool: Arc<Pool>,
+        verifications: Arc<Semaphore>,
+        limiter: Arc<LoginLimiter<C>>,
+        kdf: Arc<K>,
+    ) -> Self {
+        Self {
+            pool,
+            verifications,
+            limiter,
+            kdf,
+        }
     }
 
     /// Answer one bootstrap request from `peer`, keyed under `config` as login keys it.
@@ -132,8 +146,14 @@ where
         if let Some(retry_after) = self.limiter.retry_after(&client_id) {
             return lockout_response(retry_after);
         }
-        let verified =
-            verify_password(&self.pool, &self.kdf, &request.email, &request.password).await;
+        let verified = verify_password(
+            &self.pool,
+            &self.verifications,
+            &self.kdf,
+            &request.email,
+            &request.password,
+        )
+        .await;
         let user_id = match verified {
             Ok(Some(user_id)) => user_id,
             Ok(None) => {

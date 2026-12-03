@@ -25,6 +25,7 @@ use axum::http::{HeaderMap, HeaderValue, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use gobby_core::api_key_format;
+use gobby_core::database_concurrency::MIN_EXECUTOR_WORKERS;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::auth_family::bootstrap::Bootstrap;
@@ -37,6 +38,7 @@ use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
 
 use crate::fixture_database::ready_database;
 
@@ -150,9 +152,11 @@ struct KeyRow {
 }
 
 /// A run database with two users and `OTHER_USER`'s machine, a sync client for planting and
-/// reading rows, and a pool. Fields drop in order, the database last.
+/// reading rows, a pool, and the verification permits bootstrap and login share, sized as the
+/// smallest executor the resolver admits. Fields drop in order, the database last.
 struct Fixture {
     pool: Arc<Pool>,
+    verifications: Arc<Semaphore>,
     client: postgres::Client,
     runtime: Runtime,
     _run: RunDatabase,
@@ -190,6 +194,7 @@ impl Fixture {
         let pool = runtime.block_on(async { pool_for(run.url()) });
         Some(Self {
             pool: Arc::new(pool),
+            verifications: Arc::new(Semaphore::new(MIN_EXECUTOR_WORKERS as usize)),
             client,
             runtime,
             _run: run,
@@ -206,16 +211,26 @@ impl Fixture {
         kdf: &Arc<StandInKdf>,
         limiter: &Arc<LoginLimiter<TestClock>>,
     ) -> Bootstrap<StandInKdf, TestClock> {
-        Bootstrap::new(Arc::clone(&self.pool), Arc::clone(limiter), Arc::clone(kdf))
+        Bootstrap::new(
+            Arc::clone(&self.pool),
+            Arc::clone(&self.verifications),
+            Arc::clone(limiter),
+            Arc::clone(kdf),
+        )
     }
 
-    /// Login over this database, sharing `limiter`.
+    /// Login over this database, sharing the verification permits and `limiter`.
     fn login(
         &self,
         kdf: &Arc<StandInKdf>,
         limiter: &Arc<LoginLimiter<TestClock>>,
     ) -> Login<StandInKdf, TestClock> {
-        Login::new(Arc::clone(&self.pool), Arc::clone(limiter), Arc::clone(kdf))
+        Login::new(
+            Arc::clone(&self.pool),
+            Arc::clone(&self.verifications),
+            Arc::clone(limiter),
+            Arc::clone(kdf),
+        )
     }
 
     /// Bootstrap over a pool whose hub never answers: nothing listens on its port.
@@ -224,6 +239,7 @@ impl Fixture {
         let pool = self.on(async { pool_for(url) });
         Bootstrap::new(
             Arc::new(pool),
+            Arc::clone(&self.verifications),
             Arc::new(LoginLimiter::with_clock(TestClock::new())),
             Arc::new(StandInKdf::default()),
         )
