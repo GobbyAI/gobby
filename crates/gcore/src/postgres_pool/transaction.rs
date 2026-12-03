@@ -224,7 +224,9 @@ impl Pool {
         let fence = match self.binding() {
             Binding::Dormant => None,
             Binding::Armed(fence) => Some(fence),
-            Binding::Revoked => return Err(TransactionError::from(StaleAuthority::revoked()).into()),
+            Binding::Revoked => {
+                return Err(TransactionError::from(StaleAuthority::revoked()).into());
+            }
         };
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.

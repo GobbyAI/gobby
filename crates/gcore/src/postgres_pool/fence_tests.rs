@@ -94,7 +94,10 @@ impl Scratch {
     async fn written(&self) -> Result<Vec<String>> {
         Ok(self
             .admin
-            .query(&format!("SELECT id FROM {}.writes ORDER BY id", self.schema), &[])
+            .query(
+                &format!("SELECT id FROM {}.writes ORDER BY id", self.schema),
+                &[],
+            )
             .await?
             .iter()
             .map(|row| row.get(0))
@@ -199,10 +202,7 @@ async fn armed_transaction_holds_the_shared_fence_until_it_ends() -> Result<()> 
 
     let (inside, pid) = pool
         .transaction(None, async |txn| {
-            let pid: i32 = txn
-                .query_one("SELECT pg_backend_pid()", &[])
-                .await?
-                .get(0);
+            let pid: i32 = txn.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
             let holders = scratch
                 .fence_holders()
                 .await
@@ -288,7 +288,10 @@ async fn captured_binding_survives_a_rebind() -> Result<()> {
         }),
         "the request admitted under epoch 1 keeps it"
     );
-    assert!(new.is_ok(), "new work runs under the rebound epoch: {new:?}");
+    assert!(
+        new.is_ok(),
+        "new work runs under the rebound epoch: {new:?}"
+    );
     assert_eq!(scratch.written().await?, vec!["new-request".to_owned()]);
     scratch.close().await
 }
@@ -406,7 +409,9 @@ async fn prelude_latency() -> Result<()> {
             }
         }
         samples.sort();
-        let at = |quantile: f64| samples[((samples.len() as f64 * quantile) as usize).min(samples.len() - 1)];
+        let at = |quantile: f64| {
+            samples[((samples.len() as f64 * quantile) as usize).min(samples.len() - 1)]
+        };
         report.push(format!(
             "{name}: n={} p50={:?} p95={:?}",
             samples.len(),

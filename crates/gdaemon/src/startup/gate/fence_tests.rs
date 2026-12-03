@@ -66,8 +66,11 @@ async fn committed(hub: &Hub) -> Result<i64> {
 async fn task_and_memory(txn: &PoolTransaction<'_>) -> Result<(), TransactionError> {
     txn.execute("INSERT INTO tasks (id) VALUES ('predecessor-task')", &[])
         .await?;
-    txn.execute("INSERT INTO memories (id) VALUES ('predecessor-memory')", &[])
-        .await?;
+    txn.execute(
+        "INSERT INTO memories (id) VALUES ('predecessor-memory')",
+        &[],
+    )
+    .await?;
     Ok(())
 }
 
@@ -75,7 +78,10 @@ async fn task_and_memory(txn: &PoolTransaction<'_>) -> Result<(), TransactionErr
 async fn predecessor_epoch(hub: &Hub) -> Result<i64> {
     let mut predecessor = hub.lease()?;
     ensure!(predecessor.try_acquire().await?, "the predecessor acquires");
-    let epoch = predecessor.fence().context("a held lease has a fence")?.epoch;
+    let epoch = predecessor
+        .fence()
+        .context("a held lease has a fence")?
+        .epoch;
     predecessor.release().await?;
     Ok(epoch)
 }
@@ -180,7 +186,11 @@ async fn queued_predecessor_reads_the_rotated_epoch() -> Result<()> {
             Ok(()),
             "the successor's gate admits"
         );
-        assert_eq!(committed(hub).await?, 0, "no task or memory write committed");
+        assert_eq!(
+            committed(hub).await?,
+            0,
+            "no task or memory write committed"
+        );
         lease.release().await
     })
     .await

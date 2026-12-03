@@ -1999,7 +1999,7 @@ mod gate {
     use crate::lease::{LeaseMode, LeaseState};
     use crate::startup::gate::tests::hub::{Hub, Session, hub_case};
     use crate::startup::gate::{
-        GATE_DEADLINE, GateError, GatePause, GateRequest, StartGate, sever_with,
+        GATE_DEADLINE, GateError, GatePause, GateRequest, PausePoint, StartGate, sever_with,
     };
     use futures_util::future::BoxFuture;
     use gobby_core::deployment::terminal_fence_key;
@@ -2798,7 +2798,7 @@ mod gate {
         hub_case(async |hub| {
             let predecessor = hub.predecessor("predecessor").await?;
             let (lease, lease_name) = held_lease(hub).await?;
-            let pause = Arc::new(GatePause::default());
+            let pause = Arc::new(GatePause::at(PausePoint::Start));
             let answered = Arc::new(StdMutex::new(None));
             let log = Log::default();
             let gate = ScriptedGate::new(
@@ -2895,7 +2895,7 @@ mod gate {
             let predecessor = hub.predecessor("predecessor").await?;
             let (lease, _) = held_lease(hub).await?;
             let states = lease.lock_as("test").await.subscribe();
-            let pause = Arc::new(GatePause::default());
+            let pause = Arc::new(GatePause::at(PausePoint::Start));
             let log = Log::default();
             let gate = ScriptedGate::new(
                 &log,

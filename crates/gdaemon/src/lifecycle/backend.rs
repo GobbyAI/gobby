@@ -151,6 +151,8 @@ pub struct BackendSupervisor {
     spawns: bool,
     /// The startup predecessor gate, run on the held lease before anything is admitted.
     gate: Option<Arc<dyn StartGate>>,
+    /// The write fence of the lifetime admitted last; its epoch rides each worker spawn.
+    fence: Option<WriteFence>,
     /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
     /// reaches it, through `recovery_driver`.
     recovery: Option<Arc<RecoveryDriver>>,
@@ -214,6 +216,7 @@ impl BackendSupervisor {
             exit_read_hold: None,
             spawns: true,
             gate: None,
+            fence: None,
             recovery: None,
             services: SERVICE_START_ORDER,
             lease_work: periodic::LeaseWork::new(),
@@ -367,17 +370,13 @@ impl BackendSupervisor {
     }
 
     /// [`Self::run`] with the lifetime's admission: `admit` starts the lease's services under
-    /// the write fence the lifetime holds.
+    /// the write fence the lifetime holds, once the gate and the lease recheck pass and before
+    /// the lease work. A failed admission is the lifetime's error and still releases the lease.
     pub async fn run_admitting(
         &mut self,
-        shutdown: watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
         admit: impl AsyncFnOnce(Option<WriteFence>) -> Result<()>,
     ) -> Result<SupervisorExit> {
-        admit(None).await?;
-        self.run_lifetime(shutdown).await
-    }
-
-    async fn run_lifetime(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<SupervisorExit> {
         if matches!(*self.state.borrow(), BackendStatus::Refused { .. }) {
             return Ok(SupervisorExit::Refused);
         }
@@ -445,13 +444,18 @@ impl BackendSupervisor {
                     }
                 }
             }
-            if gated.is_none() {
-                self.start_lease_work()?;
-            }
+            let fence = guard.write_fence();
             drop(guard);
+            self.fence = fence;
             self.loss = Some(loss);
         } else {
-            self.start_lease_work()?;
+            self.fence = None;
+        }
+        if gated.is_none() {
+            match admit(self.fence.clone()).await {
+                Ok(()) => self.start_lease_work()?,
+                Err(error) => gated = Some(Err(error)),
+            }
         }
         let result = if let Some(result) = gated {
             if let Some(stop) = gate_stop {
@@ -607,7 +611,9 @@ impl BackendSupervisor {
                 }
                 BetweenWorkers::Exit(exit) => return Ok(exit),
             }
-            let mut backend = BackendChild::spawn(&self.config, self.spawn_generations()).await?;
+            let epoch = self.fence.as_ref().map(WriteFence::epoch);
+            let mut backend =
+                BackendChild::spawn_fenced(&self.config, self.spawn_generations(), epoch).await?;
             #[cfg(test)]
             if let Some(ExitReadHold { mut held, parked }) = self.spawn_hold.clone() {
                 parked.notify_one();

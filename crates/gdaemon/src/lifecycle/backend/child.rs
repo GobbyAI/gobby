@@ -9,8 +9,8 @@ use super::{
 use crate::lease::{NamedGuard, NamedLock};
 use crate::lifecycle::{
     worker_channel::{
-        WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV, WorkerAttachment,
-        WorkerSpawn, attach,
+        WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_FENCING_EPOCH_ENV,
+        WORKER_MARKER_ENV, WorkerAttachment, WorkerSpawn, attach,
     },
     worker_handshake::{GenerationSource, WorkerSession},
 };
@@ -70,6 +70,8 @@ pub(super) struct Drained {
 }
 
 impl BackendChild {
+    /// [`Self::spawn_fenced`] outside any lifetime's fence: the tests' spawns.
+    #[cfg(test)]
     pub(super) async fn spawn(
         config: &BackendConfig,
         generations: Option<&GenerationSource>,
@@ -83,7 +85,6 @@ impl BackendChild {
         generations: Option<&GenerationSource>,
         fencing_epoch: Option<i64>,
     ) -> Result<Self> {
-        let _ = fencing_epoch;
         // A Rust-mode spawn draws its generation once, here, and the attachment serves that
         // session. A source that yields no session is a spawn failure.
         let worker = match generations {
@@ -144,6 +145,9 @@ impl BackendChild {
                 .env(WORKER_MARKER_ENV, "1")
                 .env(WORKER_CHANNEL_FD_ENV, channel_fd.to_string())
                 .env(WORKER_CREDENTIAL_FD_ENV, credential_fd.to_string());
+            if let Some(epoch) = fencing_epoch {
+                command.env(WORKER_FENCING_EPOCH_ENV, epoch.to_string());
+            }
         }
         // The raw numbers the child must keep, captured as plain integers so that pre_exec
         // allocates nothing.

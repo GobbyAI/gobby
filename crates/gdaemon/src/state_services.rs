@@ -58,11 +58,8 @@ impl ActiveServices {
         };
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
-            let pools = crate::native_pools::build_set(
-                url,
-                mode == SupervisorMode::Owner,
-                fence.as_ref(),
-            )?;
+            let pools =
+                crate::native_pools::build_set(url, mode == SupervisorMode::Owner, fence.as_ref())?;
             if let (Some(writes), Some(authority)) =
                 (pools.terminal_writes, pools.terminal_authority)
             {
