@@ -293,3 +293,49 @@ fn current_lifecycle_fields_emit_defaults_for_missing_inputs() {
     let encoded = dumps(&Json::Object(lifecycle.wire_fields()), COMPACT).unwrap();
     assert_eq!(encoded, expected);
 }
+
+#[test]
+fn current_lifecycle_fields_preserve_every_enum_token() {
+    let vocabularies: [(&str, &[&str]); 3] = [
+        (
+            "turn_disposition",
+            &["completed", "ended_non_user", "user_interrupted", "unknown"],
+        ),
+        ("wait_kind", &["input", "approval", "handoff"]),
+        ("wait_resolution", &["resumed", "abandoned", "ambiguous"]),
+    ];
+    for (field, tokens) in vocabularies {
+        for &token in tokens {
+            let value = Json::Str(token.to_owned());
+            let lifecycle = HookLifecycle::from_wire(&[(field.to_owned(), value.clone())]).unwrap();
+            let output = lifecycle.wire_fields();
+            assert!(
+                output
+                    .iter()
+                    .any(|(name, encoded)| name == field && *encoded == value),
+                "{field} token {token}"
+            );
+        }
+    }
+}
+
+#[test]
+fn current_lifecycle_fields_report_only_the_invalid_field_name() {
+    let cases = [
+        ("turn_disposition", "null"),
+        ("wait_kind", r#""invalid kind payload""#),
+        ("wait_token", "false"),
+        ("protocol_cursor", "14.5"),
+        ("protocol_cursor", r#"["private element"]"#),
+        ("protocol_cursor", r#"{"private key":"private value"}"#),
+    ];
+    for (field, text) in cases {
+        let value = Json::parse(text).unwrap();
+        let error = HookLifecycle::from_wire(&[(field.to_owned(), value)]).unwrap_err();
+        assert_eq!(error.field, field);
+        assert_eq!(
+            error.to_string(),
+            format!("invalid hook lifecycle field {field}")
+        );
+    }
+}
