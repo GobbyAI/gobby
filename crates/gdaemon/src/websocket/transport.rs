@@ -1,9 +1,11 @@
-//! Public WebSocket connections relayed over private legs to the Python bridge.
+//! Public WebSocket connections, relayed over private legs to the Python bridge or
+//! driven natively with no leg.
 //!
-//! A public upgrade is admitted only when the bridge's first private frame is
-//! `bridge_ready` for the current generation. An admitted connection registers
-//! with the broker under the binding lock, and its pump relays frames both ways
-//! until either side ends.
+//! In the default bridged form a public upgrade is admitted only when the bridge's
+//! first private frame is `bridge_ready` for the current generation. An admitted
+//! connection registers with the broker under the binding lock, and its pump relays
+//! frames both ways until either side ends. The leg-free form decides the upgrade with
+//! Python's entry semantics and never dials or consults a binding.
 
 use std::collections::HashMap;
 use std::future::pending;
@@ -273,10 +275,7 @@ struct Inner {
 #[derive(Clone, Copy)]
 enum SocketMode {
     Bridged,
-    LegFree(
-        #[expect(dead_code, reason = "public leg-free admission is wired separately")]
-        Option<Settings>,
-    ),
+    LegFree(Option<Settings>),
 }
 
 const DEFAULT_MODE: SocketMode = SocketMode::Bridged;
@@ -342,6 +341,9 @@ impl NativeWs {
         peer: SocketAddr,
         backend_state: BackendState,
     ) -> Response<Body> {
+        if let SocketMode::LegFree(settings) = self.mode {
+            return self.accept_leg_free(request, entry, settings);
+        }
         let (fence, refusal) = match worker_admission::admit(
             self.admission.as_ref(),
             request.method(),

@@ -4,9 +4,11 @@
 //! dependency: sockets arrive from the caller as sinks, so each can be
 //! replayed against the shared Python corpus and in-memory writers.
 //! `transport` terminates public WebSockets. The default relays over a Python
-//! leg, with a worker-independent driver ready for native admission. `publish`
-//! serves the private bind and publish endpoints for the authenticated backend.
+//! leg. The worker-independent form applies Python's entry semantics through
+//! `admission` and drives the socket with no leg. `publish` serves the private
+//! bind and publish endpoints for the authenticated backend.
 
+mod admission;
 pub mod broker;
 mod connection;
 mod dispatch;
