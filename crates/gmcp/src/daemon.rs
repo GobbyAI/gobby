@@ -599,8 +599,10 @@ impl Dialer {
     }
 
     /// Re-handshake once after the managed capability expired, serialized across this
-    /// process's calls (stdio_proxy.py:245-280). Returns the renewed credential headers
-    /// for one resend, or the final answer: the typed blocker, or the cancelled answer.
+    /// process's calls (stdio_proxy.py:245-280). A call that waited behind a recovery
+    /// which already renewed the credential reuses it without another handshake. Returns
+    /// the renewed credential headers for one resend, or the final answer: the typed
+    /// blocker, or the cancelled answer.
     fn rehandshake(
         &self,
         base: &str,
@@ -617,6 +619,12 @@ impl Dialer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cancelled() {
             return Ok(Err(cancelled_call()));
+        }
+        // A recovery that finished while this call waited already replaced the credential
+        // this call's resend was refused with; its one resend reuses that credential.
+        let current = self.cached()?.auth.clone();
+        if current != *auth {
+            return Ok(Ok(current));
         }
         let packet = json!({
             "machine_id": gobby_core::machine::read_local_machine_id().unwrap_or_default(),
