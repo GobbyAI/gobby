@@ -3,6 +3,9 @@ mod acp;
 #[cfg(unix)]
 #[path = "acp_clients_wire/claude.rs"]
 mod claude;
+#[cfg(unix)]
+#[path = "acp_clients_wire/claude_version.rs"]
+mod claude_version;
 #[path = "acp_clients_wire/fixtures.rs"]
 mod fixtures;
 #[path = "acp_clients_wire/protocol.rs"]
