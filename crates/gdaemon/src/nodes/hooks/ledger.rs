@@ -23,6 +23,9 @@ pub const STOP_REPLAY_EPOCH_FILENAME: &str = ".stop_replay_epoch";
 const OWNER_CREATE_TIME_MATCH_SECONDS: f64 = 1.0;
 const PRUNE_ENTRIES_PER_LOCK_HOLD: usize = 64;
 
+#[cfg(test)]
+mod contract_tests;
+
 fn pass_bound(max: usize) -> usize {
     max.min(PROCESSED_MARKER_PRUNE_MAX_ENTRIES)
 }
