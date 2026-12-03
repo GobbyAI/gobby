@@ -245,25 +245,26 @@ impl CompatClient {
         inbound: &Parts,
         req: ContextReq,
     ) -> Result<ContextReply, CompatError> {
-        let reply = self.route(inbound, "tools/context", &req).await?;
+        let query = inbound.uri.query();
+        let reply = self.route(inbound, query, "tools/context", &req).await?;
         serde_json::from_value(reply).map_err(|_| CompatError::Decode)
     }
 
     /// The endpoint's tool list for the inbound caller.
     pub async fn list(&self, inbound: &Parts, req: ListReq) -> Result<Json, CompatError> {
-        self.route(inbound, "tools/list", &req).await
+        self.route(inbound, None, "tools/list", &req).await
     }
 
     /// The endpoint's tool schema for the inbound caller.
     pub async fn schema(&self, inbound: &Parts, req: SchemaReq) -> Result<Json, CompatError> {
-        self.route(inbound, "tools/schema", &req).await
+        self.route(inbound, None, "tools/schema", &req).await
     }
 
     /// One tool call for the inbound caller. It is sent at most once: once it may have been
     /// sent, a lost reply or an elapsed deadline is [`CompatError::DispatchUnknown`].
     pub async fn call(&self, inbound: &Parts, req: CallReq) -> Result<CallReply, CompatError> {
         let deadline = self.call_deadline(req.timeout);
-        let outbound = outbound(inbound, COMPAT_CALL_PATH, &req)?;
+        let outbound = outbound(inbound, inbound.uri.query(), COMPAT_CALL_PATH, &req)?;
         self.exchange(
             Effect::Call,
             deadline,
@@ -300,15 +301,16 @@ impl CompatClient {
         .await
     }
 
-    /// One request with no effect to `route`, answered with its decoded reply.
+    /// One request with no effect to `route` carrying `query`, answered with its decoded reply.
     async fn route<T: Serialize>(
         &self,
         inbound: &Parts,
+        query: Option<&str>,
         route: &str,
         req: &T,
     ) -> Result<Json, CompatError> {
         let deadline = Instant::now() + self.route_deadline;
-        let outbound = outbound(inbound, &format!("{COMPAT_PREFIX}/{route}"), req)?;
+        let outbound = outbound(inbound, query, &format!("{COMPAT_PREFIX}/{route}"), req)?;
         let reply = self
             .exchange(
                 Effect::None,
@@ -425,10 +427,11 @@ fn within_request_bound(bytes: usize) -> Result<(), CompatError> {
 }
 
 /// The outbound `POST` of `req` to `path`, carrying the inbound caller's forwardable
-/// markers and its query, which Python's REST scope reads. The internal caller adds the
-/// verified credential and the proof.
+/// markers and `query`: the inbound query on the context request and both call forms, which
+/// Python's REST scope reads. The internal caller adds the verified credential and the proof.
 fn outbound<T: Serialize>(
     inbound: &Parts,
+    query: Option<&str>,
     path: &str,
     req: &T,
 ) -> Result<OutboundRequest, CompatError> {
@@ -444,7 +447,7 @@ fn outbound<T: Serialize>(
     Ok(OutboundRequest {
         method: Method::POST,
         path: path.to_owned(),
-        query: inbound.uri.query().map(str::to_owned),
+        query: query.map(str::to_owned),
         headers,
         body: Body::from(body),
     })
