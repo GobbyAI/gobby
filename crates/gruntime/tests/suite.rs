@@ -23,6 +23,9 @@ mod grant;
 #[path = "handshake.rs"]
 mod handshake;
 
+#[path = "secret_write.rs"]
+mod secret_write;
+
 #[path = "secrets.rs"]
 mod secrets;
 
