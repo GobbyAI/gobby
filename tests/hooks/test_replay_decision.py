@@ -29,6 +29,20 @@ def test_codex_model_diagnostics_drain_without_replay(hook_type: str) -> None:
 
 
 @pytest.mark.parametrize("capable", [False, True])
+@pytest.mark.parametrize("hook_type", ["PreToolUse", "permission-request"])
+def test_expired_authorization_never_executes_from_inbox(capable: bool, hook_type: str) -> None:
+    from gobby.hooks.replay_decision import decide_replay
+
+    envelope = {"source": "claude", "hook_type": hook_type}
+    if capable:
+        envelope["response_capability"] = "hook-response.v1"
+    decision = decide_replay(
+        SimpleNamespace(), None, envelope, age_seconds=100, processed=False, live=False
+    )
+    assert decision.disposition == ("unlink" if capable else "below_floor")
+
+
+@pytest.mark.parametrize("capable", [False, True])
 def test_failed_session_lookup_retains(monkeypatch: pytest.MonkeyPatch, capable: bool) -> None:
     from gobby.hooks.replay_decision import decide_replay
 

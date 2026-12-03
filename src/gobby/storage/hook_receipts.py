@@ -253,11 +253,14 @@ def release_and_reprepare_for_session(
     by the next pipelined hook.
     """
 
+    if envelope_id.startswith("live-"):
+        return None
     now = utc_now()
     with db.transaction() as conn:
         candidate = conn.execute(
             "SELECT receipt_id, state FROM hook_receipt_effects "
             "WHERE session_id = %s "
+            "AND NOT starts_with(original_envelope_id, 'live-') "
             "AND (state = 'released' OR (state = 'prepared' AND transition_at < %s)) "
             "AND current_envelope_id <> %s "
             "ORDER BY created_at DESC, receipt_id DESC LIMIT 1 FOR UPDATE SKIP LOCKED",
@@ -406,7 +409,8 @@ def prune_hook_receipts(
 ) -> ReceiptPruneResult:
     """Delete terminal receipt rows and stale budgets strictly after the window.
 
-    Prepared and released rows are never pruned. Eligibility is
+    A live decision has no replayable request, so an abandoned live receipt also expires.
+    Prepared and released spool receipts remain eligible for redelivery. Pruning requires
     ``transition_at < now - HOOK_RECEIPT_IDEMPOTENCY_WINDOW`` (``updated_at``
     for force_continue budgets): a row exactly at the boundary is retained.
     Batches are bounded so a backlog drains across successive passes.
@@ -420,7 +424,8 @@ def prune_hook_receipts(
         rows = conn.execute(
             "DELETE FROM hook_receipt_effects WHERE receipt_id IN ("
             "SELECT receipt_id FROM hook_receipt_effects "
-            "WHERE state IN ('acknowledged', 'terminal-undelivered') "
+            "WHERE (state IN ('acknowledged', 'terminal-undelivered') "
+            "OR starts_with(original_envelope_id, 'live-')) "
             "AND transition_at < %s "
             "ORDER BY transition_at ASC "
             "LIMIT %s"

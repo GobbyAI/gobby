@@ -182,4 +182,9 @@ def decide_replay(
         return ReplayDecision(
             "below_floor", "request-carried response_capability is below hook-response.v1"
         )
+    # Once the host has stopped waiting, evaluating an authorization can produce only stale effects.
+    from gobby.adapters.capabilities import is_tool_decision
+
+    if is_tool_decision(envelope.get("source"), envelope.get("hook_type")):
+        return ReplayDecision("unlink", "expired_tool_decision")
     return ReplayDecision("execute")

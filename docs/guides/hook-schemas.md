@@ -68,7 +68,17 @@ advertising the capability; adding the string alone is not an implementation.
 
 ## HTTP Response Semantics
 
-Gobby hook delivery is at-least-once. Clients should treat HTTP 409 with
+Tool authorization runs inline. Managed PreToolUse and PermissionRequest send
+a direct request to the daemon. The host receives the decision before it runs
+the tool. Removing an inbox file therefore cannot measure time to a verdict.
+An explicit denial blocks the call in either kind of seat. A decision timeout
+blocks a spawned seat and warns an unspawned seat, which continues under host
+permissions. Missing or malformed verdicts and retry backpressure refuse the
+call. When the daemon is unreachable, the daemon-down policy below applies.
+
+The inbox gives other hooks durable, at-least-once delivery. A decision writes
+an acknowledgement there only when its response carried receipt-staged effects
+and the hook client flushed that response. Clients should treat HTTP 409 with
 `reason: "duplicate envelope already processing"` as an in-flight duplicate for
 the same `X-Gobby-Envelope-Id`, not as a terminal failure. Retry with
 exponential backoff and the same envelope ID; the daemon replays a stored
@@ -83,10 +93,10 @@ critical hook. Other 503 responses follow the failure matrix.
 
 ### Daemon-Down Critical Posture
 
-"Daemon down" means that `ghook` cannot deliver the envelope to the Python
-daemon because the connection fails or times out. The envelope remains queued
-for replay, but only `ghook` and the host CLI can decide whether the current
-invocation blocks. A planned Gobby stop or restart is a separate case: a fresh
+"Daemon down" covers a connection failure or a front door reporting the daemon
+unavailable. Durable events remain queued for replay. Live tool requests end
+with the current invocation. A planned Gobby stop or restart has an additional
+rule. A fresh
 shutdown marker makes `ghook` return a continue response for Stop hooks so an
 intentional daemon shutdown cannot strand an agent.
 
