@@ -15,17 +15,34 @@ use super::fixtures::{Fixture, PROMPT, document, python, repo};
 const APPROVAL: &str = "item/commandExecution/requestApproval";
 const LOGIN_VALUE: &str = "agent-wire-login-value";
 
-type ReceivedNotifications = Arc<Mutex<Vec<(&'static str, CodexNotification)>>>;
+#[derive(Default)]
+struct ReceivedNotifications {
+    entries: Mutex<Vec<(&'static str, CodexNotification)>>,
+    delivered: tokio::sync::Notify,
+}
+
+impl ReceivedNotifications {
+    async fn wait_for(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.entries.lock().unwrap().len() < count {
+                self.delivered.notified().await;
+            }
+        })
+        .await
+        .expect("Codex callbacks did not deliver the expected notifications");
+    }
+}
 
 fn collect_notifications(
-    received: &ReceivedNotifications,
+    received: &Arc<ReceivedNotifications>,
     subscriber: &'static str,
 ) -> CodexNotificationCallback {
     let received = Arc::clone(received);
     Arc::new(move |event| {
         let received = Arc::clone(&received);
         Box::pin(async move {
-            received.lock().unwrap().push((subscriber, event));
+            received.entries.lock().unwrap().push((subscriber, event));
+            received.delivered.notify_one();
             Ok(())
         })
     })
@@ -44,7 +61,7 @@ for sequence in (1, 2):
     reply(status, {})
 "#,
     );
-    let received = ReceivedNotifications::default();
+    let received = Arc::new(ReceivedNotifications::default());
     let callbacks = CodexCallbacks {
         notification: Some(collect_notifications(&received, "global")),
         ..CodexCallbacks::default()
@@ -59,11 +76,13 @@ for sequence in (1, 2):
         collect_notifications(&received, "second"),
     );
     client.account_status().await.unwrap();
+    received.wait_for(4).await;
     client.remove_notification_handler(first);
     client.account_status().await.unwrap();
+    received.wait_for(7).await;
     client.stop().await.unwrap();
 
-    let entries = received.lock().unwrap();
+    let entries = received.entries.lock().unwrap();
     let deliveries: Vec<_> = entries
         .iter()
         .map(|(name, event)| {
@@ -162,7 +181,7 @@ notify("synthetic/after-close", threadId="thread-2")
 reply(sync, {})
 "#,
     );
-    let received = ReceivedNotifications::default();
+    let received = Arc::new(ReceivedNotifications::default());
     let client = connect(
         options,
         CodexCallbacks {
@@ -191,9 +210,10 @@ reply(sync, {})
         .await
         .unwrap();
     client.account_status().await.unwrap();
+    received.wait_for(9).await;
     client.stop().await.unwrap();
 
-    let entries = received.lock().unwrap();
+    let entries = received.entries.lock().unwrap();
     let [
         (_, started),
         (_, turn),

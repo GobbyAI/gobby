@@ -119,7 +119,6 @@ pub struct CodexNotification {
 /// A connected `codex app-server`.
 pub struct CodexClient {
     shared: Arc<Shared>,
-    stderr: StderrDrain,
     /// Taken by the first `stop`.
     running: Mutex<Option<Running>>,
     /// Closes when the teardown has ended.
@@ -181,19 +180,26 @@ impl CodexClient {
             child,
             reader: tokio::spawn(rpc::read(shared.clone(), stdout, deliveries)),
             delivery: tokio::spawn(rpc::deliver(shared.clone(), queue)),
+            stderr: StderrDrain::start(stderr),
             stopping,
         };
-        let client = Self {
+        let mut client = Self {
             shared,
-            stderr: StderrDrain::start(stderr),
             running: Mutex::new(Some(running)),
             stopped,
         };
         if let Err(error) = client.initialize(options.experimental_api).await {
-            client.stderr.wait_finished(STDERR_GRACE).await;
+            let running = client
+                .running
+                .get_mut()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(running) = running.as_ref() else {
+                return Err(error);
+            };
+            running.stderr.wait_finished(STDERR_GRACE).await;
             let error = start_failure(
                 &error.to_string(),
-                &client.stderr.snapshot(),
+                &running.stderr.snapshot(),
                 &client.shared.credentials,
             );
             client.stop().await?;
@@ -477,7 +483,6 @@ impl CodexClient {
         // The teardown drops the sender when it ends.
         let mut stopped = self.stopped.clone();
         while stopped.changed().await.is_ok() {}
-        self.stderr.stop();
         Ok(())
     }
 }
@@ -488,6 +493,7 @@ struct Running {
     reader: JoinHandle<()>,
     /// Runs notification callbacks.
     delivery: JoinHandle<()>,
+    stderr: StderrDrain,
     stopping: watch::Sender<()>,
 }
 
@@ -498,6 +504,7 @@ async fn teardown(shared: Arc<Shared>, running: Running) {
         mut child,
         reader,
         delivery,
+        stderr,
         stopping,
     } = running;
     shared.disconnect();
@@ -519,6 +526,7 @@ async fn teardown(shared: Arc<Shared>, running: Running) {
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
+    stderr.stop_and_join().await;
     shared.writer.close().await;
     drop(stopping);
 }
@@ -530,9 +538,9 @@ impl Drop for CodexClient {
         if let Some(running) = lock(&self.running).take() {
             running.reader.abort();
             running.delivery.abort();
+            running.stderr.stop();
         }
         drop(self.shared.take_tasks());
-        self.stderr.stop();
     }
 }
 
@@ -855,8 +863,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_called_by_a_notification_callback_still_reaps_the_child() {
+        use tokio::io::AsyncWriteExt;
+
         let body = format!(r#"{PID}; echo '{{"method":"note","params":{{}}}}'"#);
-        let client = Arc::new(fake(&body, &[("TRAP", "-")]).await);
+        let mut client = fake(&body, &[("TRAP", "-")]).await;
+        let (mut stderr_writer, stderr_reader) = tokio::io::duplex(32);
+        let running = client.running.get_mut().unwrap().as_mut().unwrap();
+        running.stderr.stop();
+        running.stderr = StderrDrain::from_reader(stderr_reader);
+        let client = Arc::new(client);
         let inner = Arc::downgrade(&client);
         let handler: CodexNotificationCallback = Arc::new(move |_| {
             let client = inner.upgrade().unwrap();
@@ -874,6 +889,9 @@ mod tests {
         assert!(ended.await.is_ok(), "the teardown did not finish");
         assert!(reaped(&pid));
         assert_eq!(client.state(), CodexConnectionState::Disconnected);
+        // A descendant could still hold the write end open after the provider exits.
+        let write = stderr_writer.write_all(b"late stderr").await;
+        assert_eq!(write.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     }
 
     #[cfg(unix)]

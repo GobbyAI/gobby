@@ -89,7 +89,7 @@ impl StderrDrain {
         Self::from_reader(stderr)
     }
 
-    fn from_reader(mut stderr: impl AsyncRead + Unpin + Send + 'static) -> Self {
+    pub(super) fn from_reader(mut stderr: impl AsyncRead + Unpin + Send + 'static) -> Self {
         let ring = Arc::new(Mutex::new(VecDeque::new()));
         let (done, finished) = watch::channel(false);
         let sink = ring.clone();
@@ -125,6 +125,11 @@ impl StderrDrain {
 
     pub(crate) fn stop(&self) {
         self.task.abort();
+    }
+
+    pub(super) async fn stop_and_join(self) {
+        self.stop();
+        let _ = self.task.await;
     }
 }
 
