@@ -2682,7 +2682,10 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 - `WS transport /ws`
 - `WS transport /ws/{path:path}`
 
-#### Implementation and replay
+#### Debt not to port
+
+<!-- gport:kept debt:SEAM-WS -->
+##### Implementation and replay
 
 | Checkpoint | Branch evidence |
 | --- | --- |
@@ -2698,7 +2701,7 @@ The shipped default keeps the private leg and the existing terminal and envelope
 
 CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independent form. TERM-1 uses the retained sender and the attachment disconnect phase. TERM-2 uses server-side subscription and the workspace ordering key. CHAT-2 uses conversation IDs and scoped reconnect frames. VOICE uses the session disconnect phase and text metadata followed by binary PCM. S3-FREEZE verifies the active leg-free path and native ping, and S3-DELETE removes the private leg.
 
-#### Recorded differences
+##### Recorded differences
 
 - C6 lifecycle (WS-6). When Python terminal cleanup raises, client removal and TTS cleanup are skipped (`src/gobby/servers/websocket/server.py:436-444`). Rust continues through every disconnect hook. If a peer retires during family deactivation, Rust waits for deactivation before running that peer's disconnect hooks. Python can run the two concurrently. Rust retires the peer first and reserves finalization to one owner.
 - C10 direct resolver failure (WS-6). Python's direct WebSocket verifier exception answers HTTP 500 with `Internal server error\n`. Rust's front door verifies first and answers 503 with `key_resolver_unavailable`. The WebSocket owner receives an already verified decision and makes no second verifier call.
@@ -2706,15 +2709,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - C10 unconfined malformed types (ruling `edac421d`). The broker retains `Message type must be a string`. Python gives `Unknown message type: None` for missing or null, uses the value for other hashable types, and answers `Internal server error` if dispatch lookup raises on an unhashable type. A confined object with a missing, non-string or disallowed type receives `Browser message refused` on both transports.
 - C10 malformed encodings and numbers (ruling `48ef863c-9392-47cb-9e00-bd3606024b21`). A binary decode exception reaches Python's generic `Internal server error` response. Python's `surrogatepass` can also decode lone UTF-16/32 surrogates and then lets JSON parsing decide. Rust replies `Invalid JSON format` for undecodable binary, including a lone surrogate, and the socket can still answer ping. Python's `json.loads` accepts `NaN` and `Infinity`, including in otherwise valid ping objects, which can receive pong. Rust's broker replies `Invalid JSON format` for those non-JSON numbers.
 
-#### Debt not to port
-
-<!-- gport:kept debt:SEAM-WS -->
 <!-- gport:end debt:SEAM-WS -->
-
-#### Found Work
-
-- **Found Work** (M2) `crates/gdaemon/src/websocket/broker.rs` refused a confined subscribe or unsubscribe with `{"type": "error", "message": "Browser message refused"}`, without Python's `code`. It now sends the exact frame Python sends (`src/gobby/servers/websocket/handlers/core.py:36-61`), `{"type": "error", "code": "ERROR", "message": "Browser message refused"}`, from the one constant the native claim guard also uses.
-- **Found Work** `crates/gdaemon/src/front_door/claims.rs` attaches the selected Native WebSocket claim registry to each upgrade it hands to a claim, as a private request extension that the native transport reads. `crates/gdaemon/src/front_door/routes.rs` holds that registry in an `Arc` so the claim can attach it. Nothing else in either file changes.
 
 ### GW-1: GW-1: native /mcp gateway with per-tool routing
 
@@ -6520,8 +6515,8 @@ The exception covers the deletions and the rewrites they required, with no other
 ### SEAM-WS
 
 <!-- gport:kept found:SEAM-WS -->
-- The frozen ports in `crates/gcore/src/family/mod.rs`, `crates/gcore/src/family/publisher.rs`, `crates/gcore/src/family/websocket.rs`, and `crates/gcore/src/route_family.rs` carry the family publisher, WebSocket claims and lifecycle ports (`754d0e93e82a264994f12da2e3e791256f5a27d9`). `crates/gdaemon/src/front_door/claims.rs` and `crates/gdaemon/src/front_door/routes.rs` pass the selected registry to the upgrade, as recorded above.
-- M2 uses a shared exact confinement refusal in `crates/gdaemon/src/websocket/broker.rs` and `crates/gdaemon/src/websocket/dispatch.rs` (C6, `cb3347a3776df3df9d219681f73d9982b37207b8`). C10 permitted use of the shared confinement check from the leg-free path. The follow-up exposed only the `INVALID_JSON` constant in `crates/gdaemon/src/websocket/subscriptions.rs` under ruling `a303f0ef-8daf-4f0e-a05f-3e6b7a251c00`.
+- The frozen ports in `crates/gcore/src/family/mod.rs`, `crates/gcore/src/family/publisher.rs`, `crates/gcore/src/family/websocket.rs`, and `crates/gcore/src/route_family.rs` carry the family publisher, WebSocket claims and lifecycle ports (`754d0e93e82a264994f12da2e3e791256f5a27d9`). `crates/gdaemon/src/front_door/claims.rs` attaches the selected Native registry as a private upgrade request extension. `crates/gdaemon/src/front_door/routes.rs` keeps the registry in an `Arc` for that handoff.
+- M2 shares the exact confinement frame `{"type": "error", "code": "ERROR", "message": "Browser message refused"}` across the broker and claim guard (`crates/gdaemon/src/websocket/broker.rs`, `crates/gdaemon/src/websocket/dispatch.rs`, C6 `cb3347a3776df3df9d219681f73d9982b37207b8`). This restores the `code` field from Python's `src/gobby/servers/websocket/handlers/core.py:36-61`. C10 reuses the confinement check from the leg-free path. The follow-up exposes `INVALID_JSON` in `crates/gdaemon/src/websocket/subscriptions.rs` under ruling `a303f0ef-8daf-4f0e-a05f-3e6b7a251c00`.
 - Found Work #26142 removed an unnecessary `Some` and `?` in the `crates/gdaemon/tests/startup_identity.rs` fixture helper (`96741e541812373dbbc3c3efe1936e9b11b5d20d`). The change clears scoped Clippy and preserves the helper's optional result.
 <!-- gport:end found:SEAM-WS -->
 
