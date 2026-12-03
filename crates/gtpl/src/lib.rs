@@ -1,6 +1,7 @@
 //! Bundled content and definition registries.
 
 pub mod agent_model;
+mod agent_store;
 pub mod rule_digest;
 mod rule_disposition;
 pub mod rule_normalization;

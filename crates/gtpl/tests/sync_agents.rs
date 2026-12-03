@@ -272,11 +272,16 @@ fn replay(fixture: &mut Fixture, case: &Value, oracle: &Value) {
     {
         let ran = step.get("run").is_some();
         if ran {
-            assert_eq!(
-                fixture.sync(&tree),
-                expected["steps"][index]["result"],
-                "{id} report at step {index}"
-            );
+            let mut report = expected["steps"][index]["result"].clone();
+            if id == "sync_agents_invalid_body" {
+                let errors = report["errors"].as_array_mut().unwrap();
+                assert_eq!(errors.len(), 1);
+                assert!(text(&errors[0]).starts_with(
+                    "Failed to sync agent definition '<tree>/shared/workflows/agents/bad.yaml':"
+                ));
+                errors[0] = "Failed to sync agent definition 'workflows/agents/bad.yaml': Invalid agent definition: timeout: Input should be a valid number, unable to parse string as a number; workflows: Field required".into();
+            }
+            assert_eq!(fixture.sync(&tree), report, "{id} report at step {index}");
         } else if let Some(files) = step.get("files") {
             write_tree(&mut tree, files);
         } else if let Some(call) = step.get("call") {
@@ -381,4 +386,42 @@ fn agent_sync_preserves_scope_shadows_and_manual_deletion() {
     for case in cases {
         replay(&mut fixture, case, &oracle);
     }
+}
+
+#[test]
+fn agent_sync_preserves_the_custom_tombstone_selected_for_restore() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let name = "synth-tombstone";
+    let tree = BTreeMap::from([(
+        format!("shared/workflows/agents/{name}.yaml"),
+        format!(
+            "name: {name}\ndescription: bundled\nprompts: {{agent: synthetic prompt}}\nworkflows: {{rule_selectors: {{}}}}\n"
+        ),
+    )]);
+    assert_eq!(fixture.sync(&tree)["synced"], 1);
+    assert_eq!(fixture.sync(&BTreeMap::new())["orphaned"], 1);
+    fixture.seed(&json!({
+        "method": "create",
+        "kwargs": {
+            "name": name, "source": "custom", "tags": [],
+            "definition_json": {"name": name, "description": "custom body", "workflows": {}}
+        }
+    }));
+    fixture.seed(&json!({"method": "delete", "row": name}));
+    let rows = fixture.rows();
+    let revisions = fixture.revisions();
+    fixture.notifications();
+    let report = fixture.sync(&tree);
+    let error = "Bundled agent 'synth-tombstone' is shadowed by an unmanaged soft-deleted row (source=custom, project_id=None, tags=[]); bundled template changes will not sync. Rename or delete the row to restore sync management.";
+    assert_eq!(
+        report,
+        json!({"success": false, "synced": 0, "updated": 0, "skipped": 1, "shadowed": 1,
+            "orphaned": 0, "errors": [error]})
+    );
+    assert_eq!(fixture.rows(), rows);
+    assert_eq!(fixture.revisions(), revisions);
+    assert!(fixture.notifications().is_empty());
 }

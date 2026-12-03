@@ -2,7 +2,7 @@
 
 use tokio_postgres::{Error, Transaction};
 
-pub(super) async fn touch_revision(txn: &Transaction<'_>, domain: &str) -> Result<(), Error> {
+pub(crate) async fn touch_revision(txn: &Transaction<'_>, domain: &str) -> Result<(), Error> {
     let row = txn
         .query_one(
             "INSERT INTO definition_revisions (domain, revision) VALUES ($1, 1)
@@ -21,7 +21,7 @@ pub(super) async fn touch_revision(txn: &Transaction<'_>, domain: &str) -> Resul
     Ok(())
 }
 
-pub(super) fn database_error(error: &Error) -> String {
+pub(crate) fn database_error(error: &Error) -> String {
     error
         .as_db_error()
         .map_or_else(|| error.to_string(), |error| error.message().to_owned())

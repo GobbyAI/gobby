@@ -2,11 +2,11 @@
 
 use std::collections::HashSet;
 
-use serde_json::{Number, Value};
+use serde_json::Value;
 use tokio_postgres::{Client, Error, Row};
 
 use super::BUNDLED_TAG;
-use super::python_value::value_repr;
+use super::python_value::{value_repr, values_equal};
 use super::revisions::touch_revision;
 use super::variables::VariableTemplate;
 
@@ -206,52 +206,4 @@ fn decoded_default(raw: Option<&str>) -> Value {
 fn parse_json(raw: Option<&str>) -> Value {
     raw.and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or(Value::Null)
-}
-
-fn values_equal(left: &Value, right: &Value) -> bool {
-    if left == right {
-        return true;
-    }
-    match (left, right) {
-        (Value::Number(left), Value::Number(right)) => numbers_equal(left, right),
-        (Value::Bool(value), Value::Number(number))
-        | (Value::Number(number), Value::Bool(value)) => {
-            numbers_equal(&Number::from(u8::from(*value)), number)
-        }
-        (Value::Array(left), Value::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| values_equal(left, right))
-        }
-        (Value::Object(left), Value::Object(right)) => {
-            left.len() == right.len()
-                && left.iter().all(|(name, left)| {
-                    right
-                        .get(name)
-                        .is_some_and(|right| values_equal(left, right))
-                })
-        }
-        _ => false,
-    }
-}
-
-fn numbers_equal(left: &Number, right: &Number) -> bool {
-    let integer = |value: &Number| {
-        value
-            .as_i64()
-            .map(i128::from)
-            .or_else(|| value.as_u64().map(i128::from))
-    };
-    match (integer(left), integer(right)) {
-        (Some(left), Some(right)) => left == right,
-        (None, None) => left.as_f64() == right.as_f64(),
-        (Some(value), None) => right
-            .as_f64()
-            .is_some_and(|float| float.fract() == 0.0 && float as i128 == value),
-        (None, Some(value)) => left
-            .as_f64()
-            .is_some_and(|float| float.fract() == 0.0 && float as i128 == value),
-    }
 }
