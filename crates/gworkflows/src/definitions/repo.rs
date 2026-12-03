@@ -1,3 +1,13 @@
+//! Scoped, read-only rule selection from the hub.
+//!
+//! Ports `RuleDefinitionManager.list_by_event` (src/gobby/storage/definitions/rules.py:415-454,
+//! through `list_definition_rows` in src/gobby/storage/definitions/_shared.py:272), the row's
+//! NULL-priority default (rules.py:98) and the selection order of `_load_rules`
+//! (src/gobby/workflows/engine/rule_selection.py:28-64). The revision is the durable `rules` row of
+//! `definition_revisions` (src/gobby/storage/definitions/revisions.py:119-132). Under DR7 any
+//! failed read is `DefinitionsUnavailable`, which carries no detail: database errors can name
+//! connection settings, and rows can carry user text.
+
 use std::fmt;
 use std::future::Future;
 
@@ -7,6 +17,10 @@ use uuid::Uuid;
 
 use super::RuleTriggerEvent;
 
+/// The priority Python reads for a row whose priority is NULL (rules.py:98).
+const DEFAULT_PRIORITY: i32 = 100;
+
+/// The rule definitions could not be read. The lookup fails closed and serves no cached rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefinitionsUnavailable;
 
@@ -18,6 +32,7 @@ impl fmt::Display for DefinitionsUnavailable {
 
 impl std::error::Error for DefinitionsUnavailable {}
 
+/// One enabled, undeleted rule row as stored, before its body is validated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredRule {
     pub id: Uuid,
@@ -27,9 +42,14 @@ pub struct StoredRule {
     pub definition: Value,
 }
 
+/// Where rule rows and their revision come from.
 pub trait RuleDefinitionSource {
+    /// The current `rules` revision. A domain with no row reads as 0.
     fn revision(&self) -> impl Future<Output = Result<i64, DefinitionsUnavailable>> + Send;
 
+    /// Enabled, undeleted rows whose event is one of `triggers`, deduplicated by ID and ordered
+    /// by `(priority, first trigger index, name)`. `None` reads global rows only; `Some` reads
+    /// global rows plus that project's rows.
     fn load(
         &self,
         triggers: &[RuleTriggerEvent],
@@ -37,24 +57,82 @@ pub trait RuleDefinitionSource {
     ) -> impl Future<Output = Result<Vec<StoredRule>, DefinitionsUnavailable>> + Send;
 }
 
-pub struct RuleRepository;
+/// The hub-backed rule source.
+pub struct RuleRepository {
+    pool: Pool,
+}
 
 impl RuleRepository {
-    pub fn new(_pool: Pool) -> Self {
-        Self
+    pub fn new(pool: Pool) -> Self {
+        Self { pool }
     }
 }
 
+const REVISION_SQL: &str = "SELECT revision FROM definition_revisions WHERE domain = 'rules'";
+
+// A NULL $2 matches no project row, so `None` reads global rows only. The ORDER BY gives the
+// within-key order Python inherits from its query (`ORDER BY priority, name`).
+const ROWS_SQL: &str = "SELECT id, project_id, name, priority, definition_json::text, \
+     definition_json->>'event' \
+     FROM rule_definitions \
+     WHERE deleted_at IS NULL AND enabled = true \
+     AND (project_id IS NULL OR project_id = $2::uuid) \
+     AND definition_json->>'event' = ANY($1::text[]) \
+     ORDER BY priority, name";
+
 impl RuleDefinitionSource for RuleRepository {
     async fn revision(&self) -> Result<i64, DefinitionsUnavailable> {
-        Ok(0)
+        let client = self.pool.get().await.map_err(|_| DefinitionsUnavailable)?;
+        let row = client
+            .query_opt(REVISION_SQL, &[])
+            .await
+            .map_err(|_| DefinitionsUnavailable)?;
+        match row {
+            Some(row) => row.try_get(0).map_err(|_| DefinitionsUnavailable),
+            None => Ok(0),
+        }
     }
 
     async fn load(
         &self,
-        _triggers: &[RuleTriggerEvent],
-        _project_id: Option<Uuid>,
+        triggers: &[RuleTriggerEvent],
+        project_id: Option<Uuid>,
     ) -> Result<Vec<StoredRule>, DefinitionsUnavailable> {
-        Ok(Vec::new())
+        if triggers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let events: Vec<&str> = triggers.iter().map(|trigger| trigger.as_str()).collect();
+        let client = self.pool.get().await.map_err(|_| DefinitionsUnavailable)?;
+        let rows = client
+            .query(ROWS_SQL, &[&events, &project_id])
+            .await
+            .map_err(|_| DefinitionsUnavailable)?;
+        let mut ordered = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let read = || -> Option<(usize, StoredRule)> {
+                let event: String = row.try_get(5).ok()?;
+                // A row has one event, so its first trigger index is where that event first
+                // appears; Python skips the row at later occurrences (rule_selection.py:44-46).
+                let trigger_index = events.iter().position(|wanted| *wanted == event)?;
+                let text: String = row.try_get(4).ok()?;
+                let stored = StoredRule {
+                    id: row.try_get(0).ok()?,
+                    project_id: row.try_get(1).ok()?,
+                    name: row.try_get(2).ok()?,
+                    priority: row
+                        .try_get::<_, Option<i32>>(3)
+                        .ok()?
+                        .unwrap_or(DEFAULT_PRIORITY),
+                    definition: serde_json::from_str(&text).ok()?,
+                };
+                Some((trigger_index, stored))
+            };
+            ordered.push(read().ok_or(DefinitionsUnavailable)?);
+        }
+        // Stable, so ties keep the query's order, as Python's `list.sort` does (:62).
+        ordered.sort_by(|(left_index, left), (right_index, right)| {
+            (left.priority, left_index, &left.name).cmp(&(right.priority, right_index, &right.name))
+        });
+        Ok(ordered.into_iter().map(|(_, stored)| stored).collect())
     }
 }

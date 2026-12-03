@@ -25,7 +25,14 @@ fn corpus_bodies_parse_and_rejects_are_counted() {
             for rule in rules {
                 let mut body = rule.as_object().expect("corpus rule object").clone();
                 // Strip row metadata before validating the body, as the recorder does.
-                for field in ["name", "project_id", "priority", "enabled", "sources", "tags"] {
+                for field in [
+                    "name",
+                    "project_id",
+                    "priority",
+                    "enabled",
+                    "sources",
+                    "tags",
+                ] {
                     body.remove(field);
                 }
                 let corrupt = body.remove("corrupt");
@@ -43,7 +50,10 @@ fn corpus_bodies_parse_and_rejects_are_counted() {
     }
 
     assert!(accepted > 0, "the corpus must exercise accepted bodies");
-    assert!(expected_rejections > 0, "the corpus must exercise malformed bodies");
+    assert!(
+        expected_rejections > 0,
+        "the corpus must exercise malformed bodies"
+    );
     assert_eq!(rejected, expected_rejections);
 }
 
