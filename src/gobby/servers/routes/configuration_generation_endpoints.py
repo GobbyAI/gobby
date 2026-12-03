@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
+from gobby.agents.local_model import LocalModelError
 from gobby.ai.endpoint_activation import (
     EndpointActivationError,
     probe_chat_completions_endpoint,
@@ -63,20 +64,20 @@ def register_generation_endpoint_routes(
                     "message": "Generation endpoint API key is required",
                 },
             )
-        endpoint = GenerationEndpointConfig(
-            protocol=request.protocol,
-            wire_api=request.wire_api,
-            api_base=request.api_base,
-            api_key=api_key,
-            model=request.model,
-            tool_chat=request.tool_chat,
-        )
         try:
+            endpoint = GenerationEndpointConfig(
+                protocol=request.protocol,
+                wire_api=request.wire_api,
+                api_base=request.api_base,
+                api_key=api_key,
+                model=request.model,
+                tool_chat=request.tool_chat,
+            )
             GenerationConfig(endpoints={endpoint_name: endpoint})
+            probe_config = _probe_config(current_config, endpoint_name, endpoint)
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise _unprocessable(exc) from exc
 
-        probe_config = _probe_config(current_config, endpoint_name, endpoint)
         try:
             if request.wire_api == "responses":
                 probe_result = await probe_responses_endpoint(endpoint_name, endpoint, probe_config)
@@ -84,8 +85,8 @@ def register_generation_endpoint_routes(
                 probe_result = await probe_chat_completions_endpoint(
                     endpoint_name, endpoint, probe_config
                 )
-        except (EndpointActivationError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (EndpointActivationError, LocalModelError, ValueError) as exc:
+            raise _unprocessable(exc) from exc
 
         activated = probe_result.endpoint
         values: dict[str, object] = {
@@ -122,6 +123,17 @@ def register_generation_endpoint_routes(
                 "probe_diagnostics": probe_result.diagnostics,
             }
         )
+
+
+def _unprocessable(exc: Exception) -> HTTPException:
+    if isinstance(exc, ValidationError):
+        # Messages only: pydantic's input_value would echo the request, api_key included.
+        detail = "; ".join(
+            str(error["msg"]) for error in exc.errors(include_url=False, include_input=False)
+        )
+    else:
+        detail = str(exc)
+    return HTTPException(status_code=422, detail=detail)
 
 
 def _probe_config(

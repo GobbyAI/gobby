@@ -35,6 +35,7 @@ A1: tuple[str, ...] = (
     "a1_config_secret_create_bad_category.json",
     "a1_config_prompt_put_inherits.json",
     "a1_config_validation_preview_strict.json",
+    "a1_config_generation_invalid_config.json",
     "a1_publisher_empty_store_ok.json",
     "a1_publisher_removed_key_dropped.json",
     "a1_publisher_restart_key_ok.json",

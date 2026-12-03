@@ -81,6 +81,42 @@ def test_activate_invalid_endpoint_config_is_422() -> None:
     assert service.calls == []
 
 
+@pytest.mark.parametrize(
+    ("protocol", "wire_api", "message"),
+    [
+        ("vllm", "chat-completions", "model must be set for generation endpoints"),
+        ("vllm", "responses", "requires protocol='openai-compatible'"),
+    ],
+)
+def test_activate_validation_error_omits_api_key(
+    caplog: pytest.LogCaptureFixture,
+    protocol: str,
+    wire_api: str,
+    message: str,
+) -> None:
+    # A key short enough that pydantic's input_value summary would not truncate it away.
+    synthetic_key = "sk-k7Q"
+    service = _EndpointService()
+
+    response = _client(service).put(
+        "/api/config/generation-endpoints/local/activate",
+        json={
+            "expected_revision": 3,
+            "protocol": protocol,
+            "wire_api": wire_api,
+            "api_base": "http://localhost:8321/v1",
+            "model": "   " if wire_api == "chat-completions" else "auto",
+            "api_key": synthetic_key,
+        },
+    )
+
+    assert response.status_code == 422
+    assert message in response.text
+    assert synthetic_key not in response.text
+    assert synthetic_key not in caplog.text
+    assert service.calls == []
+
+
 def test_activate_local_model_error_is_422(monkeypatch: pytest.MonkeyPatch) -> None:
     service = _EndpointService()
 
