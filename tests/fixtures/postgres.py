@@ -23,6 +23,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -44,6 +45,10 @@ from tests.fixtures.shared_hub import shared_hub_lock_waits
 _POSTGRES_IDENTIFIER_MAX_BYTES = 63
 _DEFAULT_POSTGRES_PORT = "5432"
 _TEST_SCHEMA_PREFIX = "gobby_test_"
+_WORKER_SCHEMA = "gobby_test_worker"
+_TEMPLATE_ACL_SQL = (
+    Path(__file__).resolve().parents[2] / "crates/gtest-support/src/template_database_acl.sql"
+).read_text(encoding="utf-8")
 # Per-process test databases: isolated_test_database's gobby_test_<pid>_<12 hex> and
 # test_postgres_safety's gobby_sweep_test_<pid>_<8 hex>. Exactly one PID group matches.
 # PID 0 names a process group, and seven digits cover Linux's 4194304 pid_max without
@@ -311,12 +316,12 @@ def _require_test_database_url() -> str:
 def postgres_database_url() -> Iterator[str]:
     # The active-daemon advisory lock is database-wide, so schemas alone
     # cannot isolate parallel workers or a test launched by a managed agent.
-    with isolated_test_database(_require_test_database_url()) as url:
+    with _isolated_template_clone(_require_test_database_url(), _WORKER_SCHEMA) as url:
         yield url
 
 
 @contextlib.contextmanager
-def isolated_test_database(url: str) -> Iterator[str]:
+def isolated_test_database(url: str, *, _template: str | None = None) -> Iterator[str]:
     """Own one throwaway database, including its daemon lease and cleanup."""
     database_name = f"gobby_test_{os.getpid()}_{uuid.uuid4().hex[:12]}"
     maintenance_url = make_conninfo(url, dbname="postgres")
@@ -325,10 +330,24 @@ def isolated_test_database(url: str) -> Iterator[str]:
         with shared_hub_lock_waits(connection, "DROP DATABASE of a dead run"):
             _reap_dead_process_databases(connection, url)
         with shared_hub_lock_waits(connection, "CREATE DATABASE"):
-            connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database_name)))
+            statement = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database_name))
+            if _template is not None:
+                statement += sql.SQL(" TEMPLATE {}").format(sql.Identifier(_template))
+            connection.execute(statement)
     try:
-        with psycopg.connect(isolated_url, autocommit=True) as connection:
-            connection.execute("CREATE EXTENSION pg_search")
+        if _template is None:
+            with psycopg.connect(isolated_url, autocommit=True) as connection:
+                connection.execute("CREATE EXTENSION pg_search")
+        else:
+            with (
+                psycopg.connect(maintenance_url, autocommit=True) as connection,
+                psycopg.RawCursor(connection) as cursor,
+            ):
+                row = cursor.execute(_TEMPLATE_ACL_SQL, (_template, database_name)).fetchone()
+                if row is None:
+                    raise RuntimeError(f"Missing test database template {_template}")
+                if row[0]:
+                    connection.execute(row[0])
         yield isolated_url
     finally:
         with (
@@ -336,7 +355,52 @@ def isolated_test_database(url: str) -> Iterator[str]:
             shared_hub_lock_waits(connection, "DROP DATABASE"),
         ):
             connection.execute(
-                sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database_name))
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                    sql.Identifier(database_name)
+                )
+            )
+
+
+def isolated_migrated_database(url: str) -> contextlib.AbstractContextManager[str]:
+    """Clone the checkout's schema head into an isolated database with a public schema."""
+    return _isolated_template_clone(url, "public")
+
+
+@contextlib.contextmanager
+def _isolated_template_clone(url: str, schema: str) -> Iterator[str]:
+    identity = schema_contract.expected_schema_identity()
+    protocol = identity["runner_protocol"]
+    root = str(identity["assets_root_hash"])
+    if (
+        not isinstance(protocol, int)
+        or not 0 <= protocol < 2**32
+        or not re.fullmatch(r"[0-9a-f]{64}", root)
+    ):
+        raise ValueError("Invalid checkout schema identity for a test database template")
+    # Keep the public template name and advisory lock in sync with gobby-test-support.
+    layout = "p" if schema == "public" else "w"
+    template = f"gobby_tpl_{layout}{protocol}_{root[:40]}"
+    ready = "SELECT 1 FROM pg_database WHERE datname = %s AND NOT datallowconn"
+    admin_url = make_conninfo(url, dbname="postgres")
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        if not admin.execute(ready, (template,)).fetchone():
+            with shared_hub_lock_waits(admin, "acquire test database template lock"):
+                admin.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (template,))
+            if not admin.execute(ready, (template,)).fetchone():
+                _publish_template(admin, url, template, schema)
+    with isolated_test_database(url, _template=template) as isolated_url:
+        yield isolated_url
+
+
+def _publish_template(admin: psycopg.Connection[Any], url: str, template: str, schema: str) -> None:
+    # Until publication, failures and crashes use the ordinary run database cleanup.
+    with isolated_test_database(url) as staging_url:
+        apply_schema(staging_url, schema=schema)
+        staging = sql.Identifier(urlsplit(staging_url).path.removeprefix("/"))
+        with admin.transaction():
+            admin.execute(sql.SQL("ALTER DATABASE {} WITH ALLOW_CONNECTIONS false").format(staging))
+            admin.execute(
+                sql.SQL("ALTER DATABASE {} RENAME TO {}").format(staging, sql.Identifier(template))
             )
 
 
@@ -675,19 +739,9 @@ def _drop_test_schema(conn: psycopg.Connection[Any], schema: str) -> None:
 
 
 @pytest.fixture(scope="session")
-def postgres_schema(postgres_database_url: str, worker_id: str) -> Iterator[str]:
-    """Create a unique schema for this xdist worker; drop it on teardown.
-
-    This schema is reserved for the canonical-baseline lifecycle
-    (`postgres_canonical_seed` / `postgres_db`). Tests that need raw scratch
-    tables without the migrated baseline must use their own
-    `isolated_test_schema` so the baseline classifier never sees a schema
-    holding foreign tables.
-
-    Requires an explicit `DATABASE_URL` naming an isolated test database.
-    """
-    with isolated_test_schema(postgres_database_url, worker_id) as schema:
-        yield schema
+def postgres_schema(postgres_database_url: str) -> str:
+    """Return the canonical schema already initialized in this worker's private database."""
+    return _WORKER_SCHEMA
 
 
 @pytest.fixture(scope="session")
@@ -697,14 +751,12 @@ def postgres_canonical_seed(
 ) -> dict[str, list[tuple[Any, ...]]]:
     """One-time per-worker capture of fresh-baseline seed rows.
 
-    Runs `PostgresHubDatabase.apply_migrations()` once against the worker
-    schema, opens a connection with that schema on `search_path`, and
+    Opens a connection with the cloned worker schema on `search_path` and
     snapshots every non-bookkeeping table that has rows. The snapshot is
     the source of truth for `_reset_schema`'s re-INSERT step on every
     per-test reset.
     """
     url = postgres_database_url
-    apply_schema(url, schema=postgres_schema)
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(postgres_schema)))
         conn.execute(

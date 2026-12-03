@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::fixture_database::{empty_database as run_database, ready_database};
 use anyhow::Result;
 use gobby_core::bootstrap::read_hub_database_bootstrap_file;
 use gobby_core::hub_identity::system_session_id;
@@ -20,9 +21,8 @@ use gobby_core::schema::{
     BASELINE_CHECKSUM, BASELINE_SQL, BASELINE_VERSION, SchemaIdentityContract, SchemaRunner,
     split_sql_statements,
 };
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::full_daemon::checkout_python;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use gobby_test_support::ports::ephemeral_port;
 use serde_json::Value;
 use uuid::Uuid;
@@ -44,21 +44,6 @@ const BOOT_WAIT: Duration = Duration::from_secs(20);
 /// How long a failing boot may take to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 
-/// A fresh run database on the test hub, or `None` after printing a skip line.
-fn run_database() -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
-    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
-        .expect("DATABASE_URL names the isolated test hub");
-    Some(start_run_database(&guard).expect("start a run database"))
-}
-
 fn head() -> i32 {
     SchemaIdentityContract::embedded().latest_version
 }
@@ -71,12 +56,6 @@ fn client(url: &str) -> Result<postgres::Client> {
 fn current_version(run: &RunDatabase) -> Result<i32> {
     let mut client = client(run.url())?;
     Ok(SchemaRunner::new(&mut client, "public")?.current_version()?)
-}
-
-fn applied(run: &RunDatabase) -> Result<postgres::Client> {
-    let mut client = client(run.url())?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
-    Ok(client)
 }
 
 /// The run database holding the baseline only, so every migration is pending: the runner's own
@@ -518,10 +497,10 @@ fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Resul
 
 #[test]
 fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    seed(&mut applied(&run)?, true)?;
+    seed(&mut client(run.url())?, true)?;
     let root = FixtureRoot::new(run.url());
 
     let mut first = boot(&root, "first");
@@ -577,10 +556,10 @@ fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
 
 #[test]
 fn hub_ahead_by_destructive_receipt_stays_up_refusing_every_row() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    let mut seeded = applied(&run)?;
+    let mut seeded = client(run.url())?;
     seed(&mut seeded, true)?;
     let ahead = head() + 1;
     seeded.execute(
@@ -648,10 +627,10 @@ fn hub_ahead_by_destructive_receipt_stays_up_refusing_every_row() -> Result<()> 
 
 #[test]
 fn apply_time_error_exits_and_is_not_sticky() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    let mut seeded = applied(&run)?;
+    let mut seeded = client(run.url())?;
     seed(&mut seeded, true)?;
     seeded.execute(
         "DELETE FROM schema_migrations WHERE version = $1",
@@ -745,10 +724,10 @@ fn unreachable_postgres_exits_nonzero() -> Result<()> {
 
 #[test]
 fn readiness_failure_exits_nonzero_with_the_message_in_the_log() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    seed(&mut applied(&run)?, false)?;
+    seed(&mut client(run.url())?, false)?;
     let root = FixtureRoot::new(run.url());
     let mut boot = boot(&root, "boot");
 
@@ -770,10 +749,10 @@ fn readiness_failure_exits_nonzero_with_the_message_in_the_log() -> Result<()> {
 /// `logger.exception` may repeat the message in its traceback.
 #[test]
 fn readiness_failure_prints_fatal_error_and_the_message_on_stderr_and_exits_1() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    seed(&mut applied(&run)?, false)?;
+    seed(&mut client(run.url())?, false)?;
     let root = FixtureRoot::new(run.url());
     let mut boot = boot(&root, "boot");
 
@@ -895,10 +874,10 @@ fn wait_for_row(boot: &mut Boot, port: u16, within: Duration) -> Result<Value, S
 
 #[test]
 fn hub_step_shows_on_the_live_row() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    seed(&mut applied(&run)?, true)?;
+    seed(&mut client(run.url())?, true)?;
     let root = FixtureRoot::new(run.url());
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
@@ -927,11 +906,11 @@ fn hub_step_shows_on_the_live_row() -> Result<()> {
 
 #[test]
 fn pythons_poll_passes_against_the_live_native_row() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
     let python = poll_python();
-    seed(&mut applied(&run)?, true)?;
+    seed(&mut client(run.url())?, true)?;
     let root = FixtureRoot::new(run.url());
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
@@ -1010,10 +989,10 @@ fn send_get(port: u16, path: &str, extra: &str) -> Option<(u16, Value)> {
 
 #[test]
 fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()> {
-    let Some(run) = run_database() else {
+    let Some(run) = ready_database() else {
         return Ok(());
     };
-    seed(&mut applied(&run)?, true)?;
+    seed(&mut client(run.url())?, true)?;
     let root = FixtureRoot::new(run.url());
     // A multi-thread runtime keeps the recorder accepting while this thread blocks.
     let runtime = tokio::runtime::Runtime::new()?;

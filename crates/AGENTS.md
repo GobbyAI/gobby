@@ -276,7 +276,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
 - Periodic work. The Rust-runner branch owns one periodic driver per lease. It
   binds active native owners listed in `periodic::natives::NATIVE_STEPS` before
   admission. Add a constructor there at the step's group position in the loop
-  inventory and take any counter owned by the step. The generation's exchange
+  inventory and take any counter owned by the step. An entry whose `family` is set
+  binds only when that family's backend resolves Native in this process
+  (`BackendSupervisor::with_native_families`, from serve's activation plan); under
+  Proxy or Compare it stays unbound, admission leaves the step in the Python
+  segment, and Python stays its sole owner. An entry with `hub_only` binds only when
+  the lease is a hub; on a node the worker keeps it the same way. The generation's exchange
   client drains before worker stop. OBS reads `Registry::statuses`, including the
   per-segment bound on finish-time estimation. Node-mode timer work uses the
   node `HeartbeatHost`.

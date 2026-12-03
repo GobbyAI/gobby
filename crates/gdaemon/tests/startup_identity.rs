@@ -11,10 +11,10 @@ use gobby_core::hub_identity::{
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::project::PERSONAL_PROJECT_ID;
-use gobby_core::schema::SchemaRunner;
-use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::database::RunDatabase;
 use uuid::Uuid;
+
+use crate::fixture_database::ready_database as run_database;
 
 const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
 const OTHER_MACHINE: &str = "21000000-0000-4000-8000-000000000003";
@@ -25,26 +25,9 @@ const USER_ONE: &str = "31000000-0000-4000-8000-000000000001";
 const USER_TWO: &str = "31000000-0000-4000-8000-000000000002";
 const OLD_SEEN: &str = "2026-01-02 03:04:05+00";
 
-/// A fresh run database on the test hub, or `None` after printing a skip line.
-fn run_database() -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
-    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
-        .expect("DATABASE_URL names the isolated test hub");
-    Some(start_run_database(&guard).expect("start a run database"))
-}
-
 /// A client on the run database with the schema applied to the embedded head.
 fn applied_client(run: &RunDatabase) -> Result<postgres::Client> {
-    let mut client = connect_readwrite_without_grant(run.url())?;
-    SchemaRunner::new(&mut client, "public")?.apply()?;
-    Ok(client)
+    connect_readwrite_without_grant(run.url())
 }
 
 fn id(text: &str) -> Uuid {
@@ -600,7 +583,7 @@ with exclusive_file_lock(Path(sys.argv[1])):
 
     fn adoption() -> Option<Adoption> {
         let run = run_database()?;
-        let mut client = applied_client(&run).expect("apply the schema");
+        let mut client = applied_client(&run).expect("connect the migrated run database");
         insert_user(&mut client, USER_ONE).expect("insert the sole user");
         insert_machine(&mut client, MACHINE, USER_ONE).expect("insert this machine");
         let temp = tempfile::tempdir().expect("temp home");
