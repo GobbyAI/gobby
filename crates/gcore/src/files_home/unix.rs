@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -14,8 +15,8 @@ use uuid::Uuid;
 
 use super::sys::{self, DIRECTORY_FLAGS, TEMP_FLAGS};
 use super::{
-    Admitted, Cancel, CaptureStep, Durability, FilesHome, FilesHomeError, Hooks, Identity,
-    Published, RelName, RelPath, Unlinked, Untrusted,
+    Admitted, Cancel, CaptureStep, DirectoryPage, Durability, FilesHome, FilesHomeError, Hooks,
+    Identity, Published, RelName, RelPath, Unlinked, Untrusted,
 };
 
 /// The size of one streamed read or write.
@@ -43,6 +44,13 @@ struct Parent {
     directory: OwnedFd,
     names: Vec<CString>,
     leaf: CString,
+}
+
+pub(super) struct DirectoryScanState {
+    rel: RelPath,
+    root: Identity,
+    directory: Identity,
+    stream: sys::DirectoryStream,
 }
 
 fn effective_uid() -> libc::uid_t {
@@ -346,6 +354,63 @@ impl FilesHome {
         }
         sys::fstat(directory.as_fd())
             .is_ok_and(|reached| sys::identity(&reached) == sys::identity(&held))
+    }
+
+    pub(super) fn scan_directory_unix(
+        &self,
+        rel: &RelPath,
+    ) -> Result<DirectoryScanState, FilesHomeError> {
+        self.revalidate()?;
+        let parent = self.open_parent(rel)?;
+        let fd = sys::open_at(
+            parent.directory.as_raw_fd(),
+            &parent.leaf,
+            DIRECTORY_FLAGS,
+            0,
+        )
+        .map_err(|error| refuse_component(parent.directory.as_raw_fd(), &parent.leaf, error))?;
+        let scan = DirectoryScanState {
+            rel: rel.clone(),
+            root: self.held.root_anchor.identity,
+            directory: sys::identity(&sys::fstat(fd.as_fd())?),
+            stream: sys::DirectoryStream::open(fd)?,
+        };
+        self.revalidate_scan(&scan)?;
+        Ok(scan)
+    }
+
+    fn revalidate_scan(&self, scan: &DirectoryScanState) -> Result<(), FilesHomeError> {
+        self.revalidate()?;
+        if self.held.root_anchor.identity != scan.root {
+            return Err(FilesHomeError::IdentityChanged);
+        }
+        let parent = self
+            .open_parent(&scan.rel)
+            .map_err(|_| FilesHomeError::IdentityChanged)?;
+        let status = sys::stat_at(parent.directory.as_raw_fd(), &parent.leaf)
+            .map_err(|_| FilesHomeError::IdentityChanged)?;
+        if sys::identity(&status) != scan.directory || !self.still_reaches(&parent) {
+            return Err(FilesHomeError::IdentityChanged);
+        }
+        self.revalidate()
+    }
+
+    pub(super) fn next_directory_page_unix(
+        &self,
+        scan: &mut DirectoryScanState,
+        limit: NonZeroUsize,
+    ) -> Result<DirectoryPage, FilesHomeError> {
+        self.revalidate_scan(scan)?;
+        let mut names = Vec::new();
+        while names.len() < limit.get() {
+            let Some(name) = scan.stream.next_name()? else {
+                break;
+            };
+            names.push(name);
+        }
+        self.revalidate_scan(scan)?;
+        let complete = names.len() < limit.get();
+        Ok(DirectoryPage { names, complete })
     }
 
     pub(super) fn open_read_unix(&self, rel: &RelPath) -> Result<Admitted<File>, FilesHomeError> {

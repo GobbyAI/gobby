@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -233,7 +234,18 @@ fn directory_scan_pages_are_bounded_and_exact() {
     let home = FilesHome::hold(&root).expect("trusted root");
     let subtree = rel("cron");
     home.ensure_dir(&subtree).expect("create cron directory");
-    for name in ["first", "second", "third", "fourth", "fifth"] {
+    #[cfg(target_os = "linux")]
+    let raw_name = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"raw-\xff");
+    #[cfg(not(target_os = "linux"))]
+    let raw_name = OsStr::new("raw-雪");
+    let expected = [
+        OsStr::new("first"),
+        OsStr::new("fourth"),
+        raw_name,
+        OsStr::new("second"),
+        OsStr::new("third"),
+    ];
+    for name in expected {
         fs::create_dir(root.join("cron").join(name)).expect("fixture directory");
     }
     let mut scan = home.scan_directory(&subtree).expect("hold scan");
@@ -255,7 +267,30 @@ fn directory_scan_pages_are_bounded_and_exact() {
     assert!(last.complete);
     let mut names = [first.names, second.names, last.names].concat();
     names.sort();
-    assert_eq!(names, ["fifth", "first", "fourth", "second", "third"]);
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn directory_scan_refuses_a_subtree_moved_between_pages() {
+    let (_scratch, base) = scratch();
+    let root = private_root(&base);
+    let home = FilesHome::hold(&root).expect("trusted root");
+    let subtree = rel("cron/active");
+    home.ensure_dir(&subtree).expect("create scan directory");
+    fs::create_dir(root.join("cron/active/run")).expect("fixture directory");
+    let mut scan = home.scan_directory(&subtree).expect("hold scan");
+    let limit = std::num::NonZeroUsize::MIN;
+    let first = home
+        .next_directory_page(&mut scan, limit)
+        .expect("first page");
+    assert_eq!(first.names, ["run"]);
+    assert!(!first.complete);
+    fs::rename(root.join("cron"), root.join("moved")).expect("move ancestor");
+    assert!(matches!(
+        home.next_directory_page(&mut scan, limit),
+        Err(FilesHomeError::IdentityChanged)
+    ));
+    assert!(root.join("moved/active/run").is_dir());
 }
 
 #[test]

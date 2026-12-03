@@ -35,6 +35,9 @@ pub struct Identity {
 
 /// Continues enumeration of one admitted directory.
 pub struct DirectoryScan {
+    #[cfg(unix)]
+    state: unix::DirectoryScanState,
+    #[cfg(not(unix))]
     _private: (),
 }
 
@@ -403,20 +406,53 @@ impl FilesHome {
         }
     }
 
-    pub fn scan_directory(&self, _rel: &RelPath) -> Result<DirectoryScan, FilesHomeError> {
-        Ok(DirectoryScan { _private: () })
+    /// Opens a descendant directory without following symlinks.
+    pub fn scan_directory(&self, rel: &RelPath) -> Result<DirectoryScan, FilesHomeError> {
+        #[cfg(unix)]
+        {
+            self.scan_directory_unix(rel)
+                .map(|state| DirectoryScan { state })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rel;
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
+    /// Reads at most `limit` names. A full page may require a further read to confirm EOF.
+    /// Discard the scan after an error. Entries can change between calls.
     pub fn next_directory_page(
         &self,
-        _scan: &mut DirectoryScan,
-        _limit: NonZeroUsize,
+        scan: &mut DirectoryScan,
+        limit: NonZeroUsize,
     ) -> Result<DirectoryPage, FilesHomeError> {
-        Ok(DirectoryPage {
-            names: Vec::new(),
-            complete: true,
-        })
+        #[cfg(unix)]
+        {
+            self.next_directory_page_unix(&mut scan.state, limit)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (scan, limit);
+            Err(FilesHomeError::Unsupported)
+        }
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn directory_scan_is_unsupported_on_native_windows() {
+    let home = FilesHome { parked: Vec::new() };
+    let rel = RelPath::new("cron/active").expect("valid descendant");
+    assert!(matches!(
+        home.scan_directory(&rel),
+        Err(FilesHomeError::Unsupported)
+    ));
+    let mut scan = DirectoryScan { _private: () };
+    assert!(matches!(
+        home.next_directory_page(&mut scan, NonZeroUsize::MIN),
+        Err(FilesHomeError::Unsupported)
+    ));
 }
 
 /// Test-only fault and swap points, set per held instance.
