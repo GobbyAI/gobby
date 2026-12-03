@@ -1038,6 +1038,203 @@ async fn reuse_refuses_payload_expiry() -> Result<()> {
     .await
 }
 
+// R46: Python compares `datetime.fromisoformat(payload["expires_at"])` with the binding's expiry
+// as instants (:526). Every row rewrites only the bootstrap's `expires_at` text, in place, so the
+// file keeps its 0600 mode and every other field.
+
+/// The `expires_at` text the writer emits for `at` (`isoformat()`, `+00:00`).
+fn written_expiry(fixture: &Fixture, db: &TestDb, drain: &Drain, at: SystemTime) -> Result<String> {
+    let scratch = fixture.work.path().join("expiry-scratch");
+    let written = write_bootstrap(
+        &scratch,
+        &db.url,
+        Uuid::new_v4(),
+        &drain.role,
+        drain.generation,
+        at,
+        &drain.password,
+    )?;
+    let payload: Value = serde_json::from_slice(&fs::read(written)?)
+        .map_err(|_| anyhow!("the scratch bootstrap is not JSON"))?;
+    payload
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("the scratch bootstrap has no expires_at text"))
+}
+
+/// Replaces the bootstrap's `expires_at` with `spelled`, keeping every other field and the mode.
+fn respell_expiry(fixture: &Fixture, execution: Uuid, spelled: &str) -> Result<()> {
+    let path = bootstrap_path(fixture, execution);
+    let mut payload: Value = serde_json::from_slice(&fs::read(&path)?)
+        .map_err(|_| anyhow!("the fixture bootstrap is not JSON"))?;
+    let Some(object) = payload.as_object_mut() else {
+        return Err(anyhow!("the fixture bootstrap is not an object"));
+    };
+    object.insert("expires_at".to_owned(), Value::from(spelled));
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|_| anyhow!("the fixture bootstrap did not encode"))?;
+    fs::write(&path, bytes)?;
+    ensure!(
+        mode(&path)? == 0o600,
+        "the respelled bootstrap keeps its 0600 mode"
+    );
+    Ok(())
+}
+
+/// Reuse succeeds on the respelled bootstrap and answers the binding's own expiry, writing nothing.
+async fn reuses_respelled(
+    db: &TestDb,
+    fixture: &Fixture,
+    owner: Owner,
+    drain: &Drain,
+    row: &str,
+) -> Result<()> {
+    let before = state(db, fixture, owner.run).await?;
+    let mark = log_mark();
+    let result = fixture
+        .manager
+        .reuse_current_during_drain(&reuse_request(fixture, owner), &NoProbe)
+        .await;
+    let shown = shown(&result, &[&drain.password], row);
+    assert_logs_secret_free(mark, &[&drain.password], row);
+    let reused = match result {
+        Ok(Some(credential)) => credential,
+        _ => panic!(
+            "{row}: Python's fromisoformat reads the same instant, so the current bootstrap is \
+             reused (managed_credentials.py:526, R46), got {shown}"
+        ),
+    };
+    assert_eq!(reused.role_name, drain.role, "{row}: the current role");
+    assert_eq!(
+        reused.credential_generation, drain.generation,
+        "{row}: the current generation"
+    );
+    assert_eq!(
+        reused.expires_at, drain.expires_at,
+        "{row}: the binding's expiry"
+    );
+    let after = state(db, fixture, owner.run).await?;
+    assert!(
+        before == after,
+        "{row}: reuse writes nothing\nbefore {}\nafter  {}",
+        before.describe(),
+        after.describe()
+    );
+    Ok(())
+}
+
+/// The binding's instant spelled with `Z` for UTC reuses (R46).
+#[tokio::test]
+async fn reuse_accepts_same_instant_spelled_z() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let written = written_expiry(&fixture, db, &drain, drain.expires_at)?;
+        let digits = written
+            .strip_suffix("+00:00")
+            .ok_or_else(|| anyhow!("the writer spells UTC as +00:00"))?;
+        respell_expiry(&fixture, owner.run, &format!("{digits}Z"))?;
+        reuses_respelled(db, &fixture, owner, &drain, "Z spelling").await
+    })
+    .await
+}
+
+/// The binding's instant spelled in a non-UTC offset (+05:30, wall clock shifted to match)
+/// reuses (R46).
+#[tokio::test]
+async fn reuse_accepts_same_instant_non_utc_offset() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let shifted = drain.expires_at + Duration::from_secs(5 * 3_600 + 30 * 60);
+        let written = written_expiry(&fixture, db, &drain, shifted)?;
+        let wall = written
+            .strip_suffix("+00:00")
+            .ok_or_else(|| anyhow!("the writer spells UTC as +00:00"))?;
+        respell_expiry(&fixture, owner.run, &format!("{wall}+05:30"))?;
+        reuses_respelled(db, &fixture, owner, &drain, "+05:30 spelling").await
+    })
+    .await
+}
+
+/// The binding's wall-clock digits under another offset name a different instant and refuse
+/// (R46). Guard: this refuses before and after the instant comparison.
+#[tokio::test]
+async fn reuse_refuses_same_digits_other_offset() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let written = written_expiry(&fixture, db, &drain, drain.expires_at)?;
+        let digits = written
+            .strip_suffix("+00:00")
+            .ok_or_else(|| anyhow!("the writer spells UTC as +00:00"))?;
+        respell_expiry(&fixture, owner.run, &format!("{digits}+05:30"))?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "same digits, other offset",
+        )
+        .await
+    })
+    .await
+}
+
+/// An expiry `fromisoformat` cannot parse raises `ValueError`, which Python maps to
+/// `CredentialIssuanceError` (:533-535, R46). Guard: this refuses before and after.
+#[tokio::test]
+async fn reuse_refuses_unparseable_expiry() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        respell_expiry(&fixture, owner.run, "not an isoformat instant")?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "unparseable expiry",
+        )
+        .await
+    })
+    .await
+}
+
+/// An offset-less expiry parses to a naive datetime, which never equals the aware binding expiry
+/// (Python's `!=` answers True without raising), so Python raises `ValueError` and maps it to
+/// `CredentialIssuanceError` (:526-535). Guard: this refuses before and after.
+#[tokio::test]
+async fn reuse_refuses_naive_expiry() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let written = written_expiry(&fixture, db, &drain, drain.expires_at)?;
+        let digits = written
+            .strip_suffix("+00:00")
+            .ok_or_else(|| anyhow!("the writer spells UTC as +00:00"))?;
+        respell_expiry(&fixture, owner.run, digits)?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "naive expiry",
+        )
+        .await
+    })
+    .await
+}
+
 /// The bootstrap DSN names another host, or another database, than the scoped DSN Python
 /// rebuilds from the hub conninfo (:529-530).
 #[tokio::test]
