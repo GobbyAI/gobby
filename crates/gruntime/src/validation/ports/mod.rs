@@ -7,6 +7,7 @@
 //! function raises.
 
 mod ai;
+mod code_index;
 mod features;
 mod hooks;
 mod misc;
@@ -41,6 +42,7 @@ pub(super) fn lookup(name: &str) -> Option<Ported> {
     }
     urls::lookup(name)
         .or_else(|| ai::lookup(name))
+        .or_else(|| code_index::lookup(name))
         .or_else(|| features::lookup(name))
         .or_else(|| hooks::lookup(name))
         .or_else(|| misc::lookup(name))
