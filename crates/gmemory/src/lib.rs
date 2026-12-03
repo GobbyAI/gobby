@@ -1,5 +1,6 @@
 //! Native memory route family.
 
+mod config;
 pub mod graph;
 mod http;
 mod model;
@@ -14,7 +15,10 @@ use axum::{
 };
 use gobby_core::{
     admission::{Admission, Caller},
-    family::{FamilyContext, lifecycle::HookError},
+    family::{
+        FamilyContext,
+        lifecycle::{Activation, FamilyMode, HookError},
+    },
     route_family::{BoxFut, RouteFamily},
 };
 use store::MemoryStore;
@@ -77,7 +81,20 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     fn start<'a>(&'a self, context: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async {
             if let Some(pool) = context.serve_pool() {
-                self.state().get_or_init(|| MemoryStore::new(pool));
+                self.state()
+                    .get_or_init(|| MemoryStore::new(pool, context.clone()));
+            }
+            Ok(())
+        })
+    }
+
+    fn activate<'a>(
+        &'a self,
+        activation: &'a mut Activation<'_>,
+    ) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async {
+            if let Some(store) = self.state().get() {
+                store.set_compare(activation.mode() == FamilyMode::Compare);
             }
             Ok(())
         })

@@ -119,21 +119,18 @@ pub fn search(
     collection: &str,
     request: SearchRequest,
 ) -> anyhow::Result<Vec<SearchHit>> {
-    let url = config
-        .url
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Qdrant URL not configured"))?
-        .trim_end_matches('/');
-    let client = crate::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
-        .timeout(QDRANT_TIMEOUT)
-        .build()?;
+    search_with_timeout(config, collection, request, QDRANT_TIMEOUT)
+}
 
-    let collection_path = encoded_collection(collection);
-    let request_path = format!("/collections/{collection_path}/points/search");
-    let mut req = client.post(format!("{url}{request_path}"));
-    if let Some(key) = &config.api_key {
-        req = req.header("api-key", key);
-    }
+/// Search with the request budget of the owning search pipeline.
+pub fn search_with_timeout(
+    config: &QdrantConfig,
+    collection: &str,
+    request: SearchRequest,
+    timeout: Duration,
+) -> anyhow::Result<Vec<SearchHit>> {
+    let request_path = format!("{}/points/search", collection_request_path(collection));
+    let req = qdrant_request(config, reqwest::Method::POST, &request_path)?.timeout(timeout);
 
     let body = serde_json::json!({
         "vector": request.vector,
@@ -170,6 +167,74 @@ pub fn search(
         .unwrap_or_default();
 
     Ok(hits)
+}
+
+/// Retrieve raw vectors with a typed HTTP error for a missing collection.
+pub fn retrieve_point_vectors(
+    config: &QdrantConfig,
+    collection: &str,
+    ids: &[String],
+    timeout: Duration,
+) -> anyhow::Result<std::collections::BTreeMap<String, Vec<f32>>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let path = format!("{}/points", collection_request_path(collection));
+    let response = qdrant_request(config, reqwest::Method::POST, &path)?
+        .timeout(timeout)
+        .json(&serde_json::json!({"ids": ids, "with_vector": true, "with_payload": false}))
+        .send()?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(qdrant_http_error(
+            "retrieve points",
+            status,
+            response,
+            collection,
+            path,
+        ));
+    }
+    let body: Value = response.json()?;
+    let points = body["result"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid Qdrant retrieve response"))?;
+    Ok(points
+        .iter()
+        .filter_map(|point| {
+            let id = parse_point_id(point.get("id")?)?;
+            let vector = point["vector"]
+                .as_array()?
+                .iter()
+                .map(|entry| {
+                    let coordinate = entry.as_f64()? as f32;
+                    coordinate.is_finite().then_some(coordinate)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((id, vector))
+        })
+        .collect())
+}
+
+/// Count all points in a collection through Qdrant's exact count operation.
+pub fn exact_point_count(config: &QdrantConfig, collection: &str) -> anyhow::Result<u64> {
+    let path = format!("{}/points/count", collection_request_path(collection));
+    let response = qdrant_request(config, reqwest::Method::POST, &path)?
+        .json(&serde_json::json!({"exact": true}))
+        .send()?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(qdrant_http_error(
+            "count points",
+            status,
+            response,
+            collection,
+            path,
+        ));
+    }
+    let body: Value = response.json()?;
+    body["result"]["count"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("invalid Qdrant count response"))
 }
 
 /// Ensure a Qdrant collection exists with the expected vector schema.

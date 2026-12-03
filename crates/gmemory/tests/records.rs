@@ -263,6 +263,38 @@ async fn family_shell_and_placement() {
 }
 
 #[tokio::test]
+async fn production_search_stays_proxy_without_active_credential_source() {
+    let db = database(false).await;
+    let ctx = context_with_config(
+        pool(db.url()),
+        ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(serde_json::Map::from_iter([
+                ("databases.falkordb.host".to_owned(), json!("127.0.0.1")),
+                (
+                    "databases.falkordb.password".to_owned(),
+                    json!("$secret:fixture-memory-graph"),
+                ),
+            ])),
+        },
+    );
+    let (parts, _) = request("/api/memories/search?q=fixture").into_parts();
+    let fixture = MemoryFamily::record_fixture();
+    let fixture: &dyn RouteFamily<()> = &fixture;
+    fixture.start(&ctx).await.unwrap();
+    assert!(
+        fixture.claims(&parts),
+        "the fixture accepts this search request"
+    );
+
+    let production: &dyn RouteFamily<()> = &REGISTERED_MEMORY;
+    production.start(&ctx).await.unwrap();
+    assert_eq!(production.default_backend(), RouteBackend::Proxy);
+    assert!(!production.claims(&parts));
+    assert!(!production.router().has_routes());
+}
+
+#[tokio::test]
 async fn unexpected_read_errors_are_safe_and_waived() {
     let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;

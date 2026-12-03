@@ -1,13 +1,21 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use gobby_core::postgres_pool::{Pool, PoolError};
+use gobby_core::{
+    family::FamilyContext,
+    postgres_pool::{Pool, PoolError},
+    search::sanitize_pg_search_query,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_postgres::Row;
+use uuid::Uuid;
 
-use crate::model::normalize_timestamps;
+use crate::{config::SearchSettings, graph::GraphReader, model::normalize_timestamps};
 
-type Result<T> = std::result::Result<T, StoreError>;
+pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StoreError {
@@ -19,6 +27,8 @@ pub(crate) enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("memory query returned an invalid timestamp")]
     Timestamp(#[from] chrono::ParseError),
+    #[error("memory query embedding failed")]
+    Embedding,
 }
 
 const PROJECT_VISIBLE: &str =
@@ -70,7 +80,7 @@ pub(crate) enum MemoryType {
 }
 
 impl MemoryType {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Fact => "fact",
             Self::Preference => "preference",
@@ -90,11 +100,31 @@ pub(crate) struct ListFilter<'a> {
 
 pub(crate) struct MemoryStore {
     pool: Arc<Pool>,
+    context: FamilyContext,
+    compare: AtomicBool,
+    pub(crate) graph_reader: GraphReader,
 }
 
 impl MemoryStore {
-    pub(crate) fn new(pool: Arc<Pool>) -> Self {
-        Self { pool }
+    pub(crate) fn new(pool: Arc<Pool>, context: FamilyContext) -> Self {
+        Self {
+            pool,
+            context,
+            compare: AtomicBool::new(false),
+            graph_reader: GraphReader::default(),
+        }
+    }
+
+    pub(crate) fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    pub(crate) fn settings(&self) -> SearchSettings {
+        SearchSettings::from_epoch(self.context.config_epoch())
+    }
+
+    pub(crate) fn set_compare(&self, compare: bool) {
+        self.compare.store(compare, Ordering::Release);
     }
 
     pub(crate) async fn get(&self, id: &str, project_id: Option<&str>) -> Result<Option<Value>> {
@@ -169,12 +199,164 @@ impl MemoryStore {
         let by_type = decode(&row, "by_type")?;
         let total: i64 = row.try_get("total")?;
         let recent: i64 = row.try_get("recent")?;
-        Ok(json!({
+        let mut result = json!({
             "total_count": total,
             "by_type": by_type,
             "recent_count": recent,
             "project_id": project_id,
-        }))
+        });
+        drop(connection);
+        let mut settings = self.settings();
+        if total > 0 && settings.has_vector_store() {
+            let mut vector_count = json!(-1);
+            if let Some(vector) = settings.vector(self.pool()).await
+                && let Ok(Ok(count)) = tokio::task::spawn_blocking(move || {
+                    gobby_core::qdrant::exact_point_count(&vector.qdrant, &vector.collection)
+                })
+                .await
+            {
+                vector_count = json!(count);
+            }
+            result["vector_count"] = vector_count;
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn keyword(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+        include_global: bool,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        let query = sanitize_pg_search_query(query);
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let scope = search_scope(include_global);
+        let sql = format!(
+            "SELECT m.id::text AS id, pdb.score(m.id)::double precision AS score
+             FROM memories AS m
+             WHERE (m.content @@@ $2::text OR m.tags_text @@@ $2::text)
+               AND m.deleted_at IS NULL AND {scope}
+             ORDER BY pdb.score(m.id) DESC, m.id ASC LIMIT $3"
+        );
+        let mut connection = self.pool.get().await?;
+        let transaction = connection.transaction().await?;
+        transaction
+            .batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
+            .await?;
+        let rows = match transaction
+            .query(&sql, &[&project_id, &query, &limit])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error)
+                if error.as_db_error().is_some_and(|error| {
+                    error
+                        .message()
+                        .to_ascii_lowercase()
+                        .contains("could not parse query string")
+                }) =>
+            {
+                transaction.rollback().await?;
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        transaction.commit().await?;
+        let mut results: Vec<(String, f64)> = rows
+            .iter()
+            .map(|row| Ok((row.try_get("id")?, row.try_get("score")?)))
+            .collect::<Result<_>>()?;
+        if let Some(top) = results
+            .first()
+            .map(|(_, score)| *score)
+            .filter(|score| *score > 0.0)
+        {
+            for (_, score) in &mut results {
+                *score /= top;
+            }
+        }
+        Ok(results)
+    }
+
+    pub(crate) async fn search_records(
+        &self,
+        ids: &[String],
+        project_id: Option<&str>,
+        include_global: bool,
+        memory_type: Option<MemoryType>,
+    ) -> Result<Vec<Value>> {
+        let ids: Vec<_> = ids
+            .iter()
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scope = search_scope(include_global);
+        let sql = format!(
+            "SELECT {RECORD}::text AS record FROM memories AS m
+             WHERE {scope} AND m.deleted_at IS NULL AND m.id = ANY($2)
+               AND ($3::text IS NULL OR m.memory_type = $3)"
+        );
+        let connection = self.pool.get().await?;
+        let memory_type = memory_type.map(MemoryType::as_str);
+        connection
+            .query(&sql, &[&project_id, &ids, &memory_type])
+            .await?
+            .iter()
+            .map(|row| {
+                let mut record = decode(row, "record")?;
+                normalize_timestamps(&mut record)?;
+                Ok(record)
+            })
+            .collect()
+    }
+
+    pub(crate) async fn surface(&self, rows: &[Value], debounce: f64) -> Result<()> {
+        let ids = rows
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.pool.get().await?;
+        const UPDATE: &str = "UPDATE memories
+            SET surfaced_count = COALESCE(surfaced_count, 0) + 1, last_surfaced_at = now()
+            WHERE id = $1 AND deleted_at IS NULL
+              AND (last_surfaced_at IS NULL OR now() - last_surfaced_at >= make_interval(secs => $2))";
+        if self.compare.load(Ordering::Acquire) {
+            let transaction = connection.transaction().await?;
+            let mut result = Ok(());
+            for id in ids {
+                if let Err(error) = transaction.execute(UPDATE, &[&id, &debounce]).await {
+                    result = Err(error);
+                    break;
+                }
+            }
+            transaction.rollback().await?;
+            result?;
+        } else {
+            for id in ids {
+                if connection.execute(UPDATE, &[&id, &debounce]).await.is_err() {
+                    log::warn!("Memory surfaced statistics update failed");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn search_scope(include_global: bool) -> &'static str {
+    if include_global {
+        PROJECT_VISIBLE
+    } else {
+        "($1::text IS NULL OR (m.project_id = $1::text::uuid AND m.is_global IS NOT TRUE))"
     }
 }
 

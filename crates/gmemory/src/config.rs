@@ -1,0 +1,187 @@
+use std::time::Duration;
+
+use gobby_core::{
+    config::{
+        ConfigSource, DaemonServedConfig, FalkorConfig, QdrantConfig, resolve_ai_setting,
+        resolve_embedding_config, resolve_falkordb_config, resolve_qdrant_config,
+    },
+    embedding_generation::{
+        CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingServingBinding,
+        ProjectionSourceKind, serving_binding,
+    },
+    family::ConfigEpoch,
+    postgres_pool::Pool,
+};
+use serde_json::Value;
+
+use crate::graph::GraphTuning;
+
+pub(crate) struct VectorRead {
+    pub qdrant: QdrantConfig,
+    pub collection: String,
+    pub embedding: Option<EmbeddingServingBinding>,
+}
+
+#[derive(Clone)]
+pub(crate) struct GraphRead {
+    pub config: FalkorConfig,
+    pub name: String,
+    pub min_score: f64,
+    pub traversal_timeout: Duration,
+    pub expand_clusters: bool,
+    pub tuning: GraphTuning,
+}
+
+pub(crate) struct SearchSettings {
+    epoch: ConfigEpoch,
+    source: DaemonServedConfig,
+}
+
+impl SearchSettings {
+    pub fn from_epoch(epoch: ConfigEpoch) -> Self {
+        let values = epoch
+            .active_values
+            .iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    },
+                )
+            })
+            .collect();
+        let source = DaemonServedConfig::new(epoch.revision, values);
+        Self { epoch, source }
+    }
+
+    pub fn has_vector_store(&mut self) -> bool {
+        resolve_qdrant_config(&mut self.source).is_some()
+    }
+
+    pub async fn vector(&mut self, pool: &Pool) -> Option<VectorRead> {
+        let qdrant = resolve_qdrant_config(&mut self.source)?;
+        let primary = "memories";
+        let snapshot = EmbeddingGenerationSnapshot::read(pool).await.ok()?;
+        let mut config = resolve_embedding_config(&mut self.source);
+        if let Some(config) = &mut config
+            && let Some(prefix) = self
+                .epoch
+                .active_values
+                .get("ai.embeddings.query_prefix")
+                .and_then(Value::as_str)
+        {
+            // Whitespace in the prefix is part of the embedding request and the serving proof.
+            config.query_prefix = self.source.resolve_value(prefix).ok();
+        }
+        let managed = snapshot
+            .rows
+            .iter()
+            .any(|row| row.key == "ai.embeddings.completed_switch");
+        let embedding = if let Some(config) = config {
+            let dim = resolve_ai_setting(&mut self.source, "ai.embeddings.dim")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(768);
+            serving_binding(
+                &snapshot,
+                CapturedEmbeddingConfig {
+                    config,
+                    dim,
+                    revision: self.epoch.revision,
+                },
+                0,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let collection = match (&embedding, managed) {
+            (Some(binding), _) => binding
+                .collection(ProjectionSourceKind::Memory, primary)
+                .ok()?
+                .to_owned(),
+            (None, true) => return None,
+            (None, false) => primary.to_owned(),
+        };
+        Some(VectorRead {
+            qdrant,
+            collection,
+            embedding,
+        })
+    }
+
+    pub fn graph(&mut self) -> Option<GraphRead> {
+        if !self.boolean("databases.falkordb.graph_search", true) {
+            return None;
+        }
+        let config = resolve_falkordb_config(&mut self.source)?;
+        config.password.as_ref()?;
+        let edge_half_life_days = if self.boolean("memory.graph_edge_decay", false) {
+            self.number("memory.edge_half_life_days", 30.0)
+        } else {
+            0.0
+        };
+        Some(GraphRead {
+            config,
+            name: self.string("databases.falkordb.graph_name", "gobby_kg"),
+            min_score: self.number("databases.falkordb.graph_min_score", 0.5),
+            traversal_timeout: Duration::try_from_secs_f64(
+                self.number("memory.graph_related_expansion_timeout_seconds", 10.0),
+            )
+            .unwrap_or(Duration::from_secs(10)),
+            expand_clusters: self.boolean("memory.cluster_recall_expansion", false),
+            tuning: GraphTuning {
+                cluster_per_entity: self.integer("memory.cluster_expansion_per_entity", 3) as usize,
+                edge_half_life_days,
+                ..GraphTuning::default()
+            },
+        })
+    }
+
+    pub fn memory_half_life(&self) -> f64 {
+        self.number("memory.temporal_decay_half_life_days", 30.0)
+    }
+
+    pub fn surface_debounce(&self) -> f64 {
+        self.number("memory.access_debounce_seconds", 60.0)
+    }
+
+    pub fn rrf_k(&self) -> f64 {
+        self.number("databases.falkordb.rrf_k", 60.0)
+    }
+
+    fn string(&self, key: &str, default: &str) -> String {
+        self.epoch
+            .active_values
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(default)
+            .to_owned()
+    }
+
+    fn boolean(&self, key: &str, default: bool) -> bool {
+        self.epoch
+            .active_values
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(default)
+    }
+
+    fn number(&self, key: &str, default: f64) -> f64 {
+        self.epoch
+            .active_values
+            .get(key)
+            .and_then(Value::as_f64)
+            .unwrap_or(default)
+    }
+
+    fn integer(&self, key: &str, default: u64) -> u64 {
+        self.epoch
+            .active_values
+            .get(key)
+            .and_then(Value::as_u64)
+            .unwrap_or(default)
+    }
+}

@@ -9,16 +9,23 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::store::{ListFilter, MemoryStore, MemoryType, Visibility};
+use crate::{
+    search::Search,
+    store::{ListFilter, MemoryStore, MemoryType, Visibility},
+};
 
 pub(crate) const PREFIX: &str = "/api/memories";
 const STATS: &str = "/api/memories/stats";
+const SEARCH: &str = "/api/memories/search";
 type StoreState = Arc<OnceLock<MemoryStore>>;
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 pub(crate) fn record_request(uri: &Uri) -> bool {
     if uri.path() == PREFIX {
         return Query::<ListQuery>::try_from_uri(uri).is_ok();
+    }
+    if uri.path() == SEARCH {
+        return Query::<SearchQuery>::try_from_uri(uri).is_ok();
     }
     let member = uri
         .path()
@@ -32,6 +39,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Rou
     Router::new()
         .route(PREFIX, get(list))
         .route(STATS, get(stats))
+        .route(SEARCH, get(search))
         .route("/api/memories/{memory_id}", get(one))
         .with_state(state)
 }
@@ -88,6 +96,37 @@ async fn stats(State(state): State<StoreState>, Query(query): Query<ProjectQuery
         .await
         .map(Json)
         .map_err(|_| internal_error())
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    project_id: Option<String>,
+    memory_type: Option<MemoryType>,
+    limit: Option<i64>,
+}
+
+async fn search(State(state): State<StoreState>, Query(query): Query<SearchQuery>) -> Reply {
+    let store = state.get().ok_or_else(unavailable)?;
+    let results = crate::search::search(
+        store,
+        &Search {
+            query: &query.q,
+            project_id: query.project_id.as_deref(),
+            include_global: true,
+            memory_type: query.memory_type,
+            limit: query.limit.unwrap_or(10).max(0) as usize,
+            min_score: 0.0,
+            tags_all: &[],
+            tags_any: &[],
+            tags_none: &[],
+        },
+    )
+    .await
+    .map_err(|_| internal_error())?;
+    Ok(Json(
+        json!({"query": query.q, "count": results.len(), "results": results}),
+    ))
 }
 
 fn error(status: StatusCode, detail: &str) -> (StatusCode, Json<Value>) {

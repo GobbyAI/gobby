@@ -2639,12 +2639,15 @@ dependencies = [
  "chrono",
  "gobby-core",
  "gobby-test-support",
+ "log",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
  "tower",
+ "uuid",
 ]
 
 [[package]]
