@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::Path;
 
+use gobby_core::json::{COMPACT, Json, dumps};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use time::{Date, Month};
 
-use super::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
+use super::{HookDecision, HookEvent, HookEventType, HookLifecycle, HookResponse, SessionSource};
 use crate::definitions::{ElicitationAction, PermissionDecision};
 
 fn field<T: DeserializeOwned>(value: &Value, key: &str) -> T {
@@ -43,6 +44,7 @@ fn event_from(
         project_id: project.map(str::to_owned),
         task_id: None,
         workflow_id: None,
+        lifecycle: HookLifecycle::default(),
     }
 }
 
@@ -247,4 +249,47 @@ fn event_context_and_response_contributors_preserve_the_base_contract() {
         (2026, Month::November, 19)
     );
     assert_eq!(event.timestamp.hour(), 12);
+}
+
+#[test]
+fn current_lifecycle_fields_round_trip() {
+    // Python baseline 14544c0426d857f11bd465b3febc18c5b11ec9cf.
+    const OTHER_FIELDS: &str = concat!(
+        r#""turn_disposition":"completed","wait_kind":"approval","wait_token":"opaque token: 1","#,
+        r#""wait_resolution":"resumed","provider_turn_key":"turn-1","request_id":"request-1""#,
+    );
+    let cursors = [
+        "null",
+        r#""opaque cursor""#,
+        "true",
+        "false",
+        "-71",
+        "18446744073709551633",
+        "-340282366920938463463374607431768211507",
+    ];
+    let mut event = event_from(&json!({"type": "before_tool"}), None, None, None);
+    for cursor in cursors {
+        let expected = format!(r#"{{{OTHER_FIELDS},"protocol_cursor":{cursor}}}"#);
+        let input = format!(
+            r#"{{"data":{{"protocol_cursor":"provider value"}},"metadata":{{"wait_token":"internal"}},"protocol_cursor":{cursor},{OTHER_FIELDS}}}"#
+        );
+        let Json::Object(fields) = Json::parse(&input).unwrap() else {
+            panic!("normalized event object");
+        };
+        event.lifecycle = HookLifecycle::from_wire(&fields).unwrap();
+        let encoded = dumps(&Json::Object(event.lifecycle.wire_fields()), COMPACT).unwrap();
+        assert_eq!(encoded, expected, "cursor token {cursor}");
+    }
+}
+
+#[test]
+fn current_lifecycle_fields_emit_defaults_for_missing_inputs() {
+    let expected = concat!(
+        r#"{"turn_disposition":"unknown","wait_kind":null,"wait_token":null,"wait_resolution":null,"#,
+        r#""provider_turn_key":null,"request_id":null,"protocol_cursor":null}"#,
+    );
+    let lifecycle = HookLifecycle::from_wire(&[]).unwrap();
+    assert_eq!(lifecycle, HookLifecycle::default());
+    let encoded = dumps(&Json::Object(lifecycle.wire_fields()), COMPACT).unwrap();
+    assert_eq!(encoded, expected);
 }

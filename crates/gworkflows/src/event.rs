@@ -5,6 +5,12 @@ use time::OffsetDateTime;
 
 use crate::definitions::{ElicitationAction, PermissionDecision};
 
+mod lifecycle;
+
+pub use lifecycle::{
+    HookLifecycle, LifecycleFieldError, ProtocolCursor, TurnDisposition, WaitKind, WaitResolution,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookEventType {
     SessionStart,
@@ -157,6 +163,7 @@ pub struct HookEvent {
     pub task_id: Option<String>,
     pub workflow_id: Option<String>,
     pub metadata: Map<String, Value>,
+    pub lifecycle: HookLifecycle,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
