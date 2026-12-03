@@ -830,9 +830,12 @@ async fn dropped_request_still_compensates() -> Result<()> {
         );
 
         let deadline = Instant::now() + SETTLE_WAIT;
+        // The rollback revokes the successor and clears the predecessor's marks in two statements.
+        let rolled_back =
+            |rows: &[Row]| rows.len() == 2 && rows[1].1 && rows[0] == (1, false, false, false);
         let settled = loop {
             let rows = bindings(db, seat.run).await?;
-            if (rows.len() == 2 && rows[1].1) || Instant::now() >= deadline {
+            if rolled_back(&rows) || Instant::now() >= deadline {
                 break rows;
             }
             tokio::time::sleep(POLL).await;
