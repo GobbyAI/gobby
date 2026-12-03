@@ -24,7 +24,7 @@ use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, Wor
 use gobby_daemon::mcp::authority::EffectAuthority;
 use gobby_daemon::mcp::cancel::{CallEntry, Registry, RestEntryCall, Scope, Upstream};
 use gobby_daemon::mcp::compare::CompareBackend;
-use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CompatClient};
+use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CONNECT_TIMEOUT, CompatClient};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PostDispatch};
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::preflight::{Served, WorkerHandle};
@@ -50,7 +50,7 @@ const WRITE: &str = "write_sample";
 const DEFAULT: &str = "default_sample";
 
 #[derive(Default)]
-struct Trace(Mutex<Vec<(&'static str, Value)>>);
+struct Trace(Mutex<Vec<(&'static str, Value)>>, bool);
 
 impl Trace {
     fn push(&self, name: &'static str, value: Value) {
@@ -80,6 +80,9 @@ impl ToolFamily for Family {
                     let trace = Arc::clone(&trace);
                     async move {
                         trace.push("native", json!({"session": context.session_id, "project": context.project_id, "sample": input.sample}));
+                        if trace.1 {
+                            std::future::pending::<()>().await;
+                        }
                         Ok(json!({"ok": "native answer"}))
                     }
                 },
@@ -230,7 +233,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let trace = Arc::new(Trace::default());
+        Self::with_hanging_native(false).await
+    }
+
+    async fn with_hanging_native(hangs: bool) -> Self {
+        let trace = Arc::new(Trace(Mutex::default(), hangs));
         let router = Router::new()
             .route(COMPAT_CALL_PATH, post(endpoint_call))
             .route(
@@ -251,7 +258,8 @@ impl Fixture {
             InternalCaller::new(FrontDoorState::new(address, BackendState::Down, secret)),
             16 * 1024 * 1024,
             2,
-        );
+        )
+        .with_deadlines(Duration::ZERO, CONNECT_TIMEOUT);
         let (retire, _retired) = mpsc::unbounded_channel();
         let (worker, exchange) = ExchangeDriver::spawn(
             Worker(Arc::clone(&trace)),
@@ -350,6 +358,19 @@ impl Fixture {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
+
+    async fn wait_for_record(&self) -> Record {
+        tokio::time::timeout(CONNECT_TIMEOUT * 2, async {
+            loop {
+                if let Some(record) = self.records().into_iter().next() {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the native leg records its outcome by the call deadline")
+    }
 }
 
 #[tokio::test]
@@ -362,7 +383,9 @@ async fn read_compares_the_decided_call_and_completes_the_python_answer_once() {
         )
         .await;
     assert!(answer.to_string().contains("python answer"), "{answer}");
-    let events = fixture.trace.take();
+    let record = fixture.wait_for_record().await;
+    let mut events = fixture.trace.take();
+    events[2..].sort_by_key(|(name, _)| *name == "complete");
     assert_eq!(
         events.iter().map(|(event, _)| *event).collect::<Vec<_>>(),
         ["policy", "endpoint", "native", "complete"],
@@ -375,13 +398,31 @@ async fn read_compares_the_decided_call_and_completes_the_python_answer_once() {
         json!({"session": CALLER_SESSION, "project": CALLER_PROJECT, "sample": "decided"})
     );
     assert_eq!(events[3].1, json!({"ok": "python answer"}));
-    let records = fixture.records();
-    assert_eq!(records.len(), 1);
+    assert_eq!(fixture.records().len(), 1);
     assert_eq!(
-        records[0].ledger_key.as_deref(),
+        record.ledger_key.as_deref(),
         Some("MCP HTTP gobby:call_tool")
     );
-    assert_eq!(records[0].outcome, Outcome::Diff);
+    assert_eq!(record.outcome, Outcome::Diff);
+}
+
+#[tokio::test]
+async fn mcp_answers_while_the_native_read_is_hanging() {
+    let fixture = Fixture::with_hanging_native(true).await;
+    let answer = tokio::time::timeout(
+        CONNECT_TIMEOUT / 2,
+        fixture.mcp(
+            "call_tool",
+            json!({"tool_name": READ, "arguments": {"sample": "original"}}),
+        ),
+    )
+    .await
+    .expect("MCP must serve the Python answer while the native read hangs");
+    assert!(answer.to_string().contains("python answer"), "{answer}");
+    assert_eq!(
+        fixture.wait_for_record().await.outcome,
+        Outcome::NativeError
+    );
 }
 
 #[tokio::test]
@@ -468,7 +509,16 @@ async fn whole_family_comparison_has_no_per_tool_ledger_key() {
 
 #[tokio::test]
 async fn rest_reads_take_one_admit_and_skip_the_policy_for_an_unmarked_key() {
-    let fixture = Fixture::new().await;
+    rest_read(false).await;
+}
+
+#[tokio::test]
+async fn rest_answers_while_the_native_read_is_hanging() {
+    rest_read(true).await;
+}
+
+async fn rest_read(hangs: bool) {
+    let fixture = Fixture::with_hanging_native(hangs).await;
     let mut request = axum::http::Request::post("/api/mcp/tools/call")
         .header("authorization", bearer_key())
         .body(axum::body::Body::empty())
@@ -514,9 +564,24 @@ async fn rest_reads_take_one_admit_and_skip_the_policy_for_an_unmarked_key() {
         .resolve(&inbound, CALLER_REF, None)
         .await
         .unwrap();
-    let answer = entry.call_rest(request(context, false)).await;
+    let answer = tokio::time::timeout(
+        CONNECT_TIMEOUT / 2,
+        entry.call_rest(request(context, false)),
+    )
+    .await
+    .expect("REST must serve the Python answer while the native read hangs");
     assert_eq!(answer.result, json!({"ok": "python answer"}));
-    let events = fixture.trace.take();
+    let record = fixture.wait_for_record().await;
+    assert_eq!(
+        record.outcome,
+        if hangs {
+            Outcome::NativeError
+        } else {
+            Outcome::Diff
+        }
+    );
+    let mut events = fixture.trace.take();
+    events[1..].sort_by_key(|(name, _)| *name == "complete");
     assert_eq!(
         events.iter().map(|(event, _)| *event).collect::<Vec<_>>(),
         ["endpoint", "native", "complete"]
@@ -524,7 +589,7 @@ async fn rest_reads_take_one_admit_and_skip_the_policy_for_an_unmarked_key() {
     assert!(events[0].1.get("prepared").is_none());
     assert_eq!(events[1].1["sample"], "original");
     assert_eq!(
-        fixture.records()[0].ledger_key.as_deref(),
+        record.ledger_key.as_deref(),
         Some("HTTP POST /api/mcp/tools/call")
     );
 
