@@ -6,10 +6,12 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_core::config::is_secret_reference_key;
 use gobby_core::grant::deployment_token;
 use gobby_core::postgres_pool::Pool;
 
-use crate::secrets::SecretStore;
+use crate::config::{SealedBinding, active_state};
+use crate::secrets::{SecretError, SecretStore};
 
 /// Why the credentials of a captured revision cannot be read. It names no value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,11 +64,50 @@ impl ActiveCredentials {
 /// `ConfigSnapshot.active_secret` answers. A key the configuration contract does not declare as
 /// a secret is refused.
 pub async fn resolve_active_credentials(
-    _pool: &Pool,
-    _store: &SecretStore,
-    _deployment_token: &str,
-    _captured_revision: i64,
-    _keys: &[&str],
+    pool: &Pool,
+    store: &SecretStore,
+    deployment_token: &str,
+    captured_revision: i64,
+    keys: &[&str],
 ) -> Result<BTreeMap<String, Option<String>>, ActiveCredentialUnavailable> {
-    Ok(BTreeMap::new())
+    if !keys.iter().all(|key| is_secret_reference_key(key)) {
+        return Err(ActiveCredentialUnavailable(
+            "a key is not a declared secret",
+        ));
+    }
+    let active = active_state(pool, deployment_token)
+        .await
+        .map_err(|_| ActiveCredentialUnavailable("the active row cannot be read"))?
+        .ok_or(ActiveCredentialUnavailable("no active row is published"))?;
+    if active.revision != captured_revision {
+        return Err(ActiveCredentialUnavailable("the active revision moved"));
+    }
+    let mut credentials = BTreeMap::new();
+    for key in keys {
+        let value = match active.document.active_bindings.get(*key) {
+            Some(binding) => open_binding(store, deployment_token, key, binding)
+                .await
+                .map_err(|_| ActiveCredentialUnavailable("a sealed value does not open"))?
+                .map(String::from_utf8)
+                .transpose()
+                .map_err(|_| ActiveCredentialUnavailable("a sealed value is not text"))?,
+            None => None,
+        };
+        credentials.insert((*key).to_owned(), value);
+    }
+    Ok(credentials)
+}
+
+/// Opens one published binding under its config key, fingerprint and deployment.
+pub(crate) async fn open_binding(
+    store: &SecretStore,
+    token: &str,
+    key: &str,
+    binding: &SealedBinding,
+) -> Result<Option<Vec<u8>>, SecretError> {
+    let Some(sealed) = &binding.sealed else {
+        return Ok(None);
+    };
+    let aad = format!("config-binding:{token}:{key}:{}", binding.fingerprint);
+    store.open_sealed(sealed, aad.as_bytes()).await.map(Some)
 }

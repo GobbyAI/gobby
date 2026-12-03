@@ -38,6 +38,7 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::RuntimeState;
+use crate::active_credentials::open_binding;
 use crate::capabilities::capabilities_from_snapshot;
 use crate::config::{ActiveState, active_state, json_response};
 use crate::conninfo::Conninfo;
@@ -495,17 +496,12 @@ pub(crate) async fn active_secrets(
 ) -> Result<BTreeMap<String, Option<String>>, Box<Response<Body>>> {
     let mut secrets = BTreeMap::new();
     for (key, binding) in &active.document.active_bindings {
-        let plaintext = match &binding.sealed {
-            Some(sealed) => {
-                let aad = format!("config-binding:{token}:{key}:{}", binding.fingerprint);
-                let opened = store
-                    .open_sealed(sealed, aad.as_bytes())
-                    .await
-                    .map_err(|_| grant_unavailable())?;
-                Some(String::from_utf8(opened).map_err(internal)?)
-            }
-            None => None,
-        };
+        let plaintext = open_binding(store, token, key, binding)
+            .await
+            .map_err(|_| grant_unavailable())?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(internal)?;
         secrets.insert(key.clone(), plaintext);
     }
     Ok(secrets)

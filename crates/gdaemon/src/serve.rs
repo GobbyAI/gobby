@@ -60,6 +60,8 @@ use crate::startup::sequence::{BeforeBind, NativeContentSteps, PgHubStep, StartO
 use crate::websocket::broker::BroadcastBrokerPublisher;
 use crate::websocket::transport::NativeWs;
 #[cfg(unix)]
+use gobby_runtime::active_credentials::ActiveCredentials;
+#[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
 
 pub use doors::serve_doors;
@@ -312,6 +314,7 @@ where
             Arc::clone(&auth),
             form,
         );
+        extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
