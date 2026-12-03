@@ -103,6 +103,11 @@ path = "tests/embedding_generation_state.rs"
 required-features = ["postgres-pool"]
 
 [[test]]
+name = "embedding_switch_journal"
+path = "tests/embedding_switch_journal.rs"
+required-features = ["postgres-pool"]
+
+[[test]]
 name = "catalog_manifest_freshness"
 path = "tests/catalog_manifest_freshness.rs"
 

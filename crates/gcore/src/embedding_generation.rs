@@ -7,6 +7,7 @@ mod seam;
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use lease::EmbeddingServingLease;
@@ -24,6 +25,97 @@ use crate::{
 pub enum ProjectionSourceKind {
     Memory,
     Tool,
+}
+
+/// Phases persisted by the embedding switch journal.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchPhase {
+    Staging,
+    Building,
+    Flipping,
+    Active,
+    Gc,
+    Aborted,
+}
+
+/// The durable switch-run row shared with the Python daemon.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchJournal {
+    pub run_id: String,
+    pub catalog_key: String,
+    pub target_dim: u32,
+    pub target_model: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub target_query_prefix: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub target_api_base: Option<String>,
+    pub provider: String,
+    pub phase: SwitchPhase,
+    pub started_at: String,
+    pub updated_at: String,
+    pub old_catalog_id: Option<String>,
+    pub old_dim: Option<u32>,
+    #[serde(default)]
+    pub old_physical_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub physical_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub caught_up_watermark: i64,
+    pub error: Option<String>,
+}
+
+/// Completion proof written with the structural embedding configuration.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CompletedSwitchRecord {
+    pub run_id: String,
+    pub committed_revision: i64,
+    pub physical_names: BTreeMap<String, String>,
+    pub old_physical_names: BTreeMap<String, String>,
+    pub caught_up_watermark: i64,
+    pub catalog_key: String,
+    pub target_dim: u32,
+    pub target_model: String,
+    pub target_query_prefix: Option<String>,
+    pub target_api_base: Option<String>,
+}
+
+impl EmbeddingGenerationState {
+    /// Replace or remove a switch journal when its revision and run still match.
+    pub async fn compare_and_set_switch_journal(
+        &self,
+        _expected_revision: i64,
+        _expected_run_id: Option<&str>,
+        _journal: Option<&SwitchJournal>,
+    ) -> Result<i64, EmbeddingGenerationError> {
+        Err(EmbeddingGenerationError::Unavailable)
+    }
+
+    /// Commit the structural values, completion proof, and GC obligation together.
+    pub async fn complete_embedding_switch(
+        &self,
+        _expected_revision: i64,
+        _journal: &SwitchJournal,
+    ) -> Result<CompletedSwitchRecord, EmbeddingGenerationError> {
+        Err(EmbeddingGenerationError::Unavailable)
+    }
+}
+
+/// The active aliases and staging collection names for the managed kinds.
+pub struct CollectionNameResolver {
+    pub active_aliases: BTreeMap<ProjectionSourceKind, String>,
+    pub physical_names: BTreeMap<ProjectionSourceKind, String>,
+}
+
+impl CollectionNameResolver {
+    pub fn for_run(_run_id: &str) -> Result<Self, EmbeddingGenerationError> {
+        Err(EmbeddingGenerationError::Unavailable)
+    }
+
+    pub fn retired_kinds() -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// One non-secret configuration override as read from the hub.
@@ -138,6 +230,8 @@ pub enum EmbeddingGenerationError {
     LeaseRenewTransient(#[source] TransactionError),
     #[error("embedding serving retarget is no longer current")]
     StaleRetarget,
+    #[error("embedding switch journal revision or run changed")]
+    SwitchJournalConflict,
     #[error("embedding serving lease duration is invalid")]
     InvalidLeaseDuration,
     #[error("embedding projection source kind is unsupported")]

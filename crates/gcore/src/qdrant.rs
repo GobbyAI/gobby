@@ -325,6 +325,30 @@ pub fn delete_collection(config: &QdrantConfig, collection: &str) -> anyhow::Res
     Ok(())
 }
 
+/// One operation in a Qdrant alias update request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasAction<'a> {
+    Create {
+        alias_name: &'a str,
+        collection_name: &'a str,
+    },
+    Delete {
+        alias_name: &'a str,
+    },
+}
+
+/// Apply all alias operations in one Qdrant request.
+pub fn update_aliases(_config: &QdrantConfig, _actions: &[AliasAction<'_>]) -> anyhow::Result<()> {
+    anyhow::bail!("Qdrant alias updates are unavailable")
+}
+
+/// Read the alias-to-physical-collection mapping.
+pub fn list_aliases(
+    _config: &QdrantConfig,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    anyhow::bail!("Qdrant alias listing is unavailable")
+}
+
 /// Lists every collection name from Qdrant in deterministic order.
 pub fn list_collections(config: &QdrantConfig) -> anyhow::Result<Vec<String>> {
     const REQUEST_PATH: &str = "/collections";
