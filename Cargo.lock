@@ -2689,6 +2689,7 @@ dependencies = [
  "axum",
  "chrono",
  "gobby-core",
+ "gobby-tasks",
  "gobby-test-support",
  "schemars",
  "serde",

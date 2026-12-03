@@ -9,9 +9,11 @@
 //! The front door's admission resolver follows the same Python function but
 //! collapses every miss into one unresolved answer on a plain client, and it sits
 //! in the daemon above this crate, so Sessions keeps its own transaction-scoped
-//! port with the outcomes its transports map.
+//! port with the outcomes its transports map. Parsing, scope and candidate reads
+//! are its own; `gobby_tasks::refs::resolve_scoped_ref` classifies the candidates.
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
+use gobby_tasks::refs::{ScopedRefResolution, resolve_scoped_ref};
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,14 +49,16 @@ pub async fn resolve_session_ref(
     if is_digits(sequence) {
         // A bare numeric ref of eight or more digits is first an ID prefix.
         if hashed.is_none() && sequence.len() >= 8 {
-            let ids = ids(
+            let by_id = classify(
                 tx,
-                r"SELECT id FROM sessions WHERE id::text LIKE $1 ESCAPE '\' LIMIT 2",
+                r"SELECT id, project_id::text FROM sessions
+                  WHERE id::text LIKE $1 ESCAPE '\' LIMIT 2",
                 &[&like_prefix(sequence)],
+                None,
             )
             .await?;
-            if let [id] = ids[..] {
-                return Ok(SessionReference::Found(id));
+            if let SessionReference::Found(_) = by_id {
+                return Ok(by_id);
             }
         }
         let Some(project) = project_id else {
@@ -64,63 +68,46 @@ pub async fn resolve_session_ref(
     }
 
     if let Some(canonical) = python_uuid(reference) {
-        if let Some(row) = tx
-            .query_opt("SELECT id FROM sessions WHERE id = $1", &[&canonical])
-            .await?
-        {
-            return Ok(SessionReference::Found(read_id(&row)?));
+        let by_id = classify(
+            tx,
+            "SELECT id, project_id::text FROM sessions WHERE id = $1",
+            &[&canonical],
+            None,
+        )
+        .await?;
+        if by_id != SessionReference::NotFound {
+            return Ok(by_id);
         }
-        let external = canonical.to_string();
-        let ids =
-            match project_id {
-                Some(project) => ids(
-                    tx,
-                    "SELECT id FROM sessions WHERE external_id = $1 AND project_id = $2 LIMIT 5",
-                    &[&external, &project],
-                )
-                .await?,
-                None => {
-                    ids(
-                        tx,
-                        "SELECT id FROM sessions WHERE external_id = $1 LIMIT 5",
-                        &[&external],
-                    )
-                    .await?
-                }
-            };
-        return Ok(one_or_ambiguous(ids));
+        return classify(
+            tx,
+            "SELECT id, project_id::text FROM sessions
+             WHERE external_id = $1 AND ($2::uuid IS NULL OR project_id = $2) LIMIT 5",
+            &[&canonical.to_string(), &project_id],
+            project_id,
+        )
+        .await;
     }
 
     let prefix = like_prefix(reference);
-    let ids_by_prefix = ids(
+    let by_id = classify(
         tx,
-        r"SELECT id FROM sessions WHERE id::text LIKE $1 ESCAPE '\' LIMIT 5",
+        r"SELECT id, project_id::text FROM sessions
+          WHERE id::text LIKE $1 ESCAPE '\' LIMIT 5",
         &[&prefix],
+        None,
     )
     .await?;
-    if !ids_by_prefix.is_empty() {
-        return Ok(one_or_ambiguous(ids_by_prefix));
+    if by_id != SessionReference::NotFound {
+        return Ok(by_id);
     }
-    let ids = match project_id {
-        Some(project) => {
-            ids(
-                tx,
-                r"SELECT id FROM sessions
-                  WHERE external_id LIKE $1 ESCAPE '\' AND project_id = $2 LIMIT 5",
-                &[&prefix, &project],
-            )
-            .await?
-        }
-        None => {
-            ids(
-                tx,
-                r"SELECT id FROM sessions WHERE external_id LIKE $1 ESCAPE '\' LIMIT 5",
-                &[&prefix],
-            )
-            .await?
-        }
-    };
-    Ok(one_or_ambiguous(ids))
+    classify(
+        tx,
+        r"SELECT id, project_id::text FROM sessions
+          WHERE external_id LIKE $1 ESCAPE '\' AND ($2::uuid IS NULL OR project_id = $2) LIMIT 5",
+        &[&prefix, &project_id],
+        project_id,
+    )
+    .await
 }
 
 /// Python's `^(?P<project>[^#\s].*)#(?P<seq>[0-9]+)$` under `fullmatch`: the
@@ -199,38 +186,45 @@ async fn by_sequence(
     let Ok(sequence) = sequence.parse::<i64>() else {
         return Ok(SessionReference::NotFound);
     };
-    let row = tx
-        .query_opt(
-            "SELECT id FROM sessions WHERE project_id = $1 AND seq_num = $2::bigint LIMIT 1",
-            &[&project, &sequence],
-        )
-        .await?;
-    Ok(match row {
-        Some(row) => SessionReference::Found(read_id(&row)?),
-        None => SessionReference::NotFound,
-    })
+    classify(
+        tx,
+        "SELECT id, project_id::text FROM sessions
+         WHERE project_id = $1 AND seq_num = $2::bigint LIMIT 1",
+        &[&project, &sequence],
+        Some(project),
+    )
+    .await
 }
 
-async fn ids(
+/// Read candidate `(id, project)` rows and classify them with the shared scoped
+/// resolver. A candidate outside `project` is a miss, as Python's scoped queries
+/// never see it.
+async fn classify(
     tx: &Transaction<'_>,
     statement: &str,
     params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
-) -> Result<Vec<Uuid>, TransactionError> {
-    tx.query(statement, params)
+    project: Option<Uuid>,
+) -> Result<SessionReference, TransactionError> {
+    let candidates = tx
+        .query(statement, params)
         .await?
         .iter()
-        .map(read_id)
-        .collect()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<Result<Vec<(Uuid, String)>, RowError>>()?;
+    let project = project.map(|project| project.to_string());
+    Ok(
+        match resolve_scoped_ref(candidates, project.as_deref(), |(_, project)| project) {
+            ScopedRefResolution::Found((id, _)) => SessionReference::Found(id),
+            ScopedRefResolution::NotFound | ScopedRefResolution::OutsideProject => {
+                SessionReference::NotFound
+            }
+            ScopedRefResolution::Ambiguous(rows) => {
+                SessionReference::Ambiguous(rows.into_iter().map(|(id, _)| id).collect())
+            }
+        },
+    )
 }
 
 fn read_id(row: &tokio_postgres::Row) -> Result<Uuid, TransactionError> {
     Ok(row.try_get(0).map_err(RowError::from)?)
-}
-
-fn one_or_ambiguous(mut ids: Vec<Uuid>) -> SessionReference {
-    match ids.len() {
-        0 => SessionReference::NotFound,
-        1 => SessionReference::Found(ids.remove(0)),
-        _ => SessionReference::Ambiguous(ids),
-    }
 }
