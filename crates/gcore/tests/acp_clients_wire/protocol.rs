@@ -1026,6 +1026,8 @@ replies = {
     "message": {"code": -32020, "message": "denied " + secret},
     "missing": {"code": -32021, "data": secret},
     "nested": {"code": -32022, "message": {"detail": secret}},
+    "missing_key": {"code": -32023, secret: 1},
+    "nested_key": {"code": -32024, "message": {secret: "detail"}},
 }
 for line in sys.stdin:
     request = json.loads(line)
@@ -1043,6 +1045,8 @@ for line in sys.stdin:
         ("message", -32020, "denied [REDACTED]"),
         ("missing", -32021, "{'code': -32021, 'data': '[REDACTED]'}"),
         ("nested", -32022, "{'detail': '[REDACTED]'}"),
+        ("missing_key", -32023, "{'code': -32023, '[REDACTED]': 1}"),
+        ("nested_key", -32024, "{'[REDACTED]': 'detail'}"),
     ];
     for (shape, code, text) in expected {
         for failing in ["initialize", "session/prompt"] {

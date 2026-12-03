@@ -37,6 +37,8 @@ pub(crate) fn redact<S: AsRef<str>>(text: &str, credentials: &[S]) -> String {
     text
 }
 
+/// Diagnostic copy of a provider value with credentials redacted from every string,
+/// object keys included. Provider wire values are never passed through it.
 pub(crate) fn redact_json<S: AsRef<str>>(value: &Value, credentials: &[S]) -> Value {
     match value {
         Value::String(text) => Value::String(redact(text, credentials)),
@@ -48,15 +50,15 @@ pub(crate) fn redact_json<S: AsRef<str>>(value: &Value, credentials: &[S]) -> Va
         ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(key, item)| (key.clone(), redact_json(item, credentials)))
+                .map(|(key, item)| (redact(key, credentials), redact_json(item, credentials)))
                 .collect::<Map<_, _>>(),
         ),
         other => other.clone(),
     }
 }
 
-/// Python `repr()` of a provider value with credentials redacted. Each string is
-/// redacted before repr escapes its quotes and backslashes, so an escaped
+/// Python `repr()` of a provider value with credentials redacted. Each string,
+/// object keys included, is redacted before repr escapes its quotes and backslashes, so an escaped
 /// credential cannot survive; the text is redacted again after formatting.
 pub(crate) fn redacted_repr<S: AsRef<str>>(value: &Value, credentials: &[S]) -> String {
     let shown = super::content::py_repr(&redact_json(value, credentials));
