@@ -956,3 +956,45 @@ async fn bridged_failed_public_welcome_write_closes_leg_and_disconnects() {
     );
     assert!(fixture.events.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn bridged_shutdown_closes_both_sides_before_and_after_welcome() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    let (mut connected_public, mut connected_leg) = fixture.keyed(false).await;
+    assert_eq!(
+        connected_public.text("connect callback reply").await,
+        CONNECTED_REPLY
+    );
+    assert_eq!(
+        fixture.events.try_recv(),
+        Ok(BridgeEvent::Connected(fixture_caller()))
+    );
+    let (mut pending_public, mut pending_leg) = fixture.keyed_before_welcome().await;
+
+    fixture.bridge.shutdown(2).await;
+    let expected = Message::Close(Some(CloseFrame {
+        code: CloseCode::Away,
+        reason: "Server shutting down".into(),
+    }));
+    assert_eq!(
+        connected_public.next("connected public shutdown").await,
+        expected
+    );
+    assert_eq!(connected_leg.next("connected leg shutdown").await, expected);
+    assert_eq!(
+        pending_public.next("pre-welcome public shutdown").await,
+        expected
+    );
+    assert_eq!(pending_leg.next("pre-welcome leg shutdown").await, expected);
+    for _ in 0..2 {
+        assert_eq!(
+            fixture.events.try_recv(),
+            Ok(BridgeEvent::Disconnected(
+                WsDisconnectReason::DaemonShutdown
+            ))
+        );
+    }
+    assert!(fixture.events.try_recv().is_err());
+}

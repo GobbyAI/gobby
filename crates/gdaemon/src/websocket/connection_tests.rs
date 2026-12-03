@@ -653,7 +653,7 @@ mod leg_free {
     use futures_util::{SinkExt, StreamExt};
     use gobby_core::family::websocket::WsFamilyPorts;
     use gobby_terminals::write_api::TokenSlot;
-    use tokio::io::{DuplexStream, duplex};
+    use tokio::io::{AsyncReadExt, DuplexStream, duplex};
     use tokio::net::TcpListener;
     use tokio::sync::watch;
     use tokio::task::JoinHandle;
@@ -829,7 +829,12 @@ mod leg_free {
             "wire ping arrived early"
         );
         advance(Duration::from_secs(1)).await;
-        assert!(matches!(read(&mut client).await, Message::Ping(_)));
+        // Read the wire ping without letting the WebSocket client queue a pong.
+        let mut ping = [0; 2];
+        step(client.get_mut().read_exact(&mut ping), "wire ping arrives")
+            .await
+            .expect("read empty ping frame");
+        assert_eq!(ping, [0x89, 0x00]);
         advance(PING_TIMEOUT - Duration::from_secs(1)).await;
         assert!(
             poll!(pin!(client.next())).is_pending(),
@@ -917,7 +922,7 @@ mod leg_free {
             read_json(&mut client).await,
             json!({"type": "subscribe_success", "events": ["terminal_output"]})
         );
-        let ignored = json!({"type": "task_event", "task_id": "fixture"});
+        let ignored = json!({"type": "terminal_event", "terminal_id": "fixture"});
         let eligible = json!({"type": "terminal_output", "terminal_id": "fixture"});
         native
             .commit_publish(

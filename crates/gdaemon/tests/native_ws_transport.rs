@@ -1918,6 +1918,11 @@ pub(super) struct SeamBridge {
 }
 
 impl SeamBridge {
+    pub(super) async fn shutdown(&self, connections: usize) {
+        wait_connections(&self.h.broker, connections).await;
+        within("WebSocket runtime stops", self.h.native.shutdown()).await;
+    }
+
     pub(super) async fn start(door: impl FnOnce(NativeWs, SocketAddr) -> FrontDoor) -> Self {
         let (backend, legs) = stub_bridge().await;
         let mut h = Harness::serve(backend, legs).await;

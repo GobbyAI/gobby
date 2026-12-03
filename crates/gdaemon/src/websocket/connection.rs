@@ -19,15 +19,7 @@ enum Phase {
     #[default]
     Running,
     Deactivating,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reached once NativeWs shutdown runs it")
-    )]
     Closing,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reached once NativeWs shutdown runs it")
-    )]
     Finished,
 }
 
@@ -58,10 +50,6 @@ impl ConnectionRuntime {
         Scheduler::new(self.durable.clone())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "NativeWs shutdown is not wired yet")
-    )]
     pub(super) async fn shutdown(&self, deactivate: impl Future<Output = ()>) {
         let mut state = self.state.subscribe();
         let started = self.state.send_if_modified(|state| {
@@ -122,38 +110,38 @@ impl Connection {
         &self.context
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the bridged transport reads its welcome in run_with"
-        )
-    )]
     pub(super) async fn run(
         self,
         welcome: WsFrame,
         writer_done: impl Future,
         drive: impl for<'a> FnOnce(&'a mut Scheduler) -> BoxFut<'a, ()>,
     ) {
-        self.run_with(writer_done, move |scheduler, greeting| {
-            // The drive's future is polled only once the welcome was written.
-            let drive = drive(scheduler);
-            Box::pin(async move {
-                if greeting.send(welcome).await {
-                    drive.await;
-                }
-            })
-        })
+        self.run_with(
+            &mut (),
+            writer_done,
+            move |(), scheduler, greeting| {
+                // The drive is polled only once the welcome was written.
+                let drive = drive(scheduler);
+                Box::pin(async move {
+                    if greeting.send(welcome).await {
+                        drive.await;
+                    }
+                })
+            },
+            |()| Box::pin(std::future::ready(())),
+        )
         .await;
     }
 
     /// Runs an enrolled connection whose drive obtains the welcome itself. The connect
     /// hooks run only once [`Welcome::send`] reaches the socket; a drive that returns
     /// without sending it ends the connection with its disconnect hooks alone.
-    pub(super) async fn run_with(
+    pub(super) async fn run_with<T>(
         mut self,
+        io: &mut T,
         writer_done: impl Future,
-        drive: impl for<'a> FnOnce(&'a mut Scheduler, Welcome<'a>) -> BoxFut<'a, ()>,
+        drive: impl for<'a> FnOnce(&'a mut T, &'a mut Scheduler, Welcome<'a>) -> BoxFut<'a, ()>,
+        shutdown_io: impl for<'a> FnOnce(&'a mut T) -> BoxFut<'a, ()>,
     ) {
         let mut state = self.runtime.state.subscribe();
         let mut scheduler = self.runtime.scheduler();
@@ -161,12 +149,12 @@ impl Connection {
             biased;
             _ = state.wait_for(|state| matches!(state.phase, Phase::Closing | Phase::Finished)) => true,
             _ = writer_done => false,
-            _ = drive(&mut scheduler, Welcome { connection: &self }) => false,
+            _ = drive(io, &mut scheduler, Welcome { connection: &self }) => false,
         };
         if shutdown_close {
             let close = self.context.sender.close(1001, SHUTDOWN.into());
             scheduler.cancel().await;
-            let _ = close.await;
+            let _ = tokio::join!(close, shutdown_io(io));
         } else {
             self.broker.disconnect(&self.registration);
             scheduler.cancel().await;
