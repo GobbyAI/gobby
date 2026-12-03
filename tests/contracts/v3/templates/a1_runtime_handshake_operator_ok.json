@@ -45,7 +45,9 @@
     "/response/body/grant/capabilities/postgres/valid_until",
     "/response/body/grant/issued_at",
     "/response/body/grant/expires_at",
-    "/response/body/grant/schema_identity"
+    "/response/body/grant/schema_identity/latest_version",
+    "/response/body/grant/schema_identity/latest_checksum",
+    "/response/body/grant/schema_identity/assets_root_hash"
   ],
   "normalizers": {
     "/response/body/grant/capabilities/postgres/role_name": "alias",
