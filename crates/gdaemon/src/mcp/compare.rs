@@ -11,6 +11,7 @@ use gobby_core::mcp::ToolContext;
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use crate::front_door::compare::{CompareLog, Outcome, Record};
 
@@ -191,7 +192,7 @@ impl CompareBackend {
 
     pub(super) async fn rest(
         &self,
-        tools: &NativeTools,
+        tools: &Arc<NativeTools>,
         proxy: &ProxyBackend,
         leg: RestLeg<'_>,
     ) -> RestAnswer {
@@ -200,7 +201,7 @@ impl CompareBackend {
             _ => &REST_CALL,
         };
         let completion = RestCompletion {
-            compare: self,
+            deadline: proxy.client().call_deadline(leg.proxy.timeout),
             tools,
             decided: leg.proxy.call,
             intent: leg.intent,
@@ -211,13 +212,15 @@ impl CompareBackend {
 
     pub(super) async fn mcp<E>(
         &self,
-        tools: &NativeTools,
+        tools: &Arc<NativeTools>,
         proxy: &ProxyBackend,
         leg: McpLeg<'_>,
         effect: E,
     ) -> Option<McpAnswer> {
         let (context, call) = (leg.proxy.context, leg.proxy.call);
-        let deadline = leg.limit.map(|limit| tokio::time::Instant::now() + limit);
+        let deadline = leg.limit.map(|limit| Instant::now() + limit);
+        let endpoint_deadline = proxy.client().call_deadline(leg.proxy.timeout);
+        let shadow_deadline = deadline.map_or(endpoint_deadline, |end| end.min(endpoint_deadline));
         let send = proxy.call(leg.proxy);
         let reply = match deadline {
             Some(end) => tokio::time::timeout_at(end, send).await.ok()?,
@@ -232,22 +235,15 @@ impl CompareBackend {
                 })
                 .is_ok()
         {
-            let observe = self.shadow(
+            Self::shadow(
                 tools,
                 scope,
                 call,
                 leg.intent,
                 &dispatched.result,
+                shadow_deadline,
                 &MCP_CALL,
             );
-            match deadline {
-                Some(end) => {
-                    if tokio::time::timeout_at(end, observe).await.is_err() {
-                        self.record(&MCP_CALL, None, Some(&dispatched.result));
-                    }
-                }
-                None => observe.await,
-            }
         }
         drop(effect);
         let (answer, tool_result) = self
@@ -278,14 +274,14 @@ impl CompareBackend {
         )
     }
 
-    async fn shadow(
-        &self,
-        tools: &NativeTools,
+    fn shadow(
+        tools: &Arc<NativeTools>,
         scope: &AuthorizedScope,
         call: &CanonicalCall,
         intent: Option<&str>,
         python: &Value,
-        ledger: &Ledger,
+        deadline: Instant,
+        ledger: &'static Ledger,
     ) {
         if !tools
             .registry()
@@ -300,19 +296,37 @@ impl CompareBackend {
             intent: intent.map(str::to_owned),
             ..ToolContext::default()
         };
-        let native = match intercept::invoke(
-            tools.registry(),
-            &call.server,
-            &call.tool,
-            tool_context,
-            Value::Object(call.arguments.clone()),
-            None,
-        )
-        .await
-        {
-            Invoked::Dispatched(result) | Invoked::Refused(result) => result,
-        };
-        self.record(ledger, Some(&native), Some(python));
+        let tools = Arc::clone(tools);
+        let call = call.clone();
+        let python = python.clone();
+        // The caller owns only the endpoint's result. The read-only observation ends
+        // independently at the existing call deadline and logs its own outcome.
+        drop(tokio::spawn(async move {
+            let Some(compare) = &tools.compare else {
+                return;
+            };
+            let native = if Instant::now() < deadline {
+                tokio::time::timeout_at(
+                    deadline,
+                    intercept::invoke(
+                        tools.registry(),
+                        &call.server,
+                        &call.tool,
+                        tool_context,
+                        Value::Object(call.arguments),
+                        None,
+                    ),
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
+            let result = native.as_ref().map(|invoked| match invoked {
+                Invoked::Dispatched(value) | Invoked::Refused(value) => value,
+            });
+            compare.record(ledger, result, Some(&python));
+        }));
     }
 
     async fn finish(
@@ -388,11 +402,11 @@ struct ServedCall<'a> {
 }
 
 struct RestCompletion<'a> {
-    compare: &'a CompareBackend,
-    tools: &'a NativeTools,
+    deadline: Instant,
+    tools: &'a Arc<NativeTools>,
     decided: &'a CanonicalCall,
     intent: Option<&'a str>,
-    ledger: &'a Ledger,
+    ledger: &'static Ledger,
 }
 
 impl PostDispatch for RestCompletion<'_> {
@@ -408,16 +422,15 @@ impl PostDispatch for RestCompletion<'_> {
     fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
         Box::pin(async move {
             if input.scope.check_dispatched(&input.dispatched_pair).is_ok() {
-                self.compare
-                    .shadow(
-                        self.tools,
-                        input.scope,
-                        self.decided,
-                        self.intent,
-                        &input.result,
-                        self.ledger,
-                    )
-                    .await;
+                CompareBackend::shadow(
+                    self.tools,
+                    input.scope,
+                    self.decided,
+                    self.intent,
+                    &input.result,
+                    self.deadline,
+                    self.ledger,
+                );
             }
             self.tools.post_dispatch().complete(input).await
         })
