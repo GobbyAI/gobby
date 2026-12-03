@@ -693,18 +693,14 @@ impl CallEntry {
     /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
     /// handler is given the authorized scope's session and dispatch project when the call
     /// carries a scope, else the context's pair, and that pair is what completion checks.
-    /// The post-dispatch hook runs only for a call past Python's own argument check.
+    /// Its principal is the one the `/mcp` intercept gives for the same authority. The
+    /// post-dispatch hook runs only for a call past Python's own argument check.
     async fn native(&self, context: &CallContext, leg: NativeLeg<'_>) -> Value {
-        let (session_id, project_id) = match context.authorized_scope.get() {
-            Some(scope) => (
-                scope.session_id().map(str::to_owned),
-                scope.dispatch_project_id().map(str::to_owned),
-            ),
-            None => (Some(context.session_id.clone()), context.project_id.clone()),
-        };
+        let (session_id, project_id) = intercept::handler_pair(context);
         let tool_context = ToolContext {
             session_id: session_id.clone(),
             project_id: project_id.clone(),
+            principal: intercept::handler_principal(context),
             intent: leg.intent.map(str::to_owned),
             ..ToolContext::default()
         };

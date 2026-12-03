@@ -46,6 +46,7 @@ use gobby_core::tool_error_text::extract_error_snippet;
 use gobby_core::tool_results::config::OffloadConfig;
 use gobby_core::tool_results::envelope::{Serialized, too_large_envelope};
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::InternalCaller;
@@ -80,6 +81,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::fixture_database::migrated_database;
 use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION, FixedKey, auth};
+use crate::mcp_mount::CLASS_A_USER;
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 /// The Native fixture server and the Proxy fixture server, which has no entry.
@@ -128,6 +130,8 @@ struct Log {
     relays: Mutex<Vec<(String, String, String)>>,
     handed: Mutex<Vec<Handed>>,
     intents: Mutex<Vec<Option<String>>>,
+    /// The principal each Native handler was given.
+    principals: Mutex<Vec<Option<String>>>,
     /// Each server a native list observed, with the session it was observed for.
     listed: Mutex<Vec<(String, String)>>,
     leases: AtomicUsize,
@@ -169,6 +173,11 @@ impl Log {
     /// The intent each Native dispatch's tool context carried.
     fn intents(&self) -> Vec<Option<String>> {
         self.intents.lock().expect("the intent log").clone()
+    }
+
+    /// The principal each Native dispatch's tool context carried.
+    fn principals(&self) -> Vec<Option<String>> {
+        self.principals.lock().expect("the principal log").clone()
     }
 
     fn phases(&self) -> Vec<String> {
@@ -428,10 +437,18 @@ async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
 // ---------------------------------------------------------------------------------------
 // The Native fixture tools.
 
-struct Family(Arc<Log>);
+/// The Native fixture tools, with [`CONFIG_WRITE`] among them when the flag is set.
+struct Family(Arc<Log>, bool);
+
+/// The synthetic configuration write a configuring fixture adds to the Native server.
+const CONFIG_WRITE: &str = "config_write";
 
 impl Family {
-    fn tool(log: &Arc<Log>, name: &'static str, answer: fn(&Value) -> Value) -> ToolDefinition {
+    fn tool(
+        log: &Arc<Log>,
+        name: &'static str,
+        answer: fn(&Value, Option<&str>) -> Value,
+    ) -> ToolDefinition {
         let log = Arc::clone(log);
         ToolDefinition::new(
             name,
@@ -447,10 +464,30 @@ impl Family {
                     .lock()
                     .expect("the intent log")
                     .push(context.intent.clone());
-                let result = answer(&arguments);
+                log.principals
+                    .lock()
+                    .expect("the principal log")
+                    .push(context.principal.clone());
+                let result = answer(&arguments, context.principal.as_deref());
                 async move { Ok(result) }
             },
         )
+    }
+}
+
+/// A synthetic configuration write gated as ruling B1a gates the native one: it writes
+/// only for the operator principal and otherwise answers the forbidden refusal Python's
+/// configuration errors carry for a 403 (`src/gobby/config/values.py:96-109`).
+fn config_write(principal: Option<&str>) -> Value {
+    if principal == Some("operator") {
+        json!({"success": true, "written": true})
+    } else {
+        json!({"error": {
+            "code": "forbidden",
+            "message": "Only the operator may modify daemon configuration",
+            "path": [],
+            "retryable": false,
+        }})
     }
 }
 
@@ -463,19 +500,26 @@ impl ToolFamily for Family {
                 Family::tool(
                     &self.0,
                     "native_tool",
-                    |arguments| json!({"success": true, "echo": arguments}),
+                    |arguments, _| json!({"success": true, "echo": arguments}),
                 ),
                 Family::tool(
                     &self.0,
                     "large_tool",
-                    |_| json!({"success": true, "text": "x".repeat(LARGE)}),
+                    |_, _| json!({"success": true, "text": "x".repeat(LARGE)}),
                 ),
                 Family::tool(
                     &self.0,
                     "failing_tool",
-                    |_| json!({"success": false, "error": "fixture failure", "code": 7}),
+                    |_, _| json!({"success": false, "error": "fixture failure", "code": 7}),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(self.1.then(|| {
+                Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
+                    config_write(principal)
+                })
+            }))
+            .collect(),
         )
     }
 }
@@ -600,6 +644,26 @@ impl Hub {
             .expect("store the config value");
     }
 
+    /// Seeds user [`CLASS_A_USER`] with a live class A session for cookie `token`.
+    fn class_a_session(&self, token: &str) {
+        let mut client =
+            connect_readwrite_without_grant(self.run.url()).expect("connect the run database");
+        client
+            .execute(
+                "INSERT INTO users (id, email, name, password_hash) \
+                 VALUES ($1::text::uuid, 'rest@example.test', 'Fixture', 'fixture')",
+                &[&CLASS_A_USER],
+            )
+            .expect("insert the user");
+        client
+            .execute(
+                "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) \
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
+                &[&CLASS_A_USER, &token_hash(token)],
+            )
+            .expect("insert the session row");
+    }
+
     /// The `open_tool_errors` each session carries, by session.
     fn open_tool_errors(&self) -> Vec<Vec<String>> {
         self.rows(
@@ -652,15 +716,17 @@ fn agent_bearer(key: &[u8; 32]) -> String {
     format!("Bearer {token}")
 }
 
-/// A front door over `python` under `mount`, or with no gateway at all for `None`.
+/// A front door over `python` under `mount`, or with no gateway at all for `None`, verifying
+/// class A cookies with `cookies` when given.
 fn door_over(
     python: SocketAddr,
     context: Option<gobby_core::family::FamilyContext>,
     mount: Option<GatewayMount>,
     home: &tempfile::TempDir,
+    cookies: Option<Arc<SessionCookieVerifier>>,
 ) -> FrontDoor {
     let base = FrontDoorState::new(python, BackendState::Down, auth(Arc::new(FixedKey(KEY))));
-    let state = match context {
+    let mut state = match context {
         Some(context) => FrontDoorState {
             context: Arc::new(context),
             ..base
@@ -669,6 +735,9 @@ fn door_over(
     }
     .with_credential_home(home.path().to_owned())
     .with_agent_authority(Arc::new(EveryAgentLive));
+    if let Some(cookies) = cookies {
+        state = state.with_session_cookies(cookies);
+    }
     let families = match mount {
         Some(mount) => mount.families(FAMILIES),
         None => FAMILIES.to_vec(),
@@ -698,19 +767,26 @@ impl Fixture {
     }
 
     async fn mounted(hub: &Hub, mount: GatewayMount) -> Self {
-        Self::built(hub, mount, None).await
+        Self::built(hub, mount, None, false).await
     }
 
     /// The native mount with the endpoint client's `slack` over a call's tool timeout and
     /// `route` deadline scaled down from 5 s and 30 s.
     async fn scaled(hub: &Hub, slack: Duration, route: Duration) -> Self {
-        Self::built(hub, GatewayMount::Native, Some((slack, route))).await
+        Self::built(hub, GatewayMount::Native, Some((slack, route)), false).await
+    }
+
+    /// The native mount with [`CONFIG_WRITE`] compiled Native and class A cookies verified
+    /// against the hub.
+    async fn configuring(hub: &Hub) -> Self {
+        Self::built(hub, GatewayMount::Native, None, true).await
     }
 
     async fn built(
         hub: &Hub,
         mount: GatewayMount,
         deadlines: Option<(Duration, Duration)>,
+        config_write: bool,
     ) -> Self {
         let log = Arc::new(Log::default());
         let worker = Worker {
@@ -720,9 +796,11 @@ impl Fixture {
         };
         let (driver, client) = worker.generation(7);
         let (publish, current) = watch::channel(Some(client));
-        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log)))])
+        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log), config_write))])
             .expect("the fixture family composes");
-        let entries = ["native_tool", "large_tool", "failing_tool"]
+        let entries = ["native_tool", "large_tool", "failing_tool", CONFIG_WRITE]
+            .into_iter()
+            .filter(|tool| config_write || *tool != CONFIG_WRITE)
             .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
@@ -765,7 +843,13 @@ impl Fixture {
         let context = handles.install(extensions, mount, no_node_name()).await;
         let home = credential_home();
         Self {
-            door: door_over(address, Some(context), Some(mount), &home),
+            door: door_over(
+                address,
+                Some(context),
+                Some(mount),
+                &home,
+                config_write.then(|| Arc::new(SessionCookieVerifier::new(Arc::clone(&hub.pool)))),
+            ),
             python: address,
             log,
             worker,
@@ -1086,7 +1170,7 @@ fn the_proxy_mount_answers_the_five_routes_as_a_door_without_the_gateway() {
     hub.runtime.block_on(async {
         let fixture = Fixture::mounted(&hub, GatewayMount::Proxy).await;
         let home = credential_home();
-        let bare = door_over(fixture.python, None, None, &home);
+        let bare = door_over(fixture.python, None, None, &home, None);
         let requests = [
             Req::get("/api/mcp/tools"),
             Req::call(REMOTE, "remote_tool", json!({})),
@@ -1942,6 +2026,67 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
                 json!({"a": 1})
             )]
         );
+    });
+}
+
+/// A native configuration write over REST runs for an API key and for a class A cookie,
+/// each through the real front door: both reach the Native handler as the operator, the
+/// callers Python's request principal reads as the operator
+/// (`src/gobby/servers/auth_service.py:578-595`, ruling B1a).
+#[test]
+fn a_rest_config_write_runs_for_an_api_key_and_a_class_a_cookie_as_the_operator() {
+    // A fixed fixture value with no secret in it.
+    let token = "class-a-rest-fixture-".repeat(3);
+    let hub = Hub::start();
+    hub.class_a_session(&token);
+    hub.runtime.block_on(async {
+        let fixture = Fixture::configuring(&hub).await;
+        let by_key = fixture
+            .send(&Req::call(NATIVE, CONFIG_WRITE, json!({})))
+            .await;
+        let by_cookie = fixture
+            .send(
+                &Req::call(NATIVE, CONFIG_WRITE, json!({}))
+                    .without("authorization")
+                    .set("cookie", &format!("gobby_session={token}")),
+            )
+            .await;
+        let written = ok(json!({"success": true, "written": true}));
+        assert_eq!((by_key, by_cookie), (written.clone(), written));
+        assert_eq!(
+            fixture.log.principals(),
+            [Some("operator".to_owned()), Some("operator".to_owned())]
+        );
+    });
+}
+
+/// Every other caller keeps no principal on REST. An agent bearer's call reaches the Native
+/// handler with none, so the configuration write refuses it. A break-glass caller has no
+/// authority and is relayed whole, so no handler runs.
+#[test]
+fn a_rest_config_write_from_an_agent_or_an_authority_less_caller_has_no_principal() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::configuring(&hub).await;
+        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+        let mut decided = allow(NATIVE, CONFIG_WRITE, json!({}), json!({}));
+        decided["effective_session_id"] = json!(AGENT_SESSION);
+        fixture.decide(decided);
+        let by_agent = fixture
+            .send(&Req::per_tool(NATIVE, CONFIG_WRITE, json!({})).agent())
+            .await;
+        assert_eq!(by_agent.body["error"]["code"], "forbidden", "{by_agent:?}");
+        assert_eq!(fixture.log.principals(), [None]);
+
+        let break_glass = Req::call(NATIVE, CONFIG_WRITE, json!({}))
+            .without("authorization")
+            .set("x-gobby-break-glass", BREAK_GLASS);
+        let relayed_whole = fixture.send(&break_glass).await;
+        assert_eq!(
+            relayed_whole,
+            relayed(&break_glass.method, &break_glass.target)
+        );
+        assert_eq!(fixture.log.principals(), [None], "no further dispatch");
     });
 }
 
