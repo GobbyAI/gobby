@@ -10,7 +10,7 @@ use super::fixtures::{Fixture, python};
 
 const SKIP_VERSION_CHECK: &str = "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK";
 const PROBE_SCRIPT: &str = r#"
-import json, pathlib, sys, time
+import json, os, pathlib, signal, sys, time
 
 root = pathlib.Path(__file__).parent
 order = root / "launch-order"
@@ -19,7 +19,12 @@ with order.open("a") as log:
 
 if sys.argv[1:] == ["-v"]:
     response = (root / "probe-response").read_text()
-    if response == "slow":
+    if response in {"slow", "term-resistant", "term-resistant-output"}:
+        if response.startswith("term-resistant"):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            (root / "probe-pid").write_text(str(os.getpid()))
+        if response == "term-resistant-output":
+            print("2.0.0 (Claude Code)", flush=True)
         time.sleep(4)
         (root / "slow-probe-finished").touch()
     elif response == "fail":
@@ -30,6 +35,14 @@ if sys.argv[1:] == ["-v"]:
 
 request = json.loads(sys.stdin.readline())
 assert request["request"]["subtype"] == "initialize"
+probe_pid = root / "probe-pid"
+if probe_pid.exists():
+    try:
+        os.kill(int(probe_pid.read_text()), 0)
+    except ProcessLookupError:
+        (root / "probe-reap-state").write_text("reaped")
+    else:
+        (root / "probe-reap-state").write_text("still present")
 print(json.dumps({"type": "control_response", "response": {
     "subtype": "success", "request_id": request["request_id"], "response": {},
 }}), flush=True)
@@ -182,4 +195,26 @@ async fn claude_version_probe_times_out_before_initialization() {
     );
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert!(!fixture.root.join("slow-probe-finished").exists());
+}
+
+#[tokio::test]
+async fn claude_version_probe_kills_and_reaps_a_term_resistant_child() {
+    for response in ["term-resistant", "term-resistant-output"] {
+        let (fixture, options) = probe_fixture(response);
+        complete_session(options).await;
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("launch-order")).unwrap(),
+            "probe\nsession\n",
+            "{response}"
+        );
+        assert!(
+            !fixture.root.join("slow-probe-finished").exists(),
+            "{response}: expected the probe to be killed before its natural exit"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("probe-reap-state")).unwrap(),
+            "reaped",
+            "{response}"
+        );
+    }
 }

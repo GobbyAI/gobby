@@ -370,6 +370,12 @@ mod tests {
     }
 
     #[test]
+    fn version_parsing_keeps_the_documented_cpython_digit_limit_difference() {
+        let output = format!("1.{}.0", "9".repeat(4_301));
+        assert_eq!(unsupported_version(&output), Some(output.as_str()));
+    }
+
+    #[test]
     fn batch_cli_detection_matches_sdk_segments() {
         assert!(is_windows_batch_cli(OsStr::new(r"C:\npm\claude.CMD")));
         assert!(is_windows_batch_cli(OsStr::new("dir/claude.bat. ")));
