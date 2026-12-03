@@ -2,6 +2,8 @@
 
 use serde_json::{Map, Value, json};
 
+use super::filesystem::Root;
+
 const SESSION_CAPABILITY_KEYS: [(&str, &str); 5] = [
     ("list", "list"),
     ("resume", "resume"),
@@ -57,6 +59,9 @@ pub(crate) struct SessionState {
     pub(crate) session_cwd: Option<String>,
     /// Requested additional directories the provider accepted with the session.
     pub(crate) accepted_additional: Vec<String>,
+    /// `session_cwd` and `accepted_additional`, pinned when the session was entered.
+    pub(crate) cwd_root: Option<Root>,
+    pub(crate) additional_roots: Vec<Root>,
 }
 
 impl SessionState {
@@ -128,16 +133,30 @@ impl SessionState {
             })
             .cloned()
             .collect();
+        self.cwd_root = None;
+        self.additional_roots.clear();
+    }
+
+    /// Pin the entered session's scope. Directories it did not accept are dropped.
+    pub(crate) fn pin_session(&mut self, cwd: Option<Root>, requested: Vec<(String, Root)>) {
+        self.cwd_root = cwd;
+        self.additional_roots = requested
+            .into_iter()
+            .filter(|(directory, _)| self.accepted_additional.contains(directory))
+            .map(|(_, root)| root)
+            .collect();
     }
 
     pub(crate) fn clear_session(&mut self) {
         self.session_id = None;
         self.accepted_additional.clear();
+        self.additional_roots.clear();
     }
 
     pub(crate) fn reset(&mut self) {
         self.clear_session();
         self.session_cwd = None;
+        self.cwd_root = None;
         self.agent_capabilities = Map::new();
         self.session_capabilities = [false; 5];
     }

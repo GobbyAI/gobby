@@ -10,6 +10,7 @@ use super::content::{extract_text, normalize_prompt_blocks};
 use super::diagnostics::{
     credential_values, diagnostic_excerpt, initialize_diagnostic, redacted_repr,
 };
+use super::filesystem::{Root, admit_root};
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
 use super::transport::{LineReader, ShutdownStep, StderrDrain, Writer, stop_ladder};
@@ -22,6 +23,24 @@ const PROMPT_TIMEOUT_ENV_GROK: &str = "GOBBY_GROK_ACP_PROMPT_TIMEOUT_SECONDS";
 
 fn lossy(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// Pin each value that names a local path, on the blocking pool. A failed worker is an
+/// error, because an empty list would widen the scope to the session cwd.
+async fn admit_roots(values: Vec<String>) -> Result<Vec<(String, Root)>, ClientError> {
+    tokio::task::spawn_blocking(move || {
+        values
+            .into_iter()
+            .filter_map(|value| admit_root(&value).map(|root| (value, root)))
+            .collect()
+    })
+    .await
+    .map_err(|error| ClientError::Launch(format!("filesystem worker failed: {error}")))
+}
+
+async fn admit_cwd(cwd: Option<String>) -> Result<Option<Root>, ClientError> {
+    let admitted = admit_roots(cwd.into_iter().collect()).await?;
+    Ok(admitted.into_iter().next().map(|(_, root)| root))
 }
 
 impl AcpClient {
@@ -42,6 +61,10 @@ impl AcpClient {
             let plan = plan_launch(&options, &callbacks).await?;
             // Dropped on every early return or cancelled start, which runs it once.
             let sandbox_cleanup = plan.sandbox_cleanup;
+            // Pinned before the provider runs, so it cannot choose what they name.
+            let caller_roots =
+                admit_roots(options.roots.iter().map(|root| lossy(root)).collect()).await?;
+            let cwd_root = admit_cwd(options.cwd.to_str().map(str::to_owned)).await?;
             let mut process = super::supervisor::launch(
                 &options.supervisor,
                 &plan.argv,
@@ -69,7 +92,8 @@ impl AcpClient {
                 cli_name: options.cli_name.clone(),
                 display_name: options.display_name.clone(),
                 cwd: options.cwd.clone(),
-                caller_roots: options.roots.iter().map(|root| lossy(root)).collect(),
+                cwd_root,
+                caller_roots: caller_roots.into_iter().map(|(_, root)| root).collect(),
                 base_env: options.base_env.clone(),
                 request_timeout: options.request_timeout,
                 prompt_timeout: prompt_idle_timeout(
@@ -184,6 +208,26 @@ impl AcpClient {
         self.session_id = self.conn.state().session_id.clone().map(SessionId);
     }
 
+    /// Pin the session's scope, then switch to the session and that scope together.
+    async fn enter_session(
+        &mut self,
+        fallback: Option<&str>,
+        cwd: String,
+        requested: Vec<String>,
+        result: &Value,
+    ) -> Result<(), ClientError> {
+        let cwd_root = admit_cwd(Some(cwd.clone())).await?;
+        let pinned = admit_roots(requested.clone()).await?;
+        {
+            let mut state = self.conn.state();
+            state.update_session_info(result, fallback);
+            state.enter_session(cwd, &requested, result);
+            state.pin_session(cwd_root, pinned);
+        }
+        self.refresh_session_id();
+        Ok(())
+    }
+
     async fn open_session(
         &mut self,
         load: Option<&SessionId>,
@@ -224,17 +268,13 @@ impl AcpClient {
             "session/new"
         };
         let result = self.conn.request(method, Value::Object(params)).await?;
-        {
-            let mut state = self.conn.state();
-            state.update_session_info(&result, load.map(|id| id.0.as_str()));
-            let requested: &[String] = if send_additional {
-                &self.additional_directories
-            } else {
-                &[]
-            };
-            state.enter_session(cwd, requested, &result);
-        }
-        self.refresh_session_id();
+        let requested = if send_additional {
+            self.additional_directories.clone()
+        } else {
+            Vec::new()
+        };
+        self.enter_session(load.map(|id| id.0.as_str()), cwd, requested, &result)
+            .await?;
         Ok(result)
     }
 
@@ -295,11 +335,8 @@ impl AcpClient {
             .collect();
         let result = self.conn.request(method, params).await?;
         if method == "session/resume" {
-            let mut state = self.conn.state();
-            state.update_session_info(&result, fallback.as_deref());
-            state.enter_session(cwd, &requested, &result);
-            drop(state);
-            self.refresh_session_id();
+            self.enter_session(fallback.as_deref(), cwd, requested, &result)
+                .await?;
         }
         Ok(result)
     }

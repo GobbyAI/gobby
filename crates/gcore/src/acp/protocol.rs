@@ -13,6 +13,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::content::normalize_notification;
 use super::diagnostics::{compact_stderr, diagnostic_excerpt, redact, redacted_repr};
+use super::filesystem::Root;
 use super::grok::normalize_grok_notification;
 use super::session::{SessionState, extract_session_id};
 use super::terminal::TerminalManager;
@@ -72,7 +73,9 @@ pub(crate) struct Connection {
     pub(crate) cli_name: String,
     pub(crate) display_name: String,
     pub(crate) cwd: PathBuf,
-    pub(crate) caller_roots: Vec<String>,
+    /// `cwd` as a filesystem root, used while no session is active.
+    pub(crate) cwd_root: Option<Root>,
+    pub(crate) caller_roots: Vec<Root>,
     pub(crate) base_env: ChildEnvironment,
     pub(crate) request_timeout: Duration,
     pub(crate) prompt_timeout: Duration,
@@ -88,7 +91,9 @@ pub(crate) struct ConnectionParts {
     pub(crate) cli_name: String,
     pub(crate) display_name: String,
     pub(crate) cwd: PathBuf,
-    pub(crate) caller_roots: Vec<String>,
+    /// `cwd` as a filesystem root, used while no session is active.
+    pub(crate) cwd_root: Option<Root>,
+    pub(crate) caller_roots: Vec<Root>,
     pub(crate) base_env: ChildEnvironment,
     pub(crate) request_timeout: Duration,
     pub(crate) prompt_timeout: Duration,
@@ -120,6 +125,7 @@ impl Connection {
             cli_name: parts.cli_name,
             display_name: parts.display_name,
             cwd: parts.cwd,
+            cwd_root: parts.cwd_root,
             caller_roots: parts.caller_roots,
             base_env: parts.base_env,
             request_timeout: parts.request_timeout,
