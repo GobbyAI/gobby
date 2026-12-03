@@ -38,26 +38,32 @@ fn compact_row(columns: &[&str], values: &[(u8, &str)]) -> String {
     response
 }
 
+pub(super) async fn read_redis_command(stream: &mut BufReader<TcpStream>) -> Option<Vec<String>> {
+    let mut line = String::new();
+    if stream.read_line(&mut line).await.unwrap() == 0 {
+        return None;
+    }
+    let count: usize = line.trim_end().strip_prefix('*').unwrap().parse().unwrap();
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        line.clear();
+        stream.read_line(&mut line).await.unwrap();
+        let bytes: usize = line.trim_end().strip_prefix('$').unwrap().parse().unwrap();
+        let mut arg = vec![0; bytes + 2];
+        stream.read_exact(&mut arg).await.unwrap();
+        arg.truncate(bytes);
+        args.push(String::from_utf8(arg).unwrap());
+    }
+    Some(args)
+}
+
 async fn serve_graph_connection(
     stream: TcpStream,
     vector_queries: Arc<AtomicUsize>,
     traversal_timeouts: Arc<Mutex<Vec<String>>>,
 ) {
     let mut stream = BufReader::new(stream);
-    let mut line = String::new();
-    while stream.read_line(&mut line).await.unwrap() != 0 {
-        let count: usize = line.trim_end().strip_prefix('*').unwrap().parse().unwrap();
-        let mut args = Vec::with_capacity(count);
-        for _ in 0..count {
-            line.clear();
-            stream.read_line(&mut line).await.unwrap();
-            let bytes: usize = line.trim_end().strip_prefix('$').unwrap().parse().unwrap();
-            let mut arg = vec![0; bytes + 2];
-            stream.read_exact(&mut arg).await.unwrap();
-            arg.truncate(bytes);
-            args.push(String::from_utf8(arg).unwrap());
-        }
-
+    while let Some(args) = read_redis_command(&mut stream).await {
         let response = if args[0] == "GRAPH.QUERY" {
             assert_eq!(args[1], GRAPH_NAME);
             let cypher = &args[2];
@@ -101,7 +107,6 @@ async fn serve_graph_connection(
             }
         };
         stream.write_all(response.as_bytes()).await.unwrap();
-        line.clear();
     }
 }
 

@@ -16,7 +16,10 @@ use gobby_core::embedding_generation::{
 use gobby_core::project_fence::ProjectWriteFence;
 use gobby_memory::RestoreFixtureError;
 use std::{path::Path, process::Command, sync::Mutex, time::Duration};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
 
 const CREATE: &str = include_str!("../../../tests/contracts/v3/memory_create_ok.json");
 const UPDATE: &str = include_str!("../../../tests/contracts/v3/memory_update_ok.json");
@@ -135,9 +138,24 @@ fn normalize_timestamps(body: &mut Value, expected: &Value) {
 
 type WriteReply = (StatusCode, Value);
 
-async fn write_corpus(db: &RunDatabase, source: &str) -> (WriteReply, WriteReply) {
+async fn write_corpus(db: RunDatabase, source: &str) -> (WriteReply, WriteReply) {
+    let db = Arc::new(db);
     let fixture: Value = serde_json::from_str(source).unwrap();
-    let (status, mut body) = write_request(db, &fixture["request"], Caller::BreakGlass).await;
+    let transport = projection_transport(Arc::clone(&db)).await;
+    let graph = if fixture["request"]["method"] == "DELETE" {
+        Some(graph_transport().await)
+    } else {
+        None
+    };
+    let epoch = write_epoch(&db, &transport, graph.as_ref()).await;
+    if graph.is_some() {
+        stage_projection_target(&db).await;
+    }
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    let (context, _) = projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
+    family.start(&context).await.unwrap();
+    let (status, mut body) = write_on(family, &fixture["request"], Caller::BreakGlass).await;
     let expected = (
         StatusCode::from_u16(fixture["response"]["status"].as_u64().unwrap() as u16).unwrap(),
         fixture["response"]["body"].clone(),
@@ -145,7 +163,18 @@ async fn write_corpus(db: &RunDatabase, source: &str) -> (WriteReply, WriteReply
     if status == expected.0 {
         normalize_timestamps(&mut body, &expected.1);
         if body == expected.1 {
-            assert_committed_delta(db, &body).await;
+            assert_committed_delta(&db, &body).await;
+            let id = body["id"].as_str().unwrap();
+            if let Some(graph) = &graph {
+                assert_removed_projections(&transport, graph, id);
+            } else {
+                assert!(
+                    transport.writes.lock().unwrap().iter().any(|write| {
+                        write.action == "upsert" && write.body["points"][0]["id"] == id
+                    }),
+                    "successful memory reconciliation must write the vector for {id}"
+                );
+            }
         }
     }
     ((status, body), expected)
@@ -181,7 +210,7 @@ async fn assert_committed_delta(db: &RunDatabase, body: &Value) {
 #[tokio::test]
 async fn create_matches_python() {
     let db = write_database().await;
-    let (actual, expected) = write_corpus(&db, CREATE).await;
+    let (actual, expected) = write_corpus(db, CREATE).await;
     assert_eq!(actual, expected);
 }
 
@@ -193,7 +222,7 @@ async fn update_matches_python() {
         include_str!("../../../tests/contracts/v3/seeds/memory_update_ok.sql").to_owned(),
     )
     .await;
-    let (actual, expected) = write_corpus(&db, UPDATE).await;
+    let (actual, expected) = write_corpus(db, UPDATE).await;
     assert_eq!(actual, expected);
 }
 
@@ -205,7 +234,7 @@ async fn delete_matches_python() {
         include_str!("../../../tests/contracts/v3/seeds/memory_delete_ok.sql").to_owned(),
     )
     .await;
-    let (actual, expected) = write_corpus(&db, DELETE).await;
+    let (actual, expected) = write_corpus(db, DELETE).await;
     assert_eq!(actual, expected);
 }
 
@@ -217,7 +246,7 @@ async fn restore_matches_python() {
         include_str!("../../../tests/contracts/v3/seeds/memory_restore_ok.sql").to_owned(),
     )
     .await;
-    let (actual, expected) = write_corpus(&db, RESTORE).await;
+    let (actual, expected) = write_corpus(db, RESTORE).await;
     assert_eq!(actual, expected);
 }
 
@@ -229,7 +258,7 @@ async fn promote_matches_python() {
         include_str!("../../../tests/contracts/v3/seeds/memory_promote_ok.sql").to_owned(),
     )
     .await;
-    let (actual, expected) = write_corpus(&db, PROMOTE).await;
+    let (actual, expected) = write_corpus(db, PROMOTE).await;
     assert_eq!(actual, expected);
 }
 
@@ -241,7 +270,7 @@ async fn demote_matches_python() {
         include_str!("../../../tests/contracts/v3/seeds/memory_demote_ok.sql").to_owned(),
     )
     .await;
-    let (actual, expected) = write_corpus(&db, DEMOTE).await;
+    let (actual, expected) = write_corpus(db, DEMOTE).await;
     assert_eq!(actual, expected);
 }
 
@@ -253,7 +282,7 @@ async fn move_matches_python() {
         include_str!("../../../tests/contracts/v3/seeds/memory_move_ok.sql").to_owned(),
     )
     .await;
-    let (actual, expected) = write_corpus(&db, MOVE).await;
+    let (actual, expected) = write_corpus(db, MOVE).await;
     assert_eq!(actual, expected);
 }
 
@@ -324,6 +353,40 @@ async fn create_policy_matches_python() {
     );
 }
 
+#[tokio::test]
+async fn create_supersedes_and_purges_the_hidden_memory() {
+    let db = Arc::new(database(true).await);
+    let transport = projection_transport(Arc::clone(&db)).await;
+    let graph = graph_transport().await;
+    let epoch = write_epoch(&db, &transport, Some(&graph)).await;
+    stage_projection_target(&db).await;
+    let (context, _) = projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context).await.unwrap();
+
+    let fixture: Value = serde_json::from_str(CREATE).unwrap();
+    let mut request = fixture["request"].clone();
+    request["body"]["supersedes"] = json!([MEMORY]);
+    let (status, created) = write_on(family, &request, Caller::BreakGlass).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["id"], fixture["response"]["body"]["id"]);
+    assert_eq!(created["tags"], json!([format!("supersedes:{MEMORY}")]));
+    let rows = memory_rows(&db).await;
+    let hidden = rows
+        .iter()
+        .find(|row| row["id"] == MEMORY)
+        .expect("supersession preserves the historical row");
+    assert!(!hidden["deleted_at"].is_null());
+    assert_eq!(hidden["dream_action"], "delete");
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(
+        projection_changes(&db).await,
+        vec![(id.to_owned(), false), (MEMORY.to_owned(), true)]
+    );
+    assert_removed_projections(&transport, &graph, MEMORY);
+}
+
 fn confined_agent(project_id: &str) -> Caller {
     Caller::Agent(AgentClaims {
         kind: "session".into(),
@@ -350,56 +413,64 @@ async fn mutation_refusals_keep_rows_and_derived_stores_unchanged() {
     let before = memory_rows(&db).await;
     let journal = projection_changes(&db).await;
     let transport = projection_transport(Arc::clone(&db)).await;
-    let (graph_port, graph_connection) = graph_probe().await;
-    let epoch = super::search::serving_epoch(
-        &db,
-        &format!("{}/v1", transport.base),
-        json!({
-            "databases.qdrant.url": transport.base,
-            "databases.falkordb.enabled": true,
-            "databases.falkordb.host": "127.0.0.1",
-            "databases.falkordb.port": graph_port,
-            "databases.falkordb.password": "synthetic-fixture-password"
-        }),
-    )
-    .await;
+    let graph = graph_transport().await;
+    let epoch = write_epoch(&db, &transport, Some(&graph)).await;
     let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;
-    let (context, _) =
-        projection_context(pool(db.url()), epoch, format!("{}/v1", transport.base)).await;
+    let (context, _) = projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
     family.start(&context).await.unwrap();
 
-    let (status, _) = write_on(family, &update["request"], confined_agent(OTHER_PROJECT)).await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_FOUND,
-        "foreign ownership is concealed"
-    );
+    let path = update["request"]["path"].as_str().unwrap();
+    for request in [
+        update["request"].clone(),
+        json!({"method": "DELETE", "path": path}),
+        json!({"method": "POST", "path": format!("{path}/restore")}),
+        json!({"method": "POST", "path": format!("{path}/promote")}),
+        json!({"method": "POST", "path": format!("{path}/demote")}),
+        json!({"method": "POST", "path": format!("{path}/move"), "body": {"new_project_id": OTHER_PROJECT}}),
+    ] {
+        let (status, _) = write_on(family, &request, confined_agent(OTHER_PROJECT)).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "foreign ownership is concealed for {request}"
+        );
+    }
+
+    let mut cross_project_create = create["request"].clone();
+    cross_project_create["body"]["project_id"] = json!(OTHER_PROJECT);
+    let cross_project_move = json!({"method": "POST", "path": format!("{path}/move"), "body": {"new_project_id": OTHER_PROJECT}});
+    for request in [cross_project_create, cross_project_move] {
+        let (status, _) = write_on(family, &request, confined_agent(PROJECT)).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "caller cannot target another project in {request}"
+        );
+    }
 
     let mut malformed = update["request"].clone();
     malformed["path"] = json!("/api/memories/not-a-uuid");
     let (status, _) = write_on(family, &malformed, confined_agent(PROJECT)).await;
-    assert!(
-        matches!(
-            status,
-            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
-        ),
-        "malformed identifiers must be rejected before writing, got {status}"
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "malformed identifiers must be rejected before writing"
     );
 
     let mut forged = create["request"].clone();
     forged["body"]["source_session_id"] = json!("00000000-0000-4000-8000-000000000a02");
     let (status, _) = write_on(family, &forged, confined_agent(PROJECT)).await;
-    assert!(
-        matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
-        "forged source session must be refused, got {status}"
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "forged source session must be refused"
     );
 
     assert_eq!(memory_rows(&db).await, before);
     assert_eq!(projection_changes(&db).await, journal);
     assert!(transport.writes.lock().unwrap().is_empty());
-    assert!(!graph_connection.is_finished());
-    graph_connection.abort();
+    assert!(graph.queries.lock().unwrap().is_empty());
 }
 
 fn python_create(url: String, content: String, superseded: String) -> String {
@@ -586,9 +657,21 @@ async fn python_create_and_native_restore_share_lock_order() {
 
 struct ProjectionTransport {
     base: String,
-    writes: Arc<Mutex<Vec<(String, Value)>>>,
+    writes: Arc<Mutex<Vec<VectorWrite>>>,
     on_embed: Arc<Mutex<Option<EmbeddingEffect>>>,
     server: tokio::task::JoinHandle<()>,
+}
+
+struct VectorWrite {
+    collection: String,
+    action: String,
+    body: Value,
+}
+
+impl ProjectionTransport {
+    fn embedding_base(&self) -> String {
+        format!("{}/v1", self.base)
+    }
 }
 
 enum EmbeddingEffect {
@@ -639,7 +722,11 @@ async fn projection_transport(db: Arc<RunDatabase>) -> ProjectionTransport {
                 move |RoutePath(collection): RoutePath<String>, Json(payload): Json<Value>| {
                     let writes = Arc::clone(&writes);
                     async move {
-                        writes.lock().unwrap().push((collection, payload));
+                        writes.lock().unwrap().push(VectorWrite {
+                            collection,
+                            action: "upsert".into(),
+                            body: payload,
+                        });
                         Json(json!({"result": {"status": "completed"}}))
                     }
                 }
@@ -648,6 +735,20 @@ async fn projection_transport(db: Arc<RunDatabase>) -> ProjectionTransport {
         .route(
             "/collections/{collection}/points/search",
             post(|| async { Json(json!({"result": []})) }),
+        )
+        .route(
+            "/collections/{collection}/points/{action}",
+            post({
+                let writes = Arc::clone(&writes);
+                move |RoutePath((collection, action)): RoutePath<(String, String)>, Json(body): Json<Value>| {
+                    let writes = Arc::clone(&writes);
+                    async move {
+                        assert!(matches!(action.as_str(), "payload" | "delete"));
+                        writes.lock().unwrap().push(VectorWrite { collection, action, body });
+                        Json(json!({"result": {"status": "completed"}}))
+                    }
+                }
+            }),
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     ProjectionTransport {
@@ -697,87 +798,141 @@ async fn projection_context(
     (context_with_extensions(pool, epoch, extensions), lease)
 }
 
-async fn graph_probe() -> (u16, tokio::task::JoinHandle<()>) {
-    let graph = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = graph.local_addr().unwrap().port();
-    let connection = tokio::spawn(async move {
-        drop(graph.accept().await.unwrap());
-    });
-    (port, connection)
+struct GraphTransport {
+    port: u16,
+    queries: Arc<Mutex<Vec<String>>>,
+    server: tokio::task::JoinHandle<()>,
 }
 
-#[tokio::test]
-async fn fence_lease_and_dual_write() {
-    use tokio::sync::oneshot;
+impl Drop for GraphTransport {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
 
-    let db = Arc::new(write_database().await);
-    let transport = projection_transport(Arc::clone(&db)).await;
-    let (graph_port, graph_connection) = graph_probe().await;
-    let epoch = super::search::serving_epoch(
-        &db,
-        &format!("{}/v1", transport.base),
-        json!({
-            "databases.qdrant.url": transport.base,
-            "databases.falkordb.enabled": true,
-            "databases.falkordb.host": "127.0.0.1",
-            "databases.falkordb.port": graph_port,
-            "databases.falkordb.password": "synthetic-fixture-password"
-        }),
-    )
-    .await;
-    // The durable writer target list includes the staged collection as well as
-    // the verified serving collection and the canonical primary.
+async fn graph_transport() -> GraphTransport {
+    let graph = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = graph.local_addr().unwrap().port();
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn({
+        let queries = Arc::clone(&queries);
+        async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (stream, _) = graph.accept().await.unwrap();
+                let queries = Arc::clone(&queries);
+                connections.spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    while let Some(args) =
+                        super::search_graph_transport::read_redis_command(&mut stream).await
+                    {
+                        let reply = match args[0].as_str() {
+                            "AUTH" | "CLIENT" => "+OK\r\n",
+                            "PING" => "+PONG\r\n",
+                            "GRAPH.QUERY" | "GRAPH.RO_QUERY" => {
+                                queries.lock().unwrap().push(args[2].clone());
+                                "*3\r\n*0\r\n*0\r\n*0\r\n"
+                            }
+                            other => panic!("unexpected fixture Falkor command {other}"),
+                        };
+                        stream.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        }
+    });
+    GraphTransport {
+        port,
+        queries,
+        server,
+    }
+}
+
+async fn write_epoch(
+    db: &RunDatabase,
+    transport: &ProjectionTransport,
+    graph: Option<&GraphTransport>,
+) -> ConfigEpoch {
+    let mut overrides = json!({"databases.qdrant.url": transport.base, "databases.falkordb.graph_search": graph.is_some()});
+    if let Some(graph) = graph {
+        overrides["databases.falkordb.enabled"] = json!(true);
+        overrides["databases.falkordb.host"] = json!("127.0.0.1");
+        overrides["databases.falkordb.port"] = json!(graph.port);
+        overrides["databases.falkordb.password"] = json!("synthetic-fixture-password");
+    }
+    super::search::serving_epoch(db, &transport.embedding_base(), overrides).await
+}
+
+async fn stage_projection_target(db: &RunDatabase) {
     execute(
-        &db,
+        db,
         format!(
             "INSERT INTO config_store (key, value, revision, is_secret) VALUES
              ('ai.embeddings.switch_run', '{{\"physical_names\":{{\"memories\":\"{STAGED_COLLECTION}\"}}}}', 12, TRUE)"
         ),
     )
     .await;
+}
+
+fn assert_graph_removal(graph: &GraphTransport, id: &str) {
+    assert!(
+        graph
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|query| { query.contains(id) && query.contains("DETACH DELETE") }),
+        "the Falkor memory node for {id} must be detached and deleted"
+    );
+}
+
+fn assert_removed_projections(transport: &ProjectionTransport, graph: &GraphTransport, id: &str) {
+    let writes = transport.writes.lock().unwrap();
+    let deleted: std::collections::BTreeSet<_> = writes
+        .iter()
+        .filter_map(|write| {
+            (write.action == "delete"
+                && write.body["points"]
+                    .as_array()
+                    .is_some_and(|points| points.iter().any(|point| point == id)))
+            .then_some(write.collection.as_str())
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            "memories",
+            super::search::SERVING_COLLECTION,
+            STAGED_COLLECTION
+        ]
+        .into()
+    );
+    assert_graph_removal(graph, id);
+}
+
+#[tokio::test]
+async fn fence_lease_and_dual_write() {
+    let db = Arc::new(write_database().await);
+    let transport = projection_transport(Arc::clone(&db)).await;
+    let epoch = write_epoch(&db, &transport, None).await;
+    stage_projection_target(&db).await;
     let family = MemoryFamily::record_fixture();
     let family: &dyn RouteFamily<()> = &family;
-    let db_pool = pool(db.url());
-    let (context, lease) = projection_context(
-        Arc::clone(&db_pool),
-        epoch,
-        format!("{}/v1", transport.base),
-    )
-    .await;
+    let (context, lease) =
+        projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
     family.start(&context).await.unwrap();
 
-    let (acquired, holding) = oneshot::channel();
-    let (release, released) = oneshot::channel();
-    let fence = tokio::spawn(async move {
-        ProjectWriteFence::new(db_pool)
-            .exclusive(PROJECT.parse().unwrap(), WRITE_BUDGET, async {
-                acquired.send(()).unwrap();
-                released.await.unwrap();
-            })
-            .await
-    });
-    holding.await.unwrap();
     let fixture: Value = serde_json::from_str(CREATE).unwrap();
     let (status, created) = write_on(family, &fixture["request"], Caller::BreakGlass).await;
-    let graph_called = graph_connection.is_finished();
-    graph_connection.abort();
-    release.send(()).unwrap();
-    fence.await.unwrap().unwrap();
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "the graph fence leaves the row write eligible"
-    );
-    assert!(
-        !graph_called,
-        "the exclusive project fence prevented graph I/O"
-    );
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap();
     let collections: std::collections::BTreeSet<_> = transport
         .writes
         .lock()
         .unwrap()
         .iter()
-        .map(|(name, _)| name.clone())
+        .filter(|write| write.action == "upsert" && write.body["points"][0]["id"] == id)
+        .map(|write| write.collection.clone())
         .collect();
     assert_eq!(
         collections,
@@ -790,7 +945,6 @@ async fn fence_lease_and_dual_write() {
         .into()
     );
 
-    let id = created["id"].as_str().unwrap();
     transport.writes.lock().unwrap().clear();
     *transport.on_embed.lock().unwrap() = Some(EmbeddingEffect::Fence(Arc::clone(&lease)));
     let request = json!({"method": "PUT", "path": format!("/api/memories/{id}"), "body": {"content": "Durable edit during a lease change"}});
@@ -807,6 +961,79 @@ async fn fence_lease_and_dual_write() {
     );
     let rows = memory_rows(&db).await;
     assert_eq!(rows[0]["content"], "Durable edit during a lease change");
+    assert_eq!(rows[0]["vector_needs_reindex"], true);
+    assert_eq!(
+        projection_changes(&db).await,
+        vec![(id.to_owned(), false), (id.to_owned(), false)]
+    );
+}
+
+#[tokio::test]
+async fn purge_fence_blocks_vector_writes() {
+    use tokio::sync::oneshot;
+
+    let db = Arc::new(write_database().await);
+    execute(
+        &db,
+        include_str!("../../../tests/contracts/v3/seeds/memory_update_ok.sql").to_owned(),
+    )
+    .await;
+    let transport = projection_transport(Arc::clone(&db)).await;
+    let graph = graph_transport().await;
+    let epoch = write_epoch(&db, &transport, Some(&graph)).await;
+    let db_pool = pool(db.url());
+    let (context, lease) =
+        projection_context(Arc::clone(&db_pool), epoch, transport.embedding_base()).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context).await.unwrap();
+    *transport.on_embed.lock().unwrap() = Some(EmbeddingEffect::Fence(Arc::clone(&lease)));
+
+    let (acquired, holding) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let fence = tokio::spawn(async move {
+        ProjectWriteFence::new(db_pool)
+            .exclusive(PROJECT.parse().unwrap(), WRITE_BUDGET, async {
+                acquired.send(()).unwrap();
+                released.await.unwrap();
+            })
+            .await
+    });
+    holding.await.unwrap();
+    let fixture: Value = serde_json::from_str(UPDATE).unwrap();
+    let content_request = &fixture["request"];
+    let (content_status, content) = write_on(family, content_request, Caller::BreakGlass).await;
+    let mut payload_request = content_request.clone();
+    payload_request["body"] = json!({"memory_type": "preference"});
+    let (payload_status, payload) = write_on(family, &payload_request, Caller::BreakGlass).await;
+    release.send(()).unwrap();
+    fence.await.unwrap().unwrap();
+
+    assert_eq!(
+        content_status,
+        StatusCode::OK,
+        "purge permits the authoritative content edit"
+    );
+    assert_eq!(
+        payload_status,
+        StatusCode::OK,
+        "purge permits the authoritative type edit"
+    );
+    assert_eq!(content["vector_needs_reindex"], true);
+    assert_eq!(payload["vector_needs_reindex"], true);
+    assert!(
+        transport.writes.lock().unwrap().is_empty(),
+        "purge refuses both vector upsert and payload update"
+    );
+    assert!(
+        lease.assert_serving().is_ok(),
+        "the fenced path never called embedding"
+    );
+    let id = content["id"].as_str().unwrap();
+    assert_graph_removal(&graph, id);
+    let rows = memory_rows(&db).await;
+    assert_eq!(rows[0]["content"], content_request["body"]["content"]);
+    assert_eq!(rows[0]["memory_type"], "preference");
     assert_eq!(rows[0]["vector_needs_reindex"], true);
     assert_eq!(
         projection_changes(&db).await,
@@ -847,6 +1074,32 @@ async fn stale_projection_loses_to_newer_writes() {
     assert_eq!(
         rows[0]["vector_needs_reindex"], true,
         "the stale projection cannot clear newer repair intent"
+    );
+}
+
+#[tokio::test]
+async fn null_rationale_clears_repair_after_indexing() {
+    let db = Arc::new(write_database().await);
+    let transport = projection_transport(Arc::clone(&db)).await;
+    let epoch = write_epoch(&db, &transport, None).await;
+    let (context, _) = projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
+    let family = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &family;
+    family.start(&context).await.unwrap();
+    let fixture: Value = serde_json::from_str(CREATE).unwrap();
+    let mut request = fixture["request"].clone();
+    request["body"]["rationale"] = Value::Null;
+    let (status, body) = write_on(family, &request, Caller::BreakGlass).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["vector_needs_reindex"], false);
+    let rows = memory_rows(&db).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["rationale"].is_null());
+    assert_eq!(rows[0]["vector_needs_reindex"], false);
+    assert!(
+        transport.writes.lock().unwrap().iter().any(|write| {
+            write.action == "upsert" && write.body["points"][0]["id"] == body["id"]
+        })
     );
 }
 
