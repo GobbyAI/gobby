@@ -4,8 +4,8 @@
 ``ConfigMutations._validate_value`` stores or refuses for every function-free
 per-key schema (validator ports add their own cases), plus the
 ``json.loads``/``json.dumps``, ``float.__repr__`` and ``==`` vectors gruntime's
-``json.rs`` reproduces. ``casefold_python.json`` holds ``str.casefold`` for every
-code point it changes. Running this file regenerates both from the product code
+``json.rs`` reproduces. ``casefold_python.json`` holds ``str.casefold`` and
+``str.lower`` for every code point each changes. Running this file regenerates both from the product code
 with no edit; the tests compare the checked-in bytes.
 
 Python's validation message is ``str(ValidationError)``. gruntime answers the
@@ -20,6 +20,7 @@ import math
 import platform
 import sys
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -123,8 +124,8 @@ GENERIC_PROBES = (
 )
 REPEAT_PROBES = ("null",)
 NON_FINITE_PROBE = "1e400"
-# D18 known-bad rows: code points ICU4X 2.1's Unicode 17.0 data folds and Python's
-# Unicode 16.0 tables leave unassigned, measured by gruntime's casefold test.
+# D18 known-bad rows: code points ICU4X 2.1's Unicode 17.0 data folds and lowers and
+# Python's Unicode 16.0 tables leave unassigned, measured by gruntime's case mapping test.
 CASEFOLD_D18 = (
     *(f"{code:X}" for code in range(0x16EA0, 0x16EB9)),
     *("A7CE", "A7D2", "A7D4"),
@@ -351,6 +352,8 @@ def _url_cases() -> list[PortCase]:
         "http://[::1]:8080",
         "https://example.com:",
         "https://ex\tample.com",
+        # ``int`` reads at most 4300 digits, leading zeros included.
+        f"https://example.com:{'443':0>4300}",
     )
     refused = (
         "",
@@ -368,6 +371,7 @@ def _url_cases() -> list[PortCase]:
         "https://example.com:x",
         "https://[::1",
         "https://exa\uff0fmple.com",
+        f"https://example.com:{'443':0>4301}",
     )
     cases = [
         PortCase(
@@ -1917,16 +1921,19 @@ def build_corpus() -> dict[str, object]:
 
 
 def build_casefold() -> dict[str, object]:
-    folds = {
-        f"{code:04X}": chr(code).casefold()
-        for code in range(sys.maxunicode + 1)
-        if not 0xD800 <= code <= 0xDFFF and chr(code).casefold() != chr(code)
-    }
+    def changed(mapping: Callable[[str], str]) -> dict[str, str]:
+        return {
+            f"{code:04X}": mapping(chr(code))
+            for code in range(sys.maxunicode + 1)
+            if not 0xD800 <= code <= 0xDFFF and mapping(chr(code)) != chr(code)
+        }
+
     return {
         "version": 1,
         "python": platform.python_version(),
         "unidata": unicodedata.unidata_version,
-        "folds": folds,
+        "folds": changed(str.casefold),
+        "lowers": changed(str.lower),
         "d18": list(CASEFOLD_D18),
     }
 
@@ -1958,7 +1965,9 @@ def test_checked_in_casefold_matches_python() -> None:
 def test_casefold_d18_rows_are_unassigned_in_python() -> None:
     categories = {unicodedata.category(chr(int(code, 16))) for code in CASEFOLD_D18}
     assert categories == {"Cn"}
-    assert not set(CASEFOLD_D18) & set(cast(dict[str, str], build_casefold()["folds"]))
+    document = build_casefold()
+    for mapping in ("folds", "lowers"):
+        assert not set(CASEFOLD_D18) & set(cast(dict[str, str], document[mapping]))
 
 
 def test_corpus_covers_every_function_free_key() -> None:
