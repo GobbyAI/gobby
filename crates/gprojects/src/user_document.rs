@@ -229,9 +229,10 @@ fn published(outcome: Result<Published, FilesHomeError>) -> Result<(), Refused> 
         }) => Err(Refused::Internal(
             "USER.md was replaced but its directory was not synced".into(),
         )),
-        // This write was published, then a later one took the name.
-        Err(FilesHomeError::Replaced) => Ok(()),
-        Err(error @ FilesHomeError::Moved { .. }) => Err(Refused::Internal(error.to_string())),
+        // Both follow the rename. `Replaced` carries no durability, so it confirms nothing.
+        Err(error @ (FilesHomeError::Replaced | FilesHomeError::Moved { .. })) => {
+            Err(Refused::Internal(error.to_string()))
+        }
         Err(error) => Err(Refused::files_home(&error, StatusCode::CONFLICT)),
     }
 }
