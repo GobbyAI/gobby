@@ -17,7 +17,8 @@ use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
 use gobby_test_support::credentials::{
-    CAPABILITY_SIGNING_KEY_FILENAME, mint_session_token, write_capability_signing_key,
+    AgentTokenClaims, CAPABILITY_SIGNING_KEY_FILENAME, mint_agent_token, mint_session_token,
+    write_capability_signing_key,
 };
 use gobby_test_support::full_daemon::{FullDaemon, FullDaemonError, SeedContext, checkout_python};
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
@@ -641,11 +642,25 @@ impl GatewayHarness {
             &[&run_id, &SEED_MACHINE_ID, &session_id],
         );
         self.bind_run(&run_id, &session_id);
+        let now = unix_now();
+        let token = mint_agent_token(
+            &self.signing_key(),
+            &AgentTokenClaims {
+                session_id: &session_id,
+                project_id,
+                machine_id: SEED_MACHINE_ID,
+                iat: now,
+                exp: now + SESSION_TOKEN_TTL,
+                agent_run_id: Some(&run_id),
+                managed_execution_id: None,
+                kind: Some("agent_run"),
+            },
+        );
         AgentSession {
             session_id,
             project_id: project_id.to_owned(),
             run_id: Some(run_id),
-            token: String::new(),
+            token,
         }
     }
 
@@ -689,8 +704,13 @@ impl GatewayHarness {
     }
 
     /// The committed value of session variable `name` on `session_id`, when it has one.
-    pub fn stored_variable(&self, _session_id: &str, _name: &str) -> Option<Value> {
-        None
+    pub fn stored_variable(&self, session_id: &str, name: &str) -> Option<Value> {
+        let rows = self.query(
+            "SELECT (variables->$2)::text FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&session_id, &name],
+        );
+        let text: Option<String> = rows.first()?.get(0);
+        text.map(|text| serde_json::from_str(&text).expect("a stored variable is JSON"))
     }
 
     /// A connection of the harness's own to the run database.
