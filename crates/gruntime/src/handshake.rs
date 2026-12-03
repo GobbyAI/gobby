@@ -19,7 +19,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::bootstrap::postgres_database_url_from_bootstrap_file;
 use gobby_core::capability_signing_key::read_capability_signing_key;
-use gobby_core::domain_error::http::python::hub_unavailable;
 use gobby_core::grant::presentation::sign_grant;
 use gobby_core::grant::{
     EXPECTED_API_CONTRACT, GRANT_VERSION, GrantBundle, GrantDeployment, GrantPrincipal,
@@ -41,10 +40,10 @@ use crate::active_credentials::open_binding;
 use crate::capabilities::capabilities_from_snapshot;
 use crate::config::{ActiveState, active_state, json_response};
 use crate::conninfo::Conninfo;
-use crate::grant::{Fence, grant_unavailable, internal, read_fence, unix_now};
+use crate::grant::{Fence, grant_unavailable, hub_failed, internal, read_fence, unix_now};
 use crate::managed::{
     CredentialError, MaintenanceRenewal, ManagedCredentials, OwnedGrantSigning, OwnerKind,
-    ReuseRequest, RotationError, is_pool_unavailable, issue_managed_with_retry, renew_maintenance,
+    ReuseRequest, RotationError, issue_managed_with_retry, renew_maintenance,
 };
 use crate::notice::{CapabilityExpiryNotice as _, HubNotice};
 use crate::secrets::{SecretError, SecretStore};
@@ -131,12 +130,7 @@ async fn signing_fence(pool: &Pool, token: &str) -> Result<Fence, Box<Response<B
         Ok(_) => Err(Box::new(internal(
             "the active deployment has no grant signing context",
         ))),
-        Err(error) if is_pool_unavailable(&*error) => {
-            eprintln!("gdaemon runtime: hub temporarily unavailable for the handshake");
-            let (status, body) = hub_unavailable();
-            Err(Box::new(json_response(status, body)))
-        }
-        Err(error) => Err(Box::new(internal(error))),
+        Err(error) => Err(Box::new(hub_failed(error))),
     }
 }
 

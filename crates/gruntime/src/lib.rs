@@ -10,6 +10,7 @@ mod grant;
 mod handshake;
 pub mod managed;
 pub mod notice;
+mod presentation;
 pub mod secrets;
 mod verify;
 
@@ -46,9 +47,9 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     },
     NativeRoute {
         method: Method::GET,
-        path: "/api/runtime/config",
-        callers: &[CallerClass::ApiKey],
-        gate: Some(grant::interactive_gate),
+        path: CONFIG_PATH,
+        callers: &[CallerClass::ApiKey, CallerClass::Agent],
+        gate: None,
     },
     NativeRoute {
         method: Method::POST,
@@ -63,13 +64,14 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
 ];
 
 pub(crate) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+const CONFIG_PATH: &str = "/api/runtime/config";
 
-/// R25's refusal arm: a refused admission on the handshake is the family's, so the door answers
-/// the refusal and never proxies it. Only an attached admission is read; a request the door never
-/// admitted is not claimed.
-fn claims_handshake_refusal(parts: &Parts) -> bool {
-    parts.method == Method::POST
-        && parts.uri.path() == HANDSHAKE_PATH
+/// R25's refusal arm: a refused admission on the handshake or on `GET /api/runtime/config` is the
+/// family's, so the door answers the refusal and never proxies it. Only an attached admission is
+/// read; a request the door never admitted is not claimed.
+fn claims_refusal(parts: &Parts) -> bool {
+    let route = (&parts.method, parts.uri.path());
+    (route == (&Method::POST, HANDSHAKE_PATH) || route == (&Method::GET, CONFIG_PATH))
         && matches!(
             parts.extensions.get::<Admission>(),
             Some(Admission::Rejected(_))
@@ -125,7 +127,7 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         .expect("native routes use standard HTTP methods");
     match row.path {
         "/api/config/effective" => on(filter, config::effective),
-        "/api/runtime/config" => on(filter, grant::runtime_config),
+        CONFIG_PATH => on(filter, grant::runtime_config),
         HANDSHAKE_PATH => on(filter, handshake::handshake),
         other => panic!("native route {other} has no handler"),
     }
@@ -168,7 +170,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         routes.with_state(self.state.clone())
     }
     fn claims(&self, parts: &Parts) -> bool {
-        if claims_managed_challenge(parts) || claims_handshake_refusal(parts) {
+        if claims_managed_challenge(parts) || claims_refusal(parts) {
             return true;
         }
         let Some(caller) = admission::of(parts).class() else {
