@@ -507,8 +507,7 @@ async def test_cron_review_id_is_durable_and_replay_ignores_newer_run(
 
     replay = await successor.run_review(review_id=cron_id)
 
-    assert replay["run_id"] == str(cron_id)
-    assert replay["status"] == "completed"
+    assert replay == result
     assert len(later_llm.calls) == 1
     assert {run.id for run in successor.store.list_runs(limit=10)} == {str(cron_id), manual_id}
 
