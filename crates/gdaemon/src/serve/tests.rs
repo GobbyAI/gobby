@@ -5,6 +5,217 @@ use super::*;
 use gobby_core::family::Extensions;
 use tokio::net::TcpStream;
 
+#[path = "embedding_generation.rs"]
+mod embedding_generation;
+
+mod serving_owner {
+    use std::{sync::Arc, time::Duration};
+
+    use gobby_core::{
+        config::EmbeddingConfig,
+        embedding_generation::{
+            EmbeddingGenerationError as Error, EmbeddingGenerationState, EmbeddingServingBinding,
+            ProjectionSourceKind::Memory, ServingGeneration,
+        },
+        postgres::connect_readwrite_without_grant,
+        postgres_pool::{Pool, PoolSettings},
+        route_family::BoxFut,
+        schema::SchemaRunner,
+    };
+    use gobby_test_support::{
+        database::start_run_database,
+        hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+    };
+    use uuid::Uuid;
+
+    use super::embedding_generation::{ServingOwner, ServingSource, bind, group};
+    use crate::{
+        family_start::FAMILY_STOP_BUDGET,
+        lifecycle::worker_handshake::RunnerMode,
+        periodic::{self, AdmissionDeps, Registry},
+    };
+
+    struct NativeConsumer;
+
+    impl ServingSource for NativeConsumer {
+        fn capture(&self) -> BoxFut<'_, Result<EmbeddingServingBinding, Error>> {
+            Box::pin(async {
+                Ok(EmbeddingServingBinding {
+                    config: EmbeddingConfig {
+                        api_base: "http://127.0.0.1:1/v1".into(),
+                        model: "serving-owner-fixture".into(),
+                        api_key: None,
+                        query_prefix: None,
+                        timeout_seconds: FAMILY_STOP_BUDGET.as_secs(),
+                    },
+                    dim: 3,
+                    physical_names: Some([(Memory, "memories@owner-fixture".into())].into()),
+                    generation: "owner-fixture".into(),
+                    revision: 1,
+                    caught_up_watermark: 0,
+                })
+            })
+        }
+
+        fn rebuild<'a>(
+            &'a self,
+            _binding: &'a EmbeddingServingBinding,
+        ) -> BoxFut<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
+        let url = match database_url_for_tests() {
+            Ok(url) => url,
+            Err(DbUrlError::Unset) => {
+                eprintln!("skipped: DATABASE_URL is not set");
+                return;
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("DATABASE_URL names the isolated test hub");
+        let run = start_run_database(&guard).expect("start an isolated run database");
+        let mut client = connect_readwrite_without_grant(run.url()).expect("connect to the run");
+        SchemaRunner::new(&mut client, "public")
+            .and_then(|mut runner| runner.apply())
+            .expect("apply the schema");
+        let pool = Arc::new(
+            Pool::build(
+                run.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-test-embedding-serving-owner".into(),
+                    acquire_timeout: FAMILY_STOP_BUDGET,
+                },
+            )
+            .unwrap(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test(pool, Uuid::new_v4()));
+    }
+
+    fn owner(pool: &Arc<Pool>, id: Uuid) -> Arc<ServingOwner> {
+        Arc::new(ServingOwner::new(
+            EmbeddingGenerationState::new(Arc::clone(pool)),
+            id,
+            FAMILY_STOP_BUDGET,
+            Arc::new(NativeConsumer),
+        ))
+    }
+
+    fn registry() -> Arc<Registry> {
+        Arc::new(Registry::new(vec![group(FAMILY_STOP_BUDGET / 3)]))
+    }
+
+    async fn await_serving(owner: &ServingOwner) -> Option<Arc<ServingGeneration>> {
+        tokio::time::timeout(FAMILY_STOP_BUDGET, async {
+            loop {
+                if let Some(serving) = owner.current() {
+                    break serving;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .ok()
+    }
+
+    async fn acknowledged_at(pool: &Pool, id: Uuid) -> Option<f64> {
+        pool.transaction::<_, Error, _>(None, async |transaction| {
+            Ok(transaction
+                .query_opt(
+                    "SELECT EXTRACT(EPOCH FROM updated_at)::float8
+                     FROM embedding_generation_acks
+                     WHERE daemon_instance_id = $1 AND acknowledged IS TRUE",
+                    &[&id],
+                )
+                .await?
+                .map(|row| row.get(0)))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn daemon_serving_owner_starts_once_and_stops_with_generation() {
+        with_hub(async |pool, id| {
+            let owner = owner(&pool, id);
+            let registry = registry();
+            bind(&registry, Some(Arc::clone(&owner))).unwrap();
+            assert_eq!(registry.bound_natives().len(), 1);
+            assert!(bind(&registry, Some(Arc::clone(&owner))).is_err());
+
+            let driver = periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
+                .expect("start the R4 driver");
+            let serving = await_serving(&owner).await.expect("lease activated");
+            let acknowledged = acknowledged_at(&pool, id).await.expect("initial ack");
+            let renewal = tokio::time::timeout(FAMILY_STOP_BUDGET, async {
+                loop {
+                    let renewed = acknowledged_at(&pool, id).await.expect("live ack");
+                    if renewed > acknowledged {
+                        break renewed;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+            let same_lease = owner
+                .current()
+                .is_some_and(|current| Arc::ptr_eq(&serving, &current));
+            driver.lease_lost().await;
+
+            renewal.expect("the single owner renewed its acknowledgement");
+            assert!(same_lease, "renewal kept the original serving generation");
+            assert!(serving.lease.assert_serving().is_err());
+            assert!(owner.current().is_none());
+            let stopped = acknowledged_at(&pool, id).await;
+            assert!(matches!(owner.retarget().await, Err(Error::StaleRetarget)));
+            assert_eq!(acknowledged_at(&pool, id).await, stopped);
+        });
+    }
+
+    #[test]
+    fn native_serving_owner_can_run_without_switch_seams() {
+        with_hub(async |pool, id| {
+            let default_registry = registry();
+            bind(&default_registry, None).unwrap();
+            assert!(default_registry.bound_natives().is_empty());
+            let dormant = periodic::start(
+                RunnerMode::Rust,
+                default_registry,
+                AdmissionDeps { hub: true },
+            )
+            .expect("start R4 with the dormant default");
+            dormant.lease_lost().await;
+            assert!(acknowledged_at(&pool, id).await.is_none());
+
+            let owner = owner(&pool, id);
+            let enabled_registry = registry();
+            bind(&enabled_registry, Some(Arc::clone(&owner))).unwrap();
+            let active = periodic::start(
+                RunnerMode::Rust,
+                enabled_registry,
+                AdmissionDeps { hub: true },
+            )
+            .expect("start R4 with just the consumer");
+            let serving = await_serving(&owner).await;
+            active.lease_lost().await;
+            let serving = serving.expect("native consumer acquires a lease without switch seams");
+            assert_eq!(serving.binding.config.model, "serving-owner-fixture");
+            assert_eq!(
+                serving.binding.collection(Memory, "memories").unwrap(),
+                "memories@owner-fixture"
+            );
+            assert!(acknowledged_at(&pool, id).await.is_some());
+        });
+    }
+}
+
 #[test]
 fn disabled_front_door_refuses_with_typed_message() {
     let dir = tempfile::tempdir().expect("tempdir");
