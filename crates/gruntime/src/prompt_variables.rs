@@ -19,8 +19,9 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 const MAX_INT_DIGITS: usize = 4300;
 
 /// Containers nested past this depth are refused. Python's limit is its C stack; this
-/// bound keeps the recursive decode, render and drop within a runtime worker's stack.
-const MAX_DEPTH: usize = 1000;
+/// bound keeps the recursive decode, render and drop within half a runtime worker's
+/// 2 MiB stack, even unoptimized.
+const MAX_DEPTH: usize = 256;
 
 /// A value as `json.loads` returns it. A string is UTF-16 code units, since a Python
 /// `str` decoded from JSON can hold a lone surrogate; an object keeps its first
@@ -482,17 +483,40 @@ mod tests {
         );
     }
 
+    /// The deepest accepted value decodes, sorts, renders and drops on a 1 MiB stack,
+    /// half a runtime worker's.
     #[test]
-    fn nesting_is_bounded() {
-        let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
-        assert!(loads(&nested(1001)).is_err());
-        // The deepest accepted value also sorts, renders and drops within the stack.
-        let deep = decode(Some(&nested(1000))).ok().flatten();
-        assert_eq!(
-            stored(deep.as_ref()).ok().flatten().map(|text| text.len()),
-            Some(2000)
-        );
-        assert!(detail_member(deep.as_ref()).is_err());
+    fn nesting_is_bounded() -> std::thread::Result<()> {
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+                assert!(loads(&nested(257)).is_err());
+                let deep = decode(Some(&nested(256))).ok().flatten();
+                assert_eq!(
+                    stored(deep.as_ref()).ok().flatten().map(|text| text.len()),
+                    Some(512)
+                );
+                assert!(detail_member(deep.as_ref()).is_err());
+                // As a variable's default, the deepest value reaches the detail render.
+                let spec = format!(r#"{{"v": {{"default": {}}}}}"#, nested(254));
+                let rendered = decode(Some(&spec))
+                    .ok()
+                    .flatten()
+                    .and_then(|variables| detail_member(Some(&variables)).ok())
+                    .and_then(|member| {
+                        gobby_core::json::dumps(&member, gobby_core::json::HTTP).ok()
+                    });
+                assert_eq!(
+                    rendered,
+                    Some(format!(
+                        r#"{{"v":{{"type":"str","required":false,"default":{}}}}}"#,
+                        nested(254)
+                    ))
+                );
+            })
+            .expect("a test thread starts")
+            .join()
     }
 
     #[test]
