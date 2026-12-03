@@ -266,7 +266,8 @@ mod tests {
         Some(UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_micros(micros))
     }
 
-    /// Each expectation was read from CPython 3.13.12's `datetime.fromisoformat`.
+    /// Each expectation in this module was read from CPython 3.14.3's `datetime.fromisoformat`,
+    /// the interpreter the daemon runs.
     #[test]
     fn accepted_spellings_match_python() {
         let rows: &[(&str, Option<SystemTime>)] = &[
@@ -279,8 +280,6 @@ mod tests {
             ("2026W493T10Z", instant(BASE, 0)),
             ("2026-W49-3\u{e9}10:00:00Z", instant(BASE, 0)),
             ("2026-W49T10:00Z", instant(1_796_032_800, 0)),
-            ("2026-12-02T10.5Z", instant(BASE, 500_000)),
-            ("2026-12-02T10:00:00:00+00:00", instant(BASE, 0)),
             ("2026-12-02T10:00 +00:00", instant(BASE, 0)),
             ("2026-12-02T10:00Q+00:00", instant(BASE, 0)),
             ("2026-12-02T10:00:00.Z", instant(BASE, 0)),
@@ -311,7 +310,6 @@ mod tests {
             "2026-12-02",
             "2026-12-02T10:00:00z",
             "2026-12-02T10:00:00+24:00",
-            "2026-12-02T24:00:00Z",
             "2026-12-02T10:00:60Z",
             "2026-02-29T10:00:00Z",
             "2026-12-02T10:00:00.12x+00:00",
@@ -332,6 +330,70 @@ mod tests {
         ];
         for text in rows {
             assert_eq!(fromisoformat_instant(text), None, "{text}");
+        }
+    }
+
+    /// 3.14 reads `T24:00` (minute, second and fraction all zero) as midnight of the next day; any
+    /// other hour-24 time, or a next day past 9999-12-31, raises.
+    #[test]
+    fn hour_24_rolls_to_the_next_day_as_python_3_14() {
+        let accepted: &[(&str, Option<SystemTime>)] = &[
+            ("2026-12-02T24:00:00+00:00", instant(1_796_256_000, 0)),
+            ("2026-12-01T24:00:00+00:00", instant(1_796_169_600, 0)),
+            ("2026-12-02T24:00:00Z", instant(1_796_256_000, 0)),
+            ("2026-12-31T24:00:00Z", instant(1_798_761_600, 0)),
+            ("2026-12-02T24Z", instant(1_796_256_000, 0)),
+            ("2026-12-02T2400Z", instant(1_796_256_000, 0)),
+            ("2026-12-02T24:00:00,000000Z", instant(1_796_256_000, 0)),
+            ("2026-12-02T24:00:00-05:00", instant(1_796_274_000, 0)),
+        ];
+        for (text, expected) in accepted {
+            assert_eq!(fromisoformat_instant(text), *expected, "{text}");
+        }
+        for text in [
+            "9999-12-31T24:00:00Z",
+            "2026-12-02T24:00:00.000001Z",
+            "2026-12-02T24:00:01Z",
+            "2026-12-02T24:01Z",
+            "2026-12-02T24:00:00Zx",
+        ] {
+            assert_eq!(fromisoformat_instant(text), None, "{text}");
+        }
+    }
+
+    /// 3.14 accepts a decimal mark only after the seconds field, and no field after the seconds,
+    /// in the time and in the offset alike.
+    #[test]
+    fn fraction_only_follows_seconds_as_python_3_14() {
+        for text in [
+            "2026-12-02T10.5Z",
+            "2026-12-02T10:00.5Z",
+            "2026-12-02T10,5Z",
+            "2026-12-02T1000.5Z",
+            "2026-12-02T10:00:00:00+00:00",
+            "2026-12-02T100000:00Z",
+            "2026-12-02T10:00:00+05.5",
+            "2026-12-02T10:00:00+05:30.5",
+            "2026-12-02T10:00:00+0530.5",
+            "2026-12-02T10:00:00+05:30:00:00",
+        ] {
+            assert_eq!(fromisoformat_instant(text), None, "{text}");
+        }
+        let accepted: &[(&str, Option<SystemTime>)] = &[
+            (
+                "2026-12-02T10:00:00+053000.5",
+                instant(1_796_185_799, 500_000),
+            ),
+            (
+                "2026-12-02T10:00:00+05:30:00,5",
+                instant(1_796_185_799, 500_000),
+            ),
+            ("2026-12-02T10:00:00.+00:00", instant(BASE, 0)),
+            ("2026-12-02T10:00:00x+00:00", instant(BASE, 0)),
+            ("2026-12-02T10Q+00:00", instant(BASE, 0)),
+        ];
+        for (text, expected) in accepted {
+            assert_eq!(fromisoformat_instant(text), *expected, "{text}");
         }
     }
 
