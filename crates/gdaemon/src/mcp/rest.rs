@@ -572,6 +572,8 @@ async fn call(
         let arguments = Value::Object(rest.arguments.clone());
         match caller_context(state, ready.client, parts, arguments, &body).await {
             Ok(reply) => Some(reply),
+            // A failed verdict-only ask leaves the call as it stands without one.
+            Err(_) if !(native || pass_runs) => None,
             Err(NoContext::Refused(refusal)) => {
                 rest_shapes::count(&state.context, Counter::Total);
                 return Outcome::Answer(refusal);
