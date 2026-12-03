@@ -433,7 +433,8 @@ fn meta_tool_calls(wait_tool: &str) -> [(&'static str, Value); 4] {
     ]
 }
 
-/// What each of [`meta_tool_calls`] answers on either mount.
+/// What each of [`meta_tool_calls`] answers on either mount, with its keys in the order gmcp
+/// writes them.
 fn meta_tool_answers(wait_tool: &str) -> [Value; 4] {
     let server_info = json!({"io.modelcontextprotocol/serverInfo": {
         "name": FIXTURE_NAME, "version": "",
@@ -443,11 +444,42 @@ fn meta_tool_answers(wait_tool: &str) -> [Value; 4] {
         json!({
             "success": true,
             "tools": [
-                {"name": "echo_payload", "brief": "Return the supplied payload."},
-                {"name": "repeat_payload",
-                 "brief": "Return the supplied payload repeated count times."},
-                {"name": "fail_when",
-                 "brief": "Raise for path when fail is true, and answer otherwise."},
+                {
+                    "name": "echo_payload",
+                    "description": "Return the supplied payload.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"payload": {"title": "Payload", "type": "string"}},
+                        "required": ["payload"],
+                        "title": "echo_payloadArguments",
+                    },
+                },
+                {
+                    "name": "repeat_payload",
+                    "description": "Return the supplied payload repeated count times.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "payload": {"title": "Payload", "type": "string"},
+                            "count": {"default": 2, "title": "Count", "type": "integer"},
+                        },
+                        "required": ["payload"],
+                        "title": "repeat_payloadArguments",
+                    },
+                },
+                {
+                    "name": "fail_when",
+                    "description": "Raise for path when fail is true, and answer otherwise.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"title": "Path", "type": "string"},
+                            "fail": {"title": "Fail", "type": "boolean"},
+                        },
+                        "required": ["path", "fail"],
+                        "title": "fail_whenArguments",
+                    },
+                },
             ],
             "tool_count": 3,
         }),
@@ -469,34 +501,29 @@ fn meta_tool_answers(wait_tool: &str) -> [Value; 4] {
             "resultType": "complete",
         }}),
         // A wait tool's call reaches the connected server, which answers it.
-        json!({"success": false, "error": unknown, "result": {
+        json!({"error": unknown, "result": {
             "_meta": server_info,
             "content": [{"type": "text", "text": unknown, "annotations": null, "_meta": null}],
             "structuredContent": null,
             "isError": true,
             "resultType": "complete",
-        }}),
+        }, "success": false}),
     ]
 }
 
-/// The tool answer gmcp's whole JSON-RPC `reply` carries, the same as text and as structured
-/// content.
-fn tool_answer(reply: &Value) -> Value {
-    let text = reply["result"]["content"][0]["text"].clone();
-    let answer: Value = text
-        .as_str()
-        .and_then(|text| serde_json::from_str(text).ok())
-        .unwrap_or_else(|| panic!("gmcp answers JSON text: {reply}"));
-    assert_eq!(
-        *reply,
-        json!({"jsonrpc": "2.0", "id": 2, "result": {
-            "resultType": "complete",
-            "content": [{"type": "text", "text": text}],
-            "structuredContent": answer,
-            "isError": false,
-        }})
-    );
-    answer
+/// gmcp's whole JSON-RPC reply carrying the tool answer `answer`, as text and as structured
+/// content. The text is written from `answer`, so a reply whose text only parses to the same
+/// value differs.
+fn gmcp_reply(answer: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 2, "result": {
+        "resultType": "complete",
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(answer).expect("a JSON answer"),
+        }],
+        "structuredContent": answer,
+        "isError": false,
+    }})
 }
 
 #[test]
@@ -532,8 +559,9 @@ fn meta_tools_answer_as_pythons_stdio_server_through_the_rest_routes() {
             "{name} {arguments}: gmcp answers as Python's stdio server plus its resultType"
         );
     }
-    let answers: Vec<Value> = answers.iter().map(|(gmcp, _)| tool_answer(gmcp)).collect();
-    assert_eq!(answers, meta_tool_answers(&wait_tool));
+    let replies: Vec<Value> = answers.into_iter().map(|(gmcp, _)| gmcp).collect();
+    let expected = meta_tool_answers(&wait_tool);
+    assert_eq!(replies, expected.each_ref().map(gmcp_reply));
 }
 
 /// On the full daemon's native mount each meta-tool answers for the Proxy fixture server what
@@ -565,8 +593,8 @@ fn meta_tools_answer_on_the_native_mount_as_on_the_proxy_mount() {
     drop(gmcp);
     teardown(harness);
 
-    let answers: Vec<Value> = replies.iter().map(tool_answer).collect();
-    assert_eq!(answers, meta_tool_answers(&wait_tool));
+    let expected = meta_tool_answers(&wait_tool);
+    assert_eq!(replies, expected.each_ref().map(gmcp_reply));
     assert_eq!(
         decided,
         [
@@ -597,8 +625,25 @@ async fn serve_door(listener: TcpListener, door: &FrontDoor, sent: &Mutex<Vec<St
     }
 }
 
+/// What gmcp asks the daemon for its own use around a call: whether it is up, and the servers'
+/// and the tools' timeouts.
+const GMCP_OWN_REQUESTS: [&str; 3] = [
+    "GET /api/health",
+    "GET /api/mcp/servers",
+    "GET /api/mcp/bridge/tool-timeouts",
+];
+
+/// `requests`, each `METHOD target`, without [`GMCP_OWN_REQUESTS`]: every request made to answer
+/// a call, GETs and repeats included.
+fn call_requests(requests: impl IntoIterator<Item = String>) -> Vec<String> {
+    requests
+        .into_iter()
+        .filter(|request| !GMCP_OWN_REQUESTS.contains(&request.as_str()))
+        .collect()
+}
+
 /// Calls meta-tool `name` with `arguments` through one gmcp process against `fixture`'s door,
-/// bound to [`AGENT_SESSION`]. Answers the tool answer and the POSTs gmcp sent the door.
+/// bound to [`AGENT_SESSION`]. Answers gmcp's reply and the [`call_requests`] it sent the door.
 async fn gmcp_through(fixture: &Fixture, name: &str, arguments: Value) -> (Value, Vec<String>) {
     let client = tempfile::tempdir().expect("gmcp's directories");
     let (home, checkout) = (client.path().join("home"), client.path().join("project"));
@@ -641,33 +686,28 @@ async fn gmcp_through(fixture: &Fixture, name: &str, arguments: Value) -> (Value
         () = serve_door(listener, &fixture.door, &sent) => panic!("the fixture door closed"),
     };
     let reply = reply.unwrap_or_else(|error| panic!("the {name} call: {error}"));
-    let mut sent = sent.into_inner().expect("the request log");
-    sent.retain(|request| request.starts_with("POST "));
-    (tool_answer(&reply), sent)
+    let sent = sent.into_inner().expect("the request log");
+    (reply, call_requests(sent))
 }
 
-/// The POSTs `fixture`'s door relayed to Python's own routes, as `METHOD target`.
-fn relayed_posts(fixture: &Fixture) -> Vec<String> {
-    fixture
-        .log
-        .relays()
-        .into_iter()
-        .filter(|(method, _, _)| method == "POST")
-        .map(|(method, target, _)| format!("{method} {target}"))
-        .collect()
+/// The [`call_requests`] `fixture`'s door relayed to Python's own routes.
+fn relayed(fixture: &Fixture) -> Vec<String> {
+    let relays = fixture.log.relays().into_iter();
+    call_requests(relays.map(|(method, target, _)| format!("{method} {target}")))
 }
 
 /// gmcp's three meta-tools reach a Native tool through the native mount's REST routes. Python
-/// is asked for its own list, which the Native entries are laid over, and for no schema and no
-/// call; `call_tool` runs one before op.
+/// is asked once for its own list, which the Native entries are laid over, and for no schema
+/// and no call; `call_tool` runs one before op.
 #[test]
 fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         let fixture = Fixture::new(&hub).await;
+        let list = format!("GET /api/mcp/{NATIVE}/tools");
         // Python knows no Native server, so the Native entries are the whole list.
         fixture.route(
-            &format!("GET /api/mcp/{NATIVE}/tools"),
+            &list,
             404,
             json!({"detail": {
                 "success": false, "error": format!("Unknown MCP server: '{NATIVE}'"),
@@ -702,27 +742,27 @@ fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
         assert_eq!(
             listed,
             (
-                json!({
+                gmcp_reply(&json!({
                     "success": true,
                     "tools": [tool("native_tool"), tool("large_tool"), tool("failing_tool")],
                     "tool_count": 3,
-                }),
-                vec![]
+                })),
+                vec![list.clone()]
             )
         );
         assert_eq!(
             schema,
             (
-                json!({"success": true, "tool": {
+                gmcp_reply(&json!({"success": true, "tool": {
                     "name": "native_tool", "description": NATIVE_BRIEF, "inputSchema": {},
-                }}),
+                }})),
                 vec!["POST /api/mcp/tools/schema".to_owned()]
             )
         );
         assert_eq!(
             called,
             (
-                json!({"success": true, "echo": {"a": 1}}),
+                gmcp_reply(&json!({"success": true, "echo": {"a": 1}})),
                 vec![format!("POST /api/mcp/{NATIVE}/tools/native_tool")]
             )
         );
@@ -737,9 +777,9 @@ fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
         );
         assert_eq!(fixture.log.phases(), ["before", "after"], "one op a phase");
         assert_eq!(
-            (fixture.log.sends(), relayed_posts(&fixture)),
-            (vec![], vec![]),
-            "no dispatch reached Python"
+            (fixture.log.sends(), relayed(&fixture)),
+            (vec![], vec![list]),
+            "Python is asked for its list once, and no dispatch reaches it"
         );
     });
 }
@@ -758,8 +798,9 @@ fn the_proxy_mount_relays_gmcps_call_of_the_same_tool_to_python() {
             json!({"server_name": NATIVE, "tool_name": "native_tool", "arguments": {"a": 1}}),
         )
         .await;
-        assert_eq!(called, (json!({"relayed": call}), vec![call.clone()]));
-        assert_eq!(relayed_posts(&fixture), [call]);
+        let reply = gmcp_reply(&json!({"relayed": call}));
+        assert_eq!(called, (reply, vec![call.clone()]));
+        assert_eq!(relayed(&fixture), [call]);
         assert_eq!(fixture.log.handed(), Vec::<Handed>::new());
         assert_eq!(fixture.log.phases(), Vec::<String>::new());
     });
@@ -785,7 +826,7 @@ fn the_native_mount_takes_gmcps_wait_tool_call_on_the_call_route() {
         assert_eq!(
             called,
             (
-                json!({"success": true, "n": 1}),
+                gmcp_reply(&json!({"success": true, "n": 1})),
                 vec!["POST /api/mcp/tools/call".to_owned()]
             )
         );
@@ -793,6 +834,6 @@ fn the_native_mount_takes_gmcps_wait_tool_call_on_the_call_route() {
         assert_eq!(sends.len(), 1, "{sends:?}");
         assert_eq!(sends[0]["body"], body);
         assert_eq!(fixture.log.phases(), ["before", "after"], "one op a phase");
-        assert_eq!(relayed_posts(&fixture), Vec::<String>::new());
+        assert_eq!(relayed(&fixture), Vec::<String>::new());
     });
 }
