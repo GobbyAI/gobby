@@ -1018,3 +1018,285 @@ async fn python_decodable_variables_rows_read_as_python() -> Result<()> {
     })
     .await
 }
+
+fn nested_arrays(depth: usize) -> String {
+    format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+}
+
+fn nested_objects(depth: usize) -> String {
+    format!("{}{{}}{}", r#"{"a": "#.repeat(depth), "}".repeat(depth))
+}
+
+/// A route's status and body text for a body sent exactly as written, so an integer
+/// wider than 64 bits reaches the route with all its digits.
+async fn send_raw(
+    family: &RuntimeFamily,
+    method: Method,
+    uri: &str,
+    body: &str,
+) -> Result<(StatusCode, String)> {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .extension(api_key_admission())
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))?;
+    let response = call(family, request).await;
+    let status = response.status();
+    let bytes = response.into_body().collect().await?.to_bytes();
+    Ok((status, String::from_utf8(bytes.to_vec())?))
+}
+
+/// The stored `variables::text` of the non-bundled row `name`, as PostgreSQL prints
+/// it, shortened to its length past 4,096 characters to keep a failure readable.
+async fn stored_variables(client: &Client, name: &str) -> Result<String> {
+    let rows = client
+        .query(
+            "SELECT variables::text FROM prompts WHERE name = $1 AND scope <> 'bundled'",
+            &[&name],
+        )
+        .await?;
+    let texts: Vec<Option<String>> = rows
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?;
+    Ok(match texts.as_slice() {
+        [Some(text)] if text.len() > 4096 => format!("{} characters", text.len()),
+        [Some(text)] => text.clone(),
+        [None] => "NULL".to_owned(),
+        other => format!("{} rows", other.len()),
+    })
+}
+
+/// One answer as `<status> <body>`.
+fn answer((status, body): (StatusCode, String)) -> String {
+    format!("{} {body}", status.as_u16())
+}
+
+/// Python reads a variables column nested far deeper than 256 levels: `json.loads`
+/// is bounded only by the C stack, which on Python 3.14 takes `[` nested 10,000 levels
+/// inside a jsonb string, and a jsonb container nested 1,000 levels that the pool
+/// loader re-dumps. So the list, a save with explicit variables and a reset answer
+/// 200 on such rows. Detail answers 200 where the variables are an object, rendering
+/// a deep default in full, and 500 where they are an array, which has no `items()`.
+#[tokio::test]
+async fn deeply_nested_variables_rows_read_as_python() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let rows: Vec<(&str, String)> = vec![
+            ("area/deep-arrays", json!(nested_arrays(10_000)).to_string()),
+            (
+                "area/deep-objects",
+                json!(nested_objects(10_000)).to_string(),
+            ),
+            (
+                "area/deep-default",
+                format!(r#"{{"v": {{"default": {}}}}}"#, nested_arrays(1_000)),
+            ),
+        ];
+        for (name, text) in &rows {
+            seed_variables(&client, name, text).await?;
+        }
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let ok = r#"200 {"ok":true}"#.to_owned();
+        let mut answers = Vec::new();
+
+        let (status, listed) = send_text(&family, Method::GET, "/api/config/prompts", None).await?;
+        let listed: Value = serde_json::from_str(&listed)?;
+        answers.push((
+            "list".to_owned(),
+            format!("{} {}", status.as_u16(), listed["total"]),
+        ));
+        for (name, _) in &rows {
+            answers.push((
+                format!("GET {name}"),
+                answer(send_text(&family, Method::GET, &prompt_uri(name), None).await?),
+            ));
+        }
+        let explicit = json!({"content": "New", "variables": {"v": null}});
+        for (name, _) in &rows {
+            answers.push((
+                format!("PUT {name}"),
+                answer(send_text(&family, Method::PUT, &prompt_uri(name), Some(&explicit)).await?),
+            ));
+            answers.push((
+                format!("stored {name}"),
+                stored_variables(&client, name).await?,
+            ));
+        }
+        client.execute("DELETE FROM prompts", &[]).await?;
+        for (name, text) in &rows {
+            seed_variables(&client, name, text).await?;
+        }
+        for (name, _) in &rows {
+            answers.push((
+                format!("DELETE {name}"),
+                answer(send_text(&family, Method::DELETE, &prompt_uri(name), None).await?),
+            ));
+        }
+        let left: i64 = client
+            .query_one("SELECT COUNT(*) FROM prompts", &[])
+            .await?
+            .try_get(0)?;
+        answers.push(("left".to_owned(), left.to_string()));
+
+        let rendered =
+            |name: &str, variables: &str| format!("200 {}", detail_text(name, variables));
+        let expected: Vec<(String, String)> = vec![
+            ("list".into(), "200 3".into()),
+            (
+                "GET area/deep-arrays".into(),
+                r#"500 {"detail":"Internal server error"}"#.into(),
+            ),
+            (
+                "GET area/deep-objects".into(),
+                rendered(
+                    "area/deep-objects",
+                    r#"{"a":{"type":"str","required":false,"default":null}}"#,
+                ),
+            ),
+            (
+                "GET area/deep-default".into(),
+                rendered(
+                    "area/deep-default",
+                    &format!(
+                        r#"{{"v":{{"type":"str","required":false,"default":{}}}}}"#,
+                        nested_arrays(1_000)
+                    ),
+                ),
+            ),
+            ("PUT area/deep-arrays".into(), ok.clone()),
+            ("stored area/deep-arrays".into(), r#"{"v": null}"#.into()),
+            ("PUT area/deep-objects".into(), ok.clone()),
+            ("stored area/deep-objects".into(), r#"{"v": null}"#.into()),
+            ("PUT area/deep-default".into(), ok.clone()),
+            ("stored area/deep-default".into(), r#"{"v": null}"#.into()),
+            ("DELETE area/deep-arrays".into(), ok.clone()),
+            ("DELETE area/deep-objects".into(), ok.clone()),
+            ("DELETE area/deep-default".into(), ok),
+            ("left".into(), "0".into()),
+        ];
+        assert_eq!(answers, expected);
+        Ok(())
+    })
+    .await
+}
+
+/// A save whose explicit variables nest 300 levels deep stores them as written and
+/// detail renders them, as Python's save of the same variables in frontmatter does
+/// (its YAML reader takes them to 490 levels on Python 3.14).
+#[tokio::test]
+async fn explicit_save_takes_deeply_nested_variables() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let deep = nested_arrays(300);
+        let body = format!(r#"{{"content":"Body","variables":{{"v":{{"default":{deep}}}}}}}"#);
+        let name = "area/deep-save";
+
+        let answers = vec![
+            (
+                "PUT".to_owned(),
+                answer(send_raw(&family, Method::PUT, &prompt_uri(name), &body).await?),
+            ),
+            ("stored".to_owned(), stored_variables(&client, name).await?),
+            (
+                "GET".to_owned(),
+                answer(send_text(&family, Method::GET, &prompt_uri(name), None).await?),
+            ),
+        ];
+        let expected = vec![
+            ("PUT".to_owned(), r#"200 {"ok":true}"#.to_owned()),
+            (
+                "stored".to_owned(),
+                format!(r#"{{"v": {{"default": {deep}}}}}"#),
+            ),
+            (
+                "GET".to_owned(),
+                format!(
+                    "200 {}",
+                    detail_text(
+                        name,
+                        &format!(r#"{{"v":{{"type":"str","required":false,"default":{deep}}}}}"#)
+                    )
+                    .replace(r#""description":"area/deep-save""#, r#""description":"""#)
+                ),
+            ),
+        ];
+        assert_eq!(answers, expected);
+        Ok(())
+    })
+    .await
+}
+
+/// Python keeps an integer of any width: a save with explicit variables stores
+/// `json.dumps` of the integer frontmatter read, and a body-only save stores
+/// `json.dumps` of what `json.loads` read from the row, both with every digit, and
+/// jsonb keeps them. Integers above `u64::MAX` and below `i64::MIN` round-trip exactly
+/// through both saves and render in full in detail.
+#[tokio::test]
+async fn integers_wider_than_64_bits_round_trip_as_python_stores_them() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let big = "123456789012345678901234567890";
+        let negative = "-98765432109876543210987654321";
+        let column = format!(
+            r#"{{"big": {{"default": {big}}}, "neg": {{"default": {negative}}}}}"#
+        );
+        seed_variables(&client, "area/inherit-container", &column).await?;
+        seed_variables(
+            &client,
+            "area/inherit-held",
+            &json!(column.clone()).to_string(),
+        )
+        .await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let ok = r#"200 {"ok":true}"#.to_owned();
+        let mut answers = Vec::new();
+
+        let body_only = json!({"content": "Kept"});
+        for name in ["area/inherit-container", "area/inherit-held"] {
+            answers.push((
+                format!("PUT {name}"),
+                answer(send_text(&family, Method::PUT, &prompt_uri(name), Some(&body_only)).await?),
+            ));
+            answers.push((format!("stored {name}"), stored_variables(&client, name).await?));
+        }
+        let name = "area/explicit-wide";
+        let body = format!(
+            r#"{{"content":"Body","variables":{{"big":{{"default":{big}}},"neg":{{"default":{negative}}}}}}}"#
+        );
+        answers.push((
+            format!("PUT {name}"),
+            answer(send_raw(&family, Method::PUT, &prompt_uri(name), &body).await?),
+        ));
+        answers.push((format!("stored {name}"), stored_variables(&client, name).await?));
+        answers.push((
+            format!("GET {name}"),
+            answer(send_text(&family, Method::GET, &prompt_uri(name), None).await?),
+        ));
+
+        let rendered = format!(
+            r#"{{"big":{{"type":"str","required":false,"default":{big}}},"neg":{{"type":"str","required":false,"default":{negative}}}}}"#
+        );
+        let expected: Vec<(String, String)> = vec![
+            ("PUT area/inherit-container".into(), ok.clone()),
+            ("stored area/inherit-container".into(), column.clone()),
+            ("PUT area/inherit-held".into(), ok.clone()),
+            ("stored area/inherit-held".into(), column.clone()),
+            ("PUT area/explicit-wide".into(), ok),
+            ("stored area/explicit-wide".into(), column),
+            (
+                "GET area/explicit-wide".into(),
+                format!(
+                    "200 {}",
+                    detail_text(name, &rendered)
+                        .replace(r#""description":"area/explicit-wide""#, r#""description":"""#)
+                ),
+            ),
+        ];
+        assert_eq!(answers, expected);
+        Ok(())
+    })
+    .await
+}
