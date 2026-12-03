@@ -40,6 +40,18 @@ const REST_PER_TOOL: Ledger = Ledger::new(
     "/api/mcp/{server_name}/tools/{tool_name}",
     "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
 );
+pub(super) const REST_SCHEMA: Ledger = Ledger::new(
+    "POST",
+    "/api/mcp/tools/schema",
+    "HTTP POST /api/mcp/tools/schema",
+);
+pub(super) const REST_LIST: Ledger =
+    Ledger::new("GET", "/api/mcp/tools", "HTTP GET /api/mcp/tools");
+pub(super) const REST_LIST_SERVER: Ledger = Ledger::new(
+    "GET",
+    "/api/mcp/{server_name}/tools",
+    "HTTP GET /api/mcp/{server_name}/tools",
+);
 
 /// The method, path and ledger row of the surface that initiated a comparison.
 pub struct Ledger {
@@ -55,6 +67,7 @@ impl Ledger {
 }
 
 /// Test-table binding for per-tool Compare. The compiled table has no Compare entries.
+#[derive(Clone)]
 pub struct CompareBackend {
     log: Arc<CompareLog>,
 }
@@ -62,6 +75,13 @@ pub struct CompareBackend {
 impl CompareBackend {
     pub fn new(log: Arc<CompareLog>) -> Self {
         Self { log }
+    }
+
+    /// Runs `compare` off the reply path, on a blocking task: a comparison ends in a write
+    /// to the ledger file, and the caller already holds Python's answer.
+    pub(super) fn detach(&self, compare: impl FnOnce(&Self) + Send + 'static) {
+        let backend = self.clone();
+        drop(tokio::task::spawn_blocking(move || compare(&backend)));
     }
 
     pub(super) async fn discovery(
@@ -142,36 +162,51 @@ impl CompareBackend {
     /// Serve Python's schema while comparing it with the registered definition.
     pub async fn schema(
         &self,
-        tools: &NativeTools,
+        tools: &Arc<NativeTools>,
         inbound: &Parts,
         request: SchemaReq,
-        ledger: &Ledger,
+        ledger: &'static Ledger,
     ) -> Result<Value, CompatError> {
-        let registered = tools
-            .registry()
-            .tool(&request.server_name, &request.tool_name);
+        let (server, tool) = (request.server_name.clone(), request.tool_name.clone());
         let proxy = tools.proxy().ok_or(CompatError::Unavailable)?;
         let answer = proxy.client().schema(inbound, request).await?;
-        let native = registered.map(discovery::schema);
-        self.record(ledger, native.as_ref(), answer.get("tool"));
+        let python = answer.get("tool").cloned();
+        let tools = Arc::clone(tools);
+        self.detach(move |compare| {
+            let native = tools.registry().tool(&server, &tool).map(discovery::schema);
+            compare.record(ledger, native.as_ref(), python.as_ref());
+        });
         Ok(answer)
     }
 
     /// Serve Python's list unchanged, comparing Compare entries by server and tool name.
     pub async fn list(
         &self,
-        tools: &NativeTools,
+        tools: &Arc<NativeTools>,
         inbound: &Parts,
         request: ListReq,
-        ledger: &Ledger,
+        ledger: &'static Ledger,
     ) -> Result<Value, CompatError> {
         let server = request.server_name.clone();
         let proxy = tools.proxy().ok_or(CompatError::Unavailable)?;
         let answer = proxy.client().list(inbound, request).await?;
-        let Some(server) = server else {
-            return Ok(answer);
-        };
-        let listed = answer.get("tools").and_then(Value::as_array);
+        if let Some(server) = server {
+            let listed = answer.get("tools").and_then(Value::as_array).cloned();
+            let tools = Arc::clone(tools);
+            self.detach(move |compare| compare.listed(&tools, &server, listed.as_deref(), ledger));
+        }
+        Ok(answer)
+    }
+
+    /// Compares each Compare entry of `server` by tool name against Python's `listed`
+    /// entries for it, one record per entry.
+    pub(super) fn listed(
+        &self,
+        tools: &NativeTools,
+        server: &str,
+        listed: Option<&[Value]>,
+        ledger: &Ledger,
+    ) {
         for (key, backend) in tools.table().entries() {
             if backend != Backend::Compare || server != key.server {
                 continue;
@@ -187,7 +222,6 @@ impl CompareBackend {
             });
             self.record(ledger, native.as_ref(), python);
         }
-        Ok(answer)
     }
 
     pub(super) async fn rest(
@@ -290,9 +324,11 @@ impl CompareBackend {
         {
             return;
         }
+        // The read runs under the principal a Native dispatch in this scope is given.
         let tool_context = ToolContext {
             session_id: scope.session_id().map(str::to_owned),
             project_id: scope.dispatch_project_id().map(str::to_owned),
+            principal: intercept::authority_principal(scope.authority()),
             intent: intent.map(str::to_owned),
             ..ToolContext::default()
         };
@@ -363,7 +399,8 @@ impl CompareBackend {
         (answer, dispatched.tool_result)
     }
 
-    fn record(&self, ledger: &Ledger, native: Option<&Value>, python: Option<&Value>) {
+    /// Writes one comparison of the `native` answer with Python's under `ledger`.
+    pub(super) fn record(&self, ledger: &Ledger, native: Option<&Value>, python: Option<&Value>) {
         let (outcome, detail) = match (native, python) {
             (None, _) => (Outcome::NativeError, Some("native result unavailable")),
             (_, None) => (Outcome::Diff, Some("endpoint entry missing")),

@@ -9,8 +9,10 @@ use std::sync::OnceLock;
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Response, StatusCode};
+use gobby_core::admission::py_strip;
 use gobby_core::family::FamilyContext;
 use gobby_core::json::Json;
+use gobby_core::mcp::RegisteredTool;
 use gobby_core::tool_error_text::{extract_error_snippet, render_bounded_identity};
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use serde::Deserialize;
@@ -207,6 +209,36 @@ pub(super) fn native_entries(
         .collect()
 }
 
+/// The servers, `server` or every one, whose Compare entries a list route compares, in
+/// table order without repeats.
+pub(super) fn compare_servers(tools: &NativeTools, server: Option<&str>) -> Vec<String> {
+    let mut servers: Vec<String> = Vec::new();
+    for (key, backend) in tools.table().entries() {
+        if backend == Backend::Compare
+            && server.is_none_or(|server| server == key.server)
+            && !servers.contains(&key.server)
+        {
+            servers.push(key.server.clone());
+        }
+    }
+    servers
+}
+
+/// Python's answer to `POST /api/mcp/tools/schema` for a registered tool of `server`
+/// (`execution.py:441-457`): its name, input schema and server, and its description when it
+/// has one.
+pub(super) fn described(registered: &RegisteredTool, server: &str) -> Value {
+    let mut described = serde_json::Map::new();
+    described.insert("success".into(), json!(true));
+    described.insert("name".into(), json!(registered.name()));
+    described.insert("inputSchema".into(), registered.input_schema().clone());
+    described.insert("server".into(), json!(server));
+    if !registered.description().is_empty() {
+        described.insert("description".into(), json!(registered.description()));
+    }
+    Value::Object(described)
+}
+
 /// One server's list with that server's `native` entries overlaid by name: Python's entries
 /// in its order, each Native one taking the registry's entry, then the Native entries
 /// Python did not list, in registry order.
@@ -257,15 +289,39 @@ pub(super) fn overlay_server(
         listed.insert("tools".into(), Value::Array(tools));
         return Some((Value::Object(listed), false));
     }
-    let unknown = format!("Unknown MCP server: '{server}'");
-    let internal = format!("Internal server '{server}' not found");
-    let unknown =
-        status == 404 && *answer == json!({"detail": {"success": false, "error": unknown}});
-    let internal = status == 200 && *answer == json!({"success": false, "error": internal});
-    (unknown || internal).then(|| {
+    unknown_server(status, answer, server).then(|| {
         let alone = json!({"success": true, "tools": native, "tool_count": native.len()});
         (alone, true)
     })
+}
+
+/// Whether Python's answer to `GET /api/mcp/{server}/tools` says it does not know `server`:
+/// the internal not-found (`execution.py:286-290`) or the 404 unknown server (`:303-307`).
+pub(super) fn unknown_server(status: u16, answer: &Value, server: &str) -> bool {
+    let unknown = format!("Unknown MCP server: '{server}'");
+    let internal = format!("Internal server '{server}' not found");
+    (status == 404 && *answer == json!({"detail": {"success": false, "error": unknown}}))
+        || (status == 200 && *answer == json!({"success": false, "error": internal}))
+}
+
+/// The server and tool Python's schema route looks up for the names a request gives
+/// (`_normalize_schema_ref`, `execution.py:61`): both stripped, and a wrapped tool name
+/// `mcp__<server>__<tool>` unwrapped, its server taken only when the request names the
+/// proxy namespace or no server of its own.
+pub(super) fn schema_ref<'a>(server: &'a str, tool: &'a str) -> (&'a str, &'a str) {
+    let (server, tool) = (py_strip(server), py_strip(tool));
+    match tool
+        .strip_prefix("mcp__")
+        .and_then(|wrapped| wrapped.split_once("__"))
+    {
+        Some((wrapped_server, wrapped_tool))
+            if !wrapped_server.is_empty() && !wrapped_tool.is_empty() =>
+        {
+            let own = !matches!(server, "" | "?" | "gobby");
+            (if own { server } else { wrapped_server }, wrapped_tool)
+        }
+        _ => (server, tool),
+    }
 }
 
 /// Python's answer to `GET /api/mcp/tools` (`list_all_mcp_tools`, `discovery.py:221-322`)
