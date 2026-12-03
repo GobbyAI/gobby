@@ -61,7 +61,7 @@ fn socket(runtime: Arc<ConnectionRuntime>, lifecycle: Vec<Arc<dyn WsLifecyclePor
         Ok::<_, ()>(write)
     });
     let registration = broker
-        .register(
+        .register_greeting(
             ConnectionId::new(1),
             EntryMode::Browser,
             false,

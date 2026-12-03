@@ -208,7 +208,13 @@ impl Welcome<'_> {
     /// Writes the welcome through the connection's acknowledged sender, then runs the
     /// connect hooks. Returns false, with no hook run, when the write failed.
     pub(super) async fn send(self, frame: WsFrame) -> bool {
-        if self.connection.context.sender.send(frame).await.is_err() {
+        if self
+            .connection
+            .broker
+            .greet(&self.connection.registration, frame)
+            .await
+            .is_err()
+        {
             return false;
         }
         self.connection.connected().await;

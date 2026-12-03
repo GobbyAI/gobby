@@ -90,6 +90,7 @@ claim reaches neither a family handler nor the private leg. The uniform error
 message is `Browser message refused`. Invalid JSON and non-object input keep the
 broker's validation errors.
 
+Browser broadcasts become eligible after the welcome enters the writer queue.
 Connect hooks run after the welcome frame's write receipt. An admitted connection
 runs disconnect hooks once, including after a failed welcome write. A refused
 upgrade never enters that lifecycle. On-loop handlers finish before the next

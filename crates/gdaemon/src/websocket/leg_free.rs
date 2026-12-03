@@ -103,7 +103,7 @@ impl NativeWs {
             if state.shutting_down {
                 return;
             }
-            let Ok(registration) = broker.register(
+            let Ok(registration) = broker.register_greeting(
                 self.next_connection_id(),
                 entry,
                 confined,

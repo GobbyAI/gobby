@@ -280,6 +280,7 @@ impl Link {
 
 struct Entry {
     confined: bool,
+    broadcast_ready: bool,
     state: SubscriptionState,
     link: Arc<Link>,
 }
@@ -307,10 +308,15 @@ fn deliver(
     registration: &Registration,
     batch: Batch,
     completion: Option<Completion>,
+    greeting: bool,
 ) {
-    if owned(entries, registration).is_some_and(|entry| entry.link.push(batch, completion).is_err())
-    {
+    let Some(entry) = owned(entries, registration) else {
+        return;
+    };
+    if entry.link.push(batch, completion).is_err() {
         retire(entries, registration.id, Retirement::Overflow);
+    } else if greeting {
+        entry.broadcast_ready = true;
     }
 }
 
@@ -347,6 +353,43 @@ impl BroadcastBroker {
     where
         S: Sink<Message> + Send + 'static,
     {
+        self.register_entry(id, entry, confined, sink, cleanup, true)
+    }
+
+    /// Browser fanout starts only after the welcome is in the writer queue.
+    pub(super) fn register_greeting<S>(
+        &self,
+        id: ConnectionId,
+        entry: EntryMode,
+        confined: bool,
+        sink: S,
+        cleanup: impl FnOnce() + Send + 'static,
+    ) -> Result<Registration, AlreadyRegistered>
+    where
+        S: Sink<Message> + Send + 'static,
+    {
+        self.register_entry(
+            id,
+            entry,
+            confined,
+            sink,
+            cleanup,
+            entry != EntryMode::Browser,
+        )
+    }
+
+    fn register_entry<S>(
+        &self,
+        id: ConnectionId,
+        entry: EntryMode,
+        confined: bool,
+        sink: S,
+        cleanup: impl FnOnce() + Send + 'static,
+        broadcast_ready: bool,
+    ) -> Result<Registration, AlreadyRegistered>
+    where
+        S: Sink<Message> + Send + 'static,
+    {
         let registration = Registration {
             id,
             link: Arc::new(Link::default()),
@@ -356,6 +399,7 @@ impl BroadcastBroker {
             hash_map::Entry::Vacant(vacant) => {
                 vacant.insert(Entry {
                     confined,
+                    broadcast_ready,
                     state: SubscriptionState::new(entry),
                     link: Arc::clone(&registration.link),
                 });
@@ -374,7 +418,13 @@ impl BroadcastBroker {
         let entry = owned(&mut entries, registration)?;
         if entry.confined && confined_refusal(text) {
             let refusal = Utf8Bytes::from_static(BROWSER_REFUSED);
-            deliver(&mut entries, registration, Batch::single(refusal), None);
+            deliver(
+                &mut entries,
+                registration,
+                Batch::single(refusal),
+                None,
+                false,
+            );
             return None;
         }
         let reply = match entry.state.apply_subscription_request(text) {
@@ -382,7 +432,13 @@ impl BroadcastBroker {
             Inbound::Ack(ack) => Utf8Bytes::from(ack),
             Inbound::Rejected(error) => Utf8Bytes::from_static(error),
         };
-        deliver(&mut entries, registration, Batch::single(reply), None);
+        deliver(
+            &mut entries,
+            registration,
+            Batch::single(reply),
+            None,
+            false,
+        );
         None
     }
 
@@ -394,6 +450,9 @@ impl BroadcastBroker {
         let overflowed: Vec<ConnectionId> = entries
             .iter()
             .filter(|(_, entry)| {
+                if !entry.broadcast_ready {
+                    return false;
+                }
                 let selected = if entry.confined {
                     entry.state.matches_confined(filter)
                 } else {
@@ -411,7 +470,44 @@ impl BroadcastBroker {
     /// Queues a direct reply on the connection's writer, bypassing the
     /// subscription filter.
     pub fn reply(&self, registration: &Registration, batch: Batch) {
-        deliver(&mut self.entries(), registration, batch, None);
+        deliver(&mut self.entries(), registration, batch, None, false);
+    }
+
+    /// In the raw bridge, the first application reply is the welcome.
+    pub(super) fn relay_reply(&self, registration: &Registration, batch: Batch) {
+        deliver(&mut self.entries(), registration, batch, None, true);
+    }
+
+    pub(super) fn greet(
+        &self,
+        registration: &Registration,
+        frame: WsFrame,
+    ) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        self.send_frame(registration, frame, true)
+    }
+
+    fn send_frame(
+        &self,
+        registration: &Registration,
+        frame: WsFrame,
+        greeting: bool,
+    ) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        let batch = match frame {
+            WsFrame::Text(text) => Batch::text(text.into()),
+            WsFrame::Binary(bytes) => Batch::binary(bytes.into()),
+        };
+        let Ok(batch) = batch else {
+            return Box::pin(async { Err(WsSendRefused) });
+        };
+        let (completion, receipt) = oneshot::channel();
+        deliver(
+            &mut self.entries(),
+            registration,
+            batch,
+            Some(completion),
+            greeting,
+        );
+        Box::pin(async move { receipt.await.map_err(|_| WsSendRefused) })
     }
 
     /// Queues one fixed text reply on the connection's writer.
@@ -434,7 +530,13 @@ impl BroadcastBroker {
 
     /// Queues a keepalive ping behind the connection's pending frames.
     pub fn ping(&self, registration: &Registration) {
-        deliver(&mut self.entries(), registration, Batch::ping(), None);
+        deliver(
+            &mut self.entries(),
+            registration,
+            Batch::ping(),
+            None,
+            false,
+        );
     }
 
     /// Retires `registration` now, with a close frame that skips the queue.
@@ -511,21 +613,7 @@ struct RegisteredSender {
 
 impl WsSender for RegisteredSender {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        let batch = match frame {
-            WsFrame::Text(text) => Batch::text(text.into()),
-            WsFrame::Binary(bytes) => Batch::binary(bytes.into()),
-        };
-        let Ok(batch) = batch else {
-            return Box::pin(async { Err(WsSendRefused) });
-        };
-        let (completion, receipt) = oneshot::channel();
-        deliver(
-            &mut self.broker.entries(),
-            &self.registration,
-            batch,
-            Some(completion),
-        );
-        Box::pin(async move { receipt.await.map_err(|_| WsSendRefused) })
+        self.broker.send_frame(&self.registration, frame, false)
     }
 
     fn close(&self, code: u16, reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {

@@ -783,7 +783,7 @@ impl NativeWs {
                     let Ok(registration) =
                         self.inner
                             .broker
-                            .register(id, entry, confined, sink, move || {
+                            .register_greeting(id, entry, confined, sink, move || {
                                 let _ = done_tx.send(());
                             })
                     else {

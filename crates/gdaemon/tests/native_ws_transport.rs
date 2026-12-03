@@ -114,6 +114,12 @@ impl Leg {
             .expect("bridge send");
     }
 
+    async fn welcome(&mut self, public: &mut Public) {
+        let welcome = Message::text(r#"{"type": "connection_established"}"#);
+        self.send(welcome.clone()).await;
+        assert_eq!(public.next("browser welcome").await, welcome);
+    }
+
     pub(super) async fn next(&mut self, context: &str) -> Message {
         loop {
             match within(context, self.ws.next()).await {
@@ -569,8 +575,12 @@ impl Harness {
     /// A public connection the stub bridge admits under the current generation.
     async fn admit(&mut self, path: &str, extra: &[(&str, &str)]) -> (Public, Leg) {
         let first = Message::text(ready_frame(&self.generation));
-        let (stream, head, rest, leg) = self.open(path, extra, Some(first)).await;
-        (Public::upgraded(stream, head, rest).await, leg)
+        let (stream, head, rest, mut leg) = self.open(path, extra, Some(first)).await;
+        let mut public = Public::upgraded(stream, head, rest).await;
+        if path == BROWSER {
+            leg.welcome(&mut public).await;
+        }
+        (public, leg)
     }
 
     /// The public response when no private leg is involved.
@@ -889,6 +899,7 @@ async fn bridge_ready_confines_browser_and_defaults_to_operator() {
         .open(BROWSER, &[], Some(Message::text(ready.to_string())))
         .await;
     let mut browser = Public::upgraded(stream, head, rest).await;
+    browser_leg.welcome(&mut browser).await;
     // ready_frame omits confined: legacy/operator admission defaults to false.
     let (mut operator, mut operator_leg) = h.admit(BROWSER, &[]).await;
     wait_connections(&h.broker, 2).await;
