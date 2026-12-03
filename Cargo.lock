@@ -2703,6 +2703,7 @@ dependencies = [
  "toml",
  "toml_parser",
  "unicode-properties",
+ "url",
  "uuid",
  "yaml_serde",
 ]
