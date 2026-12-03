@@ -2,23 +2,25 @@
 //! supplies a shadow result for tools explicitly marked read-only.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::Response;
 use axum::http::request::Parts;
+use gobby_core::mcp::ToolContext;
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
-use crate::front_door::compare::CompareLog;
+use crate::front_door::compare::{CompareLog, Outcome, Record};
 
-use super::authority::DispatchedPair;
+use super::authority::{AuthorizedScope, DispatchedPair};
 use super::call_tool::text_param;
 use super::compat_client::{CompatError, ListReq, SchemaReq};
 use super::completion::{self, CompletionInput, Finish};
 use super::discovery;
 use super::dispatch::{CallContext, CanonicalCall, PostDispatch};
-use super::intercept::{self, Call, NativeTools};
+use super::intercept::{self, Call, Invoked, NativeTools};
 use super::preflight::Served;
 use super::proxy_backend::{self, McpAnswer, McpLeg, Proxied, ProxyBackend, RestAnswer, RestLeg};
 use super::routing::Backend;
@@ -221,10 +223,18 @@ impl CompareBackend {
             Some(end) => tokio::time::timeout_at(end, send).await.ok()?,
             None => send.await,
         };
-        if let Ok(Proxied::Dispatched(dispatched)) = &reply {
+        if let Ok(Proxied::Dispatched(dispatched)) = &reply
+            && let Some(scope) = context.authorized_scope.get()
+            && scope
+                .check_dispatched(&DispatchedPair {
+                    session_id: dispatched.session_id.as_deref(),
+                    project_id: dispatched.project_id.as_deref(),
+                })
+                .is_ok()
+        {
             let observe = self.shadow(
                 tools,
-                context,
+                scope,
                 call,
                 leg.intent,
                 &dispatched.result,
@@ -270,13 +280,39 @@ impl CompareBackend {
 
     async fn shadow(
         &self,
-        _tools: &NativeTools,
-        _context: &CallContext,
-        _call: &CanonicalCall,
-        _intent: Option<&str>,
-        _python: &Value,
-        _ledger: &Ledger,
+        tools: &NativeTools,
+        scope: &AuthorizedScope,
+        call: &CanonicalCall,
+        intent: Option<&str>,
+        python: &Value,
+        ledger: &Ledger,
     ) {
+        if !tools
+            .registry()
+            .tool(&call.server, &call.tool)
+            .is_some_and(|tool| tool.read_only())
+        {
+            return;
+        }
+        let tool_context = ToolContext {
+            session_id: scope.session_id().map(str::to_owned),
+            project_id: scope.dispatch_project_id().map(str::to_owned),
+            intent: intent.map(str::to_owned),
+            ..ToolContext::default()
+        };
+        let native = match intercept::invoke(
+            tools.registry(),
+            &call.server,
+            &call.tool,
+            tool_context,
+            Value::Object(call.arguments.clone()),
+            None,
+        )
+        .await
+        {
+            Invoked::Dispatched(result) | Invoked::Refused(result) => result,
+        };
+        self.record(ledger, Some(&native), Some(python));
     }
 
     async fn finish(
@@ -313,8 +349,30 @@ impl CompareBackend {
         (answer, dispatched.tool_result)
     }
 
-    fn record(&self, ledger: &Ledger, _native: Option<&Value>, _python: Option<&Value>) {
-        let _ = (&self.log, ledger.method, ledger.path, ledger.key);
+    fn record(&self, ledger: &Ledger, native: Option<&Value>, python: Option<&Value>) {
+        let (outcome, detail) = match (native, python) {
+            (None, _) => (Outcome::NativeError, Some("native result unavailable")),
+            (_, None) => (Outcome::Diff, Some("endpoint entry missing")),
+            (Some(native), Some(python)) if native == python => (Outcome::Match, None),
+            _ => (Outcome::Diff, Some("result differs")),
+        };
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+            });
+        self.log.append(&Record {
+            ts,
+            family: "mcp".to_owned(),
+            method: ledger.method.to_owned(),
+            path: ledger.path.to_owned(),
+            outcome,
+            native_status: None,
+            proxied_status: None,
+            detail: detail.map(str::to_owned),
+            waiver: None,
+            ledger_key: Some(ledger.key.to_owned()),
+        });
     }
 }
 
@@ -344,22 +402,7 @@ impl PostDispatch for RestCompletion<'_> {
         call: &'a CanonicalCall,
         result: &'a Value,
     ) -> BoxFut<'a, ()> {
-        Box::pin(async move {
-            self.compare
-                .shadow(
-                    self.tools,
-                    context,
-                    self.decided,
-                    self.intent,
-                    result,
-                    self.ledger,
-                )
-                .await;
-            self.tools
-                .post_dispatch()
-                .after(context, call, result)
-                .await;
-        })
+        self.tools.post_dispatch().after(context, call, result)
     }
 
     fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
@@ -368,7 +411,7 @@ impl PostDispatch for RestCompletion<'_> {
                 self.compare
                     .shadow(
                         self.tools,
-                        input.context,
+                        input.scope,
                         self.decided,
                         self.intent,
                         &input.result,
