@@ -4,6 +4,8 @@
 
 - ``candidates``: ``ConfigRepository.runtime_candidate`` over flat values and secret
   bindings, with pydantic errors in ``ConfigMutations._validation_detail`` form;
+- ``laxOnly``: values only Python accepts here, with what strict validation answers in
+  ``strict``;
 - ``mutations``: ``ConfigMutations._validate_candidate`` over a stored snapshot;
 - ``secretNames``: ``config_key_to_secret_name``.
 
@@ -203,6 +205,18 @@ UNASSEMBLED: tuple[CandidateCase, ...] = (
 )
 
 CANDIDATES = (*TREES, *UNASSEMBLED)
+
+# D18 known-bad rows: Python converts these when it checks a whole config, and native refuses
+# them. ``_validate_value`` is strict, so no Python write stores one.
+LAX_ONLY: tuple[CandidateCase, ...] = (
+    CandidateCase("text-for-a-number", {HEALTH: "20"}, scope=(HEALTH,)),
+    CandidateCase("number-for-an-integer", {"metrics.list_limit": 5.0}, scope=("metrics",)),
+    CandidateCase(
+        "text-for-a-boolean",
+        {"gobby-tasks.show_result_on_create": "true"},
+        scope=("gobby_tasks",),
+    ),
+)
 
 MUTATIONS: tuple[MutationCase, ...] = (
     MutationCase("no-change"),
@@ -419,6 +433,10 @@ def _mutation_answer(case: MutationCase) -> dict[str, object]:
 def build_corpus() -> dict[str, list[object]]:
     return {
         "candidates": [_candidate_answer(case) for case in CANDIDATES],
+        "laxOnly": [
+            {**_candidate_answer(case), "strict": _strict_answer(case).get("invalid")}
+            for case in LAX_ONLY
+        ],
         "mutations": [_mutation_answer(case) for case in MUTATIONS],
         "secretNames": [[key, config_key_to_secret_name(key)] for key in SECRET_NAME_KEYS],
     }
@@ -442,6 +460,15 @@ def test_lax_and_strict_validation_agree(case: CandidateCase) -> None:
     answer = _candidate_answer(case)
     strict = _strict_answer(case)
     assert {name: answer[name] for name in strict} == strict
+
+
+@pytest.mark.parametrize("case", LAX_ONLY, ids=lambda case: case.name)
+def test_only_lax_validation_accepts_known_bad_values(case: CandidateCase) -> None:
+    assert "stored" in _candidate_answer(case)
+    assert "invalid" in _strict_answer(case)
+    for key, value in case.values.items():
+        with pytest.raises(ConfigValidationError):
+            ConfigMutations._validate_value(_mutations()._resolve(key), key, value)
 
 
 def test_corpus_covers_every_outcome() -> None:

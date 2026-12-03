@@ -17,6 +17,7 @@ const CORPUS: &str = include_str!("fixtures/candidate_validation_corpus.json");
 #[serde(rename_all = "camelCase")]
 struct Corpus {
     candidates: Vec<CandidateCase>,
+    lax_only: Vec<LaxOnlyCase>,
     mutations: Vec<MutationCase>,
     secret_names: Vec<(String, String)>,
 }
@@ -33,6 +34,13 @@ struct CandidateCase {
     stored: Option<String>,
     invalid: Option<String>,
     integrity: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LaxOnlyCase {
+    name: String,
+    values: String,
+    strict: String,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +163,29 @@ fn document_candidates_have_no_bindings() -> Result<()> {
         "{}",
         differences.join("\n")
     );
+    Ok(())
+}
+
+/// The D18 rows: Python converts these values when it checks a whole config.
+#[test]
+fn values_only_python_converts_are_refused() -> Result<()> {
+    let cases = corpus()?.lax_only;
+    ensure!(!cases.is_empty(), "no case recorded");
+    for case in cases {
+        let overrides = pairs(&case.values)?;
+        let document = document_candidate(&overrides);
+        let desired = desired_config(&StoredConfig {
+            overrides,
+            bindings: BTreeMap::new(),
+        });
+        for answer in [document, desired] {
+            ensure!(
+                matches!(&answer, Err(TreeError::Invalid(detail)) if *detail == case.strict),
+                "{}: {answer:?}",
+                case.name
+            );
+        }
+    }
     Ok(())
 }
 

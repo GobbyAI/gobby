@@ -44,6 +44,20 @@
       "replacement": "The same 422 with the message in the ConfigMutations._validation_detail form, which shows no input."
     },
     {
+      "id": "a1-config.template-put.strict-candidate",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python's check of the whole document converts a value of another type, such as the text \"20\" for a number, and its per-key check then refuses that value.",
+      "decision": "#25968",
+      "replacement": "The check of the whole document refuses the value, so the 422 has that check's text and key."
+    },
+    {
+      "id": "a1-config.import.strict-candidate",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python's check of the whole document converts a value of another type, such as the text \"20\" for a number, and its per-key check then refuses that value.",
+      "decision": "#25968",
+      "replacement": "The check of the whole document refuses the value, so the 422 has that check's text and key."
+    },
+    {
       "id": "a1-config.template-put.yaml-error-text",
       "surface": "HTTP PUT /api/config/template",
       "behaviour": "Python's 422 for unreadable YAML carries PyYAML's message with a snippet of the document.",
