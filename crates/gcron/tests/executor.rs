@@ -159,6 +159,10 @@ mod unix {
         for (seconds, expected) in [
             (json!(0), "Shell command timed out after 0s"),
             (json!(-1), "Shell command timed out after -1s"),
+            (
+                serde_json::from_str("-100000000000000000000")?,
+                "Shell command timed out after -1e+20s",
+            ),
             (json!(false), "Shell command timed out after Falses"),
             (json!(true), "Shell command timed out after Trues"),
             (

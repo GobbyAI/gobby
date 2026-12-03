@@ -402,13 +402,26 @@ impl ProcessTree {
         }
         // Keep the leader unreaped through forced termination so the group ID cannot be reused.
         let forced = self.signal(Signal::SIGKILL);
+        let darwin_group_denied = cfg!(target_os = "macos")
+            && forced
+                .as_ref()
+                .is_err_and(|error| error.raw_os_error() == Some(Errno::EPERM as i32));
+        // Darwin reports EPERM for groups with only exited members.
+        if darwin_group_denied && self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
         if forced.is_err() {
             // A group signal failure still requires an attempt to stop and reap the leader.
             if let Err(error) = self.child.start_kill() {
                 tracing::warn!(%error, "could not force-kill the cron process leader");
             }
         }
-        self.wait().await?;
+        let status = self.wait().await?;
+        // An exiting leader may be absent from the group iteration before wait can reap it.
+        // If the fallback killed a live leader, retain the original group signal error.
+        if darwin_group_denied && status.signal() != Some(Signal::SIGKILL as i32) {
+            return Ok(());
+        }
         forced?;
         Ok(())
     }
