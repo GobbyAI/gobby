@@ -390,7 +390,6 @@ impl AcpClient {
         if self.stopped {
             return;
         }
-        self.stopped = true;
         self.sandbox_cleanup.run();
         self.conn.terminals.release_all().await;
         let conn = self.conn.clone();
@@ -428,5 +427,6 @@ impl AcpClient {
         conn.state().reset();
         *conn.active_prompt() = None;
         self.session_id = None;
+        self.stopped = true;
     }
 }

@@ -14,7 +14,7 @@ autotests = false
 
 [features]
 default = []
-acp-client = ["dep:tokio", "tokio/process", "tokio/io-util"]
+acp-client = ["dep:tokio", "tokio/process", "tokio/io-util", "tokio/net"]
 postgres = ["dep:postgres", "dep:postgres-openssl", "dep:base64", "dep:scrypt"]
 postgres-pool = ["postgres", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:tokio"]
 falkor = ["dep:redis"]

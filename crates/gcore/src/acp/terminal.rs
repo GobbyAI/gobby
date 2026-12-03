@@ -1,14 +1,15 @@
 //! ACP terminal lifecycle (`acp_terminal.py`).
 
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::io::Read;
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -68,25 +69,72 @@ impl Terminal {
     }
 }
 
-async fn join_reader(reader: &mut Option<JoinHandle<()>>) {
-    if let Some(mut reader) = reader.take()
-        && tokio::time::timeout(READER_JOIN, &mut reader)
-            .await
-            .is_err()
-    {
-        reader.abort();
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if let Some(reader) = &self.reader {
+            reader.abort();
+        }
     }
 }
 
+async fn join_reader(reader: &mut Option<JoinHandle<()>>) {
+    if let Some(task) = reader.as_mut()
+        && tokio::time::timeout(READER_JOIN, &mut *task).await.is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+    *reader = None;
+}
+
+#[cfg(unix)]
+fn output_pipe() -> io::Result<(tokio::net::unix::pipe::Receiver, io::PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
+    Ok((reader, writer))
+}
+
+#[cfg(windows)]
+async fn output_pipe() -> io::Result<(
+    tokio::net::windows::named_pipe::NamedPipeServer,
+    std::fs::File,
+)> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let name = format!(
+        r"\\.\pipe\gobby-acp-terminal-{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let reader = {
+        let security = super::supervisor::OwnerOnlySecurity::new()?;
+        let mut attributes = security.attributes();
+        // SAFETY: The attributes and descriptor live through CreateNamedPipeW.
+        unsafe {
+            ServerOptions::new()
+                .access_outbound(false)
+                .first_pipe_instance(true)
+                .create_with_security_attributes_raw(&name, (&raw mut attributes).cast())?
+        }
+    };
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(&name)?;
+    reader.connect().await?;
+    Ok((reader, writer))
+}
+
 fn start_output_reader(
-    mut reader: std::io::PipeReader,
+    mut reader: impl AsyncRead + Send + Unpin + 'static,
     sink: Arc<std::sync::Mutex<Output>>,
     limit: usize,
 ) -> JoinHandle<()> {
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         let mut chunk = vec![0_u8; READ_CHUNK];
         loop {
-            match reader.read(&mut chunk) {
+            match reader.read(&mut chunk).await {
                 Ok(0) => return,
                 Ok(count) => {
                     let mut output = sink.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -106,7 +154,13 @@ fn start_output_reader(
 /// Owns ACP terminal IDs and their child processes.
 #[derive(Default)]
 pub(crate) struct TerminalManager {
-    terminals: Mutex<HashMap<String, Arc<Mutex<Terminal>>>>,
+    state: Mutex<TerminalState>,
+}
+
+#[derive(Default)]
+struct TerminalState {
+    closed: bool,
+    terminals: HashMap<String, Arc<Mutex<Terminal>>>,
 }
 
 fn invalid(message: impl Into<String>) -> FsError {
@@ -329,16 +383,33 @@ impl TerminalManager {
         let field = |key: &str| params.get(key).unwrap_or(&null);
         let limit = output_limit(field("outputByteLimit"))?;
         let args = args(field("args"))?;
-        let cwd = cwd(field("cwd"), default_cwd)?;
-        let env = environment(field("env"), base_env)?;
-        let path = env
-            .iter()
-            .find(|(name, _)| env_key_eq(name, std::ffi::OsStr::new("PATH")))
-            .map(|(_, value)| value.clone());
-        let program = resolve_executable(std::ffi::OsStr::new(command), &cwd, path.as_deref());
-        let spawn_error =
-            |error: std::io::Error| (-32000, py_os_error(&error, Path::new(&program)));
-        let (reader, writer) = std::io::pipe().map_err(spawn_error)?;
+        let cwd_input = field("cwd").clone();
+        let env_input = field("env").clone();
+        let default_cwd = default_cwd.map(Path::to_path_buf);
+        let base_env = base_env.clone();
+        let command = OsString::from(command);
+        let (cwd, env, program) = tokio::task::spawn_blocking(move || {
+            let cwd = cwd(&cwd_input, default_cwd.as_deref())?;
+            let env = environment(&env_input, &base_env)?;
+            let path = env
+                .iter()
+                .find(|(name, _)| env_key_eq(name, OsStr::new("PATH")))
+                .map(|(_, value)| value.as_os_str());
+            let program = resolve_executable(&command, &cwd, path);
+            Ok::<_, FsError>((cwd, env, program))
+        })
+        .await
+        .map_err(|error| {
+            (
+                -32000,
+                format!("failed to prepare terminal command: {error}"),
+            )
+        })??;
+        let spawn_error = |error: io::Error| (-32000, py_os_error(&error, Path::new(&program)));
+        #[cfg(unix)]
+        let (reader, writer) = output_pipe().map_err(spawn_error)?;
+        #[cfg(windows)]
+        let (reader, writer) = output_pipe().await.map_err(spawn_error)?;
         let stderr = writer.try_clone().map_err(spawn_error)?;
         let mut process = tokio::process::Command::new(&program);
         process
@@ -350,6 +421,12 @@ impl TerminalManager {
             .stdout(writer)
             .stderr(stderr)
             .kill_on_drop(true);
+
+        // Shutdown closes admission under the same lock that commits the spawn.
+        let mut state = self.state.lock().await;
+        if state.closed {
+            return Err((-32000, "terminal admission is closed".into()));
+        }
         let child = process.spawn().map_err(spawn_error)?;
         drop(process);
 
@@ -362,17 +439,17 @@ impl TerminalManager {
             reader: Some(reader),
             output,
         };
-        self.terminals
-            .lock()
-            .await
+        state
+            .terminals
             .insert(id.clone(), Arc::new(Mutex::new(terminal)));
         Ok(json!({"terminalId": id}))
     }
 
     async fn get(&self, id: &str) -> Result<Arc<Mutex<Terminal>>, FsError> {
-        self.terminals
+        self.state
             .lock()
             .await
+            .terminals
             .get(id)
             .cloned()
             .ok_or_else(|| invalid(format!("Unknown terminalId: {id}")))
@@ -415,12 +492,16 @@ impl TerminalManager {
 
     pub(crate) async fn release(&self, id: &str) -> Result<Value, FsError> {
         self.kill(id).await?;
-        self.terminals.lock().await.remove(id);
+        self.state.lock().await.terminals.remove(id);
         Ok(json!({}))
     }
 
     pub(crate) async fn release_all(&self) {
-        let ids: Vec<String> = self.terminals.lock().await.keys().cloned().collect();
+        let ids: Vec<String> = {
+            let mut state = self.state.lock().await;
+            state.closed = true;
+            state.terminals.keys().cloned().collect()
+        };
         for id in ids {
             if let Err((_, message)) = self.release(&id).await {
                 log::debug!("Failed to release ACP terminal {id}: {message}");
@@ -440,7 +521,7 @@ mod tests {
         use std::io::Write;
         use std::task::Poll;
 
-        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (reader, mut writer) = output_pipe().unwrap();
         let output = Arc::new(std::sync::Mutex::new(Output::default()));
         let mut reader = Some(start_output_reader(reader, output.clone(), READ_CHUNK));
         writer.write_all(b"ready").unwrap();

@@ -79,8 +79,9 @@ pub(crate) fn resolve_executable(program: &OsStr, cwd: &Path, path: Option<&OsSt
         for extension in &extensions {
             let mut name = program.to_owned();
             name.push(extension);
-            let file = directory.join(&name);
-            if is_executable(&file) {
+            if let Ok(file) = std::path::absolute(directory.join(&name))
+                && is_executable(&file)
+            {
                 return file.into_os_string();
             }
         }
