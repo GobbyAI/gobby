@@ -10,7 +10,13 @@ from typing import Any
 from gobby.adapters.agy_contract import AGY_HOOK_ALIASES, AGY_HOOK_CONTRACTS
 from gobby.adapters.claude_contract import CLAUDE_HOOK_CONTRACTS
 from gobby.adapters.droid_contract import DROID_HOOK_CONTRACTS
-from gobby.hooks.events import HookEvent, HookEventType, HookResponse, SessionSource
+from gobby.hooks.events import (
+    TOOL_DECISION_EVENTS,
+    HookEvent,
+    HookEventType,
+    HookResponse,
+    SessionSource,
+)
 
 
 class ContextChannel(StrEnum):
@@ -537,6 +543,16 @@ def get_provider_capabilities(source: SessionSource | str) -> ProviderCapabiliti
     """Return executable capabilities for a current adapter provider."""
     normalized = normalize_source(source)
     return PROVIDER_CAPABILITIES[normalized]
+
+
+def is_tool_decision(source: object, hook_type: object) -> bool:
+    if not isinstance(source, str) or not isinstance(hook_type, str):
+        return False
+    try:
+        hook = get_provider_capabilities(source).get_hook(hook_type)
+    except ValueError:
+        return False
+    return hook is not None and hook.event_type in TOOL_DECISION_EVENTS
 
 
 def hook_supports_model_context(event: HookEvent) -> bool:

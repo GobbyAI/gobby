@@ -34,6 +34,7 @@ from gobby.storage.sessions import SessionManager
 from gobby.storage.tasks import LocalTaskManager, Task
 from gobby.storage.worktrees import LocalWorktreeManager
 from gobby.utils.daemon_git import GitFailed, GitResult, GitTimeout, daemon_git
+from gobby.workflows.checkout_fingerprint import file_fingerprint
 from gobby.workflows.commit_guard import (
     DirtyEditOwnershipInspectionError,
     active_owned_dirty_paths,
@@ -978,16 +979,23 @@ async def test_rule3_directory_write_allows_requester_owned_child(
     _git(h.repo, "add", "sub/owned.txt")
     _git(h.repo, "commit", "-m", "owned subdirectory base")
     (h.repo / "sub/owned.txt").write_text("requester dirt\n", encoding="utf-8")
+    unrelated = h.repo / "unrelated.txt"
+    unrelated.write_text("other owned work\n", encoding="utf-8")
+    recorded = ["sub/owned.txt", "unrelated.txt"]
     SessionVariableManager(h.db).merge_variables(
         h.current_session.id,
         {
-            "session_dirty_files": ["sub/owned.txt"],
-            "session_dirty_file_checkouts": {str(h.repo): ["sub/owned.txt"]},
-            **_content_ledger(h, h.current_task, ["sub/owned.txt"]),
+            "session_dirty_files": recorded,
+            "session_dirty_file_checkouts": {str(h.repo): recorded},
+            **_content_ledger(h, h.current_task, recorded),
         },
     )
-    response = await h.handler._evaluate_rules(h.event("git restore -- sub"))
+    with patch(
+        "gobby.workflows.dirty_edit_grants.file_fingerprint", wraps=file_fingerprint
+    ) as digest:
+        response = await h.handler._evaluate_rules(h.event("git restore -- sub"))
     assert response.decision == "allow", response.reason
+    assert {call.args[0] for call in digest.call_args_list} == {h.repo / "sub/owned.txt"}
 
 
 @pytest.mark.asyncio
@@ -1676,6 +1684,33 @@ async def test_same_second_history_only_edit_stays_owned(guard_harness: GuardHar
     decision = await h.handler._evaluate_rules(h.edit_event("orphan.txt"))
 
     assert decision.decision == "allow", decision.reason
+
+
+def test_shell_snapshot_reads_the_owned_content_once(
+    guard_harness: GuardHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gobby.workflows.dirty_edit_grants import claimed_task_owned_paths
+
+    h = guard_harness
+    path = h.repo / "owned.txt"
+    path.write_bytes(b"recorded")
+    _record_claimant_edit(h, path.name)
+    expected = file_fingerprint(path)
+    reads: list[Path] = []
+    read_bytes = Path.read_bytes
+
+    def count_read(file: Path) -> bytes:
+        if file == path:
+            reads.append(file)
+        return read_bytes(file)
+
+    monkeypatch.setattr(Path, "read_bytes", count_read)
+    owned = claimed_task_owned_paths(
+        h.db, session_id=h.current_session.id, checkout_root=str(h.repo)
+    )
+    assert path.name in owned
+    assert owned[path.name][1] == expected
+    assert reads == [path]
 
 
 @pytest.mark.asyncio
