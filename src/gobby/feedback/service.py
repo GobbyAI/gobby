@@ -20,6 +20,8 @@ from gobby.prompts.loader import PromptLoader
 from gobby.storage.hub.protocol import HubDatabase
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from gobby.config.sessions import FeedbackReviewConfig
 
 # Give the reviewer two hours, leaving the cron wrapper's separate grace period for
@@ -43,8 +45,11 @@ class FeedbackReviewService:
         self.config = config
         self.actions = FeedbackActions(db, config, task_manager)
 
-    async def run_review(self, *, dry_run: bool = False) -> dict[str, Any]:
+    async def run_review(
+        self, *, dry_run: bool = False, review_id: UUID | None = None
+    ) -> dict[str, Any]:
         """Review an immutable batch; consume only observations with recorded outcomes."""
+        del review_id  # Reserve the optional cron identity for the implementation commit.
         batch = self.store.freeze_batch(self.config.max_rows_per_run, dry_run=dry_run)
         if batch is None:
             return {"status": "no_rows", "run_id": None, "rows_considered": 0}

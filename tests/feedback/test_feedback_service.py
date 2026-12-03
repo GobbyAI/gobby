@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -478,6 +478,62 @@ async def test_run_review_empty_backlog_creates_no_run_row(temp_db: HubDatabase)
     assert llm.calls == []
     count = temp_db.fetchone("SELECT COUNT(*) AS count FROM feedback_review_runs")
     assert count is not None and count["count"] == 0
+
+
+async def test_cron_review_id_is_durable_and_replay_ignores_newer_run(
+    temp_db: HubDatabase, session_id: str
+) -> None:
+    observation = _insert_feedback(temp_db, session_id)
+    llm = _FakeLLM(response={"clusters": [_cluster([observation], classification="noise")]})
+    service = _service(temp_db, llm, _FakeTaskManager())
+    cron_id = uuid4()
+
+    result = await service.run_review(review_id=cron_id)
+
+    assert result["run_id"] == str(cron_id)
+    stored = service.store.get_run(str(cron_id))
+    assert stored is not None and stored.status == "completed"
+    assert len(llm.calls) == 1
+
+    later_observation = _insert_feedback(temp_db, session_id)
+    later_llm = _FakeLLM(
+        response={"clusters": [_cluster([later_observation], classification="noise")]}
+    )
+    successor = _service(temp_db, later_llm, _FakeTaskManager())
+    manual = await successor.run_review(dry_run=True)
+    assert manual["status"] == "completed"
+    manual_id = manual["run_id"]
+    assert UUID(manual_id) != cron_id
+
+    replay = await successor.run_review(review_id=cron_id)
+
+    assert replay["run_id"] == str(cron_id)
+    assert replay["status"] == "completed"
+    assert len(later_llm.calls) == 1
+    assert {run.id for run in successor.store.list_runs(limit=10)} == {str(cron_id), manual_id}
+
+
+@pytest.mark.parametrize("existing_status", ["running", "failed", "interrupted"])
+async def test_cron_review_replays_existing_state_without_launching(
+    temp_db: HubDatabase, session_id: str, existing_status: str
+) -> None:
+    observation = _insert_feedback(temp_db, session_id)
+    llm = _FakeLLM(response={"clusters": [_cluster([observation], classification="noise")]})
+    service = _service(temp_db, llm, _FakeTaskManager())
+    run_id = service.store.create_run(
+        dry_run=False, window_start=None, window_end=None, rows_considered=0
+    )
+    if existing_status != "running":
+        service.store.finalize_run(run_id, status=existing_status)
+
+    replay = await service.run_review(review_id=UUID(run_id))
+
+    assert replay["run_id"] == run_id
+    assert replay["status"] == existing_status
+    assert llm.calls == []
+    stored = service.store.get_run(run_id)
+    assert stored is not None and stored.status == existing_status
+    assert [row.id for row in service.store.list_unreviewed(10)] == [observation]
 
 
 @pytest.mark.asyncio
