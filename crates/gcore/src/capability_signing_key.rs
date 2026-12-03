@@ -16,6 +16,10 @@ pub const CAPABILITY_SIGNING_KEY_FILENAME: &str = "capability_signing_key";
 /// Exact length of a valid signing key, in bytes.
 pub const CAPABILITY_SIGNING_KEY_LEN: usize = 32;
 
+/// The owner-only directory inside Gobby home where a new key is staged.
+#[cfg(unix)]
+const STAGING_DIRECTORY: &std::ffi::CStr = c".capability_signing_key-staging";
+
 /// A signing key read from a file that passed every check.
 ///
 /// Its `Debug` form is redacted so the key bytes never reach a log.
@@ -77,7 +81,8 @@ pub fn read_capability_signing_key(
 ///
 /// Anything already at the key path is left as it is, so an unsafe or damaged key is
 /// refused instead of silently rotating live credentials. Concurrent creators all
-/// return the one published key. `gobby_home` itself is never created.
+/// return the one published key. `gobby_home` itself is never created, and no key is
+/// created in a home that another user owns or that group or other can write to.
 pub fn ensure_capability_signing_key(
     gobby_home: &Path,
 ) -> Result<CapabilitySigningKey, SigningKeyUnavailable> {
@@ -92,10 +97,13 @@ fn ensure_capability_signing_key_with(
 ) -> Result<CapabilitySigningKey, SigningKeyUnavailable> {
     #[cfg(unix)]
     {
-        let path = capability_signing_key_path(gobby_home);
-        // A dangling symlink counts as present.
-        if std::fs::symlink_metadata(&path).is_err() {
-            publish_new_key(gobby_home, &path, after_check).map_err(|_| SigningKeyUnavailable)?;
+        // A dangling symlink counts as present, and a failed lookup is not an absent key.
+        match std::fs::symlink_metadata(capability_signing_key_path(gobby_home)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                publish_new_key(gobby_home, after_check).map_err(|_| SigningKeyUnavailable)?;
+            }
+            Err(_) => return Err(SigningKeyUnavailable),
         }
     }
     #[cfg(not(unix))]
@@ -103,76 +111,138 @@ fn ensure_capability_signing_key_with(
     read_capability_signing_key(gobby_home)
 }
 
-/// Publish a complete random key at `path`, keeping a key that a concurrent creator
-/// published first.
+/// Publish a complete random key, keeping one that a concurrent creator published first.
 ///
 /// The bytes are staged in the owner-only staging directory, which agent sandboxes
 /// deny like the key itself, and hard-linked into place. The key path therefore never
-/// holds a partial key, and the link never replaces an existing file.
+/// holds a partial key, and the link never replaces an existing file. Every step after
+/// the checks is relative to the two directories that were checked.
 #[cfg(unix)]
-fn publish_new_key(
-    gobby_home: &Path,
-    path: &Path,
-    after_check: impl FnOnce(),
-) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
+fn publish_new_key(gobby_home: &Path, after_check: impl FnOnce()) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
 
-    let staging = gobby_home.join(format!(".{CAPABILITY_SIGNING_KEY_FILENAME}-staging"));
-    ensure_staging_directory(&staging)?;
+    use crate::files_home::sys;
+
+    let home = open_home(gobby_home)?;
+    let staging = open_staging_directory(&home)?;
     after_check();
-    let staged = staging.join(format!(
-        ".{CAPABILITY_SIGNING_KEY_FILENAME}-{}",
-        uuid::Uuid::new_v4()
-    ));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&staged)?;
-    let published = write_and_link_key(file, &staged, path);
+    let staged = sys::temp_name(CAPABILITY_SIGNING_KEY_FILENAME)?;
+    let file = sys::open_at(staging.as_raw_fd(), &staged, sys::TEMP_FLAGS, 0o600)?;
+    let published = still_in_place(gobby_home, &home, &staging)
+        .and_then(|()| write_and_link_key(file.into(), &staging, &staged, &home));
     // The staged name is a second link to the key, so it goes on every outcome.
-    let removed = std::fs::remove_file(&staged);
+    let removed = sys::unlink_at(staging.as_raw_fd(), &staged, 0);
     published?;
     removed?;
-    std::fs::File::open(gobby_home)?.sync_all()
+    sys::sync_directory(&home)
 }
 
-/// Write random key bytes to the staged `file` and link it to `path`.
+/// Open Gobby home; refuse another owner or a mode that lets others replace its entries.
 #[cfg(unix)]
-fn write_and_link_key(mut file: std::fs::File, staged: &Path, path: &Path) -> std::io::Result<()> {
-    use std::io::Write as _;
+fn open_home(gobby_home: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::unix::ffi::OsStrExt as _;
 
-    let mut bytes = [0_u8; CAPABILITY_SIGNING_KEY_LEN];
-    openssl::rand::rand_bytes(&mut bytes)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    match std::fs::hard_link(staged, path) {
-        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
-        _ => Ok(()),
-    }
+    use crate::files_home::sys;
+
+    let home = sys::open_at(
+        libc::AT_FDCWD,
+        &sys::c_name(gobby_home.as_os_str().as_bytes())?,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+    )?;
+    refuse_shared(&home, 0o022)?;
+    Ok(home)
 }
 
 /// Create or reuse the staging directory; refuse a symlink, a shared mode or another
 /// owner.
 #[cfg(unix)]
-fn ensure_staging_directory(staging: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+fn open_staging_directory(home: &std::os::fd::OwnedFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd as _;
 
-    match std::fs::DirBuilder::new().mode(0o700).create(staging) {
-        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
-        _ => {}
+    use crate::files_home::sys;
+
+    let home = home.as_raw_fd();
+    let created = match sys::mkdir_at(home, STAGING_DIRECTORY) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let staging = sys::open_at(home, STAGING_DIRECTORY, sys::DIRECTORY_FLAGS, 0);
+    if created && staging.is_err() {
+        // A restrictive umask made it unusable; left behind, it would refuse every later call.
+        let _ = sys::unlink_at(home, STAGING_DIRECTORY, libc::AT_REMOVEDIR);
     }
-    let metadata = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(staging)?
-        .metadata()?;
+    let staging = staging?;
+    refuse_shared(&staging, 0o077)?;
+    Ok(staging)
+}
+
+/// Refuse a directory that another user owns or that has any of the `shared` mode bits.
+#[cfg(unix)]
+fn refuse_shared(directory: &std::os::fd::OwnedFd, shared: libc::mode_t) -> std::io::Result<()> {
+    use std::os::fd::AsFd as _;
+
+    let status = crate::files_home::sys::fstat(directory.as_fd())?;
     // SAFETY: `getuid` takes no arguments, touches no memory and cannot fail.
     let owner_uid = unsafe { libc::getuid() };
-    if metadata.mode() & 0o077 != 0 || metadata.uid() != owner_uid {
+    if status.st_mode & shared != 0 || status.st_uid != owner_uid {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
+}
+
+/// Refuse when either checked directory is no longer the one at its path, so key bytes are
+/// never written outside the paths that agent sandboxes deny.
+#[cfg(unix)]
+fn still_in_place(
+    gobby_home: &Path,
+    home: &std::os::fd::OwnedFd,
+    staging: &std::os::fd::OwnedFd,
+) -> std::io::Result<()> {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    use crate::files_home::sys::{fstat, identity, stat_at};
+
+    let home_now = open_home(gobby_home)?;
+    let staging_now = stat_at(home.as_raw_fd(), STAGING_DIRECTORY)?;
+    if identity(&fstat(home_now.as_fd())?) != identity(&fstat(home.as_fd())?)
+        || identity(&staging_now) != identity(&fstat(staging.as_fd())?)
+    {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// Write random key bytes to the staged `file` and link it to the key's name in `home`.
+#[cfg(unix)]
+fn write_and_link_key(
+    mut file: std::fs::File,
+    staging: &std::os::fd::OwnedFd,
+    staged: &std::ffi::CStr,
+    home: &std::os::fd::OwnedFd,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use crate::files_home::sys;
+
+    // The umask can take owner bits from the mode the file was created with, and a key that
+    // its owner cannot read would refuse every later call.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    if file.metadata()?.mode() & 0o7777 != 0o600 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut bytes = [0_u8; CAPABILITY_SIGNING_KEY_LEN];
+    openssl::rand::rand_bytes(&mut bytes)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    let key = sys::c_name(CAPABILITY_SIGNING_KEY_FILENAME.as_bytes())?;
+    match sys::link_at(staging.as_raw_fd(), staged, home.as_raw_fd(), &key) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Read and check the key file at `path`, which must be owned by `owner_uid`.
