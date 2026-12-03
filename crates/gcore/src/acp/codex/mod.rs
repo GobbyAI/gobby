@@ -463,9 +463,10 @@ impl CodexClient {
 
     /// Fail pending requests, stop the reader and handlers, then terminate and reap
     /// the child (`client_lifecycle.py:109-165`). Notifications already read still reach
-    /// their callbacks, which are aborted if they outlast the forced-close wait; a
-    /// callback may itself call `stop`, which then does not wait for it. Concurrent callers wait for the same
-    /// teardown; a cancelled call leaves it for the next caller.
+    /// their callbacks, which get a forced-close wait of their own after the child's and
+    /// are then aborted. A callback may itself call `stop`, which does not wait for it.
+    /// Concurrent callers wait for the same teardown; a cancelled call leaves it for the
+    /// next caller.
     pub async fn stop(&self) -> Result<(), ClientError> {
         self.stopped.get_or_init(|| self.teardown()).await;
         Ok(())
@@ -780,22 +781,26 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn notification_callback_can_stop_its_client() {
-        let client = Arc::new(fake(TWO_NOTES, &[("TRAP", "-")]).await);
+        let client = Arc::new(fake(TWO_NOTES, &[("TRAP", "")]).await);
         let (sender, mut calls) = tokio::sync::mpsc::unbounded_channel();
         let inner = Arc::downgrade(&client);
         let handler: CodexNotificationCallback = Arc::new(move |note| {
             let (client, sender) = (inner.upgrade().unwrap(), sender.clone());
             Box::pin(async move {
+                let started = tokio::time::Instant::now();
                 client.stop().await.unwrap();
-                let _ = sender.send((note.params["n"].as_i64(), client.state()));
+                let waited = started.elapsed().as_secs();
+                let _ = sender.send((note.params["n"].as_i64(), client.state(), waited));
                 Ok(())
             })
         });
         client.add_notification_handler("note", handler);
+        tokio::time::pause();
         // `stop` may come before this reply.
         let _ = client.account_status().await;
+        // The child's 5 s only: waiting for this callback too would make it 10 s.
         let call = calls.recv().await.unwrap();
-        assert_eq!(call, (Some(1), CodexConnectionState::Disconnected));
+        assert_eq!(call, (Some(1), CodexConnectionState::Disconnected, 5));
     }
 
     #[cfg(unix)]
