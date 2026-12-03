@@ -2,10 +2,11 @@
 
 Every expectation comes from calling ``gobby.config.validation_detection`` and
 ``gobby.config.shell_lexing`` under the repository's Python, except the rows in
-``KNOWN_BAD``: a redirection right before a newline. There ``_SHELL_REDIRECTION_RE`` ends
-in ``$``, which matches before a trailing newline, and a newline token is skipped as the
-redirection's target, so Python folds the next command into the segment. Python keeps
-those answers, recorded known-bad, while native keeps the next command.
+``KNOWN_BAD``: a redirection right before a newline and another command. There
+``_SHELL_REDIRECTION_RE`` ends in ``$``, which matches before a trailing newline, and a
+newline token is skipped as the redirection's target, so Python folds the next command into
+the segment. Python keeps those answers, recorded known-bad, while native keeps the next
+command.
 
 For those rows the vector carries Python's live answer under ``python_parsed`` and
 ``python_matches`` and the native expectation under ``parsed`` and ``matches``, marked
@@ -372,6 +373,10 @@ PYTHON_LEXING: dict[str, tuple[str, ...]] = {
         "pytest > \n\nrm -rf x",
         "pytest >; rm -rf x",
         "pytest > '&&' rm -rf x",
+        # No command follows the newline, so there is none to fold or to keep.
+        "pytest >\n",
+        "pytest > \n",
+        "pytest 2>\n",
     ),
     # An unquoted backslash-newline is a newline character in a word; inside double
     # quotes both characters stay.
