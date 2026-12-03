@@ -226,6 +226,26 @@ fn detection_publication_matches_python_schema_and_dialect_refusals() {
     let (_, first_rule) = base.split_once("[[rules]]").unwrap();
     for (source, cause) in [
         (
+            base.replace("engine = 1", "engine = '1.'"),
+            "engine: Input should be a valid integer",
+        ),
+        (
+            base.replace("engine = 1", "engine = '+_1'"),
+            "engine: Input should be a valid integer",
+        ),
+        (
+            base.replace("priority = 5", "priority = '1_.0'"),
+            "priority: Input should be a valid integer",
+        ),
+        (
+            base.replace("priority = 5", "priority = '1._0'"),
+            "priority: Input should be a valid integer",
+        ),
+        (
+            base.replace("priority = 5", "priority = '1.0_0'"),
+            "priority: Input should be a valid integer",
+        ),
+        (
             base.replace("engine = 1", "engine = 0"),
             "greater than or equal to 1",
         ),

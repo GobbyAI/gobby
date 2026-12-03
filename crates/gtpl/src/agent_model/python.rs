@@ -173,18 +173,23 @@ pub(crate) fn lax_int(value: &Value) -> Result<i128, String> {
 
 /// pydantic-core `str_as_int`: trimmed, then optional `.000` and digit separators.
 fn parse_int(text: &str) -> Option<i128> {
-    fn decimal_zeros(text: &str) -> Option<&str> {
-        let (whole, fraction) = text.split_once('.')?;
-        fraction.chars().all(|c| c == '0').then_some(whole)
-    }
     let text = text.trim();
-    let attempt = |candidate: &str| candidate.parse::<i128>().ok();
-    if let Some(int) = attempt(text) {
-        return Some(int);
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.as_bytes().first()?.is_ascii_digit() {
+        return None;
     }
-    if let Some(int) = decimal_zeros(text).and_then(attempt) {
-        return Some(int);
-    }
-    let stripped = strip_underscores(text)?;
-    attempt(&stripped).or_else(|| decimal_zeros(&stripped).and_then(attempt))
+    // Pydantic consumes a nonempty zero fraction before stripping integer separators.
+    let whole = match text.split_once('.') {
+        Some((whole, fraction))
+            if !fraction.is_empty() && fraction.bytes().all(|byte| byte == b'0') =>
+        {
+            whole
+        }
+        Some(_) => return None,
+        None => text,
+    };
+    whole
+        .parse()
+        .ok()
+        .or_else(|| strip_underscores(whole)?.parse().ok())
 }
