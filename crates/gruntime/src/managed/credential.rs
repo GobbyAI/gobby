@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gobby_core::postgres_pool::{Pool, PoolError, quote_identifier};
+use gobby_core::postgres_pool::{Pool, PoolError, TransactionError, quote_identifier};
 use gobby_core::schema::auth_schema_for;
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
 use super::bootstrap::{
@@ -220,6 +221,18 @@ impl From<PoolError> for Failure {
     }
 }
 
+impl From<TransactionError> for Failure {
+    fn from(error: TransactionError) -> Self {
+        match error {
+            TransactionError::Pool(error) => error.into(),
+            TransactionError::Server(error) | TransactionError::IndeterminateCommit(error) => {
+                error.into()
+            }
+            _ => Self::Issuance,
+        }
+    }
+}
+
 pub(super) fn hub(error: tokio_postgres::Error) -> Failure {
     Failure::from(error)
 }
@@ -300,53 +313,49 @@ impl ManagedCredentials {
     ) -> Result<ManagedCredential, Failure> {
         let execution = request.managed_execution_id;
         let (role_name, generation) = {
-            let client = self.pool.get().await?;
-            let auth = auth_schema(&client).await?;
+            let auth = self.auth_schema().await?;
             let row = match request.owner_kind {
                 OwnerKind::ToolChat => {
-                    client
-                        .query_opt(
-                            &format!(
-                                "SELECT role_name::text, credential_generation \
-                                 FROM {auth}.issue_tool_principal($1, $2, $3, $4, $5, $6)"
-                            ),
-                            &[
-                                &execution,
-                                &request.session_id,
-                                &self.machine_id,
-                                &expires_at,
-                                &password,
-                                &request.requested_project_path,
-                            ],
-                        )
-                        .await
+                    self.write(
+                        &format!(
+                            "SELECT role_name::text, credential_generation \
+                             FROM {auth}.issue_tool_principal($1, $2, $3, $4, $5, $6)"
+                        ),
+                        &[
+                            &execution,
+                            &request.session_id,
+                            &self.machine_id,
+                            &expires_at,
+                            &password,
+                            &request.requested_project_path,
+                        ],
+                    )
+                    .await
                 }
                 OwnerKind::AgentRun => {
                     let project_path = match request.requested_project_path {
                         Some(path) => Some(canonical_path(path).ok_or(Failure::Issuance)?),
                         None => None,
                     };
-                    client
-                        .query_opt(
-                            &format!(
-                                "SELECT role_name::text, credential_generation \
-                                 FROM {auth}.issue_principal($1, $2, $3, $4, $5, $6, $7, $8)"
-                            ),
-                            &[
-                                &execution,
-                                &"agent_run",
-                                &request.session_id,
-                                &request.agent_run_id,
-                                &self.machine_id,
-                                &expires_at,
-                                &password,
-                                &project_path,
-                            ],
-                        )
-                        .await
+                    self.write(
+                        &format!(
+                            "SELECT role_name::text, credential_generation \
+                             FROM {auth}.issue_principal($1, $2, $3, $4, $5, $6, $7, $8)"
+                        ),
+                        &[
+                            &execution,
+                            &"agent_run",
+                            &request.session_id,
+                            &request.agent_run_id,
+                            &self.machine_id,
+                            &expires_at,
+                            &password,
+                            &project_path,
+                        ],
+                    )
+                    .await
                 }
-            }
-            .map_err(hub)?
+            }?
             .ok_or(Failure::Issuance)?;
             let role_name: String = row.try_get(0).map_err(|_| Failure::Issuance)?;
             let generation: i32 = row.try_get(1).map_err(|_| Failure::Issuance)?;
@@ -421,10 +430,9 @@ impl ManagedCredentials {
     ) -> Result<MaintenanceCredential, Failure> {
         let execution = request.managed_execution_id;
         let (role_name, generation) = {
-            let client = self.pool.get().await?;
-            let auth = auth_schema(&client).await?;
-            let row = client
-                .query_opt(
+            let auth = self.auth_schema().await?;
+            let row = self
+                .write(
                     &format!(
                         "SELECT role_name::text, credential_generation \
                          FROM {auth}.issue_maintenance_principal($1, $2, $3, $4, $5, $6)"
@@ -438,8 +446,7 @@ impl ManagedCredentials {
                         &request.code_overlay_project_id,
                     ],
                 )
-                .await
-                .map_err(hub)?
+                .await?
                 .ok_or(Failure::Issuance)?;
             let role_name: String = row.try_get(0).map_err(|_| Failure::Issuance)?;
             let generation: i32 = row.try_get(1).map_err(|_| Failure::Issuance)?;
@@ -550,38 +557,35 @@ impl ManagedCredentials {
     ) -> Result<i32, &'static str> {
         const DATABASE_ERROR: &str = "DatabaseError";
         const OPERATIONAL_ERROR: &str = "OperationalError";
-        let code = |error: tokio_postgres::Error| {
-            if error.code().is_some() {
+        let code = |error: TransactionError| match error {
+            TransactionError::Server(error) | TransactionError::IndeterminateCommit(error)
+                if error.code().is_some() =>
+            {
                 DATABASE_ERROR
-            } else {
-                OPERATIONAL_ERROR
             }
+            _ => OPERATIONAL_ERROR,
         };
         let deadline = Instant::now() + REVOCATION_DRAIN_TIMEOUT;
-        let client = self.pool.get().await.map_err(|_| OPERATIONAL_ERROR)?;
-        let auth = auth_schema(&client)
-            .await
-            .map_err(|failure| match failure {
-                Failure::Hub(Some(_)) => DATABASE_ERROR,
-                _ => OPERATIONAL_ERROR,
-            })?;
+        let auth = self.auth_schema().await.map_err(|failure| match failure {
+            Failure::Hub(Some(_)) => DATABASE_ERROR,
+            _ => OPERATIONAL_ERROR,
+        })?;
         loop {
             let row = if forced {
-                client
-                    .query_one(
-                        &format!("SELECT {auth}.force_revoke_principal($1)"),
-                        &[&managed_execution_id],
-                    )
-                    .await
+                self.write(
+                    &format!("SELECT {auth}.force_revoke_principal($1)"),
+                    &[&managed_execution_id],
+                )
+                .await
             } else {
-                client
-                    .query_one(
-                        &format!("SELECT {auth}.revoke_principal($1, $2)"),
-                        &[&managed_execution_id, &generation],
-                    )
-                    .await
+                self.write(
+                    &format!("SELECT {auth}.revoke_principal($1, $2)"),
+                    &[&managed_execution_id, &generation],
+                )
+                .await
             }
-            .map_err(code)?;
+            .map_err(code)?
+            .ok_or(OPERATIONAL_ERROR)?;
             let count: i32 = row.try_get(0).map_err(|_| OPERATIONAL_ERROR)?;
             if count >= 0 || Instant::now() >= deadline {
                 return Ok(count);
@@ -604,15 +608,15 @@ impl ManagedCredentials {
         &self,
         managed_execution_id: Uuid,
     ) -> Result<bool, CredentialError> {
-        let client = self.pool.get().await.map_err(|error| issuance(&error))?;
-        let auth = auth_schema(&client).await.map_err(Failure::into_issuance)?;
-        let row = client
-            .query_one(
+        let auth = self.auth_schema().await.map_err(Failure::into_issuance)?;
+        let row = self
+            .write(
                 &format!("SELECT {auth}.release_forced_revocation($1)"),
                 &[&managed_execution_id],
             )
             .await
-            .map_err(|error| issuance(&error))?;
+            .map_err(|error| Failure::from(error).into_issuance())?
+            .ok_or(CredentialError::Issuance)?;
         let released: Option<bool> = row.try_get(0).map_err(|_| CredentialError::Issuance)?;
         Ok(released.unwrap_or(false))
     }
@@ -653,16 +657,34 @@ impl ManagedCredentials {
 
     /// `heartbeat` (:123-128): `heartbeat_daemon(machine, 2 minutes)`.
     pub(super) async fn heartbeat(&self) -> Result<(), CredentialError> {
-        let client = self.pool.get().await.map_err(|error| issuance(&error))?;
-        let auth = auth_schema(&client).await.map_err(Failure::into_issuance)?;
-        client
-            .query_one(
-                &format!("SELECT {auth}.heartbeat_daemon($1, interval '2 minutes')"),
-                &[&self.machine_id],
-            )
-            .await
-            .map_err(|error| issuance(&error))?;
+        let auth = self.auth_schema().await.map_err(Failure::into_issuance)?;
+        self.write(
+            &format!("SELECT {auth}.heartbeat_daemon($1, interval '2 minutes')"),
+            &[&self.machine_id],
+        )
+        .await
+        .map_err(|error| Failure::from(error).into_issuance())?;
         Ok(())
+    }
+
+    /// [`auth_schema`] on a checkout of its own, as Python resolves it before its first write.
+    pub(super) async fn auth_schema(&self) -> Result<String, Failure> {
+        let client = self.pool.get().await?;
+        auth_schema(&client).await
+    }
+
+    /// One writing statement in a transaction of its own, as Python's `fetchone` commits each.
+    /// It goes through [`Pool::transaction`], where the daemon's lease fence is checked.
+    pub(super) async fn write(
+        &self,
+        statement: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, TransactionError> {
+        self.pool
+            .transaction(None, async |transaction| {
+                transaction.query_opt(statement, params).await
+            })
+            .await
     }
 }
 

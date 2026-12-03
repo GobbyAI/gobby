@@ -395,10 +395,9 @@ impl ManagedCredentials {
                 Some(std::fs::read(minting.bootstrap_path).map_err(|_| Failure::Issuance)?);
         }
         let (role_name, generation) = {
-            let client = self.pool.get().await?;
-            let auth = auth_schema(&client).await?;
-            let Some(row) = client
-                .query_opt(
+            let auth = self.auth_schema().await?;
+            let Some(row) = self
+                .write(
                     &format!(
                         "SELECT role_name::text, credential_generation \
                          FROM {auth}.rotate_principal_if_generation($1, $2, $3, $4)"
@@ -466,19 +465,17 @@ impl ManagedCredentials {
         predecessor_generation: i32,
         successor_generation: i32,
     ) -> Result<(), RotationError> {
-        let client = self.pool.get().await.map_err(hub_failure)?;
-        let auth = auth_schema(&client).await.map_err(hub_failure)?;
-        client
-            .execute(
-                &format!("SELECT {auth}.cancel_principal_rotation($1, $2, $3)"),
-                &[
-                    &managed_execution_id,
-                    &predecessor_generation,
-                    &successor_generation,
-                ],
-            )
-            .await
-            .map_err(hub_failure)?;
+        let auth = self.auth_schema().await.map_err(hub_failure)?;
+        self.write(
+            &format!("SELECT {auth}.cancel_principal_rotation($1, $2, $3)"),
+            &[
+                &managed_execution_id,
+                &predecessor_generation,
+                &successor_generation,
+            ],
+        )
+        .await
+        .map_err(hub_failure)?;
         Ok(())
     }
 
