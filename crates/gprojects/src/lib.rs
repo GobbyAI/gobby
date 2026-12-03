@@ -5,9 +5,10 @@ pub mod inventory;
 pub mod node_admission;
 mod scope;
 pub mod services;
+pub mod user_document;
 
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
@@ -24,11 +25,15 @@ pub use services::ProjectServices;
 /// later chat family keeps the rest of `/api/chat`.
 const PREFIXES: &[&str] = &["/api/projects", "/api/files", "/api/chat/attachments"];
 
+/// Every row the family claims.
+static CLAIMS: LazyLock<Vec<RouteClaim>> =
+    LazyLock::new(|| [admission_endpoint::CLAIMS, user_document::CLAIMS].concat());
+
 /// The Projects family and the service state its start hook builds.
 ///
-/// It claims one route: the node-admission row, which the hub answers natively and which
-/// sits outside the family's prefixes. Every other request under its prefixes is proxied
-/// unchanged whatever its backend, and its default backend is Proxy. Its browser scope
+/// It claims the node-admission row, which sits outside the family's prefixes, and the
+/// USER.md rows. Every other request under its prefixes is proxied unchanged whatever its
+/// backend. Its default backend is Proxy, under which no row is consulted. Its browser scope
 /// governs only claimed requests, so the scope changes no other traffic.
 pub struct ProjectsFamily {
     services: OnceLock<ProjectServices>,
@@ -80,7 +85,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
     }
 
     fn route_claims(&self) -> &'static [RouteClaim] {
-        admission_endpoint::CLAIMS
+        &CLAIMS
     }
 
     fn serve_claim<'a>(
@@ -89,7 +94,13 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
         _peer: SocketAddr,
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
-        Box::pin(async move { Err(admission_endpoint::serve(self.services(), request).await) })
+        Box::pin(async move {
+            Err(if request.uri().path() == user_document::PATH {
+                user_document::serve(self.services(), request).await
+            } else {
+                admission_endpoint::serve(self.services(), request).await
+            })
+        })
     }
 
     /// Builds the service state from the context. The hook runs only for a Native or

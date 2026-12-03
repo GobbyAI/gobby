@@ -175,6 +175,66 @@ async fn get_matches_python() {
     );
 }
 
+/// A document that is not UTF-8 answers Python's generic 500. So does a symlink or a hard
+/// link, which Python reads and the held root refuses.
+#[tokio::test]
+#[cfg(unix)]
+async fn unreadable_documents_answer_the_generic_error() {
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let profile = fixture.files.join(PROFILE);
+    let other = fixture.home.join("linked.md");
+    fs::write(&other, "linked profile").unwrap();
+    let generic = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({
+            "status": "error",
+            "message": "Internal server error",
+            "error_logged": true,
+        }),
+    );
+
+    fs::write(&profile, b"profile \xff\xfe").unwrap();
+    assert_eq!(
+        reply(&family, request(Method::GET, Body::empty())).await,
+        generic
+    );
+    fs::remove_file(&profile).unwrap();
+    std::os::unix::fs::symlink(&other, &profile).unwrap();
+    assert_eq!(
+        reply(&family, request(Method::GET, Body::empty())).await,
+        generic
+    );
+    fs::remove_file(&profile).unwrap();
+    fs::hard_link(&other, &profile).unwrap();
+    assert_eq!(
+        reply(&family, request(Method::GET, Body::empty())).await,
+        generic
+    );
+}
+
+/// The held root must be private to its owner. Python serves a root others can read.
+#[tokio::test]
+#[cfg(unix)]
+async fn a_root_open_to_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let profile = fixture.files.join(PROFILE);
+    fs::write(&profile, "saved profile").unwrap();
+    fs::set_permissions(&fixture.files, fs::Permissions::from_mode(0o755)).unwrap();
+    let detail = json!({ "detail": "files_home is missing" });
+    assert_eq!(
+        reply(&family, request(Method::GET, Body::empty())).await,
+        (StatusCode::NOT_FOUND, detail.clone())
+    );
+    assert_eq!(
+        reply(&family, request(Method::PUT, profile_body("replacement"))).await,
+        (StatusCode::CONFLICT, detail)
+    );
+    assert_eq!(fs::read_to_string(&profile).unwrap(), "saved profile");
+}
+
 #[tokio::test]
 #[cfg(unix)]
 async fn put_matches_python() {

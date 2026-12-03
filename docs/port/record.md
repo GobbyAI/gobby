@@ -6711,6 +6711,9 @@ The exception covers the deletions and the rewrites they required, with no other
 ### PROJ-2
 
 <!-- gport:kept found:PROJ-2 -->
+- Open cutover prerequisite: `files_home` must be mode 0700 before the projects family is Native. gcore `files_home` refuses a root with any group or other permission bit (`crates/gcore/src/files_home/unix.rs`, `Untrusted::RootMode`); Python never checks (`src/gobby/paths.py:132-149`), and an existing install's root is ordinarily 0755. Until it is changed, native GET `/api/files/user-md` answers 404 and PUT 409, both `files_home is missing`, and the daemon log names the mode as the cause. The seam stays strict (coordinator ruling, 2026-12-03). CP-WAVE1-CUT sets this hub's root. Owner of the same step for other installs, in the install path at activation: unassigned. Pinned by `a_root_open_to_others_is_refused` (`crates/gprojects/tests/user_document.rs`).
+- Documented limitation: native GET `/api/files/user-md` answers the generic 500 body when USER.md is a symlink or a hard link. Python follows both and answers 200 (`src/gobby/hooks/event_handlers/_session_start/profile.py:66-77`). It needs an activation waiver. Pinned by `unreadable_documents_answer_the_generic_error` (`crates/gprojects/tests/user_document.rs`).
+- Documented limitation: native PUT `/api/files/user-md` answers 409 `files_home is missing` for every failure before publication, including a failed write or fsync of the temp file, where Python answers 500 (`src/gobby/paths.py:381-407`). The stored file is unchanged in each case. A file that was replaced with an uncertain result answers 500. Pinned by `write_outcomes_separate_unpublished_from_uncertain` (`crates/gprojects/src/user_document.rs`).
 <!-- gport:end found:PROJ-2 -->
 
 ### AUTH

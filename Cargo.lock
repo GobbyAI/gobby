@@ -2650,6 +2650,7 @@ dependencies = [
  "axum",
  "futures-util",
  "gobby-core",
+ "log",
  "serde_json",
  "tempfile",
  "tokio",
