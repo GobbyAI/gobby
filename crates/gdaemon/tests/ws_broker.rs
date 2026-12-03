@@ -217,7 +217,12 @@ async fn confined_broker_refuses_frames_without_a_string_type() {
     let broker = BroadcastBroker::default();
     let mut browser = connect_scoped(&broker, 1, EntryMode::Browser, false, true);
     let mut operator = connect(&broker, 2, EntryMode::Browser, false);
-    for frame in [r#"{"type":1}"#, r#"{"type":null}"#, r#"{"events":["*"]}"#] {
+    for frame in [
+        r#"{"type":1}"#,
+        r#"{"type":null}"#,
+        r#"{"events":["*"]}"#,
+        r#"{"type":1}"#,
+    ] {
         assert_eq!(
             broker.receive(&browser.registration, frame),
             None,

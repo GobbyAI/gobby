@@ -9,8 +9,8 @@
 //! never delays another. Retirement happens once and runs the caller's
 //! cleanup once; nothing is replayed to a later connection.
 
-use std::collections::VecDeque;
 use std::collections::hash_map::{self, HashMap};
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSe
 use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -29,6 +30,17 @@ use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use super::dispatch::BROWSER_REFUSED;
 use super::subscriptions::{EntryMode, Inbound, SubscriptionState, parse_control};
+
+/// Whether a confined caller's frame meets Python's uniform refusal. Python answers invalid
+/// JSON and a non-object first, then holds the caller to its allow-list, which names no
+/// control and no frame without a string type.
+fn confined_refusal(text: &str) -> bool {
+    match parse_control(text) {
+        Ok(control) => control.is_some(),
+        // The same object read as `parse_control`, so an escaped key is still an object.
+        Err(_) => serde_json::from_str::<BTreeMap<String, &RawValue>>(text).is_ok(),
+    }
+}
 
 /// Pending batches one connection may hold behind its in-flight batch.
 pub const MAX_QUEUED_BATCHES: usize = 16;
@@ -360,7 +372,7 @@ impl BroadcastBroker {
     pub fn receive<'a>(&self, registration: &Registration, text: &'a str) -> Option<&'a str> {
         let mut entries = self.entries();
         let entry = owned(&mut entries, registration)?;
-        if entry.confined && matches!(parse_control(text), Ok(Some(_))) {
+        if entry.confined && confined_refusal(text) {
             let refusal = Utf8Bytes::from_static(BROWSER_REFUSED);
             deliver(&mut entries, registration, Batch::single(refusal), None);
             return None;

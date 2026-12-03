@@ -22,9 +22,9 @@ use uuid::Uuid;
 use crate::websocket::admission::{self, AUTHENTICATION_REQUIRED, Refused};
 use crate::websocket::broker::{Batch, BroadcastBroker, Registration};
 use crate::websocket::connection::Connection;
-use crate::websocket::dispatch::{BROWSER_REFUSED, Claims, INTERNAL_ERROR, Verified, permitted};
+use crate::websocket::dispatch::{BROWSER_REFUSED, Claims, Verified, permitted};
 use crate::websocket::registry::WsRegistry;
-use crate::websocket::subscriptions::EntryMode;
+use crate::websocket::subscriptions::{EntryMode, INVALID_JSON};
 use crate::websocket::transport_support::{close_after_upgrade, close_frame, handshake};
 
 use super::{KEEPALIVE, Keepalive, NativeWs, Settings, TOO_BIG, pong_due, public_config};
@@ -197,9 +197,8 @@ async fn pump(
             }
             Some(Ok(Message::Binary(bytes))) => match json_text(&bytes) {
                 Some(text) => application(&broker, &registration, &mut claims, &text).await,
-                // Python's decode raises outside `JSONDecodeError`, so its read loop answers
-                // with the internal error.
-                None => broker.reply_static(&registration, INTERNAL_ERROR),
+                // Undecodable bytes are invalid input like any other (ruling 48ef863c).
+                None => broker.reply_static(&registration, INVALID_JSON),
             },
             Some(Ok(Message::Pong(_))) => keepalive.pong(),
             Some(Ok(Message::Close(_))) | None => return,

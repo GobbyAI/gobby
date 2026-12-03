@@ -39,7 +39,7 @@ const GATED_EVENT_TYPES: [&str; 19] = [
 
 const WILDCARD: &str = "*";
 
-const INVALID_JSON: &str =
+pub(super) const INVALID_JSON: &str =
     r#"{"type": "error", "code": "ERROR", "message": "Invalid JSON format"}"#;
 const NOT_OBJECT: &str =
     r#"{"type": "error", "code": "ERROR", "message": "Message must be a JSON object"}"#;
