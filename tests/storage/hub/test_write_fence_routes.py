@@ -87,7 +87,9 @@ ROUTES: dict[tuple[str, str], str] = {
 # The only callers allowed to skip the prelude: a server-enforced READ ONLY snapshot.
 READ_ONLY_SNAPSHOT_SITES = frozenset(
     {
+        ("storage/config_repository.py", "ConfigRepository.read"),
         ("storage/config_repository.py", "ConfigRepository.read_bounded"),
+        ("storage/tasks/_queries.py", "task_read_snapshot"),
         ("mcp_proxy/tools/sessions/_readonly_query.py", "_run"),
     }
 )
@@ -95,7 +97,7 @@ READ_ONLY_SNAPSHOT_SITES = frozenset(
 SNAPSHOT_FORWARDERS = frozenset(
     {
         ("storage/hub/postgres.py", "PostgresHubDatabase.bounded_transaction"),
-        ("storage/hub/postgres.py", "PostgresHubDatabase.bounded_transaction.opener"),
+        ("storage/hub/postgres.py", "PostgresHubDatabase.read_only_snapshot"),
         ("storage/hub/postgres.py", "PostgresHubDatabase._native_transaction"),
         ("storage/hub/postgres.py", "PostgresHubDatabase._transaction_context"),
     }
@@ -164,7 +166,7 @@ class _Sites(ast.NodeVisitor):
             or (len(parts) >= 2 and parts[-1] in POOL_CONSTRUCTORS and parts[0] == "psycopg_pool")
         ):
             self.connections.append(where)
-        if any(
+        if parts[-1:] == ["read_only_snapshot"] or any(
             keyword.arg in SNAPSHOT_KEYWORDS and not _is_false(keyword.value)
             for keyword in node.keywords
         ):

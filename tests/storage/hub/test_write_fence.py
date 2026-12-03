@@ -22,7 +22,7 @@ import httpx2
 import psycopg
 import pytest
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from pydantic import AnyUrl
 
 from gobby.code_index import bm25_health
@@ -37,10 +37,11 @@ from gobby.memory.services import secondary_reconciliation as recon
 from gobby.memory.services.secondary_reconciliation import _run_sql_slice, memory_row_session
 from gobby.runner_model_metadata_refresh import replace_model_metadata_async
 from gobby.storage.agents._lifecycle import terminal_fence_key
+from gobby.storage.config_repository import ConfigRepository
 from gobby.storage.hub import write_fence
 from gobby.storage.hub.async_ops import run_bounded_db
 from gobby.storage.hub.postgres import PostgresHubDatabase
-from gobby.storage.hub.postgres_pool import is_pool_unavailable
+from gobby.storage.hub.postgres_pool import READ_ONLY_SNAPSHOT_SQL, is_pool_unavailable
 from gobby.storage.hub.write_fence import (
     EPOCH_SQL,
     LOCK_SQL,
@@ -52,6 +53,7 @@ from gobby.storage.memories_models import Memory
 from gobby.storage.projects import GLOBAL_PROJECT_ID
 from gobby.storage.secrets import SecretStore
 from gobby.storage.tasks import LocalTaskManager
+from gobby.storage.tasks._queries import task_read_snapshot
 from gobby.tasks import land_commit
 from tests.fixtures.landing_case import make_landing_case
 
@@ -63,7 +65,7 @@ RUNTIME_ROLE = "gobby_daemon_runtime"
 LAUNCH_EPOCH = 41
 # Bounds the wait for the pool's lock request to queue behind the test's barrier.
 QUEUE_WAIT_SECONDS = 30.0
-PRELUDE = (LOCK_SQL, EPOCH_SQL)
+PRELUDE = ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", LOCK_SQL, EPOCH_SQL)
 # Bounds each dedicated-connection operation these tests run.
 RAW_DEADLINE_SECONDS = 10.0
 
@@ -426,6 +428,140 @@ def test_the_read_only_snapshot_sets_its_isolation_first_and_skips_the_prelude(
     assert not set(PRELUDE) & set(sent)
 
 
+def _isolation(row: Any) -> tuple[str, str]:
+    assert row is not None
+    return str(row["iso"]), str(row["ro"])
+
+
+ISOLATION_PROBE = (
+    "SELECT current_setting('transaction_isolation') AS iso, "
+    "current_setting('transaction_read_only') AS ro"
+)
+
+
+def test_an_armed_pool_reads_a_configuration_snapshot(
+    armed: PostgresHubDatabase, statements: list[str]
+) -> None:
+    ConfigRepository(armed).read(resolve_secrets=False)
+
+    sent = _business(statements)
+    assert sent[0] == READ_ONLY_SNAPSHOT_SQL
+    assert not set(PRELUDE) & set(sent)
+    assert not any("timeout" in text for text in sent), "the read gains no bound"
+
+
+def test_an_armed_pool_holds_a_task_read_snapshot(
+    armed: PostgresHubDatabase, sample_project: dict[str, Any]
+) -> None:
+    with task_read_snapshot(armed) as txn:
+        assert _isolation(txn.execute(ISOLATION_PROBE).fetchone()) == ("repeatable read", "on")
+        assert LocalTaskManager(armed).list_tasks(project_id=sample_project["id"]) == []
+
+
+@pytest.mark.parametrize("fixture", ["armed", "dormant"])
+def test_a_snapshot_never_joins_an_open_transaction(
+    request: pytest.FixtureRequest, fixture: str
+) -> None:
+    db: PostgresHubDatabase = request.getfixturevalue(fixture)
+    with db.transaction() as txn:
+        with pytest.raises(RuntimeError, match="open transaction"):
+            with db.bounded_transaction(repeatable_read_read_only=True):
+                pass
+        assert _isolation(txn.execute(ISOLATION_PROBE).fetchone()) == ("read committed", "off")
+
+
+# The epoch read is fresh only under READ COMMITTED, whatever the connection defaults to.
+
+
+@pytest.fixture
+def repeatable_read(owner: PostgresHubDatabase) -> str:
+    """The hub's conninfo with a session default of REPEATABLE READ."""
+    options = conninfo_to_dict(owner.conninfo).get("options") or ""
+    return make_conninfo(
+        owner.conninfo,
+        options=f"{options} -c default_transaction_isolation=repeatable\\ read".strip(),
+    )
+
+
+@pytest.fixture
+def armed_repeatable_read(
+    repeatable_read: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[PostgresHubDatabase]:
+    monkeypatch.setattr(write_fence, "_armed_epoch", None)
+    write_fence.arm(LAUNCH_EPOCH)
+    db = PostgresHubDatabase(repeatable_read, runtime_role=RUNTIME_ROLE, lifecycle="runner")
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def test_a_queued_write_refuses_under_a_repeatable_read_default(
+    armed_repeatable_read: PostgresHubDatabase,
+    owner: PostgresHubDatabase,
+    sample_project: dict[str, Any],
+) -> None:
+    db = armed_repeatable_read
+    db.fetchone("SELECT 1 AS one")
+    gate = _barrier(owner)
+    try:
+        thread, errors = _in_thread(lambda: _create_task(db, sample_project["id"]))
+        _wait_until_queued(gate)
+        gate.execute(
+            "UPDATE deployment_runtime SET fencing_epoch = fencing_epoch + 1 "
+            "WHERE deployment_token = %s",
+            (deployment_token(),),
+        )
+        gate.commit()
+        thread.join(QUEUE_WAIT_SECONDS)
+    finally:
+        gate.close()
+
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], StaleDeploymentAuthority), errors
+    assert _written(owner, "task") == 0
+
+
+def test_every_pool_transaction_is_read_committed_once_armed(
+    armed_repeatable_read: PostgresHubDatabase,
+) -> None:
+    with armed_repeatable_read.transaction() as txn:
+        plain = _isolation(txn.execute(ISOLATION_PROBE).fetchone())
+    with armed_repeatable_read.bounded_transaction() as txn:
+        bounded = _isolation(txn.execute(ISOLATION_PROBE).fetchone())
+    with armed_repeatable_read.bounded_transaction(repeatable_read_read_only=True) as txn:
+        snapshot = _isolation(txn.execute(ISOLATION_PROBE).fetchone())
+
+    assert plain == bounded == ("read committed", "off")
+    assert snapshot == ("repeatable read", "on")
+
+
+async def test_every_dedicated_guarded_transaction_is_read_committed(
+    armed_repeatable_read: PostgresHubDatabase, repeatable_read: str
+) -> None:
+    route = _route(armed_repeatable_read, "isolation")
+    probe = "SELECT current_setting('transaction_isolation') AS iso"
+
+    async def observe(connection: psycopg.AsyncConnection[Any], _remaining: float = 0) -> str:
+        row = await (await connection.execute(probe)).fetchone()
+        assert row is not None
+        return str(row["iso"] if isinstance(row, dict) else row[0])
+
+    bounded = await run_bounded_db(
+        observe, conninfo=repeatable_read, deadline_seconds=RAW_DEADLINE_SECONDS, route=route
+    )
+    async with memory_row_session(
+        repeatable_read, str(uuid.uuid4()), timeout_seconds=RAW_DEADLINE_SECONDS, route=route
+    ) as connection:
+        memory = await _run_sql_slice(connection, RAW_DEADLINE_SECONDS, observe, route.fence)
+    with psycopg.connect(repeatable_read, autocommit=True) as conn:
+        assert conn.execute(probe).fetchone() == ("repeatable read",)
+        with write_fence.guarded(conn, route.fence):
+            guarded = conn.execute(probe).fetchone()
+
+    assert (bounded, memory, guarded) == ("read committed", "read committed", ("read committed",))
+
+
 def test_a_bounded_transaction_bounds_its_prelude(
     armed: PostgresHubDatabase, owner: PostgresHubDatabase, statements: list[str]
 ) -> None:
@@ -589,7 +725,7 @@ def test_a_bm25_repair_reindexes_in_a_guarded_transaction(
     assert status["indexes"][0]["repaired"] is True
     assert [kwargs.get("application_name") for kwargs in connects] == [route.application_name]
     reindex_at = next(i for i, text in enumerate(statements) if "REINDEX" in text)
-    assert statements[reindex_at - 2 : reindex_at] == list(PRELUDE)
+    assert statements[reindex_at - len(PRELUDE) : reindex_at] == list(PRELUDE)
 
 
 def test_a_bm25_repair_after_a_bump_refuses(

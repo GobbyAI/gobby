@@ -231,6 +231,34 @@ mod tests {
         }
     }
 
+    /// The sync guarded transaction is READ COMMITTED whatever the session defaults to.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn sync_guarded_transaction_is_read_committed() -> anyhow::Result<()> {
+        let url = match gobby_test_support::hub_guard::database_url_with_env(&|name| {
+            std::env::var(name).ok()
+        }) {
+            Ok(url) => url,
+            Err(gobby_test_support::hub_guard::DbUrlError::Unset) => return Ok(()),
+            Err(error) => panic!("{error}"),
+        };
+        let mut client = postgres::Client::connect(&url, postgres::NoTls)?;
+        client.batch_execute(&format!(
+            "SET default_transaction_isolation = 'repeatable read'; \
+             CREATE TEMP TABLE deployment_runtime (deployment_token text, fencing_epoch bigint); \
+             INSERT INTO deployment_runtime VALUES ('{DEPLOYMENT}', 7)"
+        ))?;
+
+        let isolation: String =
+            sync::transaction(&mut client, &WriteFence::new(DEPLOYMENT, 7), |txn| {
+                txn.query_one("SELECT current_setting('transaction_isolation')", &[])?
+                    .try_get(0)
+            })?;
+
+        assert_eq!(isolation, "read committed");
+        Ok(())
+    }
+
     #[test]
     fn child_fence_env_is_all_or_nothing() {
         fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {

@@ -344,11 +344,27 @@ async fn carried_spawn_keeps_the_request_binding() -> Result<()> {
 /// committed: the read is a separate statement, with a snapshot taken after the grant.
 #[tokio::test]
 async fn epoch_read_follows_the_lock_grant() -> Result<()> {
+    queued_write_refuses("gobby-gdaemon-fence-queued", "").await
+}
+
+/// The fence sets READ COMMITTED itself: under a connection default of REPEATABLE READ the
+/// epoch read would reuse the snapshot the lock wait began with, and the write would commit.
+#[tokio::test]
+async fn epoch_read_follows_the_lock_grant_under_a_repeatable_read_default() -> Result<()> {
+    queued_write_refuses(
+        "gobby-gdaemon-fence-queued-rr",
+        "%20-cdefault_transaction_isolation%3Drepeatable%5C%20read",
+    )
+    .await
+}
+
+/// Queues one armed write behind an exclusive holder that rotates the epoch, on a pool whose
+/// connections add `options` to their startup options.
+async fn queued_write_refuses(name: &'static str, options: &str) -> Result<()> {
     let Some(url) = database_url() else {
         return Ok(());
     };
     let scratch = Scratch::open(&url, true).await?;
-    let pool = scratch.pool()?.with_fence(scratch.fence(1));
     let (barrier, connection) = tokio_postgres::connect(&url, NoTls).await?;
     tokio::spawn(connection);
     let key = scratch.fence(0).key();
@@ -358,14 +374,14 @@ async fn epoch_read_follows_the_lock_grant() -> Result<()> {
         .await?;
 
     let queued = tokio::spawn({
-        let pool_url = scratch.pool_url.clone();
+        let pool_url = format!("{}{options}", scratch.pool_url);
         let fence = scratch.fence(1);
         async move {
             let pool = Pool::build(
                 &pool_url,
                 PoolSettings {
                     max_size: 2,
-                    application_name: "gobby-gdaemon-fence-queued".to_owned(),
+                    application_name: name.to_owned(),
                     acquire_timeout: Duration::from_secs(5),
                 },
             )
@@ -374,7 +390,7 @@ async fn epoch_read_follows_the_lock_grant() -> Result<()> {
             insert(&pool, "queued").await
         }
     });
-    wait_for_lock_wait(&scratch.admin, "gobby-gdaemon-fence-queued").await?;
+    wait_for_lock_wait(&scratch.admin, name).await?;
     barrier
         .execute(
             &format!(
@@ -396,7 +412,6 @@ async fn epoch_read_follows_the_lock_grant() -> Result<()> {
         "the queued transaction saw the rotation committed before its grant"
     );
     assert!(scratch.written().await?.is_empty());
-    drop(pool);
     scratch.close().await
 }
 
