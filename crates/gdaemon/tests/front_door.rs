@@ -2650,6 +2650,38 @@ async fn code_index_prune_requires_operator_admission() {
     answers.check(&dials);
 }
 
+/// The web client sends a nested file path with plain slashes. An encoded slash is refused
+/// under a native entry, where Python decodes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_file_read_takes_plain_slashes_only() {
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = code_index::Callers::new();
+    let native = callers.door(target, code_index::NATIVE, |state| state);
+    let proxied = callers.door(target, &[], |state| state);
+    let api_key = format!("Bearer {TEST_API_KEY}");
+    let headers = [("authorization", api_key.as_str())];
+    let mut answers = code_index::Answers::default();
+    for (path, answer) in [
+        (
+            "/api/code-index/graph/file/src/my%20file%231.rs?project_id=proj-a",
+            "503 Code graph not available",
+        ),
+        (
+            "/api/code-index/graph/file/src%2Fmy%20file%231.rs?project_id=proj-a",
+            "400 Invalid request path",
+        ),
+    ] {
+        let read = (&hyper::Method::GET, path);
+        answers.ask(&native, "native", read, &headers, answer).await;
+        answers
+            .ask(&proxied, "proxied", read, &headers, code_index::FORWARDED)
+            .await;
+    }
+    answers.check(&dials);
+}
+
 /// The text of the item `signature` opens in `source`, through the first closing brace at
 /// column zero after it.
 fn item_text<'a>(source: &'a str, signature: &str) -> &'a str {
