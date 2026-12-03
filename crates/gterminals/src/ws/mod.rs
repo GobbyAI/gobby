@@ -16,7 +16,8 @@ use crate::frames::{ClientMessage, FrameError, RenderEncoding, ServerMessage};
 use crate::inventory::{InventoryMetadata, InventoryPage, InventoryQuery};
 use crate::leases::Registry;
 use crate::repository::Terminal;
-use crate::write::BoxFuture;
+use crate::turn_observer::OperatorWriteOutcome;
+use crate::write::{BoxFuture, Kind, LeaseClaim};
 
 mod attach;
 mod control;
@@ -174,6 +175,24 @@ pub trait TerminalEffects: Send + Sync + 'static {
         self.record_dimensions(terminal.id, rows, cols)
     }
 
+    /// Dispatch an admitted operator write through the configured host owner.
+    fn operator_write<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+        _request: &'a OperatorWrite,
+    ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {
+        Box::pin(async { Err(EffectUnavailable) })
+    }
+
+    /// Dispatch an admitted Owner-mode write to the terminal's remote node.
+    fn node_write<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+        _request: &'a OperatorWrite,
+    ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {
+        Box::pin(async { Err(EffectUnavailable) })
+    }
+
     /// How long a relay waits for an upgraded host to answer before a lost frame
     /// stream ends its attachment.
     fn reopen_window(&self) -> Duration {
@@ -211,6 +230,15 @@ pub struct Locator {
     pub frame_socket: PathBuf,
     pub host_terminal_id: Option<String>,
     pub capabilities: Vec<String>,
+}
+
+/// Input already admitted against a connection and its attachment by the family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorWrite {
+    pub lease: LeaseClaim,
+    pub action_key: String,
+    pub kind: Kind,
+    pub payload: String,
 }
 
 pub struct CreateTerminal {
