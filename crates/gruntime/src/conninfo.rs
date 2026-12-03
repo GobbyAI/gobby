@@ -1,16 +1,17 @@
-//! libpq connection strings as Python's psycopg reads and writes them: a `postgresql://` URL
-//! parsed into libpq keywords (`psycopg.conninfo.conninfo_to_dict`) and keywords rendered back
-//! into a connection string (`make_conninfo`). The interactive handshake DSN is built from these,
-//! so its bytes equal Python's `_interactive_dsn`
-//! (src/gobby/storage/interactive_credentials.py:431).
+//! libpq connection strings as Python's psycopg reads and writes them: a `postgresql://` URL or a
+//! keyword-form string parsed into libpq keywords (`psycopg.conninfo.conninfo_to_dict`) and
+//! keywords rendered back into a connection string (`make_conninfo`). The interactive handshake
+//! DSN and the managed scoped DSN are built from these, so their bytes equal Python's
+//! `_interactive_dsn` (src/gobby/storage/interactive_credentials.py:431) and `_scoped_dsn`
+//! (src/gobby/storage/managed_credentials.py:846-853).
 //!
-//! Errors name what was refused, never a value: the URL carries the bootstrap password.
+//! Errors name what was refused, never a value: the string carries a password.
 //!
-//! The URL is split the way libpq's `conninfo_uri_parse_options` (fe-connect.c) splits it, byte
-//! for byte, not by a generic URL parser: libpq keeps a port's text as written, reads a
-//! comma-separated host list with a port element per host, and has no fragment. Only the URL form
-//! is read, since the bootstrap accepts only `postgresql://` and `postgres://` database URLs
-//! (src/gobby/config/bootstrap.py, `_validate_managed_database_url`).
+//! A string that starts with a URI prefix is split the way libpq's `conninfo_uri_parse_options`
+//! (fe-connect.c) splits it, byte for byte, not by a generic URL parser: libpq keeps a port's text
+//! as written, reads a comma-separated host list with a port element per host, and has no
+//! fragment. Any other string is keyword form (`host=h port=5432`), read as libpq's
+//! `conninfo_parse` reads it; Python's `HubDatabase.conninfo` is that form.
 
 /// The URI prefixes libpq recognizes, compared case-sensitively as `uri_prefix_length` does.
 const URI_PREFIXES: [&str; 2] = ["postgresql://", "postgres://"];
@@ -70,10 +71,11 @@ const LIBPQ_KEYWORDS: [&str; 50] = [
     "sslkeylogfile",
 ];
 
-/// Why a URL was refused. It never carries a value from the URL.
+/// Why a connection string was refused. It never carries a value from the string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConninfoError {
-    NotAUrl,
+    MissingEquals,
+    UnterminatedQuote,
     Ipv6Host,
     PercentEncoding,
     QueryParameter,
@@ -89,14 +91,23 @@ pub(crate) struct Conninfo {
 }
 
 impl Conninfo {
-    /// `conninfo_to_dict(url)`: the URL's user, password, hosts, ports, database and query
-    /// parameters as libpq reads them, in libpq's keyword order. A query parameter overrides the
-    /// URL part of the same keyword; `ssl=true` reads as `sslmode=require`, as in libpq.
-    pub(crate) fn from_url(database_url: &str) -> Result<Self, ConninfoError> {
-        let rest = URI_PREFIXES
+    /// `conninfo_to_dict(conninfo)`: a `postgresql://` or `postgres://` URL (the prefix compared
+    /// case-sensitively, as `uri_prefix_length` does), or else keyword form, as libpq reads it,
+    /// in libpq's keyword order.
+    pub(crate) fn from_url(conninfo: &str) -> Result<Self, ConninfoError> {
+        match URI_PREFIXES
             .iter()
-            .find_map(|prefix| database_url.strip_prefix(prefix))
-            .ok_or(ConninfoError::NotAUrl)?;
+            .find_map(|prefix| conninfo.strip_prefix(prefix))
+        {
+            Some(rest) => Self::from_uri(rest),
+            None => Self::from_keywords(conninfo),
+        }
+    }
+
+    /// The URL after its prefix: user, password, hosts, ports, database and query parameters as
+    /// libpq reads them. A query parameter overrides the URL part of the same keyword; `ssl=true`
+    /// reads as `sslmode=require`, as in libpq.
+    fn from_uri(rest: &str) -> Result<Self, ConninfoError> {
         let mut parsed = Self::default();
 
         // Credentials: present when an `@` comes before the first `/`.
@@ -162,13 +173,95 @@ impl Conninfo {
                 parsed.set("sslmode", "require".to_owned());
                 continue;
             }
-            let keyword = LIBPQ_KEYWORDS
-                .iter()
-                .find(|keyword| **keyword == key)
-                .ok_or(ConninfoError::UnknownKeyword)?;
-            parsed.set(keyword, value);
+            parsed.store(&key, value)?;
         }
         Ok(parsed.reparsed())
+    }
+
+    /// libpq's `conninfo_parse`: `keyword=value` pairs separated by whitespace, with optional
+    /// whitespace around `=`. A value is either single-quoted, ending at the next unescaped
+    /// quote, or runs to the next whitespace; in both a backslash takes the next byte literally,
+    /// and a trailing backslash is dropped. An empty value is kept. A keyword without `=` and an
+    /// unterminated quote are refused, and a repeated keyword keeps its last value.
+    fn from_keywords(conninfo: &str) -> Result<Self, ConninfoError> {
+        let bytes = conninfo.as_bytes();
+        let skip_space = |mut index: usize| {
+            while bytes.get(index).copied().is_some_and(libpq_space) {
+                index += 1;
+            }
+            index
+        };
+        let mut parsed = Self::default();
+        let mut index = skip_space(0);
+        while index < bytes.len() {
+            let start = index;
+            while bytes
+                .get(index)
+                .is_some_and(|byte| *byte != b'=' && !libpq_space(*byte))
+            {
+                index += 1;
+            }
+            let keyword = &conninfo[start..index];
+            index = skip_space(index);
+            if bytes.get(index) != Some(&b'=') {
+                return Err(ConninfoError::MissingEquals);
+            }
+            index = skip_space(index + 1);
+            let mut value = Vec::new();
+            if bytes.get(index) == Some(&b'\'') {
+                index += 1;
+                loop {
+                    let byte = *bytes.get(index).ok_or(ConninfoError::UnterminatedQuote)?;
+                    index += 1;
+                    match byte {
+                        b'\'' => break,
+                        b'\\' => {
+                            if let Some(escaped) = bytes.get(index) {
+                                value.push(*escaped);
+                                index += 1;
+                            }
+                        }
+                        _ => value.push(byte),
+                    }
+                }
+            } else {
+                while let Some(byte) = bytes.get(index).copied() {
+                    index += 1;
+                    if libpq_space(byte) {
+                        break;
+                    }
+                    if byte == b'\\' {
+                        if let Some(escaped) = bytes.get(index) {
+                            value.push(*escaped);
+                            index += 1;
+                        }
+                    } else {
+                        value.push(byte);
+                    }
+                }
+            }
+            // Every split and escape boundary is an ASCII byte, so the value stays whole UTF-8.
+            let value = String::from_utf8(value).map_err(|_| ConninfoError::PercentEncoding)?;
+            parsed.store(keyword, value)?;
+            index = skip_space(index);
+        }
+        Ok(parsed.reparsed())
+    }
+
+    /// libpq's `conninfo_storeval`: `requiressl` stores `sslmode` (`require` when its value
+    /// starts with `1`, else `prefer`); any other keyword must be one of libpq's.
+    fn store(&mut self, keyword: &str, value: String) -> Result<(), ConninfoError> {
+        let (keyword, value) = match keyword {
+            "requiressl" if value.starts_with('1') => ("sslmode", "require".to_owned()),
+            "requiressl" => ("sslmode", "prefer".to_owned()),
+            _ => (keyword, value),
+        };
+        let keyword = LIBPQ_KEYWORDS
+            .iter()
+            .find(|known| **known == keyword)
+            .ok_or(ConninfoError::UnknownKeyword)?;
+        self.set(keyword, value);
+        Ok(())
     }
 
     pub(crate) fn get(&self, keyword: &str) -> Option<&str> {
@@ -310,6 +403,13 @@ fn param_escape(value: &str) -> String {
     }
 }
 
+/// The bytes C's `isspace` accepts in the C locale, which libpq's `conninfo_parse` splits on.
+/// Some libc locales also accept a non-ASCII byte (macOS's UTF-8 locales take 0xA0); that
+/// locale-dependent split is not ported.
+fn libpq_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
 /// Python's `str.isspace`: Unicode whitespace plus the ASCII separators U+001C to U+001F.
 fn python_whitespace(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
@@ -338,4 +438,82 @@ fn percent_decode(text: &str) -> Result<String, ConninfoError> {
         }
     }
     String::from_utf8(decoded).map_err(|_| ConninfoError::PercentEncoding)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Conninfo;
+
+    /// `make_conninfo("", **conninfo_to_dict(conninfo))` from psycopg 3.3.4 over libpq 18.0.
+    const KEYWORD_VECTORS: [(&str, &str); 20] = [
+        (
+            "host=127.0.0.1 port=60892 dbname=gobby_test user=gobby_test",
+            "user=gobby_test dbname=gobby_test host=127.0.0.1 port=60892",
+        ),
+        ("", ""),
+        (" \t\n\x0b\x0c\r ", ""),
+        ("  host = h  port= 5 ", "host=h port=5"),
+        ("host=", "host=''"),
+        ("host= port=5", "host=port=5"),
+        ("host='' dbname=d", "dbname=d host=''"),
+        (
+            "host='a b' dbname='it\\'s' user=x\\ y",
+            "user='x y' dbname=it\\'s host='a b'",
+        ),
+        ("password='a\\\\b'", "password=a\\\\b"),
+        ("password=a\\", "password=a"),
+        ("host='a'port=5", "host=a port=5"),
+        ("host=a=b", "host=a=b"),
+        ("host=h host=k", "host=k"),
+        ("host=h\x0bport=5\x0cdbname=d", "dbname=d host=h port=5"),
+        ("requiressl=1", "sslmode=require"),
+        ("requiressl=0 host=h", "host=h sslmode=prefer"),
+        ("sslmode=disable requiressl=1", "sslmode=require"),
+        ("dbname=postgresql://u@h/db", "dbname=postgresql://u@h/db"),
+        ("host=\u{e9}", "host=\u{e9}"),
+        (
+            "postgresql://h/db?requiressl=1",
+            "dbname=db host=h sslmode=require",
+        ),
+    ];
+
+    #[test]
+    fn keyword_form_renders_pythons_conninfo_bytes() {
+        let mismatches: Vec<&str> = KEYWORD_VECTORS
+            .iter()
+            .filter(|(conninfo, expected)| {
+                Conninfo::from_url(conninfo)
+                    .ok()
+                    .map(|parsed| parsed.render())
+                    .as_deref()
+                    != Some(*expected)
+            })
+            .map(|(_, expected)| *expected)
+            .collect();
+        assert!(
+            mismatches.is_empty(),
+            "renders differ from Python's for: {mismatches:?}"
+        );
+    }
+
+    /// Each raises `ProgrammingError` from psycopg's `conninfo_to_dict`.
+    #[test]
+    fn keyword_form_refuses_what_libpq_refuses() {
+        for conninfo in [
+            "host='h",
+            "host='h\\'",
+            "host=127.0.0.1 port=60892 dbname gobby_test user=gobby_test",
+            "host",
+            "=x",
+            "host=h not_a_keyword=1",
+            "ssl=true",
+            "POSTGRESQL://h/db",
+            "not a url",
+        ] {
+            assert!(
+                Conninfo::from_url(conninfo).is_err(),
+                "{conninfo} must be refused"
+            );
+        }
+    }
 }

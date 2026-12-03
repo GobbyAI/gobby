@@ -1,9 +1,10 @@
 //! The managed core: scoped managed-execution credentials and their bootstrap files.
 
+mod bootstrap;
 mod credential;
 
+pub use bootstrap::{Bootstrap, materialize_bootstrap};
 pub use credential::{
-    Bootstrap, CredentialError, IssueRequest, MaintenanceCredential, MaintenanceRequest,
-    ManagedCredential, ManagedCredentials, OwnerKind, RevocationOutcome, materialize_bootstrap,
-    scoped_dsn,
+    CredentialError, IssueRequest, MaintenanceCredential, MaintenanceRequest, ManagedCredential,
+    ManagedCredentials, OwnerKind, RevocationOutcome, scoped_dsn,
 };

@@ -372,7 +372,7 @@ async fn auth_schema(client: &Client) -> Result<String, Box<Response<Body>>> {
 }
 
 /// Random 32 bytes, base64url without padding, as Python's `secrets.token_urlsafe(32)`.
-fn random_password() -> String {
+pub(crate) fn random_password() -> String {
     let mut bytes = [0_u8; 32];
     OsRng.fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)

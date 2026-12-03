@@ -1,15 +1,35 @@
 //! Managed-execution database credentials: Python's `ManagedCredentialManager`
-//! (src/gobby/storage/managed_credentials.py) over the auth-schema SQL functions (D19).
+//! (src/gobby/storage/managed_credentials.py) over the auth-schema SQL functions (D19). Every
+//! hub write is one of those functions; no table is written directly.
 //!
-//! Inert stub of the public API. Every function returns a fixed error or an empty value and
-//! touches neither the hub nor the filesystem; plan commit 7 implements them.
+//! Errors and logs name the failing step only, never a password, a DSN or a hub error's text
+//! (a role-creating function's error context can quote its statement).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, quote_identifier};
+use gobby_core::schema::auth_schema_for;
+use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
+
+use super::bootstrap::{
+    Bootstrap, delete_bootstrap, delete_retry_record, materialize_bootstrap, write_retry_record,
+};
+use crate::conninfo::Conninfo;
+use crate::handshake::random_password;
+
+/// `MAX_ROLE_LIFETIME` (storage/managed_credential_types.py:62).
+const MAX_ROLE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+/// `REVOCATION_DRAIN_TIMEOUT_SECONDS` and `REVOCATION_POLL_SECONDS` (:64-65).
+const REVOCATION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const REVOCATION_POLL: Duration = Duration::from_millis(50);
+const OPERATOR_FORCED: &str = "operator-forced";
+const ISSUANCE_ROLLBACK: &str = "issuance-rollback";
+/// The `failure_code` of an incomplete revocation whose SQL answered -1.
+const ACTIVE_SESSIONS_REMAINING: &str = "active_sessions_remaining";
 
 /// Python's `CredentialIssuanceError`, `CredentialAuthorizationError` and the `ValueError`s the
 /// manager raises before any hub call. The variants carry no value from the hub or a DSN.
@@ -86,15 +106,15 @@ pub struct MaintenanceRequest {
     pub code_overlay_project_id: Option<Uuid>,
 }
 
-/// The fields `_materialize_bootstrap` writes to `<runtime_root>/<execution>/bootstrap.json`.
-/// `scoped_dsn` holds the role password, so the type has no `Debug`.
-#[derive(Clone, Copy)]
-pub struct Bootstrap<'a> {
-    pub managed_execution_id: Uuid,
-    pub role_name: &'a str,
-    pub credential_generation: i32,
-    pub expires_at: SystemTime,
-    pub scoped_dsn: &'a str,
+/// Why a step inside issuance's `try` failed: the hub's SQLSTATE when it refused, else nothing.
+/// It never holds the hub error, whose context can quote a statement.
+enum Failure {
+    Hub(Option<SqlState>),
+    Issuance,
+}
+
+fn hub(error: tokio_postgres::Error) -> Failure {
+    Failure::Hub(error.code().cloned())
 }
 
 /// Python's `ManagedCredentialManager` for one machine: the hub pool, the hub conninfo the scoped
@@ -121,90 +141,568 @@ impl ManagedCredentials {
         }
     }
 
-    /// Stub: the context commit 7 issues and revokes through.
-    fn inert(&self) -> CredentialError {
-        let _ = (
-            &self.pool,
-            &self.hub_conninfo,
-            self.machine_id,
-            &self.runtime_root,
-        );
-        CredentialError::Issuance
-    }
-
-    /// `issue`: `issue_principal` (agent_run) or `issue_tool_principal` (tool_chat), then the
-    /// bootstrap; any failure after the role exists revokes it (`issuance-rollback`).
+    /// `issue` (managed_credentials.py:131-224): the expiry check and the heartbeat, then
+    /// `issue_principal` (agent_run, with `realpath(normpath(path))`) or `issue_tool_principal`
+    /// (tool_chat, the path as given), the scoped DSN and the bootstrap. Any failure after the
+    /// role exists revokes that generation (`issuance-rollback`). The hub's `23505` and `42501`
+    /// refuse as `Authorization`; every other failure is `Issuance`.
     pub async fn issue(
         &self,
-        _request: IssueRequest<'_>,
+        request: IssueRequest<'_>,
     ) -> Result<ManagedCredential, CredentialError> {
-        Err(self.inert())
+        let issued_at = SystemTime::now();
+        let expires_at = validate_expiry(issued_at, request.expires_at)?;
+        self.heartbeat().await?;
+        let password = random_password();
+        let mut minted = None;
+        let issued = self
+            .issue_minting(&request, issued_at, expires_at, &password, &mut minted)
+            .await;
+        drop(password);
+        match issued {
+            Ok(credential) => Ok(credential),
+            Err(failure) => {
+                self.roll_back(request.managed_execution_id, minted).await;
+                Err(match failure {
+                    Failure::Hub(Some(code))
+                        if code == SqlState::UNIQUE_VIOLATION
+                            || code == SqlState::INSUFFICIENT_PRIVILEGE =>
+                    {
+                        CredentialError::Authorization
+                    }
+                    _ => CredentialError::Issuance,
+                })
+            }
+        }
     }
 
-    /// `issue_maintenance`: `issue_maintenance_principal`, then the bootstrap.
+    /// The body of `issue`'s `try`. `minted` names the generation once the role exists.
+    async fn issue_minting(
+        &self,
+        request: &IssueRequest<'_>,
+        issued_at: SystemTime,
+        expires_at: SystemTime,
+        password: &str,
+        minted: &mut Option<i32>,
+    ) -> Result<ManagedCredential, Failure> {
+        let execution = request.managed_execution_id;
+        let (role_name, generation) = {
+            let client = self.pool.get().await.map_err(|_| Failure::Issuance)?;
+            let auth = auth_schema(&client).await?;
+            let row = match request.owner_kind {
+                OwnerKind::ToolChat => {
+                    client
+                        .query_opt(
+                            &format!(
+                                "SELECT role_name::text, credential_generation \
+                                 FROM {auth}.issue_tool_principal($1, $2, $3, $4, $5, $6)"
+                            ),
+                            &[
+                                &execution,
+                                &request.session_id,
+                                &self.machine_id,
+                                &expires_at,
+                                &password,
+                                &request.requested_project_path,
+                            ],
+                        )
+                        .await
+                }
+                OwnerKind::AgentRun => {
+                    let project_path = match request.requested_project_path {
+                        Some(path) => Some(canonical_path(path).ok_or(Failure::Issuance)?),
+                        None => None,
+                    };
+                    client
+                        .query_opt(
+                            &format!(
+                                "SELECT role_name::text, credential_generation \
+                                 FROM {auth}.issue_principal($1, $2, $3, $4, $5, $6, $7, $8)"
+                            ),
+                            &[
+                                &execution,
+                                &"agent_run",
+                                &request.session_id,
+                                &request.agent_run_id,
+                                &self.machine_id,
+                                &expires_at,
+                                &password,
+                                &project_path,
+                            ],
+                        )
+                        .await
+                }
+            }
+            .map_err(hub)?
+            .ok_or(Failure::Issuance)?;
+            let role_name: String = row.try_get(0).map_err(|_| Failure::Issuance)?;
+            let generation: i32 = row.try_get(1).map_err(|_| Failure::Issuance)?;
+            (role_name, generation)
+        };
+        *minted = Some(generation);
+        let scoped = scoped_dsn(&self.hub_conninfo, &role_name, password, execution)
+            .map_err(|_| Failure::Issuance)?;
+        let bootstrap_path = materialize_bootstrap(
+            &self.runtime_root,
+            &Bootstrap {
+                managed_execution_id: execution,
+                role_name: &role_name,
+                credential_generation: generation,
+                expires_at,
+                scoped_dsn: &scoped,
+            },
+        )
+        .map_err(|_| Failure::Issuance)?;
+        // A later generation over a launch grant needs the grant rewriter (:198-201). None is
+        // bound here, so this is Python's unbound arm: "rewriter is unavailable".
+        if generation > 1
+            && bootstrap_path
+                .parent()
+                .is_some_and(|directory| directory.join("grant.json").exists())
+        {
+            return Err(Failure::Issuance);
+        }
+        Ok(ManagedCredential {
+            managed_execution_id: execution,
+            role_name,
+            credential_generation: generation,
+            issued_at,
+            expires_at,
+            bootstrap_path,
+        })
+    }
+
+    /// `issue_maintenance` (:226-288): the expiry check and the heartbeat, then
+    /// `issue_maintenance_principal`, the scoped DSN and the bootstrap. Any failure after the
+    /// role exists revokes that generation; every failure is `Issuance`.
     pub async fn issue_maintenance(
         &self,
-        _request: MaintenanceRequest,
+        request: MaintenanceRequest,
     ) -> Result<MaintenanceCredential, CredentialError> {
-        Err(self.inert())
+        let issued_at = SystemTime::now();
+        let expires_at = validate_expiry(issued_at, request.expires_at)?;
+        self.heartbeat().await?;
+        let password = random_password();
+        let mut minted = None;
+        let issued = self
+            .issue_maintenance_minting(&request, issued_at, expires_at, &password, &mut minted)
+            .await;
+        drop(password);
+        match issued {
+            Ok(credential) => Ok(credential),
+            Err(_) => {
+                self.roll_back(request.managed_execution_id, minted).await;
+                Err(CredentialError::Issuance)
+            }
+        }
     }
 
-    /// `revoke`: `revoke_principal(execution, generation)`, or `force_revoke_principal` for the
-    /// `operator-forced` reason, which refuses a generation.
+    /// The body of `issue_maintenance`'s `try`.
+    async fn issue_maintenance_minting(
+        &self,
+        request: &MaintenanceRequest,
+        issued_at: SystemTime,
+        expires_at: SystemTime,
+        password: &str,
+        minted: &mut Option<i32>,
+    ) -> Result<MaintenanceCredential, Failure> {
+        let execution = request.managed_execution_id;
+        let (role_name, generation) = {
+            let client = self.pool.get().await.map_err(|_| Failure::Issuance)?;
+            let auth = auth_schema(&client).await?;
+            let row = client
+                .query_opt(
+                    &format!(
+                        "SELECT role_name::text, credential_generation \
+                         FROM {auth}.issue_maintenance_principal($1, $2, $3, $4, $5, $6)"
+                    ),
+                    &[
+                        &execution,
+                        &request.project_id,
+                        &self.machine_id,
+                        &expires_at,
+                        &password,
+                        &request.code_overlay_project_id,
+                    ],
+                )
+                .await
+                .map_err(hub)?
+                .ok_or(Failure::Issuance)?;
+            let role_name: String = row.try_get(0).map_err(|_| Failure::Issuance)?;
+            let generation: i32 = row.try_get(1).map_err(|_| Failure::Issuance)?;
+            (role_name, generation)
+        };
+        *minted = Some(generation);
+        let dsn = scoped_dsn(&self.hub_conninfo, &role_name, password, execution)
+            .map_err(|_| Failure::Issuance)?;
+        let bootstrap_path = materialize_bootstrap(
+            &self.runtime_root,
+            &Bootstrap {
+                managed_execution_id: execution,
+                role_name: &role_name,
+                credential_generation: generation,
+                expires_at,
+                scoped_dsn: &dsn,
+            },
+        )
+        .map_err(|_| Failure::Issuance)?;
+        Ok(MaintenanceCredential {
+            credential: ManagedCredential {
+                managed_execution_id: execution,
+                role_name,
+                credential_generation: generation,
+                issued_at,
+                expires_at,
+                bootstrap_path,
+            },
+            dsn,
+        })
+    }
+
+    /// The `except` arm's revoke of a generation that was issued; its outcome is not read.
+    async fn roll_back(&self, managed_execution_id: Uuid, minted: Option<i32>) {
+        if let Some(generation) = minted {
+            let _ = self
+                .revoke(managed_execution_id, Some(generation), ISSUANCE_ROLLBACK)
+                .await;
+        }
+    }
+
+    /// `revoke` (:299-350): `revoke_principal(execution, generation)`, or
+    /// `force_revoke_principal(execution)` for the `operator-forced` reason, which refuses a
+    /// generation. While the SQL answers -1 (sessions still open) it is polled every 50 ms for up
+    /// to 5 s. A -1 or a hub failure leaves an incomplete outcome: the matching bootstrap is
+    /// deleted and `revocation-retry.json` records the attempt. A completed revoke deletes the
+    /// matching bootstrap and the retry record.
+    ///
+    /// `failure_code` is Python's exception class name, which has no Rust counterpart: a hub
+    /// refusal with a SQLSTATE reads `DatabaseError`, a failure without one (the pool, the
+    /// connection, a row that does not decode) `OperationalError`. A -1 reads
+    /// `active_sessions_remaining`, as in Python.
     pub async fn revoke(
         &self,
-        _managed_execution_id: Uuid,
-        _generation: Option<i32>,
-        _reason: &str,
+        managed_execution_id: Uuid,
+        generation: Option<i32>,
+        reason: &str,
     ) -> Result<RevocationOutcome, CredentialError> {
-        let _ = self.inert();
-        Ok(RevocationOutcome::default())
+        let forced = reason == OPERATOR_FORCED;
+        if forced && generation.is_some() {
+            return Err(CredentialError::InvalidRequest(
+                "operator-forced revocation cannot specify a generation",
+            ));
+        }
+        let (revoked_count, failure) = match self
+            .revoked_count(managed_execution_id, generation, forced)
+            .await
+        {
+            Ok(count) => (count, None),
+            Err(code) => (-1, Some(code)),
+        };
+        if revoked_count < 0 {
+            let failure_code = failure.unwrap_or(ACTIVE_SESSIONS_REMAINING);
+            delete_bootstrap(&self.runtime_root, managed_execution_id, generation)
+                .map_err(|_| CredentialError::Issuance)?;
+            write_retry_record(
+                &self.runtime_root,
+                managed_execution_id,
+                generation,
+                reason,
+                failure_code,
+            )
+            .map_err(|_| CredentialError::Issuance)?;
+            return Ok(RevocationOutcome {
+                completed: false,
+                revoked_count: 0,
+                retry_recorded: true,
+                failure_code: Some(failure_code.to_owned()),
+            });
+        }
+        delete_bootstrap(&self.runtime_root, managed_execution_id, generation)
+            .map_err(|_| CredentialError::Issuance)?;
+        delete_retry_record(&self.runtime_root, managed_execution_id)
+            .map_err(|_| CredentialError::Issuance)?;
+        Ok(RevocationOutcome {
+            completed: true,
+            revoked_count,
+            ..RevocationOutcome::default()
+        })
     }
 
-    /// `force_revoke`: `revoke(execution, reason="operator-forced")`.
+    /// The SQL loop of `revoke`'s `try`: the revoked count, or the failure code.
+    async fn revoked_count(
+        &self,
+        managed_execution_id: Uuid,
+        generation: Option<i32>,
+        forced: bool,
+    ) -> Result<i32, &'static str> {
+        const DATABASE_ERROR: &str = "DatabaseError";
+        const OPERATIONAL_ERROR: &str = "OperationalError";
+        let code = |error: tokio_postgres::Error| {
+            if error.code().is_some() {
+                DATABASE_ERROR
+            } else {
+                OPERATIONAL_ERROR
+            }
+        };
+        let deadline = Instant::now() + REVOCATION_DRAIN_TIMEOUT;
+        let client = self.pool.get().await.map_err(|_| OPERATIONAL_ERROR)?;
+        let auth = auth_schema(&client)
+            .await
+            .map_err(|failure| match failure {
+                Failure::Hub(Some(_)) => DATABASE_ERROR,
+                _ => OPERATIONAL_ERROR,
+            })?;
+        loop {
+            let row = if forced {
+                client
+                    .query_one(
+                        &format!("SELECT {auth}.force_revoke_principal($1)"),
+                        &[&managed_execution_id],
+                    )
+                    .await
+            } else {
+                client
+                    .query_one(
+                        &format!("SELECT {auth}.revoke_principal($1, $2)"),
+                        &[&managed_execution_id, &generation],
+                    )
+                    .await
+            }
+            .map_err(code)?;
+            let count: i32 = row.try_get(0).map_err(|_| OPERATIONAL_ERROR)?;
+            if count >= 0 || Instant::now() >= deadline {
+                return Ok(count);
+            }
+            tokio::time::sleep(REVOCATION_POLL).await;
+        }
+    }
+
+    /// `force_revoke` (:290-291): `revoke(execution, reason="operator-forced")`.
     pub async fn force_revoke(
         &self,
-        _managed_execution_id: Uuid,
+        managed_execution_id: Uuid,
     ) -> Result<RevocationOutcome, CredentialError> {
-        let _ = self.inert();
-        Ok(RevocationOutcome::default())
+        self.revoke(managed_execution_id, None, OPERATOR_FORCED)
+            .await
     }
 
-    /// `release_forced_revocation`.
+    /// `release_forced_revocation` (:293-297): true when a forced revocation was deleted.
     pub async fn release_forced_revocation(
         &self,
-        _managed_execution_id: Uuid,
+        managed_execution_id: Uuid,
     ) -> Result<bool, CredentialError> {
-        let _ = self.inert();
-        Ok(false)
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        let auth = auth_schema(&client)
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        let row = client
+            .query_one(
+                &format!("SELECT {auth}.release_forced_revocation($1)"),
+                &[&managed_execution_id],
+            )
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        let released: Option<bool> = row.try_get(0).map_err(|_| CredentialError::Issuance)?;
+        Ok(released.unwrap_or(false))
     }
 
-    /// `get_live_binding_generation`: the one current binding from `managed_binding_states`.
+    /// `get_live_binding_generation` (:412-431): the generation of the one binding of this
+    /// machine's `managed_binding_states` for the execution with neither a revocation request nor
+    /// a drain deadline, or `None` unless exactly one exists.
     pub async fn live_binding_generation(
         &self,
-        _managed_execution_id: Uuid,
+        managed_execution_id: Uuid,
     ) -> Result<Option<i32>, CredentialError> {
-        let _ = self.inert();
-        Ok(None)
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        let auth = auth_schema(&client)
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT managed_execution_id, credential_generation, \
+                     revocation_requested_at IS NULL AND predecessor_drain_deadline IS NULL \
+                     FROM {auth}.managed_binding_states($1)"
+                ),
+                &[&self.machine_id],
+            )
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        let mut candidates = Vec::new();
+        for row in &rows {
+            let execution: Uuid = row.try_get(0).map_err(|_| CredentialError::Issuance)?;
+            let current: bool = row.try_get(2).map_err(|_| CredentialError::Issuance)?;
+            if execution == managed_execution_id && current {
+                candidates.push(row);
+            }
+        }
+        match candidates.as_slice() {
+            [row] => Ok(Some(row.try_get(1).map_err(|_| CredentialError::Issuance)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// `heartbeat` (:123-128): `heartbeat_daemon(machine, 2 minutes)`.
+    async fn heartbeat(&self) -> Result<(), CredentialError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        let auth = auth_schema(&client)
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        client
+            .query_one(
+                &format!("SELECT {auth}.heartbeat_daemon($1, interval '2 minutes')"),
+                &[&self.machine_id],
+            )
+            .await
+            .map_err(|_| CredentialError::Issuance)?;
+        Ok(())
     }
 }
 
-/// `_scoped_dsn`: the hub conninfo with the role, its password and the execution's
-/// `application_name`, rendered as `make_conninfo("", **parsed)`.
-pub fn scoped_dsn(
-    _hub_conninfo: &str,
-    _role_name: &str,
-    _password: &str,
-    _managed_execution_id: Uuid,
-) -> Result<String, CredentialError> {
-    Err(CredentialError::Issuance)
+/// The quoted agent-auth schema serving the pool's hub schema.
+async fn auth_schema(client: &Client) -> Result<String, Failure> {
+    let row = client
+        .query_one("SELECT current_schema()::text", &[])
+        .await
+        .map_err(hub)?;
+    let schema: String = row.try_get(0).map_err(|_| Failure::Issuance)?;
+    quote_identifier(&auth_schema_for(&schema)).map_err(|_| Failure::Issuance)
 }
 
-/// `_materialize_bootstrap`: the private runtime directories and the atomically replaced
-/// `bootstrap.json`. Returns the bootstrap path.
-pub fn materialize_bootstrap(
-    _runtime_root: &Path,
-    _bootstrap: &Bootstrap<'_>,
-) -> Result<PathBuf, CredentialError> {
-    Err(CredentialError::Issuance)
+/// `_validate_expiry` (:834-844): the expiry must be in the future and at most 24 hours out.
+fn validate_expiry(
+    issued_at: SystemTime,
+    expires_at: SystemTime,
+) -> Result<SystemTime, CredentialError> {
+    if expires_at <= issued_at {
+        return Err(CredentialError::InvalidRequest(
+            "managed credential expiry must be in the future",
+        ));
+    }
+    if expires_at > issued_at + MAX_ROLE_LIFETIME {
+        return Err(CredentialError::InvalidRequest(
+            "managed credential lifetime exceeds 24 hours",
+        ));
+    }
+    Ok(expires_at)
+}
+
+/// `_scoped_dsn` (:846-853): the hub conninfo parsed as `conninfo_to_dict` parses it, with the
+/// role, its password and the execution's `application_name` set as `dict.update` sets them, and
+/// rendered as `make_conninfo("", **parsed)`.
+pub fn scoped_dsn(
+    hub_conninfo: &str,
+    role_name: &str,
+    password: &str,
+    managed_execution_id: Uuid,
+) -> Result<String, CredentialError> {
+    let mut parsed = Conninfo::from_url(hub_conninfo).map_err(|_| CredentialError::Issuance)?;
+    parsed.set("user", role_name.to_owned());
+    parsed.set("password", password.to_owned());
+    parsed.set(
+        "application_name",
+        format!("gobby-agent-{managed_execution_id}"),
+    );
+    Ok(parsed.render())
+}
+
+/// `_canonical_path` (:76-80): `os.path.realpath(os.path.normpath(path))`. A relative path is
+/// taken from the current directory; the longest existing prefix has its symlinks resolved and
+/// the rest is appended as written, as the non-strict `realpath` does.
+fn canonical_path(path: &str) -> Option<String> {
+    if path.contains('\0') {
+        return None;
+    }
+    let normalized = PathBuf::from(normpath(path));
+    let absolute = if normalized.is_absolute() {
+        normalized
+    } else {
+        std::env::current_dir().ok()?.join(normalized)
+    };
+    let mut existing: &Path = &absolute;
+    let mut missing = Vec::new();
+    let resolved = loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            break missing
+                .iter()
+                .rev()
+                .fold(real, |resolved, name| resolved.join(name));
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name.to_owned());
+                existing = parent;
+            }
+            _ => break absolute.clone(),
+        }
+    };
+    resolved.into_os_string().into_string().ok()
+}
+
+/// `posixpath.normpath`: separators collapsed, `.` dropped and `..` folded lexically; two leading
+/// slashes are kept, three or more become one; an empty result is `.`.
+fn normpath(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_owned();
+    }
+    let initial = if path.starts_with("//") && !path.starts_with("///") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part != ".." || (initial.is_empty() && parts.is_empty()) || parts.last() == Some(&"..") {
+            parts.push(part);
+        } else {
+            parts.pop();
+        }
+    }
+    let joined = format!("{initial}{}", parts.join("/"));
+    if joined.is_empty() {
+        ".".to_owned()
+    } else {
+        joined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normpath;
+
+    #[test]
+    fn normpath_matches_python() {
+        // posixpath.normpath(path)
+        for (path, expected) in [
+            ("", "."),
+            ("/", "/"),
+            ("//", "//"),
+            ("///", "/"),
+            ("//a//b/", "//a/b"),
+            ("a/./b/../c", "a/c"),
+            ("../a/..", ".."),
+            ("/../a", "/a"),
+            ("a/../..", ".."),
+            ("./", "."),
+        ] {
+            assert_eq!(normpath(path), expected, "{path}");
+        }
+    }
 }

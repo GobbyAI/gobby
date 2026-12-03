@@ -425,16 +425,16 @@ fn flip_last_byte(sealed: &str) -> Result<String> {
     Ok(STANDARD.encode(raw))
 }
 
-/// A hub URL the interactive DSN cannot render (a libpq key=value string the hub pool
-/// accepts) refuses the handshake before any principal is issued: no binding and no role
-/// is left behind for a grant that was never returned.
+/// A hub URL the interactive DSN cannot render (a keyword-form string with a keyword missing
+/// its `=`, which libpq's `conninfo_parse` refuses) refuses the handshake before any principal
+/// is issued: no binding and no role is left behind for a grant that was never returned.
 #[tokio::test]
 async fn unrenderable_hub_url_refuses_before_issuing_a_principal() -> Result<()> {
     database_case(async |db| {
         let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
         let home = daemon_home(
             machine,
-            "host=127.0.0.1 port=60892 dbname=gobby_test user=gobby_test",
+            "host=127.0.0.1 port=60892 dbname gobby_test user=gobby_test",
         )?;
         let token = deployment_token(home.path());
         db.seed_machine(machine).await?;
