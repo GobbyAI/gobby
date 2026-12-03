@@ -565,6 +565,77 @@ fn rule_sync_checks_integer_range_at_publication() {
 }
 
 #[test]
+fn rule_sync_enforces_the_configured_regex_code_point_cap() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let path = format!("{RULE_ROOT}/lengths.yaml");
+    let seed = "rules:\n  synth-stale:\n    event: before_tool\n    effect: {type: block, reason: stale}\n  synth-update:\n    event: before_tool\n    effect: {type: block, reason: original}\n";
+    assert_eq!(
+        fixture.sync(
+            &BTreeMap::from([(path.clone(), seed.to_owned())]),
+            &Value::Null
+        )["synced"],
+        2
+    );
+    let before = fixture.rows();
+    fixture
+        .client
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&"workflow.definition_regex_max_length", &"8"],
+        )
+        .unwrap();
+    let source = format!(
+        "rules:\n  synth-at-cap:\n    event: before_tool\n    effect: {{type: block, reason: exact, command_pattern: '{}'}}\n  synth-over-cap:\n    event: before_tool\n    effect: {{type: block, reason: new, command_pattern: '{}'}}\n  synth-update:\n    event: before_tool\n    effect: {{type: block, reason: changed, command_pattern: '{}'}}\n",
+        "é".repeat(8),
+        "é".repeat(9),
+        "é".repeat(9)
+    );
+    let report = fixture.sync(&BTreeMap::from([(path, source)]), &Value::Null);
+    assert_eq!(
+        report["errors"],
+        json!([
+            "Failed to sync rule 'synth-over-cap' from lengths.yaml: Definition 'synth-over-cap' field 'effects[0].command_pattern': regex length 9 exceeds configured cap 8",
+            "Failed to sync rule 'synth-update' from lengths.yaml: Definition 'synth-update' field 'effects[0].command_pattern': regex length 9 exceeds configured cap 8"
+        ])
+    );
+    assert_eq!(report["synced"], 1);
+    assert_eq!(report["updated"], 0);
+    assert_eq!(report["orphaned"], 0);
+    let rows = fixture.rows();
+    assert_eq!(rows[0]["name"], "synth-at-cap");
+    assert_eq!(rows[1..], before);
+}
+
+#[test]
+fn rule_sync_uses_the_default_regex_code_point_cap() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let source = format!(
+        "rules:\n  synth-at-cap:\n    event: before_tool\n    effect: {{type: block, reason: exact, command_pattern: '{}'}}\n  synth-over-cap:\n    event: before_tool\n    effect: {{type: block, reason: over, command_pattern: '{}'}}\n",
+        "é".repeat(2048),
+        "é".repeat(2049)
+    );
+    let files = BTreeMap::from([(format!("{RULE_ROOT}/lengths.yaml"), source)]);
+    let report = fixture.sync(&files, &Value::Null);
+    assert_eq!(
+        report["errors"],
+        json!([
+            "Failed to sync rule 'synth-over-cap' from lengths.yaml: Definition 'synth-over-cap' field 'effects[0].command_pattern': regex length 2049 exceeds configured cap 2048"
+        ])
+    );
+    assert_eq!(report["synced"], 1);
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "synth-at-cap");
+}
+
+#[test]
 fn sweep_matches_python_rewrite_and_identical_rerun() {
     if let Some((actual, expected)) = replay_case("sync_rules_delivery_disposition_migrated") {
         assert_eq!(actual, expected);
