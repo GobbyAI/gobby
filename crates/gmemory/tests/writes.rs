@@ -421,15 +421,16 @@ async fn mutation_refusals_keep_rows_and_derived_stores_unchanged() {
     family.start(&context).await.unwrap();
 
     let path = update["request"]["path"].as_str().unwrap();
-    for request in [
+    let id_mutations = [
         update["request"].clone(),
         json!({"method": "DELETE", "path": path}),
         json!({"method": "POST", "path": format!("{path}/restore")}),
         json!({"method": "POST", "path": format!("{path}/promote")}),
         json!({"method": "POST", "path": format!("{path}/demote")}),
         json!({"method": "POST", "path": format!("{path}/move"), "body": {"new_project_id": OTHER_PROJECT}}),
-    ] {
-        let (status, _) = write_on(family, &request, confined_agent(OTHER_PROJECT)).await;
+    ];
+    for request in &id_mutations {
+        let (status, _) = write_on(family, request, confined_agent(OTHER_PROJECT)).await;
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
@@ -469,6 +470,25 @@ async fn mutation_refusals_keep_rows_and_derived_stores_unchanged() {
 
     assert_eq!(memory_rows(&db).await, before);
     assert_eq!(projection_changes(&db).await, journal);
+    assert!(transport.writes.lock().unwrap().is_empty());
+    assert!(graph.queries.lock().unwrap().is_empty());
+
+    execute(&db, "UPDATE memories SET is_global = TRUE".to_owned()).await;
+    let global_before = memory_rows(&db).await;
+    assert_eq!(global_before.len(), 1);
+    assert_eq!(global_before[0]["project_id"], PROJECT);
+    assert_eq!(global_before[0]["is_global"], true);
+    let global_journal = projection_changes(&db).await;
+    for request in &id_mutations {
+        let (status, _) = write_on(family, request, confined_agent(OTHER_PROJECT)).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "foreign ownership of a global memory is concealed for {request}"
+        );
+    }
+    assert_eq!(memory_rows(&db).await, global_before);
+    assert_eq!(projection_changes(&db).await, global_journal);
     assert!(transport.writes.lock().unwrap().is_empty());
     assert!(graph.queries.lock().unwrap().is_empty());
 }
