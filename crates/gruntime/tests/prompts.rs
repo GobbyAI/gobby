@@ -1337,10 +1337,8 @@ async fn integers_wider_than_64_bits_round_trip_as_python_stores_them() -> Resul
 /// in UTF-16 reads, and `NaN` in a member the save ignores is no refusal. A refusal of
 /// the request model whose input holds `NaN` cannot render its 422, which is the global
 /// 500. A lone surrogate in the content is Python's 500 too, since UTF-8 cannot encode it
-/// to store it. `NaN` in the variables is a 500 only here: this save stores the body's
-/// `variables` and jsonb refuses it, while Python's save reads only `content` from the
-/// body and answers 200. A body without a JSON content type is not read, a 422. Nothing
-/// is stored for any refusal.
+/// to store it. A body without a JSON content type is not read, a 422. Nothing is stored
+/// for any refusal.
 #[tokio::test]
 async fn save_bodies_answer_as_fastapi_reads_them() -> Result<()> {
     database_case(async |db| {
@@ -1360,10 +1358,6 @@ async fn save_bodies_answer_as_fastapi_reads_them() -> Result<()> {
                 br#"{"content":"Body","x":NaN}"#.to_vec(),
             ),
             ("area/nan-content", br#"{"content":NaN}"#.to_vec()),
-            (
-                "area/nan-variables",
-                br#"{"content":"Body","variables":{"v":NaN}}"#.to_vec(),
-            ),
             ("area/surrogate", br#"{"content":"Body\ud800"}"#.to_vec()),
         ];
         let mut answers = Vec::new();
@@ -1407,7 +1401,6 @@ async fn save_bodies_answer_as_fastapi_reads_them() -> Result<()> {
                 "area/nan-content",
                 r#"500 {"status":"error","message":"Internal server error","error_logged":true}"#,
             ),
-            ("area/nan-variables", failed),
             ("area/surrogate", failed),
             (
                 "area/no-content-type",
@@ -1422,6 +1415,188 @@ async fn save_bodies_answer_as_fastapi_reads_them() -> Result<()> {
         .map(|(label, answer)| (label.to_owned(), answer.to_owned()))
         .collect();
         assert_eq!(answers, expected);
+        Ok(())
+    })
+    .await
+}
+
+/// Every prompts row as one line, its variables as PostgreSQL prints them and its update
+/// time included.
+async fn prompt_rows(client: &Client) -> Result<Vec<String>> {
+    let rows = client
+        .query(
+            "SELECT concat_ws(' | ', name, scope, description, content, version, \
+             coalesce(variables::text, 'NULL'), updated_at::text) \
+             FROM prompts ORDER BY name, scope",
+            &[],
+        )
+        .await?;
+    rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+}
+
+/// PostgreSQL stores no non-finite number, lone surrogate or U+0000. A save whose
+/// `variables`, `description` or `version` holds one is refused as any other invalid body
+/// is, before a row is read or written: the answer is the same without an override, with
+/// one, and with one whose variables no route can read. Python's save reads none of these
+/// members from the body and answers 200.
+#[tokio::test]
+async fn saves_refuse_body_members_postgres_cannot_store() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        seed_variables(&client, "area/kept", r#"{"v": {"default": 1}}"#).await?;
+        seed_variables(&client, "area/unreadable", "5").await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+
+        let numbers = ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"];
+        let strings = [
+            r#""\ud800""#,
+            r#""a\udc00b""#,
+            r#""\u0000""#,
+            r#""a\u0000b""#,
+        ];
+        let mut members = Vec::new();
+        for value in numbers.iter().chain(&strings) {
+            members.push(format!(r#""variables":{{"v":{value}}}"#));
+            members.push(format!(
+                r#""variables":{{"v":{{"default":[1,{{"a":{value}}}]}}}}"#
+            ));
+        }
+        for text in strings {
+            members.push(format!(r#""variables":{{{text}:1}}"#));
+            members.push(format!(r#""variables":{{"v":{{"default":{{{text}:1}}}}}}"#));
+            members.push(format!(r#""description":{text}"#));
+            members.push(format!(r#""version":{text}"#));
+        }
+
+        let before = prompt_rows(&client).await?;
+        let mut differences = Vec::new();
+        for member in &members {
+            let body = format!(r#"{{"content":"Body",{member}}}"#);
+            for name in ["area/new", "area/kept", "area/unreadable"] {
+                let answer =
+                    answer(send_raw(&family, Method::PUT, &prompt_uri(name), &body).await?);
+                if answer != r#"422 {"detail":"invalid prompt request"}"# {
+                    differences.push(format!("{name} {member}: {answer}"));
+                }
+            }
+        }
+        let after = prompt_rows(&client).await?;
+        if after != before {
+            differences.push(format!("rows changed from {before:?} to {after:?}"));
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+        Ok(())
+    })
+    .await
+}
+
+/// The refusal covers only what the save would store from those three members. `content`
+/// keeps Python's 500 for a lone surrogate or U+0000, a member the save ignores and a
+/// repeated key's earlier value may hold anything, and near misses that PostgreSQL takes
+/// are stored as sent.
+#[tokio::test]
+async fn saves_store_what_postgres_takes_and_ignore_other_members() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let failed = r#"500 {"detail":"Internal server error"}"#;
+        let ok = r#"200 {"ok":true}"#;
+        let kept = r#"{"v": {"default": 1}}"#;
+        let ignored = |member: &str| {
+            format!(r#"{{"content":"Body",{member},"variables":{{"v":{{"default":1}}}}}}"#)
+        };
+        let variables =
+            |value: &str| format!(r#"{{"content":"Body","variables":{{"v":{value}}}}}"#);
+        let largest = format!(r#"{{"v": 17976931348623157{}}}"#, "0".repeat(292));
+        // Each body, its answer, and the variables stored with it.
+        let cases: Vec<(String, &str, &str)> = vec![
+            (r#"{"content":"Body\ud800"}"#.to_owned(), failed, "0 rows"),
+            (r#"{"content":"Bo\u0000dy"}"#.to_owned(), failed, "0 rows"),
+            (r#"{"content":"\u0000"}"#.to_owned(), failed, "0 rows"),
+            (ignored(r#""x":NaN"#), ok, kept),
+            (ignored(r#""x":[Infinity]"#), ok, kept),
+            (ignored(r#""x":{"a":-Infinity}"#), ok, kept),
+            (ignored(r#""x":1e999"#), ok, kept),
+            (ignored(r#""x":"\ud800""#), ok, kept),
+            (ignored(r#""\ud800":1"#), ok, kept),
+            (ignored(r#""x":"\u0000""#), ok, kept),
+            (ignored(r#""\u0000":1"#), ok, kept),
+            (ignored(r#""variables":{"v":NaN}"#), ok, kept),
+            (
+                ignored(r#""description":"\ud800","description":"""#),
+                ok,
+                kept,
+            ),
+            (variables(r#"NaN,"v":1"#), ok, r#"{"v": 1}"#),
+            (variables(r#""\ud83d\ude00""#), ok, r#"{"v": "😀"}"#),
+            (
+                variables(r#""\\u0000 \\ud800""#),
+                ok,
+                r#"{"v": "\\u0000 \\ud800"}"#,
+            ),
+            (variables(r#""NaN \u0001""#), ok, r#"{"v": "NaN \u0001"}"#),
+            (variables("1.7976931348623157e308"), ok, &largest),
+            (variables("1e-999"), ok, r#"{"v": 0.0}"#),
+        ];
+        let mut differences = Vec::new();
+        for (index, (body, expected, stored)) in cases.iter().enumerate() {
+            let name = format!("area/case-{index}");
+            let answered = answer(send_raw(&family, Method::PUT, &prompt_uri(&name), body).await?);
+            let found = stored_variables(&client, &name).await?;
+            if (answered.as_str(), found.as_str()) != (*expected, *stored) {
+                differences.push(format!("{body}: {answered}, stored {found}"));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+
+        let body = r#"{"content":"Body","description":"\ud83d\ude00 \\u0000","version":"\u0001"}"#;
+        let saved = answer(send_raw(&family, Method::PUT, &prompt_uri("area/text"), body).await?);
+        assert_eq!(saved, ok);
+        assert_eq!(
+            overrides(&client, "area/text").await?,
+            [Stored {
+                description: "😀 \\u0000".into(),
+                content: "Body".into(),
+                version: Some("\u{1}".into()),
+                variables: None,
+                scope: "global".into(),
+                project_id: None,
+            }]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Variables a save inherits are not in its body: a stored row whose string-held variables
+/// decode to something jsonb refuses still fails the save with Python's 500.
+#[tokio::test]
+async fn inherited_variables_postgres_cannot_store_stay_a_500() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let rows = [
+            ("area/nan", r#"{"v": NaN}"#),
+            ("area/overflow", r#"{"v": 1e999}"#),
+            ("area/surrogate", r#"{"v": "\ud800"}"#),
+            ("area/nul", r#"{"v": "\u0000"}"#),
+            ("area/nul-key", r#"{"\u0000": 1}"#),
+        ];
+        for (name, held) in rows {
+            seed_variables(&client, name, &json!(held).to_string()).await?;
+        }
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let before = prompt_rows(&client).await?;
+        let body = json!({"content": "New", "description": "New"});
+        let mut answers = Vec::new();
+        for (name, _) in rows {
+            answers.push((
+                name,
+                answer(send_text(&family, Method::PUT, &prompt_uri(name), Some(&body)).await?),
+            ));
+        }
+        let failed = r#"500 {"detail":"Internal server error"}"#.to_owned();
+        assert_eq!(answers, rows.map(|(name, _)| (name, failed.clone())));
+        assert_eq!(prompt_rows(&client).await?, before);
         Ok(())
     })
     .await

@@ -20,6 +20,7 @@ or newline runs; native answers them as Python does. ``python_config`` holds the
 configurations Python trims and the ones it refuses, with its reason. ``accepted`` and
 ``mistyped`` there are JSON texts: the values Python takes for every field with what it
 reads from them, and the ones its type checks refuse with the field they name.
+``accepted_only_by_python`` holds the JSON texts Python accepts and native refuses.
 
 Inputs are drawn from ``tests/config/test_validation_detection.py``,
 ``tests/config/test_shell_lexing.py`` and ``tests/tasks/test_transcript_outcomes.py``.
@@ -716,6 +717,14 @@ REPEATED_KEY_CONFIGS: tuple[str, ...] = (
     '{"wrapper_rules": [{"id": "a", "label": "A", "kind": 1, "kind": "delimiter"}]}',
 )
 
+# Native refuses a lone surrogate escape in a string, and a number that is no finite
+# double even under a key that is repeated later.
+PYTHON_ONLY_CONFIGS: tuple[str, ...] = (
+    '{"recognized_wrappers": ["\\ud800"]}',
+    '{"enabled": NaN, "enabled": true}',
+    '{"enabled": 1e999, "enabled": true}',
+)
+
 PARSE_INPUTS: tuple[str, ...] = (
     "",
     "pytest",
@@ -978,6 +987,9 @@ def build_document() -> dict[str, Any]:
             "accepted": [
                 _accepted_config_case(text)
                 for text in (*map(json.dumps, ACCEPTED_CONFIGS), *REPEATED_KEY_CONFIGS)
+            ],
+            "accepted_only_by_python": [
+                _accepted_config_case(text) for text in PYTHON_ONLY_CONFIGS
             ],
             "mistyped": [_mistyped_config_case(json.dumps(config)) for config in MISTYPED_CONFIGS],
             "refused": [_refused_config_case(config) for config in REFUSED_CONFIGS],

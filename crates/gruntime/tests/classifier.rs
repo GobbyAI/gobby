@@ -1,7 +1,8 @@
 //! `gruntime::classifier` matches Python's validation classifier for every vector
 //! `tests/config/generate_classifier_vectors.py` recorded, except that a redirection
-//! right before a newline keeps the next command where Python loses it. A configuration
-//! on which Python raises has no vector and is tested here.
+//! right before a newline keeps the next command where Python loses it, and the
+//! configurations under `accepted_only_by_python` are refused. A configuration on which
+//! Python raises has no vector and is tested here.
 
 use anyhow::{Context, Result, ensure};
 use gobby_runtime::classifier::shlex::{
@@ -71,6 +72,7 @@ struct LexingCase {
 #[derive(Deserialize)]
 struct PythonConfig {
     accepted: Vec<AcceptedConfig>,
+    accepted_only_by_python: Vec<AcceptedConfig>,
     mistyped: Vec<MistypedConfig>,
     refused: Vec<RefusedConfig>,
     trimmed: Vec<TrimmedConfig>,
@@ -464,6 +466,30 @@ fn config_reads_the_values_python_accepts() -> Result<()> {
             Err(error) => differences.push(format!("native refuses {config}: {error}")),
         }
     }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+/// Python reads a lone surrogate escape in a string, and never checks a repeated key's
+/// earlier value. Native refuses the JSON text itself: a lone surrogate has no UTF-8 form,
+/// and `NaN` and an overflowing float are no numbers it reads, wherever they stand.
+#[test]
+fn config_refuses_lone_surrogates_and_non_finite_numbers_python_accepts() -> Result<()> {
+    let cases = vectors()?.python_config.accepted_only_by_python;
+    ensure!(
+        cases.len() == 3,
+        "a lone surrogate, NaN and an overflowing float are recorded"
+    );
+    let differences: Vec<String> = cases
+        .into_iter()
+        .filter_map(|AcceptedConfig { config, normalized }| {
+            match serde_json::from_str::<ValidationDetectionConfig>(&config) {
+                Ok(_) => Some(format!("native accepts {config}, as Python: {normalized}")),
+                Err(error) if error.is_syntax() => None,
+                Err(error) => Some(format!("native reads {config}, then refuses it: {error}")),
+            }
+        })
+        .collect();
     assert!(differences.is_empty(), "{}", differences.join("\n"));
     Ok(())
 }

@@ -12576,6 +12576,20 @@
         "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"a\", \"label\": \"A\", \"prefixes\": [], \"kind\": \"delimiter\", \"delimiter\": \"--\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
       }
     ],
+    "accepted_only_by_python": [
+      {
+        "config": "{\"recognized_wrappers\": [\"\\ud800\"]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [\"\\ud800\"], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"enabled\": NaN, \"enabled\": true}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"enabled\": 1e999, \"enabled\": true}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      }
+    ],
     "mistyped": [
       {
         "config": "null",

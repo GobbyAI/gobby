@@ -187,7 +187,7 @@ fn read_save(body: &[u8]) -> String {
 /// Each body's answer is FastAPI's on Python 3.14 with the real request model and
 /// exception handlers: a read body is Python's 200 (its route then fails storing a
 /// lone surrogate), `Unreadable` its 400, `Invalid` its 422 and `Unrenderable` its
-/// global 500, where the 422 cannot render the refused input. The last two bodies
+/// global 500, where the 422 cannot render the refused input. The last four bodies
 /// refuse members only the native contract reads.
 #[test]
 fn save_bodies_read_as_fastapi_reads_them() {
@@ -242,11 +242,6 @@ fn save_bodies_read_as_fastapi_reads_them() {
             )
             .into_bytes(),
             "Unreadable",
-        ),
-        (
-            "NaN in variables",
-            br#"{"content":"Body","variables":{"v":NaN}}"#.to_vec(),
-            "read 4 unencodable=false",
         ),
         (
             "Infinity member",
@@ -397,6 +392,16 @@ fn save_bodies_read_as_fastapi_reads_them() {
             br#"{"content":"x","version":2}"#.to_vec(),
             "Invalid",
         ),
+        (
+            "NaN as variables",
+            br#"{"content":"x","variables":NaN}"#.to_vec(),
+            "Invalid",
+        ),
+        (
+            "1e999 as description",
+            br#"{"content":"x","description":1e999}"#.to_vec(),
+            "Invalid",
+        ),
     ];
     let answers: Vec<(&str, String)> = cases
         .iter()
@@ -409,14 +414,44 @@ fn save_bodies_read_as_fastapi_reads_them() {
     assert_eq!(answers, expected);
 }
 
-/// A save body keeps integers of any width and nesting of any depth, and stores
-/// Python's `json.dumps` of its variables, a non-finite float included.
+/// The save stores `variables`, `description` and `version` from the body, so one that
+/// holds a non-finite number, a lone surrogate or U+0000, which PostgreSQL refuses, makes
+/// the body an invalid one. Python's save does not read these members.
 #[test]
-fn save_bodies_keep_wide_integers_deep_nesting_and_non_finite_floats() {
+fn save_bodies_refuse_members_postgres_cannot_store() {
+    let bodies: [&[u8]; 14] = [
+        br#"{"content":"Body","variables":{"v":NaN}}"#,
+        br#"{"content":"Body","variables":{"v":{"default":[Infinity]}}}"#,
+        br#"{"content":"Body","variables":{"v":[{"a":-Infinity}]}}"#,
+        br#"{"content":"Body","variables":{"v":1e999}}"#,
+        br#"{"content":"Body","variables":{"v":"\ud800"}}"#,
+        b"{\"content\":\"Body\",\"variables\":{\"v\":\"\xed\xa0\x80\"}}",
+        br#"{"content":"Body","variables":{"v":"\u0000"}}"#,
+        br#"{"content":"Body","variables":{"\ud800":1}}"#,
+        br#"{"content":"Body","variables":{"v":{"a\u0000":1}}}"#,
+        br#"{"content":"Body","description":"\ud800"}"#,
+        br#"{"content":"Body","description":"\u0000"}"#,
+        br#"{"content":"Body","version":"\ud800"}"#,
+        b"{\"content\":\"Body\",\"version\":\"\xed\xa0\x80\"}",
+        br#"{"content":"Body","version":"\u0000"}"#,
+    ];
+    let differences: Vec<String> = bodies
+        .iter()
+        .map(|body| (String::from_utf8_lossy(body), read_save(body)))
+        .filter(|(_, answer)| answer != "Invalid")
+        .map(|(body, answer)| format!("{body}: {answer}"))
+        .collect();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// A save body keeps integers of any width and nesting of any depth, and stores
+/// Python's `json.dumps` of its variables.
+#[test]
+fn save_bodies_keep_wide_integers_and_deep_nesting() {
     let wide = "123456789012345678901234567890";
     let deep = format!("{}{}", "[".repeat(1000), "]".repeat(1000));
     let body = format!(
-        r#"{{"content":"Body","version":"2","variables":{{"v":{{"default":[{wide},{deep},NaN]}}}}}}"#
+        r#"{{"content":"Body","version":"2","variables":{{"v":{{"default":[{wide},{deep}]}}}}}}"#
     );
     let request = parse_save(body.as_bytes()).ok();
     let saved = request.as_ref().map(|request| {
@@ -434,7 +469,7 @@ fn save_bodies_keep_wide_integers_deep_nesting_and_non_finite_floats() {
             "Body",
             None,
             Some("2"),
-            Some(format!(r#"{{"v": {{"default": [{wide}, {deep}, NaN]}}}}"#))
+            Some(format!(r#"{{"v": {{"default": [{wide}, {deep}]}}}}"#))
         ))
     );
     let cleared = parse_save(br#"{"content":"x","variables":null}"#).ok();
