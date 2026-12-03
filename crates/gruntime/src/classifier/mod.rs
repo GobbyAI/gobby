@@ -4,7 +4,9 @@
 //! The public API of this module and of [`shlex`] is frozen for the rule chunks that
 //! consume it. Answers equal Python's, except that a newline right after a redirection
 //! keeps a next command Python would lose (see the [`shlex`] module documentation), and for
-//! characters whose Unicode category differs between the two Unicode databases.
+//! characters whose Unicode category differs between the two Unicode databases. Where Python
+//! raises on an `evidence_weakening_bare_args_after` entry without words, the match requires
+//! confirmation.
 //!
 //! Deserializing a configuration accepts, normalizes and refuses what Python's models do.
 
@@ -602,10 +604,12 @@ fn requires_confirmation(matcher: &ValidationCommandMatcher, tokens: &[String]) 
         .iter()
         .any(|prefix| {
             let prefix_tokens = safe_split(prefix);
-            starts_with_command_prefix(tokens, &prefix_tokens)
-                && tokens
-                    .get(prefix_tokens.len())
-                    .is_some_and(|next| !next.starts_with('-'))
+            // Python raises on an entry without words; confirmation is the stricter answer.
+            prefix_tokens.is_empty()
+                || (starts_with_command_prefix(tokens, &prefix_tokens)
+                    && tokens
+                        .get(prefix_tokens.len())
+                        .is_some_and(|next| !next.starts_with('-')))
         })
 }
 
