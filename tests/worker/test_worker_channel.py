@@ -13,6 +13,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -20,6 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
+import gobby
 from gobby.agents.constants import GOBBY_AGENT_API_TOKEN, IDENTITY_ENV_VARS
 from gobby.runner import main, run_gobby
 from gobby.runner_init import StartRefusal
@@ -120,6 +122,32 @@ def test_take_worker_boot_refuses_a_marker_without_a_valid_launch_epoch(
         _close_quietly(credential_fd)
         channel_socket.close()
         peer.close()
+
+
+@UNIX_MARKED_START
+def test_a_marked_start_reads_its_boot_without_loading_the_runner(tmp_path: Path) -> None:
+    """gdaemon's handshake deadline runs while the worker imports, so its boot stays light."""
+    code = (
+        "import sys\n"
+        "from gobby.runner import main\n"
+        "try:\n"
+        "    main()\n"
+        "except SystemExit as exc:\n"
+        "    print(exc.code, 'gobby.runner_init' in sys.modules)\n"
+    )
+    env = {name: value for name, value in os.environ.items() if name not in BOOT_VARIABLES}
+    env |= {
+        "PYTHONPATH": str(Path(gobby.__file__).resolve().parents[1]),
+        "GOBBY_HOME": str(tmp_path),
+        WORKER_MARKER_ENV: "1",
+    }
+
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
+
+    assert WORKER_CHANNEL_FD_ENV in done.stderr
+    assert done.stdout.split() == ["78", "False"]
 
 
 def test_an_unmarked_start_drops_a_stray_launch_epoch(monkeypatch: pytest.MonkeyPatch) -> None:

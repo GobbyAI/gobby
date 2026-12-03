@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from gobby.runner_init import StartRefusal
+from gobby.start_refusal import StartRefusal
 from gobby.storage.hub.write_fence import parse_epoch, take_launch_epoch
 
 if TYPE_CHECKING:

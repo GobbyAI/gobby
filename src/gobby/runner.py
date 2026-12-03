@@ -415,9 +415,9 @@ async def run_gobby(
     from gobby.config.bootstrap import load_bootstrap, node_daemon_refusal, resolve_bootstrap_path
     from gobby.deployment import deployment_token
     from gobby.runner_backend import supervisor_fd, watch_supervisor
-    from gobby.runner_init import StartRefusal
     from gobby.runner_pid_file import SupervisedPidOwnership, claim_pid_file, probe_daemon_lock
     from gobby.runtime_grants.lease_view import RuntimeLeaseView
+    from gobby.start_refusal import StartRefusal
     from gobby.storage.hub import write_fence
     from gobby.storage.schema_contract import SchemaVerifyRefusal, verify_schema
     from gobby.utils.break_glass import ensure_break_glass_credential
@@ -686,7 +686,7 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
     _raise_fd_limit()
 
     from gobby.runner_backend import take_front_door_secret, take_supervisor_fd
-    from gobby.runner_init import StartRefusal
+    from gobby.start_refusal import StartRefusal
     from gobby.utils.spawn import seal_inherited_descriptors
     from gobby.worker.channel import take_worker_boot
 

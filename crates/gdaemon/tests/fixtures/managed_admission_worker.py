@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
 import os
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -64,6 +65,9 @@ OWNER: _Owner | None = None
 class AdmissionWorker(stop_worker.StopWorker):
     async def create(self) -> object:
         global OWNER
+        # The real create loads the runner before READY. This one does too, so the admission
+        # op's own budget never pays for that import.
+        importlib.import_module("gobby.runner_init")
         OWNER = _Owner()
         for phase in PHASE_ORDER:
             async with phase_scope(phase, OWNER):
