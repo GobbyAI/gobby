@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -83,7 +82,7 @@ pub struct ClaudeClient {
     stderr: StderrDrain,
     reader: Mutex<Option<JoinHandle<()>>>,
     cleanup: Mutex<SandboxCleanup>,
-    disconnected: AtomicBool,
+    disconnected: tokio::sync::OnceCell<()>,
 }
 
 impl ClaudeClient {
@@ -145,7 +144,7 @@ impl ClaudeClient {
             stderr: StderrDrain::start(stderr),
             reader: Mutex::new(Some(reader)),
             cleanup: Mutex::new(cleanup),
-            disconnected: AtomicBool::new(false),
+            disconnected: tokio::sync::OnceCell::new(),
         };
         let hooks = options
             .hooks
@@ -204,11 +203,17 @@ impl ClaudeClient {
     }
 
     /// Retire waiters, stop the reader and handlers, run the EOF, terminate and
-    /// kill ladder, then clean up a prepared launch. Repeated calls return `Ok`.
+    /// kill ladder, then clean up a prepared launch. Concurrent callers wait for
+    /// the same teardown; a cancelled call leaves it for the next caller, and later
+    /// calls return `Ok` at once.
     pub async fn disconnect(&self) -> Result<(), ClientError> {
-        if self.disconnected.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
+        self.disconnected.get_or_init(|| self.teardown()).await;
+        Ok(())
+    }
+
+    /// Every step tolerates a repeat, so a teardown cut short by cancellation
+    /// can run again from the start.
+    async fn teardown(&self) {
         self.shared
             .retire(|| ClientError::UnexpectedEof("Claude client disconnected".into()));
         self.shared.abort_handlers();
@@ -255,7 +260,6 @@ impl ClaudeClient {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .run();
-        Ok(())
     }
 }
 

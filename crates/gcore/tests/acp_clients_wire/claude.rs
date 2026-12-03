@@ -334,6 +334,44 @@ async fn claude_srt_env_strips_token_after_final_merge() {
     assert_eq!(cleanup.load(Ordering::SeqCst), 1);
 }
 
+/// A disconnect that is cancelled mid-teardown, or that races another caller,
+/// never reports success before the child is stopped and the launch cleaned up.
+#[tokio::test]
+async fn claude_disconnect_survives_cancellation_and_concurrent_callers() {
+    for concurrent in [false, true] {
+        let fixture = Fixture::new("claude_initialize_prompt");
+        let mut options = scripted_options(&fixture, "sys.stdin.read()\n");
+        let cleanup = Arc::new(AtomicUsize::new(0));
+        let script = options.cli_path.take().unwrap();
+        options.prepared_launch = Some(prepared_launch(script, cleanup.clone()));
+        let client = connect(options, ClaudeCallbacks::default()).await;
+        if concurrent {
+            let (first, second) = tokio::join!(client.disconnect(), async {
+                client.disconnect().await.unwrap();
+                cleanup.load(Ordering::SeqCst)
+            });
+            first.unwrap();
+            assert_eq!(second, 1, "a concurrent disconnect waits for teardown");
+        } else {
+            let mut cancelled = Box::pin(client.disconnect());
+            let poll = std::future::poll_fn(|context| {
+                std::task::Poll::Ready(cancelled.as_mut().poll(context).is_pending())
+            });
+            assert!(poll.await, "teardown suspends before the child exits");
+            drop(cancelled);
+            client.disconnect().await.unwrap();
+            assert_eq!(
+                cleanup.load(Ordering::SeqCst),
+                1,
+                "a disconnect after a cancelled one completes teardown"
+            );
+        }
+        client.disconnect().await.unwrap();
+        drop(client);
+        assert_eq!(cleanup.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[tokio::test]
 async fn claude_prepared_launch_is_cleaned_on_connect_failure() {
     let fixture = Fixture::new("claude_initialize_prompt");

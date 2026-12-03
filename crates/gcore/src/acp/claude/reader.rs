@@ -281,27 +281,24 @@ impl Shared {
             Some(pending) => pending.insert(request_id.clone(), sender),
             None => return Err(closed()),
         };
+        // `query.py:640-642`: a request that stops waiting, by error, timeout or a
+        // dropped future, stops listening for its reply.
+        let _registered = Registered {
+            shared: self,
+            request_id: &request_id,
+        };
         let frame =
             json!({"type": "control_request", "request_id": request_id, "request": request});
-        if let Err(error) = self.writer.write_message(&frame).await {
-            if let Some(pending) = lock(&self.pending).as_mut() {
-                pending.remove(&request_id);
-            }
-            return Err(ClientError::Io(error));
-        }
+        self.writer
+            .write_message(&frame)
+            .await
+            .map_err(ClientError::Io)?;
         let response = await_control_response(
             async { receiver.await.unwrap_or_else(|_| Err(closed())) },
             subtype,
             initialize_override,
         )
-        .await;
-        // `query.py:640-642`: a timed-out request stops listening for its reply.
-        if response.is_err()
-            && let Some(pending) = lock(&self.pending).as_mut()
-        {
-            pending.remove(&request_id);
-        }
-        let response = response?;
+        .await?;
         Ok(match response {
             Value::Object(_) => response,
             _ => json!({}),
@@ -440,6 +437,21 @@ impl Shared {
     }
 }
 
+/// Removes an outgoing request's waiter however its wait ends; after a reply the
+/// reader has already removed it.
+struct Registered<'a> {
+    shared: &'a Shared,
+    request_id: &'a str,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        if let Some(pending) = lock(&self.shared.pending).as_mut() {
+            pending.remove(self.request_id);
+        }
+    }
+}
+
 fn handler_key(request_id: &Value) -> String {
     request_id
         .as_str()
@@ -470,34 +482,62 @@ pub(super) async fn await_control_response(
         })
 }
 
-/// `None` only when the configured deadline is too large to represent.
+/// `None` only when the finite configured deadline is too large to represent.
 fn initialize_deadline(value: Option<&OsStr>) -> Result<Option<Duration>, ClientError> {
     let Some(value) = value else {
         return Ok(Some(CONTROL_TIMEOUT));
     };
-    let millis = python_int(&value.to_string_lossy()).ok_or_else(|| {
+    let digits = python_int(&value.to_string_lossy()).ok_or_else(|| {
         ClientError::Launch("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT is not an integer".into())
     })?;
+    // `int / 1000.0` converts the int with correct rounding, raising `OverflowError`
+    // when it rounds past the largest float.
+    let millis: f64 = digits.parse().unwrap_or(f64::INFINITY);
+    if !millis.is_finite() {
+        return Err(ClientError::Launch(
+            "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT: int too large to convert to float".into(),
+        ));
+    }
     let seconds = (millis / 1000.0).max(CONTROL_TIMEOUT.as_secs_f64());
     Ok(Duration::try_from_secs_f64(seconds).ok())
 }
 
-/// Python `int(text)` for base-10 ASCII text: surrounding whitespace, an optional
-/// sign, and single underscores between digits.
-fn python_int(text: &str) -> Option<f64> {
+/// Python `int(text)` in base 10, returned as ASCII digits with an optional `-`:
+/// Unicode `White_Space` around an optional sign, Unicode decimal digits, and
+/// single underscores between digits.
+fn python_int(text: &str) -> Option<String> {
     let text = text.trim();
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text.strip_prefix('+').unwrap_or(text)),
     };
-    let valid = digits
-        .split('_')
-        .all(|group| !group.is_empty() && group.bytes().all(|byte| byte.is_ascii_digit()));
-    if !valid {
-        return None;
+    let mut ascii = String::from(sign);
+    for group in digits.split('_') {
+        if group.is_empty() {
+            return None;
+        }
+        for digit in group.chars() {
+            ascii.push(char::from(b'0' + decimal_value(digit)?));
+        }
     }
-    let magnitude: f64 = digits.replace('_', "").parse().ok()?;
-    Some(if negative { -magnitude } else { magnitude })
+    Some(ascii)
+}
+
+/// `unicodedata.decimal`: every Unicode decimal digit sits in a run of ten that
+/// starts at one of these zeros (Unicode 16.0, the pinned CPython 3.14 database).
+fn decimal_value(character: char) -> Option<u8> {
+    const ZEROS: [u32; 76] = [
+        0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
+        0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+        0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0,
+        0xff10, 0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450,
+        0x114d0, 0x11650, 0x116c0, 0x116d0, 0x116da, 0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50,
+        0x11d50, 0x11da0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70, 0x1ccf0, 0x1d7ce,
+        0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0,
+    ];
+    let code = u32::from(character);
+    let zero = ZEROS[ZEROS.partition_point(|&zero| zero <= code).checked_sub(1)?];
+    u8::try_from(code - zero).ok().filter(|value| *value < 10)
 }
 
 fn closed() -> ClientError {
@@ -630,13 +670,73 @@ mod tests {
         let deadline = |text: &str| initialize_deadline(Some(OsStr::new(text)));
         assert_eq!(deadline(" 90_000 ").unwrap(), Some(Duration::from_secs(90)));
         assert_eq!(deadline("-5").unwrap(), Some(CONTROL_TIMEOUT));
-        assert_eq!(deadline(&"9".repeat(400)).unwrap(), None);
-        for invalid in ["", "1.5", "_1", "1__0", "ten"] {
+        // `٧٢٥٠٠` (Arabic-Indic) and mathematical digits, with Unicode whitespace.
+        assert_eq!(
+            deadline("\u{a0}\u{667}\u{662}\u{665}\u{660}\u{660}\u{3000}").unwrap(),
+            Some(Duration::from_millis(72_500))
+        );
+        assert_eq!(
+            deadline("\u{1d7d7}\u{1d7d8}_\u{1d7ce}\u{1d7ce}\u{1d7ce}").unwrap(),
+            Some(Duration::from_secs(90))
+        );
+        // A finite float too large for a `Duration` waits without a deadline.
+        assert_eq!(deadline(&format!("1{}", "0".repeat(300))).unwrap(), None);
+        for overflow in ["9".repeat(400), format!("-{}", "9".repeat(400))] {
+            assert!(matches!(deadline(&overflow), Err(ClientError::Launch(text))
+                    if text.ends_with("int too large to convert to float")),);
+        }
+        for invalid in [
+            "", "1.5", "_1", "1__0", "ten", "\u{b2}", "\u{2160}", "- 5", "+-5", "\u{1c}5",
+        ] {
             assert!(
                 matches!(deadline(invalid), Err(ClientError::Launch(_))),
                 "{invalid}"
             );
         }
+    }
+
+    fn pending_ids(shared: &Shared) -> Vec<String> {
+        lock(&shared.pending)
+            .as_ref()
+            .map(|pending| pending.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// A caller that drops its request future stops listening at once, and a
+    /// reply that arrives afterwards cannot reach a later request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_control_request_leaves_no_waiter() {
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let shared = Shared::new(Writer::new(stdin), None, None, None, Vec::new());
+        let mut abandoned = Box::pin(shared.request(json!({"subtype": "interrupt"}), None));
+        let poll = std::future::poll_fn(|context| {
+            std::task::Poll::Ready(abandoned.as_mut().poll(context).is_pending())
+        });
+        assert!(poll.await);
+        let [abandoned_id] = pending_ids(&shared).try_into().unwrap();
+        drop(abandoned);
+        assert_eq!(pending_ids(&shared), Vec::<String>::new());
+
+        let mut later = Box::pin(shared.request(json!({"subtype": "interrupt"}), None));
+        let poll = std::future::poll_fn(|context| {
+            std::task::Poll::Ready(later.as_mut().poll(context).is_pending())
+        });
+        assert!(poll.await);
+        let [later_id] = pending_ids(&shared).try_into().unwrap();
+        assert_ne!(later_id, abandoned_id);
+        shared.resolve(&json!({"subtype": "error", "request_id": abandoned_id, "error": "late"}));
+        assert_eq!(pending_ids(&shared), std::slice::from_ref(&later_id));
+        shared
+            .resolve(&json!({"subtype": "success", "request_id": later_id, "response": {"ok": 1}}));
+        assert_eq!(later.await.unwrap(), json!({"ok": 1}));
+        assert_eq!(pending_ids(&shared), Vec::<String>::new());
     }
 
     #[test]
