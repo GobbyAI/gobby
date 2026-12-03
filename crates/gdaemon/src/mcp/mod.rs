@@ -66,6 +66,7 @@ pub mod authority;
 pub mod call_tool;
 pub mod caller_sessions;
 pub mod cancel;
+pub mod compare;
 pub mod compat_client;
 pub mod completion;
 pub mod discovery;

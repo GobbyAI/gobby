@@ -322,7 +322,7 @@ impl CompatClient {
     }
 
     /// A call's deadline: its tool timeout, or the route deadline, plus the slack.
-    fn call_deadline(&self, timeout: Option<f64>) -> Instant {
+    pub(super) fn call_deadline(&self, timeout: Option<f64>) -> Instant {
         let budget = timeout
             .and_then(|seconds| Duration::try_from_secs_f64(seconds.max(0.0)).ok())
             .unwrap_or(self.route_deadline);
