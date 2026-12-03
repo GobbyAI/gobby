@@ -33,7 +33,7 @@ async fn search(context: &FamilyContext, query: Option<&str>) -> Result<Value, R
         .await
         .map_err(|_| graph_failure("read published configuration"))?
         .ok_or_else(unavailable)?;
-    if !active_flag(&active.document.active_values, "code_index.enabled")? {
+    if !active_flag(&active.document.active_values, "code_index.enabled").map_err(graph_failure)? {
         return Err(unavailable());
     }
 
@@ -45,7 +45,8 @@ async fn search(context: &FamilyContext, query: Option<&str>) -> Result<Value, R
     let home = context.home().to_path_buf();
     let (machine_id, database_url) = tokio::task::spawn_blocking(move || read_hub_identity(&home))
         .await
-        .map_err(|_| graph_failure("join hub identity reader"))??;
+        .map_err(|_| graph_failure("join hub identity reader"))?
+        .map_err(graph_failure)?;
     let selector = {
         let client = pool
             .get()
@@ -92,20 +93,17 @@ async fn search(context: &FamilyContext, query: Option<&str>) -> Result<Value, R
     })).collect::<Vec<_>>() }))
 }
 
-pub(super) fn read_hub_identity(home: &Path) -> Result<(String, String), Response> {
-    let machine =
-        read_machine_id_from_home(home).map_err(|_| graph_failure("read hub machine identity"))?;
+pub(super) fn read_hub_identity(home: &Path) -> Result<(String, String), &'static str> {
+    let machine = read_machine_id_from_home(home).map_err(|_| "read hub machine identity")?;
     let url = postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
-        .map_err(|_| graph_failure("read hub bootstrap"))?
-        .ok_or_else(|| graph_failure("resolve hub database"))?;
+        .map_err(|_| "read hub bootstrap")?
+        .ok_or("resolve hub database")?;
     Ok((machine, url))
 }
 
-pub(super) fn active_flag(values: &Map<String, Value>, key: &str) -> Result<bool, Response> {
+pub(super) fn active_flag(values: &Map<String, Value>, key: &str) -> Result<bool, &'static str> {
     values.get(key).map_or(Ok(true), |value| {
-        value
-            .as_bool()
-            .ok_or_else(|| graph_failure("decode published index setting"))
+        value.as_bool().ok_or("decode published index setting")
     })
 }
 

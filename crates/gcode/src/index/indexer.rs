@@ -20,6 +20,7 @@ mod util;
 
 pub use freshness_probe::{explicit_file_changed, project_changed_since, stale_paths};
 pub use lifecycle::invalidate;
+pub(crate) use lifecycle::invalidate_machine_selection;
 #[cfg(all(test, gcode_postgres_tests))]
 pub(crate) use lifecycle::refresh_communities;
 pub(crate) use local_imports::{

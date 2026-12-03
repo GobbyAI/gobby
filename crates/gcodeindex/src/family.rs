@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{Method, StatusCode, request::Parts};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,6 +12,7 @@ use gobby_core::route_family::{
 use serde_json::json;
 
 mod graph;
+mod invalidate;
 mod lifecycle;
 mod path;
 mod search;
@@ -146,6 +147,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
                         .await
                     },
                 ),
+            )
+            .route(
+                "/api/code-index/invalidate",
+                post(move |State(state): State<S>, request: Request| async move {
+                    invalidate::serve(context(&state), request).await
+                }),
             )
     }
 

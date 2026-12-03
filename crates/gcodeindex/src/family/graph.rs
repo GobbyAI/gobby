@@ -68,7 +68,7 @@ pub(super) async fn graph_state(
         .await
         .map_err(|_| graph_failure("read published configuration"))?
         .ok_or_else(unavailable)?;
-    if !active_flag(&active.document.active_values, "code_index.enabled")? {
+    if !active_flag(&active.document.active_values, "code_index.enabled").map_err(graph_failure)? {
         return Err(unavailable());
     }
     Ok((pool, active))
@@ -83,7 +83,9 @@ pub(super) async fn graph_project(
     let project_id = project_id
         .filter(|id| !id.is_empty())
         .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "project_id is required"))?;
-    if !active_flag(&active.document.active_values, "code_index.graph_enabled")? {
+    if !active_flag(&active.document.active_values, "code_index.graph_enabled")
+        .map_err(graph_failure)?
+    {
         return Err(detail(
             StatusCode::SERVICE_UNAVAILABLE,
             "Code graph not available",
@@ -93,7 +95,8 @@ pub(super) async fn graph_project(
     let home = context.home().to_path_buf();
     let (machine_id, database_url) = tokio::task::spawn_blocking(move || read_hub_identity(&home))
         .await
-        .map_err(|_| graph_failure("join hub identity reader"))??;
+        .map_err(|_| graph_failure("join hub identity reader"))?
+        .map_err(graph_failure)?;
     let client = pool
         .get()
         .await

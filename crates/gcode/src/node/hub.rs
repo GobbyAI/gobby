@@ -17,6 +17,7 @@ use crate::node::{
     NodeScope, RouteError, SearchContentRequest, StatusReport, StatusRequest,
 };
 
+pub mod family_invalidate;
 pub mod family_lifecycle;
 pub mod family_search;
 pub mod graph_views;

@@ -19,11 +19,20 @@ const MISSING_PROJECT: &str =
     include_str!("../../../tests/contracts/v3/code_index_invalidate_missing_project.json");
 
 async fn post(router: &mut Router, body: impl Into<Body>) -> (StatusCode, Value) {
+    post_with_type(router, body, "application/json").await
+}
+
+async fn post_with_type(
+    router: &mut Router,
+    body: impl Into<Body>,
+    content_type: &'static str,
+) -> (StatusCode, Value) {
     let mut request = admitted_get(PATH);
     *request.method_mut() = Method::POST;
-    request
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    request.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
     *request.body_mut() = body.into();
     answer_request(router, request).await
 }
@@ -245,6 +254,11 @@ fn invalidate_follows_python_gates_and_errors() {
             json!({"type": "string_type", "loc": ["body", "project_id"],
                                      "msg": "Input should be a valid string", "input": 42}),
         ),
+        (
+            "{\"project_id\":\"x\",}",
+            json!({"type": "json_invalid", "loc": ["body", 17], "msg": "JSON decode error", "input": {},
+                    "ctx": {"error": "Illegal trailing comma before end of object"}}),
+        ),
     ];
     for (body, detail) in invalid_bodies {
         assert_eq!(
@@ -256,6 +270,22 @@ fn invalidate_follows_python_gates_and_errors() {
             "invalid request {body:?}",
         );
     }
+    let plain_text = project_body(PROJECT);
+    assert_eq!(
+        runtime.block_on(post_with_type(
+            &mut enabled,
+            plain_text.clone(),
+            "text/plain"
+        )),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"detail": [{
+                "type": "model_attributes_type", "loc": ["body"],
+                "msg": "Input should be a valid dictionary or object to extract fields from",
+                "input": plain_text,
+            }]})
+        ),
+    );
     assert_eq!(
         runtime.block_on(post(&mut enabled, project_body(""))),
         (
