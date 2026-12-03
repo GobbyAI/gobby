@@ -2,6 +2,7 @@
 //! gdaemon from Python's published state, with Python as the proxy target.
 
 pub mod capabilities;
+pub mod classifier;
 pub mod config;
 mod grant;
 mod handshake;

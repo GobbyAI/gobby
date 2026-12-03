@@ -26,5 +26,8 @@ mod prompts;
 #[path = "secrets.rs"]
 mod secrets;
 
+#[path = "shlex.rs"]
+mod shlex;
+
 #[path = "verify.rs"]
 mod verify;
