@@ -27,4 +27,5 @@ uuid = { version = "1", features = ["serde"] }
 [dev-dependencies]
 anyhow = "1"
 gobby-test-support = { path = "../gtest-support" }
+tempfile = "3"
 tokio = { version = "1", features = ["rt"] }

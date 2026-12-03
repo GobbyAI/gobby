@@ -77,6 +77,7 @@ mod http_contracts;
 
 #[path = "sessions_lookup.rs"]
 mod sessions_lookup;
+mod sessions_reads;
 
 #[path = "http_replay/mod.rs"]
 mod http_replay;
