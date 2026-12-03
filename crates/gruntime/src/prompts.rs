@@ -6,7 +6,7 @@
 //! effective record, and content that opens with a frontmatter block is refused. The
 //! body's `description`, `version` and `variables` are stored, so one that holds a
 //! non-finite number, a lone surrogate or U+0000, which PostgreSQL refuses, makes the body
-//! invalid.
+//! invalid, unless the name or `content` has its own refusal, which comes first.
 //!
 //! The save body is bounded by axum's default extractor limit of 2 MiB: a larger body
 //! answers 413, where Python has no bound.
@@ -480,15 +480,20 @@ async fn detail_body(state: &RuntimeState, name: &str) -> Result<Option<String>,
     )))
 }
 
-/// The JSON save body. An absent member is `None`; `variables: Some(None)` is an
-/// explicit null, which clears. `unencodable` marks a `content` that held a lone
-/// surrogate, kept with U+FFFD in its place, which UTF-8 cannot store.
+/// The JSON save body, with only its `content` read. `unencodable` marks a `content`
+/// that held a lone surrogate, kept with U+FFFD in its place, which UTF-8 cannot store.
 struct SaveRequest {
     content: String,
+    unencodable: bool,
+    body: PyJson,
+}
+
+/// What a save stores from its body besides `content`. An absent member is `None`;
+/// `variables: Some(None)` is an explicit null, which clears.
+struct SaveMembers {
     description: Option<String>,
     version: Option<String>,
     variables: Option<Option<PyJson>>,
-    unencodable: bool,
 }
 
 /// Why a save body is refused before anything is read or stored.
@@ -514,11 +519,8 @@ fn refuse_unstorable(name: &str) -> SaveRefusal {
 }
 
 /// Reads the body as FastAPI's `json.loads` of the request bytes does, nested to any
-/// depth: `content` a string, `description` and `version` strings when present,
-/// `variables` an object or null when present, unknown members ignored. A `content`
-/// that holds a lone surrogate or U+0000 is read, and its save fails when stored, as
-/// Python's does. Python reads no other member; here one that the save would store is
-/// refused when it holds a non-finite number, a lone surrogate or U+0000.
+/// depth, and its `content`, a string. A `content` that holds a lone surrogate or U+0000
+/// is read; the save refuses it.
 fn parse_save(body: &[u8]) -> Result<SaveRequest, SaveRefusal> {
     let body = prompt_variables::loads_body(body).map_err(|refusal| match refusal {
         BodyRefusal::Unreadable => SaveRefusal::Unreadable,
@@ -546,28 +548,37 @@ fn parse_save(body: &[u8]) -> Result<SaveRequest, SaveRefusal> {
         Member::Absent => return Err(refuse_input(body.renders())),
         _ => return Err(refuse_input(body.member_renders("content"))),
     };
-    let text_member = |key: &str| match body.member(key) {
-        Member::Absent => Ok(None),
-        Member::Text(text) if !text.contains('\0') => Ok(Some(text)),
-        Member::Text(_) | Member::UnencodableText(_) => Err(refuse_unstorable(key)),
-        _ => Err(SaveRefusal::Invalid),
-    };
-    let description = text_member("description")?;
-    let version = text_member("version")?;
-    let variables = match body.member("variables") {
-        Member::Absent => None,
-        Member::Null => Some(None),
-        Member::Object(object) if object.storable() => Some(Some(object)),
-        Member::Object(_) => return Err(refuse_unstorable("variables")),
-        _ => return Err(SaveRefusal::Invalid),
-    };
     Ok(SaveRequest {
         content,
-        description,
-        version,
-        variables,
         unencodable,
+        body,
     })
+}
+
+impl SaveRequest {
+    /// `description` and `version`, strings when present, and `variables`, an object or
+    /// null when present; unknown members are ignored. Python reads none of these. The
+    /// save stores them, so one that holds a non-finite number, a lone surrogate or
+    /// U+0000 is refused.
+    fn members(&self) -> Result<SaveMembers, SaveRefusal> {
+        let text_member = |key: &str| match self.body.member(key) {
+            Member::Absent => Ok(None),
+            Member::Text(text) if !text.contains('\0') => Ok(Some(text)),
+            Member::Text(_) | Member::UnencodableText(_) => Err(refuse_unstorable(key)),
+            _ => Err(SaveRefusal::Invalid),
+        };
+        Ok(SaveMembers {
+            description: text_member("description")?,
+            version: text_member("version")?,
+            variables: match self.body.member("variables") {
+                Member::Absent => None,
+                Member::Null => Some(None),
+                Member::Object(object) if object.storable() => Some(Some(object)),
+                Member::Object(_) => return Err(refuse_unstorable("variables")),
+                _ => return Err(SaveRefusal::Invalid),
+            },
+        })
+    }
 }
 
 /// Whether FastAPI reads the body as JSON: a `content-type` whose media type, read as
@@ -607,6 +618,30 @@ fn refuse_unread_body(body: &[u8]) -> SaveRefusal {
     }
 }
 
+fn refused(refusal: SaveRefusal) -> Response<Body> {
+    match refusal {
+        SaveRefusal::Unreadable => detail(
+            StatusCode::BAD_REQUEST,
+            "There was an error parsing the body",
+        ),
+        SaveRefusal::Invalid => detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid prompt request"),
+        SaveRefusal::Unrenderable => {
+            log::error!("gdaemon runtime: a refused prompt save body does not render");
+            // Python's global handler body, written in its key order.
+            let mut response = Response::new(Body::from(
+                r#"{"status":"error","message":"Internal server error","error_logged":true}"#,
+            ));
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            response
+        }
+    }
+}
+
+/// Saves the override. Python's save reads only the name and `content`, so each refusal
+/// of those comes before one of the body's other members.
 pub(crate) async fn save(
     State(state): State<Arc<RuntimeState>>,
     uri: Uri,
@@ -620,27 +655,7 @@ pub(crate) async fn save(
     };
     let request = match parsed {
         Ok(request) => request,
-        Err(SaveRefusal::Unreadable) => {
-            return detail(
-                StatusCode::BAD_REQUEST,
-                "There was an error parsing the body",
-            );
-        }
-        Err(SaveRefusal::Invalid) => {
-            return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid prompt request");
-        }
-        Err(SaveRefusal::Unrenderable) => {
-            log::error!("gdaemon runtime: a refused prompt save body does not render");
-            // Python's global handler body, written in its key order.
-            let mut response = Response::new(Body::from(
-                r#"{"status":"error","message":"Internal server error","error_logged":true}"#,
-            ));
-            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            response
-                .headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            return response;
-        }
+        Err(refusal) => return refused(refusal),
     };
     if opens_with_frontmatter(&request.content) {
         return detail(StatusCode::BAD_REQUEST, FRONTMATTER_REFUSAL);
@@ -649,7 +664,20 @@ pub(crate) async fn save(
     if content.is_empty() {
         return detail(StatusCode::BAD_REQUEST, "Prompt content must not be empty");
     }
-    match store(&state, &prompt_name(&uri), content, &request).await {
+    let name = prompt_name(&uri);
+    // Python's query or write of such text raises, which is its 500.
+    if request.unencodable || content.contains('\0') || name.contains('\0') {
+        return internal(
+            "save prompt override",
+            &"the name or content holds a lone surrogate or U+0000, which PostgreSQL cannot store"
+                .into(),
+        );
+    }
+    let members = match request.members() {
+        Ok(members) => members,
+        Err(refusal) => return refused(refusal),
+    };
+    match store(&state, &name, content, &members).await {
         Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
         Err(error) => internal("save prompt override", &error),
     }
@@ -678,7 +706,7 @@ async fn store(
     state: &RuntimeState,
     name: &str,
     content: &str,
-    request: &SaveRequest,
+    members: &SaveMembers,
 ) -> Result<(), Failure> {
     let project = state.project.as_ref();
     let mut client = state.pool.get().await?;
@@ -689,13 +717,13 @@ async fn store(
         None => effective_record(&*transaction, name, project).await?,
     };
     let inherited = existing.as_ref().or(effective.as_ref());
-    let description = request
+    let description = members
         .description
         .as_ref()
         .or(inherited.map(|record| &record.description))
         .cloned()
         .unwrap_or_default();
-    let version = request
+    let version = members
         .version
         .as_ref()
         .or(inherited.map(|record| &record.version))
@@ -703,14 +731,10 @@ async fn store(
         .unwrap_or_else(|| "1.0".to_owned());
     // `json.dumps(variables) if variables else None`, of the body's variables when it
     // has the member, else of the inherited record's.
-    let variables = prompt_variables::stored(match &request.variables {
+    let variables = prompt_variables::stored(match &members.variables {
         Some(variables) => variables.as_ref(),
         None => inherited.and_then(|record| record.variables.as_ref()),
     })?;
-    // Python reads the override, then its write fails encoding the text to UTF-8.
-    if request.unencodable {
-        return Err("the content holds a lone surrogate, which UTF-8 cannot encode".into());
-    }
 
     match existing {
         Some(record) => {

@@ -1490,6 +1490,73 @@ async fn saves_refuse_body_members_postgres_cannot_store() -> Result<()> {
     .await
 }
 
+/// A save whose `content` or name has its own refusal answers that one, whatever else the
+/// body holds: Python's save reads no other member. Frontmatter is refused first, then
+/// empty content, then text PostgreSQL cannot store. The empty content's 400 and the
+/// unstorable text's 500 are Python's; the frontmatter refusal, and the 422 for a bad member
+/// beside a name and `content` that can be saved, are only the native contract's. No row is
+/// written.
+#[tokio::test]
+async fn content_and_name_refusals_come_before_other_members() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        seed_variables(&client, "area/kept", r#"{"v": {"default": 1}}"#).await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+
+        let frontmatter = format!("400 {}", json!({"detail": FRONTMATTER_REFUSAL}));
+        let frontmatter = frontmatter.as_str();
+        let empty = r#"400 {"detail":"Prompt content must not be empty"}"#;
+        let failed = r#"500 {"detail":"Internal server error"}"#;
+        let invalid = r#"422 {"detail":"invalid prompt request"}"#;
+        // Each name as the request path spells it, its content and its answer.
+        let cases = [
+            ("area/new", r"---\ndescription: d\n---\nBody", frontmatter),
+            ("area/new", r"---\na: 1\n---\nBo\u0000dy\ud800", frontmatter),
+            ("area/kept", r"---\ndescription: d\n---\nBody", frontmatter),
+            ("area/new", "", empty),
+            ("area/new", r" \n", empty),
+            ("area/kept", " ", empty),
+            ("area/%00", " ", empty),
+            ("area/new", r"Body\ud800", failed),
+            ("area/new", r"Bo\u0000dy", failed),
+            ("area/kept", r"Body\ud800", failed),
+            ("area/kept", r"Bo\u0000dy", failed),
+            ("area/%00", "Body", failed),
+            ("area/new", "Body", invalid),
+            ("area/kept", "Body", invalid),
+        ];
+        let members = [
+            r#""variables":{"v":NaN}"#,
+            r#""variables":{"v":"\u0000"}"#,
+            r#""variables":[]"#,
+            r#""description":"\ud800""#,
+            r#""description":1"#,
+            r#""version":"\u0000""#,
+            r#""version":2"#,
+        ];
+
+        let before = prompt_rows(&client).await?;
+        let mut differences = Vec::new();
+        for (name, content, expected) in cases {
+            for member in members {
+                let body = format!(r#"{{"content":"{content}",{member}}}"#);
+                let uri = format!("/api/config/prompts/{name}");
+                let answer = answer(send_raw(&family, Method::PUT, &uri, &body).await?);
+                if answer != expected {
+                    differences.push(format!("{name} {body}: {answer}"));
+                }
+            }
+        }
+        let after = prompt_rows(&client).await?;
+        if after != before {
+            differences.push(format!("rows changed from {before:?} to {after:?}"));
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+        Ok(())
+    })
+    .await
+}
+
 /// The refusal covers only what the save would store from those three members. `content`
 /// keeps Python's 500 for a lone surrogate or U+0000, a member the save ignores and a
 /// repeated key's earlier value may hold anything, and near misses that PostgreSQL takes

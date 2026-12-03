@@ -174,7 +174,7 @@ async fn list_query_refusals_are_fastapi_lists() {
 /// What a save reads from a body, or why it refuses it, as one line: the content's
 /// length in code points and whether it holds a lone surrogate.
 fn read_save(body: &[u8]) -> String {
-    match parse_save(body) {
+    match parse_save(body).and_then(|request| request.members().map(|_| request)) {
         Ok(request) => format!(
             "read {} unencodable={}",
             request.content.chars().count(),
@@ -454,26 +454,29 @@ fn save_bodies_keep_wide_integers_and_deep_nesting() {
         r#"{{"content":"Body","version":"2","variables":{{"v":{{"default":[{wide},{deep}]}}}}}}"#
     );
     let request = parse_save(body.as_bytes()).ok();
-    let saved = request.as_ref().map(|request| {
-        let variables = request.variables.as_ref().and_then(Option::as_ref);
-        (
-            request.content.as_str(),
-            request.description.as_deref(),
-            request.version.as_deref(),
-            crate::prompt_variables::stored(variables).ok().flatten(),
-        )
+    let saved = request.and_then(|request| {
+        let members = request.members().ok()?;
+        let variables = members.variables.as_ref().and_then(Option::as_ref);
+        let stored = crate::prompt_variables::stored(variables).ok().flatten();
+        Some((
+            request.content,
+            members.description,
+            members.version,
+            stored,
+        ))
     });
     assert_eq!(
         saved,
         Some((
-            "Body",
+            "Body".to_owned(),
             None,
-            Some("2"),
+            Some("2".to_owned()),
             Some(format!(r#"{{"v": {{"default": [{wide}, {deep}]}}}}"#))
         ))
     );
     let cleared = parse_save(br#"{"content":"x","variables":null}"#).ok();
-    assert!(cleared.is_some_and(|request| matches!(request.variables, Some(None))));
+    let cleared = cleared.and_then(|request| request.members().ok());
+    assert!(cleared.is_some_and(|members| matches!(members.variables, Some(None))));
 }
 
 #[test]
