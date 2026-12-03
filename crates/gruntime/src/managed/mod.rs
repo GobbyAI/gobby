@@ -4,6 +4,7 @@
 mod bootstrap;
 mod capability;
 mod credential;
+mod fromisoformat;
 mod launch;
 mod retry;
 mod rotation;

@@ -42,13 +42,13 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 use super::bootstrap::{
-    Bootstrap, execution_root, isoformat, materialize_bootstrap, python_equals_int,
-    replace_private_file,
+    Bootstrap, execution_root, materialize_bootstrap, python_equals_int, replace_private_file,
 };
 use super::credential::{
     CredentialError, IssueRequest, ManagedCredential, ManagedCredentials, OwnerKind, auth_schema,
     scoped_dsn, validate_expiry,
 };
+use super::fromisoformat::fromisoformat_instant;
 use super::launch::{GrantRewrite, rewrite_managed_grant_file};
 use crate::conninfo::Conninfo;
 use crate::handshake::random_password;
@@ -480,8 +480,9 @@ impl ManagedCredentials {
     /// role and expiry, and a DSN whose `conninfo_to_dict` equals the scoped DSN rebuilt from the
     /// hub conninfo with the bootstrap's own non-empty password.
     ///
-    /// The expiry is compared with the binding's `isoformat()` text, the one form either writer
-    /// emits; Python's `fromisoformat` would also accept other spellings of the same instant.
+    /// The expiry is compared as an instant, as Python's `datetime.fromisoformat(...) != expiry`
+    /// does (R46): any spelling of the binding's instant matches, and a naive or unparseable value
+    /// does not.
     fn bootstrap_names(
         &self,
         bytes: &[u8],
@@ -504,7 +505,7 @@ impl ManagedCredentials {
                 .get("credential_generation")
                 .is_some_and(|value| python_equals_int(value, binding.credential_generation))
             && text("role_name") == Some(binding.role_name.as_str())
-            && text("expires_at").is_some_and(|text| isoformat(expiry).as_deref() == Some(text))
+            && text("expires_at").and_then(fromisoformat_instant) == Some(expiry)
             && scoped_dsn(&self.hub_conninfo, &binding.role_name, password, execution)
                 .ok()
                 .and_then(|scoped| Conninfo::from_url(&scoped).ok())
