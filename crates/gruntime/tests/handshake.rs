@@ -263,10 +263,15 @@ async fn handshake_rejections_match_python_codes() -> Result<()> {
         assert_eq!(rejection, json!({"detail": "handshake service unavailable"}));
         db.publish(&token, &vector_case("loopback_direct")?["values"]).await?;
 
+        // No signing context: Python's factory raises before any caller branch
+        // (servers.py:690-695), so the interactive caller gets the app's catch-all 500 (R47.1).
         db.unseed_deployment(&token).await?;
         let (status, rejection) = rejected(call(&family, claim_for(machine, project)).await).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(rejection, json!({"detail": "grant service unavailable"}));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            rejection,
+            json!({"status": "error", "message": "Internal server error", "error_logged": true})
+        );
         db.seed_deployment(&token).await?;
 
         db.drop_credential_writer().await?;
