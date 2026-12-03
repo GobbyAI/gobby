@@ -12,10 +12,10 @@
 //! session or more than one resolves to nothing, as Python's `ValueError` does at the auth
 //! boundary.
 
-use deadpool_postgres::tokio_postgres::types::ToSql;
-use deadpool_postgres::tokio_postgres::{Client, Error, Row};
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{Client, Error, Row};
 
-use super::cookie::{is_py_space, py_strip};
+use crate::admission::{is_py_space, py_strip};
 
 /// The session id `reference` names, with `project` scoping the sequence-number and
 /// external-id lookups, or `None` when it names none or more than one. A failing query is

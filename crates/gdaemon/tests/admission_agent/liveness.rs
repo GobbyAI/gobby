@@ -10,8 +10,8 @@ use crate::fixture_database::migrated_database;
 use axum::http::{HeaderMap, Method};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::session_ref;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, HubAgentAuthority};
-use gobby_daemon::front_door::admission::session_ref;
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 
