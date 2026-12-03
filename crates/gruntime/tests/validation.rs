@@ -206,6 +206,46 @@ fn validation_detection_ports_match_python() -> Result<()> {
 }
 
 #[test]
+fn code_index_ports_match_python() -> Result<()> {
+    port_cases_match("code_index", port_is("code_index"))
+}
+
+/// Python reads the host's zone files; native reads tzdata 2026.1's own name list, in
+/// its exact spelling. The refused names are the recorded D84 difference: a Mac accepts
+/// `utc` and `us/pacific` (case-insensitive files) and `posixrules`.
+#[test]
+fn timezone_accepts_exactly_tzdata_zones() -> Result<()> {
+    let answer = |name: &str| {
+        validation::validate_model(
+            "gobby.config.code_index.CodeIndexConfig",
+            &Json::Object(vec![(
+                "nightly_repair_timezone".into(),
+                Json::Str(name.into()),
+            )]),
+        )
+        .map_err(|error| error.to_string())
+    };
+    let zones: Vec<&str> = include_str!("../assets/tzdata_zones.txt").lines().collect();
+    ensure!(zones.len() == 598, "{} zones", zones.len());
+    for name in ["UTC", "Factory", "US/Pacific", "Europe/Kyiv", "GMT+0"] {
+        ensure!(zones.contains(&name), "{name} is not listed");
+    }
+    for name in zones {
+        answer(name).map_err(|error| anyhow::anyhow!("{name}: {error}"))?;
+    }
+    for name in ["utc", "us/pacific", "posixrules", "localtime", "UTC\nGMT"] {
+        let Err(error) = answer(name) else {
+            anyhow::bail!("{name:?} was accepted");
+        };
+        ensure!(
+            error.contains("nightly_repair_timezone must be a valid IANA timezone"),
+            "{name:?}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn per_key_core_cases_match_python() -> Result<()> {
     let corpus = corpus()?;
     let mut failures = Vec::new();
