@@ -43,6 +43,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(unix)]
+#[path = "front_door/code_index.rs"]
+pub(super) mod code_index;
 #[path = "front_door/public_paths.rs"]
 mod public_paths;
 
@@ -2602,6 +2605,49 @@ async fn code_index_mutations_fail_closed_before_grant_binding() {
         0,
         "unadmitted code-index writes must never reach a mutating backend",
     );
+}
+
+/// Global prune is served to an API key or the break-glass credential. The front door
+/// refuses every other caller itself, and forwards them all while the family is proxied.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_prune_requires_operator_admission() {
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = code_index::Callers::new();
+    let native = callers.door(target, code_index::NATIVE, |state| state);
+    let proxied = callers.door(target, &[], |state| state);
+    let api_key = format!("Bearer {TEST_API_KEY}");
+    let served = "503 Code index pruner not available";
+    let rows: [(&str, &[(&'static str, &str)], &str); 5] = [
+        ("API key", &[("authorization", &api_key)], served),
+        (
+            "break-glass",
+            &[("x-gobby-break-glass", crate::admission_local::BREAK_GLASS)],
+            served,
+        ),
+        (
+            "agent",
+            &[("authorization", &callers.agent)],
+            "401 route_not_permitted",
+        ),
+        ("no credential", &[], "401 missing_auth"),
+        (
+            "bearer scheme alone",
+            &[("authorization", "Bearer")],
+            "401 missing_auth",
+        ),
+    ];
+    let prune = (&hyper::Method::POST, "/api/code-index/prune");
+    let mut answers = code_index::Answers::default();
+    for (caller, headers, answer) in rows {
+        answers.ask(&native, caller, prune, headers, answer).await;
+        let caller = format!("{caller}, proxied");
+        answers
+            .ask(&proxied, &caller, prune, headers, code_index::FORWARDED)
+            .await;
+    }
+    answers.check(&dials);
 }
 
 /// The text of the item `signature` opens in `source`, through the first closing brace at
