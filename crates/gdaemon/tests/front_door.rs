@@ -2574,13 +2574,14 @@ async fn code_index_mutations_fail_closed_before_grant_binding() {
     let routes = BTreeMap::from([("code_index_mutation_probe".to_owned(), RouteBackend::Native)]);
     let table = RouteTable::new(&[probe], &routes, &state);
     let native = FrontDoor::new(state, table);
-    for operation in ["clear", "rebuild"] {
-        let uri = format!(
-            "/api/code-index/graph/{operation}?project_id=00000000-0000-0000-0000-000000000001"
-        );
-        let mut api_key = forwarding_request(&uri, false);
+    for uri in [
+        "/api/code-index/graph/clear?project_id=00000000-0000-0000-0000-000000000001",
+        "/api/code-index/graph/rebuild?project_id=00000000-0000-0000-0000-000000000001",
+        "/api/code-index/invalidate",
+    ] {
+        let mut api_key = forwarding_request(uri, false);
         *api_key.method_mut() = hyper::Method::POST;
-        let unauthenticated = Request::post(&uri).body(Body::empty()).expect("request");
+        let unauthenticated = Request::post(uri).body(Body::empty()).expect("request");
         for (request, code) in [
             (api_key, "missing_grant"),
             (unauthenticated, "missing_auth"),
@@ -2599,7 +2600,7 @@ async fn code_index_mutations_fail_closed_before_grant_binding() {
     assert_eq!(
         forwarded.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "unadmitted graph writes must never reach a mutating backend",
+        "unadmitted code-index writes must never reach a mutating backend",
     );
 }
 
