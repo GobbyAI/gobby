@@ -431,7 +431,14 @@ async fn native_schemas_match_the_recorded_hashes() {
             .expect("recorded schema hashes"),
     )
     .expect("valid schema hashes");
-    for name in ["get_session", "get_current_session"] {
+    for name in [
+        "get_session",
+        "get_current_session",
+        "list_sessions",
+        "session_stats",
+        "get_usage_breakdown",
+        "get_session_commits",
+    ] {
         let tool = registry.tool(MCP_SERVER, name).expect("registered tool");
         let definition = json!({
             "name": tool.name(),

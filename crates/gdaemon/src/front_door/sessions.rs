@@ -1,11 +1,14 @@
 //! Shared Sessions service binding for the daemon's transport adapters.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{ProjectScope, TaskRead, Worktree};
@@ -21,7 +24,51 @@ pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
     let tasks = Arc::new(PoolTaskRead {
         pool: Arc::clone(pool),
     });
-    SessionsTools::new(Arc::clone(pool), tasks)
+    let checkouts = Arc::new(PoolCheckoutRead {
+        pool: Arc::clone(pool),
+    });
+    SessionsTools::new(Arc::clone(pool), tasks, checkouts, read_local_machine_id)
+}
+
+/// Interim checkout reads over the serve pool. Only the primary checkout is bound, the
+/// one the commits tool reads; the dormant changes routes wait for the isolated one.
+struct PoolCheckoutRead {
+    pool: Arc<Pool>,
+}
+
+impl CheckoutRead for PoolCheckoutRead {
+    fn isolated_workspace(
+        &self,
+        _session: CheckoutSession,
+        _scope: ProjectScope,
+    ) -> BoxFut<'_, Result<Option<Workspace>, DomainError>> {
+        unbound()
+    }
+
+    fn primary_checkout(
+        &self,
+        project_id: Uuid,
+        machine_id: Uuid,
+    ) -> BoxFut<'_, Result<Option<PathBuf>, DomainError>> {
+        Box::pin(async move {
+            let root: Option<String> = self
+                .pool
+                .transaction(None, async |tx| {
+                    let row = tx
+                        .query_opt(
+                            "SELECT root_path FROM project_checkouts
+                             WHERE machine_id = $1 AND project_id = $2",
+                            &[&machine_id, &project_id],
+                        )
+                        .await?;
+                    let root = row.map(|row| row.try_get(0)).transpose();
+                    root.map_err(|error| TransactionError::from(RowError::from(error)))
+                })
+                .await
+                .map_err(DomainError::internal)?;
+            Ok(root.map(PathBuf::from))
+        })
+    }
 }
 
 /// One row per (session, role), as Python's `fetch_task_refs_by_session`. A null
@@ -51,7 +98,7 @@ fn unbound<'a, T: Send + 'a>() -> BoxFut<'a, Result<T, DomainError>> {
     Box::pin(async {
         Err(DomainError::new(
             DomainErrorClass::Unavailable,
-            "this task read is not bound yet",
+            "this session owner read is not bound yet",
         ))
     })
 }

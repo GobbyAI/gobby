@@ -469,6 +469,23 @@ fn diff_path_matches_python_on_posix() -> Result<()> {
         root.path(),
         &root.path().join("inside.txt")
     ));
+    // A missing component still pops, and a link to nothing is followed.
+    let link = |target: &Path, name| std::os::unix::fs::symlink(target, root.path().join(name));
+    link(&outside.path().join("absent"), "dangling-out")?;
+    link(Path::new("absent"), "dangling-in")?;
+    for (path, safe) in [
+        ("gone/../inside.txt", true),
+        ("gone/../../x", false),
+        ("dangling-in", true),
+        ("dangling-out", false),
+        ("dangling-out/../../x", false),
+    ] {
+        assert_eq!(
+            is_safe_relative_path(root.path(), Path::new(path)),
+            safe,
+            "{path}"
+        );
+    }
     Ok(())
 }
 

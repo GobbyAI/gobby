@@ -62,10 +62,20 @@ fn the_production_hook_contributes_the_sessions_reads_and_keeps_every_tool_on_pr
         .collect();
     assert_eq!(
         contributed,
-        [("gobby-sessions", vec!["get_session", "get_current_session"])]
+        [(
+            "gobby-sessions",
+            vec![
+                "get_session",
+                "get_current_session",
+                "list_sessions",
+                "session_stats",
+                "get_usage_breakdown",
+                "get_session_commits",
+            ]
+        )]
     );
     let table = BackendTable::compiled_default(&registry);
-    assert_eq!(table.entries().count(), 2);
+    assert_eq!(table.entries().count(), 6);
     assert!(
         table
             .entries()

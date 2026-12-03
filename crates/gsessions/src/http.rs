@@ -1,27 +1,44 @@
-//! The native Sessions lookup routes, ported from Python's
-//! `routes/sessions/lifecycle.py` `find_current` and `find_by_terminal_context`.
+//! The native Sessions lookup and read routes, ported from Python's
+//! `routes/sessions/{core,lifecycle,changes}.py`.
 //!
 //! Admission is decided before the body is read or the pool is touched. A
-//! confined browser session is held to its verified project: a body naming
+//! confined browser session is held to its verified project: a request naming
 //! another project is refused before any hub access, and an absent one takes the
 //! verified project, so a confined caller never resolves a project from `cwd`.
 
+use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::Request;
+use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Response, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use gobby_core::admission::{self, Admission, Caller, Refusal};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::domain_error::{self, DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::detail::{ContextOverrides, py_int, session_detail};
+use crate::git_views::{
+    CheckoutRead, CheckoutSession, Workspace, changed_files, file_diff, resolve_changes_workspace,
+};
+use crate::list::{HttpListFilters, SessionCursor, list_http_sessions};
 use crate::lookup::{LookupError, find_by_terminal_context, find_current};
 use crate::model::{McpSession, SessionRow, TaskRefs};
+use crate::owner::{CommitCountRead, DetailOwners, ListOwners, internal};
+use crate::ports::{
+    AgentsRead, MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead,
+    TaskRead, VariableDefaultsRead, WebChatRead,
+};
+use crate::store::session_row;
+use crate::usage::usage_breakdown;
 
 const FIND_CURRENT: &str = "/api/sessions/find_current";
 const FIND_BY_TERMINAL_CONTEXT: &str = "/api/sessions/find_by_terminal_context";
@@ -38,6 +55,427 @@ pub fn lookup_router(pool: Arc<Pool>) -> Router {
             FIND_BY_TERMINAL_CONTEXT,
             post(move |request: Request| terminal_route(Arc::clone(&pool), request)),
         )
+}
+
+/// What the read routes serve from: the shared pool, this daemon's machine and the
+/// owners of everything outside the Sessions store.
+pub struct ReadServices {
+    pub pool: Arc<Pool>,
+    pub serving_machine: Uuid,
+    pub agents: Arc<dyn AgentsRead>,
+    pub tasks: Arc<dyn TaskRead>,
+    pub pipelines: Arc<dyn PipelinesRead>,
+    pub web_chat: Arc<dyn WebChatRead>,
+    pub memory: Arc<dyn MemoryRead>,
+    pub skills: Arc<dyn SkillsRead>,
+    pub variable_defaults: Arc<dyn VariableDefaultsRead>,
+    pub variables: Arc<dyn SessionVariablesRead>,
+    pub commits: Arc<dyn CommitCountRead>,
+    pub checkouts: Arc<dyn CheckoutRead>,
+    /// `context_window_overrides` of the server config, then of the services config.
+    pub server_overrides: Option<BTreeMap<String, i32>>,
+    pub services_overrides: Option<BTreeMap<String, i32>>,
+}
+
+/// The list, usage, detail, changes and diff routes. The family mounts none of them yet.
+pub fn read_router(reads: Arc<ReadServices>) -> Router {
+    Router::new()
+        .route("/api/sessions", get(list_route))
+        .route("/api/sessions/usage", get(usage_route))
+        .route("/api/sessions/{session_id}", get(detail_route))
+        .route("/api/sessions/{session_id}/changes", get(changes_route))
+        .route("/api/sessions/{session_id}/changes/diff", get(diff_route))
+        .with_state(reads)
+}
+
+type Reads = State<Arc<ReadServices>>;
+
+/// The reply of a read that stops early, boxed to keep the `Ok` path small.
+type Stopped = Box<Response<Body>>;
+
+/// A read's admitted scope and its query. A confined caller naming any other project is
+/// refused here, before validation and before any hub, file or Git access.
+fn admitted_query(request: &Request) -> Result<(ProjectScope, Query), Stopped> {
+    let admission = request.extensions().get::<Admission>().ok_or_else(|| {
+        let code = Some(admission::ADMISSION_UNAVAILABLE);
+        Refusal::new(StatusCode::SERVICE_UNAVAILABLE, code).into_response()
+    })?;
+    let confined = admit(admission).map_err(Refusal::into_response)?;
+    let query = Query {
+        pairs: admission::query_pairs(request.uri().query().unwrap_or_default()),
+        errors: Vec::new(),
+    };
+    let Some(project) = confined else {
+        return Ok((ProjectScope::Unconfined, query));
+    };
+    let foreign = query.pairs.iter().any(|(name, value)| {
+        matches!(name.as_str(), "project_id" | "projectId") && *value != project
+    });
+    match Uuid::try_parse(&project) {
+        Ok(id) if !foreign => Ok((ProjectScope::Confined(id), query)),
+        _ => {
+            let code = Some("browser_authority_refused");
+            Err(Refusal::new(StatusCode::FORBIDDEN, code)
+                .into_response()
+                .into())
+        }
+    }
+}
+
+/// A query string read as FastAPI reads it: the last value of a repeated key, and every
+/// failed parameter in one 422.
+struct Query {
+    pairs: Vec<(String, String)>,
+    errors: Vec<Value>,
+}
+
+impl Query {
+    fn last(&self, name: &str) -> Option<&str> {
+        let mut pairs = self.pairs.iter().rev();
+        pairs
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// A text filter. Python reads an empty one as no filter.
+    fn text(&self, name: &str) -> Option<String> {
+        let value = self.last(name).filter(|value| !value.is_empty());
+        value.map(str::to_owned)
+    }
+
+    fn all(&self, name: &str) -> Vec<String> {
+        let named = self.pairs.iter().filter(|(key, _)| key == name);
+        named.map(|(_, value)| value.clone()).collect()
+    }
+
+    fn invalid(&mut self, kind: &str, name: &str, message: &str, bound: Option<(&str, i64)>) {
+        let mut error = json!({
+            "type": kind, "loc": ["query", name], "msg": message, "input": self.last(name),
+        });
+        if let Some((key, limit)) = bound {
+            error["ctx"] = json!({ key: limit });
+        }
+        self.errors.push(error);
+    }
+
+    /// Pydantic's integer text: Python's, with an optional zero fraction.
+    fn int(&mut self, name: &str) -> Option<i64> {
+        let text = self.last(name)?.trim();
+        let whole = match text.split_once('.') {
+            Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
+            _ => text,
+        };
+        let number = py_int(whole);
+        if number.is_none() {
+            let message = "Input should be a valid integer, unable to parse string as an integer";
+            self.invalid("int_parsing", name, message, None);
+        }
+        number
+    }
+
+    /// An integer from 1 to `most`, `default` when absent. The value of a failed one is
+    /// never used: the errors answer first.
+    fn within(&mut self, name: &str, default: u32, most: u32) -> u32 {
+        let Some(number) = self.int(name) else {
+            return default;
+        };
+        if number < 1 {
+            let message = "Input should be greater than or equal to 1";
+            self.invalid("greater_than_equal", name, message, Some(("ge", 1)));
+        } else if number > i64::from(most) {
+            let message = format!("Input should be less than or equal to {most}");
+            let bound = Some(("le", i64::from(most)));
+            self.invalid("less_than_equal", name, &message, bound);
+        }
+        u32::try_from(number).unwrap_or(default)
+    }
+
+    /// A bound on an `int4` column, held to the column's range.
+    fn bound(&mut self, name: &str) -> Option<i32> {
+        let number = self.int(name)?.clamp(i32::MIN.into(), i32::MAX.into());
+        i32::try_from(number).ok()
+    }
+
+    fn flag(&mut self, name: &str) -> bool {
+        let Some(text) = self.last(name) else {
+            return false;
+        };
+        match text.to_ascii_lowercase().as_str() {
+            "1" | "on" | "t" | "true" | "y" | "yes" => true,
+            "0" | "off" | "f" | "false" | "n" | "no" => false,
+            _ => {
+                let message = "Input should be a valid boolean, unable to interpret input";
+                self.invalid("bool_parsing", name, message, None);
+                false
+            }
+        }
+    }
+
+    /// The 422 for the parameters that failed.
+    fn checked(&self) -> Result<(), Stopped> {
+        if self.errors.is_empty() {
+            return Ok(());
+        }
+        let body = json!({ "detail": self.errors });
+        Err(json_response(StatusCode::UNPROCESSABLE_ENTITY, &body).into())
+    }
+
+    /// An ID filter. One the hub cannot compare as a uuid fails the statement in Python.
+    fn id(&self, name: &str) -> Result<Option<Uuid>, Stopped> {
+        let value = self.last(name).filter(|value| !value.is_empty());
+        let id = value.map(Uuid::try_parse).transpose();
+        id.map_err(|_| internal_error().into())
+    }
+
+    /// A time filter. One the hub cannot read as a timestamp fails the statement in Python.
+    fn time(&self, name: &str) -> Result<Option<DateTime<Utc>>, Stopped> {
+        match self.last(name).filter(|value| !value.is_empty()) {
+            Some(value) => timestamp(value)
+                .map(Some)
+                .ok_or_else(|| internal_error().into()),
+            None => Ok(None),
+        }
+    }
+
+    /// The cursor, whose two halves count only together.
+    fn cursor(&self) -> Result<Option<SessionCursor>, Stopped> {
+        let (Some(updated_at), Some(id)) = (self.last("cursor_updated_at"), self.last("cursor_id"))
+        else {
+            return Ok(None);
+        };
+        match (timestamp(updated_at), Uuid::try_parse(id)) {
+            (Some(updated_at), Ok(id)) => Ok(Some(SessionCursor { updated_at, id })),
+            _ => Err(internal_error().into()),
+        }
+    }
+}
+
+/// An ISO timestamp or date. One without an offset is UTC.
+fn timestamp(text: &str) -> Option<DateTime<Utc>> {
+    let text = text.trim();
+    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+        return Some(time.to_utc());
+    }
+    let naive = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ]
+    .iter()
+    .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok());
+    let midnight = || {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .ok()?
+            .and_hms_opt(0, 0, 0)
+    };
+    naive.or_else(midnight).map(|time| time.and_utc())
+}
+
+fn confined_project(scope: ProjectScope) -> Option<Uuid> {
+    match scope {
+        ProjectScope::Unconfined => None,
+        ProjectScope::Confined(project) => Some(project),
+    }
+}
+
+/// A serialized reply with the time spent since `start`.
+fn timed(body: Result<Value, serde_json::Error>, start: Instant) -> Response<Body> {
+    let Ok(mut body) = body else {
+        return internal_error();
+    };
+    body["response_time_ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
+    json_response(StatusCode::OK, &body)
+}
+
+/// A view's error as these routes answer it: its detail when it carries one.
+fn view_error(error: &DomainError) -> Response<Body> {
+    let body = match error.detail() {
+        Some(detail) => json!({ "detail": detail }),
+        None => json!({ "detail": error.message() }),
+    };
+    json_response(domain_error::http::status(error.class()), &body)
+}
+
+async fn list_route(State(reads): Reads, request: Request) -> Response<Body> {
+    list_reply(&reads, request)
+        .await
+        .unwrap_or_else(|reply| *reply)
+}
+
+async fn list_reply(reads: &ReadServices, request: Request) -> Result<Response<Body>, Stopped> {
+    let start = Instant::now();
+    let (scope, mut query) = admitted_query(&request)?;
+    let limit = query.within("limit", 100, 1000);
+    let mut filters = HttpListFilters {
+        exclude_subagents: query.flag("exclude_subagents"),
+        include_resumability: query.flag("include_resumability"),
+        session_seq_min: query.bound("session_seq_min"),
+        session_seq_max: query.bound("session_seq_max"),
+        task_ref_min: query.bound("task_ref_min"),
+        task_ref_max: query.bound("task_ref_max"),
+        ..HttpListFilters::default()
+    };
+    query.checked()?;
+    filters.project_id = query.id("project_id")?.or(confined_project(scope));
+    filters.machine_id = query.id("machine_id")?;
+    // Compared in memory, so a value that is no uuid names no session.
+    filters.current_session_id = query
+        .last("current_session_id")
+        .and_then(|id| Uuid::try_parse(id).ok());
+    filters.status = query.text("status");
+    filters.source = query.text("source");
+    filters.cursor = query.cursor()?;
+    filters.sources = query.all("sources");
+    filters.statuses = query.all("status_in");
+    filters.modes = query.all("mode");
+    filters.models = query.all("model");
+    filters.task_ref_roles = query.all("task_ref_role");
+    filters.created_after = query.time("created_after")?;
+    filters.created_before = query.time("created_before")?;
+    let owners = ListOwners {
+        agents: &*reads.agents,
+        tasks: &*reads.tasks,
+        pipelines: &*reads.pipelines,
+        web_chat: &*reads.web_chat,
+    };
+    let machine = reads.serving_machine;
+    let page = list_http_sessions(&reads.pool, &filters, limit, scope, machine, &owners)
+        .await
+        .map_err(|error| view_error(&error))?;
+    Ok(timed(serde_json::to_value(page), start))
+}
+
+async fn usage_route(State(reads): Reads, request: Request) -> Response<Body> {
+    usage_reply(&reads, request)
+        .await
+        .unwrap_or_else(|reply| *reply)
+}
+
+async fn usage_reply(reads: &ReadServices, request: Request) -> Result<Response<Body>, Stopped> {
+    let (scope, mut query) = admitted_query(&request)?;
+    let days = query.within("days", 1, 365);
+    query.checked()?;
+    let project = match query.id("project_id") {
+        Ok(project) => project.or(confined_project(scope)),
+        Err(_) => return Err(uncaught("usage project is not a uuid").into()),
+    };
+    let usage = reads
+        .pool
+        .transaction(None, async |tx| usage_breakdown(tx, project, days).await)
+        .await
+        .map_err(uncaught)?;
+    let body = serde_json::to_value(usage).map_err(uncaught)?;
+    Ok(json_response(StatusCode::OK, &body))
+}
+
+/// The global 500 of a route with no handler of its own.
+fn uncaught(error: impl Display) -> Response<Body> {
+    let (status, body) =
+        domain_error::http::python::internal_500(&internal("sessions read", error));
+    json_response(status, &body)
+}
+
+async fn detail_route(
+    State(reads): Reads,
+    UrlPath(session_id): UrlPath<String>,
+    request: Request,
+) -> Response<Body> {
+    let start = Instant::now();
+    let scope = match admitted_query(&request) {
+        Ok((scope, _)) => scope,
+        Err(reply) => return *reply,
+    };
+    let Ok(id) = Uuid::try_parse(&session_id) else {
+        return internal_error();
+    };
+    let owners = DetailOwners {
+        tasks: &*reads.tasks,
+        memory: &*reads.memory,
+        skills: &*reads.skills,
+        variable_defaults: &*reads.variable_defaults,
+        variables: &*reads.variables,
+        commits: &*reads.commits,
+    };
+    let overrides = ContextOverrides {
+        server: reads.server_overrides.as_ref(),
+        services: reads.services_overrides.as_ref(),
+    };
+    match session_detail(&reads.pool, id, scope, overrides, &owners).await {
+        Ok(Some(session)) => {
+            let session = serde_json::to_value(session);
+            let body = session.map(|session| json!({"status": "success", "session": session}));
+            timed(body, start)
+        }
+        Ok(None) => detail(StatusCode::NOT_FOUND, "Session not found"),
+        Err(error) => view_error(&error),
+    }
+}
+
+/// The checkout whose changes a session shows, once the caller's scope admits both.
+async fn workspace(
+    reads: &ReadServices,
+    session_id: &str,
+    scope: ProjectScope,
+) -> Result<Workspace, Stopped> {
+    let id = Uuid::try_parse(session_id).map_err(uncaught)?;
+    let row = reads
+        .pool
+        .transaction(None, async |tx| session_row(tx, id).await)
+        .await
+        .map_err(|error: TransactionError| uncaught(error))?;
+    let session = row.map(|row| CheckoutSession {
+        id: row.id,
+        project_id: row.project_id,
+        machine_id: row.machine_id,
+    });
+    resolve_changes_workspace(session, reads.serving_machine, scope, &*reads.checkouts)
+        .await
+        .map_err(|error| view_error(&error).into())
+}
+
+async fn changes_route(
+    State(reads): Reads,
+    UrlPath(session_id): UrlPath<String>,
+    request: Request,
+) -> Response<Body> {
+    let reply = async move {
+        let (scope, _) = admitted_query(&request)?;
+        let workspace = workspace(&reads, &session_id, scope).await?;
+        let files = changed_files(&workspace)
+            .await
+            .map_err(|error| view_error(&error))?;
+        let body = json!({"files": files, "checkout_mode": workspace.mode});
+        Ok(json_response(StatusCode::OK, &body))
+    };
+    reply.await.unwrap_or_else(|reply: Stopped| *reply)
+}
+
+async fn diff_route(
+    State(reads): Reads,
+    UrlPath(session_id): UrlPath<String>,
+    request: Request,
+) -> Response<Body> {
+    let reply = async move {
+        let (scope, mut query) = admitted_query(&request)?;
+        let path = query.last("path").map(str::to_owned);
+        if path.is_none() {
+            query.invalid("missing", "path", "Field required", None);
+        }
+        query.checked()?;
+        let path = path.unwrap_or_default();
+        let workspace = workspace(&reads, &session_id, scope).await?;
+        let body = match file_diff(&workspace, &path).await {
+            Ok(diff) => json!({"diff": diff, "path": path}),
+            // A Git failure is an empty diff with its reason.
+            Err(error) if error.class() == DomainErrorClass::Unavailable => {
+                json!({"diff": "", "path": path, "error": error.message()})
+            }
+            Err(error) => return Err(view_error(&error).into()),
+        };
+        Ok(json_response(StatusCode::OK, &body))
+    };
+    reply.await.unwrap_or_else(|reply: Stopped| *reply)
 }
 
 /// The project a confined caller is held to, `None` for an unconfined one.

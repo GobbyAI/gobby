@@ -36,8 +36,8 @@ Schema-only rows have their behavior owned by TERM-1.
 | Surface | Contract |
 | --- | --- |
 | `get_current_session`, `get_session` | Preserve caller/session resolution, the scoped reference grammar, null or unresolved outcomes, and the full session projection where a row is returned. |
-| `list_sessions`, `session_stats`, `get_usage_breakdown` | Preserve list filters, agent-type count, total independent of page size, the brief projection and the active/limit=1 warning. Statistics retain Python's status and source buckets, including zeros. Usage uses the same event and time-window semantics as HTTP. |
-| `get_session_commits` | Preserve isolated checkout preference, machine refusal and Git failure semantics. Use the same offset-aware timeframe as the detail commit count. |
+| `list_sessions`, `session_stats`, `get_usage_breakdown` | Preserve list filters, agent-type count, total independent of page size, the brief projection and the active/limit=1 warning. Statistics retain Python's status and source buckets, which omit empty ones. Usage uses the same event and time-window semantics as HTTP. |
+| `get_session_commits` | Read the session machine's primary checkout, as Python does. Preserve machine refusal and Git failure semantics. Use the same offset-aware timeframe as the detail commit count. |
 | `query_readonly` | Preserve argument validation, binding, output bounds and the recorded failures. Run accepted queries with the restricted role and transaction-local settings. |
 | `gobby-hub:list_cross_project_sessions` | Contribute one definition to the ordered hub registry. Preserve the default limit of 20, no clamp, row order, system-source exclusion, seven result keys and the raw tool error envelope. |
 | Handoff, claims, registration and status | SES-2 owns `get_handoff`, `set_handoff`, claim holds, registration, feedback, composer release, loop completion and `set_status_line`. |

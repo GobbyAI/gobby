@@ -12,17 +12,17 @@ use gobby_core::admission::{Admission, Caller, Confinement};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::route_family::BoxFut;
 use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
+use gobby_sessions::http::{ReadServices, read_router};
 use gobby_sessions::model::{SessionRow, TaskRefs};
 use gobby_sessions::owner::CommitCountRead;
 use gobby_sessions::ports::{
-    AgentsRead, MemoryRead, PipelinesRead, ProjectScope, SkillsRead, TaskRead, WebChatRead,
-    WebChatResume, Worktree,
+    AgentsRead, MemoryRead, PipelinesRead, ProjectScope, SessionVariablesRead, SkillsRead,
+    TaskRead, VariableDefaultsRead, WebChatRead, WebChatResume, Worktree,
 };
-use gobby_sessions::{SESSIONS, SessionsFamily};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tower_service::Service;
 use uuid::Uuid;
 
@@ -213,6 +213,24 @@ impl SkillsRead for ReadFixture {
     }
 }
 
+impl VariableDefaultsRead for ReadFixture {
+    fn defaults<'a>(&'a self, row: &'a SessionRow) -> Read<'a, Map<String, Value>> {
+        Box::pin(async move {
+            self.note_scope(&[row.id], ProjectScope::Confined(PROJECT));
+            Ok(Map::new())
+        })
+    }
+}
+
+impl SessionVariablesRead for ReadFixture {
+    fn stored_variables(&self, id: Uuid) -> Read<'_, Map<String, Value>> {
+        Box::pin(async move {
+            self.note_scope(&[id], ProjectScope::Confined(PROJECT));
+            Ok(Map::new())
+        })
+    }
+}
+
 impl CommitCountRead for ReadFixture {
     fn commit_count<'a>(&'a self, row: &'a SessionRow, scope: ProjectScope) -> Read<'a, i64> {
         Box::pin(async move {
@@ -333,10 +351,24 @@ UPDATE sessions SET parent_session_id = '{FOREIGN_SESSION}' WHERE id = '{SESSION
     database.teardown().expect("drop reads fixture database");
 }
 
+/// The read routes the family does not mount yet, over the fixture as every owner.
 fn native_router(fixture: Arc<ReadFixture>) -> Router {
-    <SessionsFamily as RouteFamily<()>>::router(&SESSIONS)
-        .layer(axum::Extension(Arc::clone(&fixture.pool)))
-        .layer(axum::Extension(fixture))
+    read_router(Arc::new(ReadServices {
+        pool: Arc::clone(&fixture.pool),
+        serving_machine: MACHINE,
+        agents: fixture.clone(),
+        tasks: fixture.clone(),
+        pipelines: fixture.clone(),
+        web_chat: fixture.clone(),
+        memory: fixture.clone(),
+        skills: fixture.clone(),
+        variable_defaults: fixture.clone(),
+        variables: fixture.clone(),
+        commits: fixture.clone(),
+        checkouts: fixture,
+        server_overrides: None,
+        services_overrides: None,
+    }))
 }
 
 async fn get(router: &Router, uri: &str) -> (StatusCode, Value) {

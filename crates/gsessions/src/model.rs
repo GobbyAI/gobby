@@ -200,7 +200,8 @@ pub struct HttpSession {
     pub session: McpSession,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_line: Option<Option<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Joined for `ref`; Python's reply does not carry it.
+    #[serde(skip)]
     pub project_name: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<Option<Uuid>>,
@@ -234,6 +235,54 @@ const TERMINAL_OWNER_STATUSES: [&str; 8] = [
     "awaiting_approval",
     "awaiting_handoff",
 ];
+
+impl TaskRefs {
+    /// The loaded refs of a session linked to no task.
+    pub(crate) fn none() -> Self {
+        let empty = || Some(Some(Vec::new()));
+        Self {
+            claimed_task_refs: empty(),
+            created_task_refs: empty(),
+            closed_task_refs: empty(),
+        }
+    }
+}
+
+impl McpSessionBrief {
+    /// Python's `Session.from_row(row).to_brief()` with `task_refs` hydrated.
+    pub fn from_row(row: &SessionRow, task_refs: TaskRefs) -> Self {
+        let terminal_context = terminal_context(row.terminal_context.as_ref());
+        Self {
+            session_ref: session_ref(row),
+            external_id: row.external_id.clone(),
+            source: row.source.clone(),
+            project_id: row.project_id,
+            reasoning_effort: row.reasoning_effort.clone(),
+            status: row.status.clone(),
+            git_branch: row.git_branch.clone(),
+            summary_generation_mode: row.summary_generation_mode.clone(),
+            summary_generated_at: row.summary_generated_at.as_ref().map(isoformat),
+            model: row.model.clone(),
+            is_local: row.is_local,
+            had_edits: row.had_edits.unwrap_or(false),
+            message_count: row.message_count,
+            turn_count: row.turn_count,
+            tool_call_count: row.tool_call_count,
+            session_type: row.session_type.clone(),
+            sandbox_enabled: row.sandbox_enabled,
+            sandbox_policy_hash: row.sandbox_policy_hash.clone(),
+            workspace_path: row.workspace_path.clone(),
+            workspace_generation: row.workspace_generation,
+            can_proxy_attach: can_proxy_attach(row, terminal_context.as_ref()),
+            created_at: isoformat(&row.created_at),
+            updated_at: isoformat(&row.updated_at),
+            last_activity: Some(isoformat(&row.last_activity)),
+            seq_num: row.seq_num,
+            task_refs,
+            id: row.id,
+        }
+    }
+}
 
 impl McpSession {
     /// Python's `Session.from_row(row).to_dict()` with `task_refs` hydrated.

@@ -1,6 +1,8 @@
 //! Owner capabilities for session read projections.
 
-use gobby_core::domain_error::DomainError;
+use std::fmt::Display;
+
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::route_family::BoxFut;
 
 use crate::model::SessionRow;
@@ -31,4 +33,11 @@ pub struct DetailOwners<'a> {
     pub variable_defaults: &'a dyn VariableDefaultsRead,
     pub variables: &'a dyn SessionVariablesRead,
     pub commits: &'a dyn CommitCountRead,
+}
+
+/// The shared internal failure, with Python's 500 detail as its message. The cause is
+/// logged here and never answered.
+pub(crate) fn internal(action: &'static str, error: impl Display) -> DomainError {
+    tracing::error!(%error, "{action} failed");
+    DomainError::new(DomainErrorClass::Internal, "Internal server error")
 }
