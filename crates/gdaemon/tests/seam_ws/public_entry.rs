@@ -421,8 +421,21 @@ async fn native_admission_matches_python_transport_matrix() {
         };
         let (mut stream, head, rest) =
             connect(address, &row.path, host, &fixture.headers(&row.credential)).await;
-        assert_eq!(status(&head), row.status, "{case}: {head}");
-        if let Some(body) = row.body {
+        let (expected_status, expected_body) = if case == "direct_testing_cookie" {
+            // The Python recording reached the HTTP fallback. The leg-free direct
+            // entry applies the Python WebSocket owner's missing-bearer refusal.
+            assert_eq!(row.status, 403, "{case}: recorded fallback status");
+            assert_eq!(
+                row.body.as_deref(),
+                Some(""),
+                "{case}: recorded fallback body"
+            );
+            (401, Some("Unauthorized: Missing Authorization header\n"))
+        } else {
+            (row.status, row.body.as_deref())
+        };
+        assert_eq!(status(&head), expected_status, "{case}: {head}");
+        if let Some(body) = expected_body {
             assert_eq!(
                 body_after(&mut stream, &head, rest).await,
                 body.as_bytes(),
