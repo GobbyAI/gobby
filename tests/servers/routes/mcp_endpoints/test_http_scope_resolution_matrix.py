@@ -11,12 +11,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gobby.mcp_proxy.manager import MCPClientManager
+from gobby.mcp_proxy.models import MCPServerConfig
 from gobby.servers.routes.dependencies import get_metrics_manager, get_server
 from gobby.servers.routes.mcp.tools import create_mcp_router
 from gobby.storage.projects import GLOBAL_PROJECT_ID
 from tests.mcp_proxy.services.test_scope_resolution_matrix import (
     FOREIGN_SERVER_ID,
     GLOBAL_SERVER_ID,
+    OTHER_PROJECT_ID,
     PROJECT_ID,
     PROJECT_SERVER_ID,
     RecordingManager,
@@ -232,7 +234,22 @@ def test_explicit_project_is_unresolvable_when_it_cannot_be_verified() -> None:
 def test_call_route_server_precheck_at_the_callers_scope() -> None:
     """The call route answers a server its scope neither resolves nor holds as internal with
     its 200 unknown body before dispatch, and dispatches a resolved server by its name."""
-    manager = RecordingManager(scoped_github_configs(), project_id=PROJECT_ID)
+    name = "fixture-precheck"
+    configs = [
+        MCPServerConfig(
+            name=name,
+            project_id=GLOBAL_PROJECT_ID,
+            url="https://global.example.test",
+            id=GLOBAL_SERVER_ID,
+        ),
+        MCPServerConfig(
+            name=name,
+            project_id=OTHER_PROJECT_ID,
+            url="https://foreign.example.test",
+            id=FOREIGN_SERVER_ID,
+        ),
+    ]
+    manager = RecordingManager(configs, project_id=PROJECT_ID)
     proxy = MagicMock()
     proxy.call_tool = AsyncMock(return_value={"success": True, "result": {}})
     internal = MagicMock()
@@ -264,7 +281,7 @@ def test_call_route_server_precheck_at_the_callers_scope() -> None:
     }
     proxy.call_tool.assert_not_awaited()
 
-    call(server_name="GitHub")
+    call(server_name="Fixture-Precheck")
     call(server_name="internal-only")
     dispatched = [(c.args[0], c.kwargs["project_id"]) for c in proxy.call_tool.await_args_list]
-    assert dispatched == [("github", GLOBAL_PROJECT_ID), ("internal-only", GLOBAL_PROJECT_ID)]
+    assert dispatched == [(name, GLOBAL_PROJECT_ID), ("internal-only", GLOBAL_PROJECT_ID)]
