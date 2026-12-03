@@ -30,14 +30,60 @@ fn install_candidate(home: &Path) -> Result<()> {
     let candidate = env::var_os("GOBBY_TEST_GMCP_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(CLI).with_file_name(gmcp_name()));
+    copy_candidate(home, &candidate, None)
+}
+
+fn copy_candidate(home: &Path, candidate: &Path, _installed_bin: Option<&Path>) -> Result<()> {
     let installed = gmcp_path(home);
     fs::create_dir_all(home.join("bin"))?;
-    fs::copy(&candidate, &installed).with_context(|| {
+    fs::copy(candidate, &installed).with_context(|| {
         format!(
             "copy built gmcp candidate {}; build the checkout's gobby-mcp binary or set GOBBY_TEST_GMCP_BIN",
             candidate.display()
         )
     })?;
+    Ok(())
+}
+
+#[test]
+fn candidate_override_rejects_relative_file() -> Result<()> {
+    let fixture_home = tempfile::tempdir()?;
+    let relative = Path::new("Cargo.toml");
+    assert!(relative.is_file(), "the test runs from its Cargo package");
+
+    assert!(copy_candidate(fixture_home.path(), relative, None).is_err());
+    assert!(!gmcp_path(fixture_home.path()).exists());
+    Ok(())
+}
+
+#[test]
+fn candidate_override_rejects_installed_binary() -> Result<()> {
+    let fixture_home = tempfile::tempdir()?;
+    let installed_home = tempfile::tempdir()?;
+    let installed_bin = installed_home.path().join("bin");
+    fs::create_dir(&installed_bin)?;
+    let installed = gmcp_path(installed_home.path());
+    fs::write(&installed, b"synthetic installed helper")?;
+
+    assert!(copy_candidate(fixture_home.path(), &installed, Some(&installed_bin)).is_err());
+    assert!(!gmcp_path(fixture_home.path()).exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn candidate_override_rejects_alias_of_installed_binary() -> Result<()> {
+    let fixture_home = tempfile::tempdir()?;
+    let installed_home = tempfile::tempdir()?;
+    let installed_bin = installed_home.path().join("bin");
+    fs::create_dir(&installed_bin)?;
+    let installed = gmcp_path(installed_home.path());
+    fs::write(&installed, b"synthetic installed helper")?;
+    let alias = installed_home.path().join(gmcp_name());
+    std::os::unix::fs::symlink(&installed, &alias)?;
+
+    assert!(copy_candidate(fixture_home.path(), &alias, Some(&installed_bin)).is_err());
+    assert!(!gmcp_path(fixture_home.path()).exists());
     Ok(())
 }
 
