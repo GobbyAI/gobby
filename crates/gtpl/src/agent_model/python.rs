@@ -1,5 +1,7 @@
 //! Python and pydantic scalar semantics the agent body model depends on.
 
+use std::borrow::Cow;
+
 use serde_json::{Number, Value};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
@@ -173,6 +175,10 @@ pub(crate) fn lax_int(value: &Value) -> Result<i128, String> {
 
 /// pydantic-core `str_as_int`: trimmed, then optional `.000` and digit separators.
 fn parse_int(text: &str) -> Option<i128> {
+    integer_text(text)?.parse().ok()
+}
+
+pub(crate) fn integer_text(text: &str) -> Option<Cow<'_, str>> {
     let text = text.trim();
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     if !digits.as_bytes().first()?.is_ascii_digit() {
@@ -188,8 +194,14 @@ fn parse_int(text: &str) -> Option<i128> {
         Some(_) => return None,
         None => text,
     };
-    whole
-        .parse()
-        .ok()
-        .or_else(|| strip_underscores(whole)?.parse().ok())
+    let whole = if whole.contains('_') {
+        Cow::Owned(strip_underscores(whole)?)
+    } else {
+        Cow::Borrowed(whole)
+    };
+    let digits = whole.strip_prefix(['+', '-']).unwrap_or(&whole);
+    digits
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then_some(whole)
 }

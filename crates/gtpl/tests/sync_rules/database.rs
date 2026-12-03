@@ -279,6 +279,16 @@ impl<'a> Fixture<'a> {
         })
     }
 
+    fn set_regex_cap(&mut self, value: &str) {
+        self.client
+            .execute(
+                "INSERT INTO config_store (key, value) VALUES ($1, $2)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&"workflow.definition_regex_max_length", &value],
+            )
+            .unwrap();
+    }
+
     fn rule_ids(&mut self) -> Vec<(String, String)> {
         self.client
             .query(
@@ -580,14 +590,7 @@ fn rule_sync_enforces_the_configured_regex_code_point_cap() {
         2
     );
     let before = fixture.rows();
-    fixture
-        .client
-        .execute(
-            "INSERT INTO config_store (key, value) VALUES ($1, $2)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            &[&"workflow.definition_regex_max_length", &"8"],
-        )
-        .unwrap();
+    fixture.set_regex_cap("8");
     let source = format!(
         "rules:\n  synth-at-cap:\n    event: before_tool\n    effect: {{type: block, reason: exact, command_pattern: '{}'}}\n  synth-over-cap:\n    event: before_tool\n    effect: {{type: block, reason: new, command_pattern: '{}'}}\n  synth-update:\n    event: before_tool\n    effect: {{type: block, reason: changed, command_pattern: '{}'}}\n",
         "é".repeat(8),
@@ -616,14 +619,7 @@ fn rule_sync_enforces_the_regex_cap_in_nested_fields_and_lists() {
         return;
     };
     let mut fixture = Fixture::new(&db);
-    fixture
-        .client
-        .execute(
-            "INSERT INTO config_store (key, value) VALUES ($1, $2)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            &[&"workflow.definition_regex_max_length", &"8"],
-        )
-        .unwrap();
+    fixture.set_regex_cap("8");
     let source = r"rules:
   synth-negated-pattern:
     event: before_tool
@@ -668,6 +664,166 @@ fn rule_sync_enforces_the_regex_cap_in_nested_fields_and_lists() {
     let files = BTreeMap::from([(format!("{RULE_ROOT}/forms.yaml"), source.to_owned())]);
     assert_eq!(fixture.sync(&files, &Value::Null)["errors"], json!(errors));
     assert!(fixture.rows().is_empty());
+}
+
+#[test]
+fn rule_sync_reads_the_cap_only_for_rules_with_pattern_strings() {
+    const INVALID_INTEGER: &str =
+        "Invalid value for workflow.definition_regex_max_length: expected a positive integer";
+    const CAP_EIGHT: &str = "Definition 'synth-pattern' field 'effects[0].command_pattern': regex length 9 exceeds configured cap 8";
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let too_many_digits = "1".repeat(4301);
+    let quoted_too_many_digits = format!("\"{too_many_digits}\"");
+    let cases = [
+        ("zero", "0", INVALID_INTEGER),
+        ("fractional", "8.5", INVALID_INTEGER),
+        ("large-float", "9223372036854775808.0", INVALID_INTEGER),
+        ("wrong-type", "\"abc\"", INVALID_INTEGER),
+        (
+            "broken-json",
+            "[",
+            "Invalid value for workflow.definition_regex_max_length: invalid JSON value",
+        ),
+        (
+            "oversized-json-integer",
+            too_many_digits.as_str(),
+            "Invalid value for workflow.definition_regex_max_length: invalid JSON value",
+        ),
+        (
+            "oversized-string",
+            quoted_too_many_digits.as_str(),
+            INVALID_INTEGER,
+        ),
+        ("int-string", "\"8\"", CAP_EIGHT),
+        ("integral-float", "8.0", CAP_EIGHT),
+        (
+            "boolean",
+            "true",
+            "Definition 'synth-pattern' field 'effects[0].command_pattern': regex length 9 exceeds configured cap 1",
+        ),
+    ];
+    for (description, cap, diagnostic) in cases {
+        fixture.set_regex_cap(cap);
+        let source = format!(
+            "rules:\n  synth-pattern:\n    event: before_tool\n    effect: {{type: block, reason: r, command_pattern: xxxxxxxxx}}\n  synth-plain:\n    description: {description}\n    event: before_tool\n    effect: {{type: block, reason: r}}\n"
+        );
+        let report = fixture.sync(
+            &BTreeMap::from([(format!("{RULE_ROOT}/config.yaml"), source)]),
+            &Value::Null,
+        );
+        assert_eq!(
+            report["errors"],
+            json!([format!(
+                "Failed to sync rule 'synth-pattern' from config.yaml: {diagnostic}"
+            )]),
+            "cap {cap:?}"
+        );
+        let rows = fixture.rows();
+        assert_eq!(rows.len(), 1, "cap {cap:?}");
+        assert_eq!(rows[0]["name"], "synth-plain");
+        assert_eq!(rows[0]["description"], description);
+    }
+
+    let widest_integer = "1".repeat(4300);
+    let quoted_widest_integer = format!("\"{widest_integer}\"");
+    let wide_caps = [&widest_integer, &quoted_widest_integer];
+    for (index, cap) in wide_caps.into_iter().enumerate() {
+        fixture.set_regex_cap(cap);
+        let source = format!(
+            "rules:\n  synth-wide-{index}:\n    event: before_tool\n    effect: {{type: block, reason: r, command_pattern: xxxxxxxxx}}\n"
+        );
+        let report = fixture.sync(
+            &BTreeMap::from([(format!("{RULE_ROOT}/wide.yaml"), source)]),
+            &Value::Null,
+        );
+        assert_eq!(report["errors"], json!([]), "cap {cap:?}");
+        assert_eq!(report["synced"], 1, "cap {cap:?}");
+    }
+}
+
+#[test]
+fn rule_sync_reports_the_first_over_cap_field_in_file_order() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    fixture.set_regex_cap("8");
+    let source = r"rules:
+  synth-first:
+    event: before_tool
+    effect: {type: set_variable, variable: v, value: {z_regex: xxxxxxxxx, a_regex: xxxxxxxxxx}}
+  synth-literal:
+    event: before_tool
+    effect: {type: set_variable, variable: v, value: {pattern: {regex: xxxxxxxxx}}}
+";
+    let report = fixture.sync(
+        &BTreeMap::from([(format!("{RULE_ROOT}/order.yaml"), source.to_owned())]),
+        &Value::Null,
+    );
+    assert_eq!(
+        report["errors"],
+        json!([
+            "Failed to sync rule 'synth-first' from order.yaml: Definition 'synth-first' field 'effects[0].value.z_regex': regex length 9 exceeds configured cap 8"
+        ])
+    );
+    assert_eq!(report["synced"], 1);
+    assert_eq!(fixture.rows()[0]["name"], "synth-literal");
+}
+
+#[test]
+fn rule_sync_applies_the_regex_cap_at_the_body_write_boundary() {
+    let Some(db) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&db);
+    let path = format!("{RULE_ROOT}/write-boundary.yaml");
+    let managed = "rules:\n  synth-managed:\n    description: initial\n    event: before_tool\n    effect: {type: block, reason: r, command_pattern: xxxxxxxxx}\n";
+    let tombstone = "  synth-tombstone:\n    event: before_tool\n    effect: {type: block, reason: r, command_pattern: xxxxxxxxx}\n";
+    let sync = |fixture: &Fixture<'_>, source: String| {
+        fixture.sync(&BTreeMap::from([(path.clone(), source)]), &Value::Null)
+    };
+    assert_eq!(sync(&fixture, format!("{managed}{tombstone}"))["synced"], 2);
+    fixture
+        .client
+        .execute(
+            "UPDATE rule_definitions SET source = 'custom', tags = '[]'::jsonb,
+                 deleted_at = clock_timestamp() WHERE name = 'synth-tombstone'",
+            &[],
+        )
+        .unwrap();
+    fixture.set_regex_cap("8");
+    let unchanged = sync(&fixture, managed.to_owned());
+    assert_eq!(unchanged["errors"], json!([]));
+    assert_eq!(unchanged["skipped"], 1);
+    let managed = managed.replace("initial", "refreshed");
+    let metadata = sync(&fixture, managed.clone());
+    assert_eq!(metadata["errors"], json!([]));
+    assert_eq!(metadata["updated"], 1);
+    let before = fixture.rows();
+    assert_eq!(before[0]["description"], "refreshed");
+    let revision = fixture.revision();
+    let source = format!("{managed}{tombstone}");
+    let refused = sync(&fixture, source.clone());
+    assert_eq!(
+        refused["errors"],
+        json!([
+            "Failed to sync rule 'synth-tombstone' from write-boundary.yaml: Definition 'synth-tombstone' field 'effects[0].command_pattern': regex length 9 exceeds configured cap 8"
+        ])
+    );
+    assert_eq!(fixture.rows(), before);
+    assert_eq!(fixture.revision(), revision);
+
+    fixture.set_regex_cap("9");
+    let adopted = sync(&fixture, source);
+    assert_eq!(adopted["errors"], json!([]));
+    assert_eq!(adopted["synced"], 1);
+    let after = fixture.rows();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[1]["source"], "installed");
+    assert!(after[1]["deleted_at"].is_null());
 }
 
 #[test]

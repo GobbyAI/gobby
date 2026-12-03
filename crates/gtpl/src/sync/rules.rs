@@ -246,7 +246,7 @@ async fn sync_file(
             };
             rule_store::publish(client, rule)
                 .await
-                .map_err(|error| database_error(&error))
+                .map_err(|error| error.to_string())
         }
         .await;
         match published {
