@@ -39,6 +39,10 @@ mod admission_local;
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
 
+#[cfg(unix)]
+#[path = "attachment_owner_relay.rs"]
+mod attachment_owner_relay;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
