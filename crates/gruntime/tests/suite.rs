@@ -17,6 +17,9 @@ mod capabilities;
 #[path = "config.rs"]
 mod config;
 
+#[path = "config_write.rs"]
+mod config_write;
+
 #[path = "grant.rs"]
 mod grant;
 
