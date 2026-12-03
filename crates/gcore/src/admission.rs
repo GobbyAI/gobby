@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use crate::route_family::BoxFut;
 
+pub mod grant;
 mod json_body;
 mod node;
 mod selectors;
@@ -89,6 +90,9 @@ pub enum Caller {
     BrowserConfined(Confinement),
     /// A `gobby-agent-v1` bearer of any kind, session tokens included.
     Agent(AgentClaims),
+    /// A runtime grant presented on a route its family binds, with the credential that
+    /// presented it.
+    RuntimeGrant(Box<grant::RuntimeGrantCaller>),
     /// An in-process call a native family makes; never produced from a request.
     Internal {
         /// The family making the call.
@@ -132,6 +136,8 @@ pub enum CallerClass {
     BrowserConfined,
     /// [`Caller::Agent`].
     Agent,
+    /// [`Caller::RuntimeGrant`].
+    RuntimeGrant,
     /// [`Caller::Internal`].
     Internal,
     /// [`Caller::DaemonOwned`].
@@ -439,6 +445,7 @@ impl Caller {
             Self::Browser { .. } => CallerClass::Browser,
             Self::BrowserConfined(_) => CallerClass::BrowserConfined,
             Self::Agent(_) => CallerClass::Agent,
+            Self::RuntimeGrant(_) => CallerClass::RuntimeGrant,
             Self::Internal { .. } => CallerClass::Internal,
             Self::DaemonOwned { .. } => CallerClass::DaemonOwned,
         }
@@ -467,6 +474,16 @@ impl Caller {
             },
             Some(Self::Agent(_)) => LauncherScope::Bound {
                 user_id: machine_owner_user_id,
+            },
+            // A runtime-grant caller launches as the credential that presented its grant.
+            Some(Self::RuntimeGrant(caller)) => match &caller.bearer {
+                grant::GrantBearer::Operator { user_id, .. } => LauncherScope::Bound {
+                    user_id: user_id.clone(),
+                },
+                grant::GrantBearer::BreakGlass => LauncherScope::Unbound,
+                grant::GrantBearer::Agent(_) => LauncherScope::Bound {
+                    user_id: machine_owner_user_id,
+                },
             },
             Some(Self::DaemonOwned { launcher, .. }) => launcher.clone(),
         };

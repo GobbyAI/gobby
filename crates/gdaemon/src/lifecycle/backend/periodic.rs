@@ -5,18 +5,20 @@
 //!
 //! This lives apart from `backend.rs` to keep that file under the 1,000-line ceiling.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Result;
-use gobby_core::bootstrap::{RunMode, read_hub_database_bootstrap_file};
+use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
+use gobby_core::family::lifecycle::ActivationEntry;
 use tokio::sync::{mpsc, watch};
 
 use super::{BackendSupervisor, SupervisorExit};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::periodic::natives::NATIVE_STEPS;
+use crate::periodic::natives::{NATIVE_STEPS, NativeEntry};
 use crate::periodic::{
     self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor, steps,
 };
@@ -56,6 +58,8 @@ pub(super) struct LeaseWork {
     driver: Mutex<Option<DriverHandle>>,
     /// The attached generation's exchange driver.
     attached: Mutex<Option<ExchangeDriver>>,
+    /// The families this process runs Native; only their family-gated natives bind.
+    native_families: BTreeSet<&'static str>,
 }
 
 impl LeaseWork {
@@ -68,6 +72,7 @@ impl LeaseWork {
             retires: tokio::sync::Mutex::new(retires),
             driver: Mutex::new(None),
             attached: Mutex::new(None),
+            native_families: BTreeSet::new(),
         }
     }
 }
@@ -77,7 +82,10 @@ impl LeaseWork {
 /// A missing bootstrap is the default mode, a hub, with the native steps unbound. A bootstrap
 /// that does not read or parse fails closed: no native step is bound and the lease is not a
 /// hub, so no hub-only group is admitted.
-fn daemon_lease(home: &Path) -> (Arc<Registry>, AdmissionDeps) {
+fn daemon_lease(
+    home: &Path,
+    native_families: &BTreeSet<&'static str>,
+) -> (Arc<Registry>, AdmissionDeps) {
     let registry = Arc::new(Registry::new(steps::groups()));
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
         Ok(bootstrap) => bootstrap,
@@ -102,17 +110,48 @@ fn daemon_lease(home: &Path) -> (Arc<Registry>, AdmissionDeps) {
         );
         return (registry, deps);
     };
-    for entry in NATIVE_STEPS {
-        if let Some(family) = entry.family {
-            // Its binding waits on that family's activity, which the supervisor does not see.
-            tracing::warn!(
+    bind_natives(
+        &registry,
+        NATIVE_STEPS,
+        &database_url,
+        native_families,
+        deps.hub,
+    );
+    (registry, deps)
+}
+
+/// Binds each entry's step over `database_url`. An entry gated on a family binds only when
+/// that family is in `native_families`, the families this process runs Native; under Proxy or
+/// Compare it stays unbound, so admission leaves its step in the Python segment. A hub-only
+/// entry binds only when `hub` is set; on a node it stays with the worker the same way.
+fn bind_natives(
+    registry: &Registry,
+    entries: &[NativeEntry],
+    database_url: &str,
+    native_families: &BTreeSet<&'static str>,
+    hub: bool,
+) {
+    for entry in entries {
+        if entry.hub_only && !hub {
+            tracing::info!(
                 target: "gobby.lifecycle",
-                "periodic native {} unbound: it is gated on family {family}",
+                "periodic native {} unbound: it is hub-only and this lease is a node",
                 entry.step
             );
             continue;
         }
-        let bound = (entry.construct)(&database_url)
+        if let Some(family) = entry.family
+            && !native_families.contains(family)
+        {
+            tracing::info!(
+                target: "gobby.lifecycle",
+                "periodic native {} unbound: family {family} does not run Native, so the \
+                 worker keeps the step",
+                entry.step
+            );
+            continue;
+        }
+        let bound = (entry.construct)(database_url)
             .map_err(anyhow::Error::from)
             .and_then(|step| {
                 registry
@@ -127,10 +166,26 @@ fn daemon_lease(home: &Path) -> (Arc<Registry>, AdmissionDeps) {
             );
         }
     }
-    (registry, deps)
+}
+
+/// The families `activation` resolves to Native, whose family-gated periodic natives bind.
+fn native_families<S>(activation: &[ActivationEntry<S>]) -> BTreeSet<&'static str> {
+    activation
+        .iter()
+        .filter(|entry| entry.backend == RouteBackend::Native)
+        .map(|entry| entry.family.name())
+        .collect()
 }
 
 impl BackendSupervisor {
+    /// Binds each lease's family-gated periodic natives for the families `activation`
+    /// resolves to Native. Without it, or for a family under Proxy or Compare, such a step
+    /// stays unbound and the worker keeps running it.
+    pub fn with_native_families<S>(mut self, activation: &[ActivationEntry<S>]) -> Self {
+        self.lease_work.native_families = native_families(activation);
+        self
+    }
+
     /// Builds each lease's periodic registry with `build`, in place of the loop-list table
     /// and the native steps bound over the daemon's database URL, and admits each generation
     /// with `deps`.
@@ -159,7 +214,9 @@ impl BackendSupervisor {
             return Ok(());
         }
         let (registry, deps) = match &self.lease_work.source {
-            LeaseSource::Daemon => daemon_lease(&self.config.home),
+            LeaseSource::Daemon => {
+                daemon_lease(&self.config.home, &self.lease_work.native_families)
+            }
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
         if let Some(recovery) = &self.recovery {

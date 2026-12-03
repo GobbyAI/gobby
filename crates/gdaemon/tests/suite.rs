@@ -8,6 +8,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+mod fixture_database;
+
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
 
@@ -23,6 +25,10 @@ mod admission_cookie;
 
 #[path = "admission_cors.rs"]
 mod admission_cors;
+
+#[path = "admission_grant.rs"]
+#[cfg(unix)]
+mod admission_grant;
 
 #[path = "admission_internal.rs"]
 mod admission_internal;

@@ -8,8 +8,9 @@
 //! reach it.
 //!
 //! The order is Python's (auth_service.py `authenticate` and `_legacy_rejection`): the
-//! class B decision, then the session-selector refusal, then the grant-route refusal, then
-//! a resolved API key, break-glass, a bearer and the class A `gobby_session` cookie.
+//! class B decision, then the session-selector refusal, then a bound grant route's grant
+//! branch ([`grant`]) or another grant route's refusal, then a resolved API key,
+//! break-glass, a bearer and the class A `gobby_session` cookie.
 //! Python's `AuthMiddleware` never authenticates its public paths,
 //! so they read as `Unauthenticated` with no lookup. A request with no credential on a
 //! protected prefix is refused with 401 `missing_auth`; anywhere else a missing or refused
@@ -19,6 +20,7 @@ pub mod agent;
 pub mod browser;
 pub mod confine;
 pub mod cookie;
+pub mod grant;
 pub mod grant_route;
 pub mod local;
 pub mod matrix;
@@ -200,6 +202,11 @@ async fn credential(
             || presents_machine_bearer(&state.auth.bootstrap_path, request.headers).await)
     {
         return Some(Admission::Rejected(session_requires_bound_credential()));
+    }
+    // A grant route a family binds runs Python's grant branch (`grant`); any other grant
+    // route keeps the legacy refusal below.
+    if let Some(row) = grant::bound_row(state, request.method, request.path) {
+        return Some(grant::admit(state, request, key, break_glass, row).await);
     }
     let legacy = legacy(state, request, key, break_glass).await;
     if match_grant_route(request.method, request.path).is_some() {

@@ -18,11 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::fixture_database::migrated_database;
 use axum::Router;
 use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use axum::routing::any;
+use gobby_core::admission::grant::{GrantRequirement, RequiredCapability, claims_row, row_matches};
 use gobby_core::admission::{
     Admission, AgentClaims, BrowserScope, Caller, CallerClass, ObjectScope,
 };
@@ -32,13 +34,12 @@ use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, PathMatch, RouteFamily};
-use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
 use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
-use gobby_daemon::front_door::admission::grant_route::match_grant_route;
+use gobby_daemon::front_door::admission::grant_route::{GRANT_ROUTES, match_grant_route};
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::{selectable, surfaces};
@@ -47,7 +48,7 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, mint_session_token, write_capability_signing_key,
 };
-use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::database::RunDatabase;
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -1086,12 +1087,8 @@ fn hub_run_database() -> (RunDatabase, postgres::Client) {
     };
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
-    let run = start_run_database(&guard).expect("start a run database");
+    let run = migrated_database(&guard).expect("start a migrated run database");
     let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    SchemaRunner::new(&mut client, "public")
-        .expect("a schema runner")
-        .apply()
-        .expect("apply the schema");
     client
         .execute(
             "INSERT INTO users (id, email, name, password_hash) \
@@ -1230,6 +1227,130 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
     }
 
     assert_eq!(claimed, Vec::new());
+}
+
+/// The grant routes a family of `families` or `surfaces` claims without binding them: its
+/// `claims` takes the route under one of its prefixes, a claim row answers it, or it owns the
+/// preflight, while none of its `grant_requirements` names the route.
+fn unbound_grant_claims(
+    families: &[&'static dyn RouteFamily<FrontDoorState>],
+    surfaces: &[&'static dyn RouteFamily<FrontDoorState>],
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut claimed = Vec::new();
+    for route in GRANT_ROUTES {
+        let method = Method::from_bytes(route.method.as_bytes()).expect("a grant method");
+        let path = route.route;
+        for family in families.iter().chain(surfaces) {
+            let binds = family
+                .grant_requirements()
+                .iter()
+                .any(|row| row_matches(row, &method, path));
+            if binds {
+                continue;
+            }
+            if family
+                .prefixes()
+                .iter()
+                .any(|prefix| under_prefix(path, prefix))
+                && family.claims(&admitted_parts(&method, path))
+            {
+                claimed.push((family.name(), path, "claims"));
+            }
+            if family.preflight_owned(&method, path) {
+                claimed.push((family.name(), path, "preflight"));
+            }
+            for claim in family.route_claims() {
+                let names_path = !matches!(claim.path, PathMatch::Any);
+                if claim.matches(&method, path, false)
+                    || (names_path && claim.matches(&method, path, true))
+                {
+                    claimed.push((family.name(), path, "claim row"));
+                }
+            }
+        }
+    }
+    claimed
+}
+
+/// The runtime-grant row a synthetic family binds.
+static BOUND_GRANT_ROW: [GrantRequirement; 1] = [GrantRequirement {
+    method: Method::POST,
+    path: "/api/embeddings",
+    effectful: true,
+    required: RequiredCapability {
+        name: "embed",
+        mode: Some("daemon"),
+        operation: None,
+    },
+}];
+
+/// A synthetic family under the embeddings prefix: it binds its rows and claims only them,
+/// or binds none and claims everything.
+struct GrantBinder {
+    name: &'static str,
+    rows: &'static [GrantRequirement],
+}
+
+impl RouteFamily<FrontDoorState> for GrantBinder {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api/embeddings"]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn claims(&self, parts: &Parts) -> bool {
+        self.rows.is_empty() || claims_row(parts, self.rows)
+    }
+
+    fn grant_requirements(&self) -> &'static [GrantRequirement] {
+        self.rows
+    }
+}
+
+/// R7: no family claims a grant route unless it binds the runtime-grant class for that route.
+/// No production family or surface binds it, so none claims one; a family claims a grant route
+/// only on the rows it binds.
+#[test]
+fn grant_routes_unclaimed_unless_runtime_grant_bound() {
+    let home = Path::new("/nonexistent/gobby-home");
+    let pool = Arc::new(
+        Pool::build(
+            "postgresql://test@127.0.0.1:1/test",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-callers-replay-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("a lazy pool"),
+    );
+    let families = selectable(Some(&pool), home);
+    assert!(families.iter().any(|family| family.name() == "runtime"));
+    assert_eq!(unbound_grant_claims(&families, &surfaces()), Vec::new());
+
+    static BINDER: GrantBinder = GrantBinder {
+        name: "grant_binder",
+        rows: &BOUND_GRANT_ROW,
+    };
+    static GREEDY: GrantBinder = GrantBinder {
+        name: "grant_greedy",
+        rows: &[],
+    };
+    assert_eq!(unbound_grant_claims(&[&BINDER], &[]), Vec::new());
+    assert_eq!(
+        unbound_grant_claims(&[&GREEDY], &[]),
+        vec![
+            ("grant_greedy", "/api/embeddings", "claims"),
+            ("grant_greedy", "/api/embeddings/status", "claims"),
+            ("grant_greedy", "/api/embeddings/doctor", "claims"),
+        ]
+    );
 }
 
 #[test]

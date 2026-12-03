@@ -15,6 +15,7 @@ pub enum DatabaseError {
     Guard(HubGuardError),
     Postgres { context: String, message: String },
     Runtime(String),
+    Template(String),
 }
 
 impl fmt::Display for DatabaseError {
@@ -23,6 +24,7 @@ impl fmt::Display for DatabaseError {
             Self::Guard(error) => write!(f, "{error}"),
             Self::Postgres { context, message } => write!(f, "{context}: {message}"),
             Self::Runtime(message) => write!(f, "tokio runtime: {message}"),
+            Self::Template(message) => write!(f, "test database template: {message}"),
         }
     }
 }
@@ -95,6 +97,103 @@ pub fn start_run_database_as(
     pid: u32,
     run_suffix: &str,
 ) -> Result<RunDatabase, DatabaseError> {
+    start_run_database_from(guard, pid, run_suffix, None)
+}
+
+/// Clone the public-schema template for the checkout's schema identity on the test hub.
+/// `initialize` runs only when that template is first built.
+pub fn start_migrated_run_database(
+    guard: &HubGuard,
+    runner_protocol: u32,
+    assets_root_hash: &str,
+    initialize: impl FnOnce(&str) -> anyhow::Result<()> + Send + 'static,
+) -> Result<RunDatabase, DatabaseError> {
+    if guard.mode == GuardMode::Rehearsal {
+        return start_run_database(guard);
+    }
+    if assets_root_hash.len() != 64
+        || !assets_root_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(DatabaseError::Template("invalid schema assets hash".into()));
+    }
+    // Keep the public template name and advisory lock in sync with tests/fixtures/postgres.py.
+    let template = format!("gobby_tpl_p{runner_protocol}_{}", &assets_root_hash[..40]);
+    ensure_template(guard, &template, initialize)?;
+    start_run_database_from(
+        guard,
+        std::process::id(),
+        &new_run_suffix(),
+        Some(&template),
+    )
+}
+
+fn ensure_template(
+    guard: &HubGuard,
+    template: &str,
+    initialize: impl FnOnce(&str) -> anyhow::Result<()> + Send + 'static,
+) -> Result<(), DatabaseError> {
+    let admin_url = hub_guard::maintenance_url(&guard.base);
+    hub_guard::check_maintenance_url(&admin_url)?;
+    let guard = guard.clone();
+    block_on(async move {
+        let client = connect(&admin_url, "connect for test database template").await?;
+        if template_exists(&client, template).await? {
+            return Ok(());
+        }
+        client
+            .query_one(
+                "SELECT pg_advisory_lock(hashtextextended($1, 0))",
+                &[&template],
+            )
+            .await
+            .map_err(|error| postgres("lock test database template", &error))?;
+        if template_exists(&client, template).await? {
+            return Ok(());
+        }
+
+        // Until publication, failures and crashes use the ordinary run database cleanup.
+        let mut staging = tokio::task::spawn_blocking(move || {
+            let staging = start_run_database(&guard)?;
+            initialize(staging.url())
+                .map_err(|error| DatabaseError::Template(format!("{error:#}")))?;
+            Ok::<_, DatabaseError>(staging)
+        })
+        .await
+        .map_err(|error| DatabaseError::Template(error.to_string()))??;
+        let staging_name = staging
+            .name()
+            .ok_or_else(|| DatabaseError::Template("staging database has no name".into()))?;
+        client
+            .batch_execute(&format!(
+                "ALTER DATABASE \"{staging_name}\" WITH ALLOW_CONNECTIONS false; \
+                 ALTER DATABASE \"{staging_name}\" RENAME TO \"{template}\""
+            ))
+            .await
+            .map_err(|error| postgres("publish test database template", &error))?;
+        staging.dropped = true;
+        Ok(())
+    })
+}
+
+async fn template_exists(client: &Client, name: &str) -> Result<bool, DatabaseError> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1 AND NOT datallowconn)",
+            &[&name],
+        )
+        .await
+        .map_err(|error| postgres("check test database template", &error))?;
+    Ok(row.get(0))
+}
+
+fn start_run_database_from(
+    guard: &HubGuard,
+    pid: u32,
+    run_suffix: &str,
+    template: Option<&str>,
+) -> Result<RunDatabase, DatabaseError> {
     if guard.mode == GuardMode::Rehearsal {
         return Ok(RunDatabase {
             name: None,
@@ -106,21 +205,46 @@ pub fn start_run_database_as(
     let name = hub_guard::harness_database_name(pid, run_suffix)?;
     let admin = hub_guard::maintenance_url(&guard.base);
     sweep_dead_pid(&admin)?;
-    create_database(&admin, &name)?;
     let url = hub_guard::derive_run_url(guard, &name, None)?;
     hub_guard::check_derived_url(&url, &name, None)?;
+    create_database_from(&admin, &name, template)?;
+    let setup = match template {
+        Some(template) => restore_template_acl(&admin, template, &name),
+        None => install_search_extension(&url),
+    };
     let run = RunDatabase {
         name: Some(name),
         url,
         admin_url: Some(admin),
         dropped: false,
     };
-    if let Err(error) = install_search_extension(run.url()) {
-        // The run is unusable: drop what was just created and report the install failure.
+    if let Err(error) = setup {
+        // Drop the unusable clone or raw database and report the setup failure.
         let _ = run.teardown();
         return Err(error);
     }
     Ok(run)
+}
+
+fn restore_template_acl(admin: &str, template: &str, clone: &str) -> Result<(), DatabaseError> {
+    block_on(async {
+        let client = connect(admin, "connect to restore test database ACL").await?;
+        let row = client
+            .query_one(
+                include_str!("template_database_acl.sql"),
+                &[&template, &clone],
+            )
+            .await
+            .map_err(|error| postgres("read test database template ACL", &error))?;
+        let commands: &str = row.get(0);
+        if !commands.is_empty() {
+            client
+                .batch_execute(commands)
+                .await
+                .map_err(|error| postgres("restore test database ACL", &error))?;
+        }
+        Ok(())
+    })
 }
 
 /// A fresh run suffix: 12 lowercase hex digits (48 random bits).
@@ -130,12 +254,24 @@ pub fn new_run_suffix() -> String {
 
 /// CREATE DATABASE for a harness-named database on the maintenance connection.
 pub fn create_database(admin_url: &str, name: &str) -> Result<(), DatabaseError> {
+    create_database_from(admin_url, name, None)
+}
+
+fn create_database_from(
+    admin_url: &str,
+    name: &str,
+    template: Option<&str>,
+) -> Result<(), DatabaseError> {
     hub_guard::check_maintenance_url(admin_url)?;
     require_harness_name(name)?;
+    let mut statement = format!("CREATE DATABASE \"{name}\"");
+    if let Some(template) = template {
+        statement.push_str(&format!(" TEMPLATE \"{template}\""));
+    }
     block_on(async {
         let client = connect(admin_url, "connect for CREATE DATABASE").await?;
         client
-            .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+            .batch_execute(&statement)
             .await
             .map_err(|error| postgres("CREATE DATABASE", &error))
     })

@@ -41,7 +41,6 @@ from gobby.storage.cron_children import (
 from gobby.storage.cron_models import CronJob, CronRun
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.hub.protocol import HubDatabase
-from gobby.storage.schema_contract import apply_schema
 from gobby.worker.encode import encode_value
 from gobby.worker.gate import owner_scope
 from gobby.worker.periodic import cron, runtime, steps
@@ -50,7 +49,6 @@ from tests.config_runtime_helpers import static_cron_capture
 from tests.contracts import periodic_corpus
 from tests.contracts.periodic_corpus import IsShutdownRequested, LoopRun, Sleep
 from tests.contracts.recorder_v3 import RunDatabase
-from tests.fixtures.postgres import isolated_test_schema
 
 PERIODIC = Path(__file__).parent / "periodic"
 CASES: dict[str, Any] = json.loads((PERIODIC / "cases" / "cron.json").read_text())
@@ -687,14 +685,14 @@ def fresh_hub(
     with contextlib.ExitStack() as stack:
 
         def open_one(seed: Callable[[HubDatabase], None]) -> Hub:
-            schema = stack.enter_context(isolated_test_schema(postgres_database_url, "cron"))
-            apply_schema(postgres_database_url, schema=schema)
-            url = postgres_database_url + f"?options=-csearch_path%3D{schema}"
-            db = PostgresHubDatabase(url)
+            run = stack.enter_context(
+                periodic_corpus.isolated_periodic_database(postgres_database_url)
+            )
+            db = PostgresHubDatabase(run.url)
             stack.callback(db.close)
             seed_base(db)
             seed(db)
-            return RunDatabase(name=schema, url=url, base_url=postgres_database_url), db
+            return run, db
 
         yield open_one
 

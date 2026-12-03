@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from unittest import mock
-from urllib.parse import urlsplit
 
 import psycopg
 import pytest
@@ -41,7 +40,6 @@ from gobby.sessions.lifecycle import SessionLifecycleManager
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.memories import LocalMemoryManager
 from gobby.storage.memories_models import Memory
-from gobby.storage.schema_contract import apply_schema
 from gobby.storage.sessions import SessionManager
 from gobby.utils.machine_id import get_machine_id
 from gobby.worker.periodic import sessions
@@ -50,7 +48,6 @@ from tests.config_runtime_helpers import static_session_capture
 from tests.contracts import periodic_corpus
 from tests.contracts.periodic_corpus import IsShutdownRequested, Iteration, LoopRun, Sleep
 from tests.contracts.recorder_v3 import RunDatabase
-from tests.fixtures.postgres import isolated_test_database
 
 CASE_FILE = Path(__file__).parent / "periodic" / "cases" / "sessions.json"
 CORPUS: dict[str, Any] = json.loads(CASE_FILE.read_text())
@@ -125,11 +122,11 @@ def fresh_database(postgres_database_url: str) -> Iterator[Callable[[], RunDatab
     with contextlib.ExitStack() as stack:
 
         def open_one() -> RunDatabase:
-            url = stack.enter_context(isolated_test_database(postgres_database_url))
-            apply_schema(url)
-            _seed_fixture(url)
-            name = urlsplit(url).path.lstrip("/")
-            return RunDatabase(name=name, url=url, base_url=postgres_database_url)
+            run = stack.enter_context(
+                periodic_corpus.isolated_periodic_database(postgres_database_url)
+            )
+            _seed_fixture(run.url)
+            return run
 
         yield open_one
 

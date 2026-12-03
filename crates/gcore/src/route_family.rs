@@ -14,6 +14,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
 
 use crate::admission::BrowserScope;
+use crate::admission::grant::GrantRequirement;
 use crate::bootstrap::RouteBackend;
 use crate::family::FamilyContext;
 use crate::family::lifecycle::{Activation, HookError, SpawnKind, StopFailure, StopMode};
@@ -158,6 +159,12 @@ pub trait RouteFamily<S>: Send + Sync {
     /// The rows of the family's claim table. A family with none is reached through its
     /// prefixes alone.
     fn route_claims(&self) -> &'static [RouteClaim] {
+        &[]
+    }
+    /// The runtime-grant routes the family binds. The front door admits a caller presenting a
+    /// grant on a bound route as `Caller::RuntimeGrant` while the family serves it natively;
+    /// a family with none leaves every grant route to the proxy.
+    fn grant_requirements(&self) -> &'static [GrantRequirement] {
         &[]
     }
     /// False leaves the family's claims unanswered, whatever their rows say.
