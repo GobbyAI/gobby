@@ -148,8 +148,11 @@ generation's legs with 1012 `Service restart`.
 
 Body: `{"generation": "<hex>", "ops": [...]}`, with no unknown fields. Each op is
 either a publish (`filter` object plus `frames` array of strings) or a subscribe
-(`leg` number plus `events` array of strings). Ops apply in order, and nothing
-applies unless the proof passes and the generation is current. Success returns 204.
+(`leg` number plus `events` array of strings). The gateway checks the proof,
+current generation, and ownership of every subscribe target before it applies
+any operation. Subscription targets must belong to that generation's private
+legs. Filtered publishes may reach either transport. Accepted operations apply
+in order and return 204.
 
 ## Status codes and limits
 
@@ -157,6 +160,7 @@ applies unless the proof passes and the generation is current. Success returns 2
 | --- | --- | --- |
 | Private | Path other than the two routes, or non-POST | 404 |
 | Private | Proof fails (peer, front-door secret, backend token) | 403 |
+| Private | Subscribe target is outside the current generation's binding | 403 |
 | Private | Body is not a JSON object or fails the schema | 400 |
 | Private | Declared `Content-Length` over the limit, or body grows past it | 413, unread |
 | Private | Publish frame larger than the bound for its generation | 413 |

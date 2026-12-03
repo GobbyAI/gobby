@@ -1383,12 +1383,20 @@ async fn server_subscriptions_reach_only_the_named_leg() {
 
     // Published before the backend selects anything: never delivered.
     h.publish(json!([publish_op(&early)])).await;
-    // An unregistered leg is a no-op.
-    h.publish(json!([
-        subscribe_op(direct_leg.id(), &[selector]),
-        subscribe_op(UNREGISTERED_LEG, &[selector]),
-    ]))
+    // A target outside the binding refuses the entire operation list.
+    let result = publish_as(
+        h.native.clone(),
+        h.token.clone(),
+        h.generation.clone(),
+        json!([
+            subscribe_op(direct_other_leg.id(), &[selector]),
+            subscribe_op(UNREGISTERED_LEG, &[selector]),
+        ]),
+    )
     .await;
+    assert_eq!(result, StatusCode::FORBIDDEN);
+    h.publish(json!([subscribe_op(direct_leg.id(), &[selector])]))
+        .await;
     h.publish(json!([publish_op(&other), publish_op(&event)]))
         .await;
 
@@ -1408,8 +1416,6 @@ async fn server_subscriptions_reach_only_the_named_leg() {
         frames_before_marker(&mut browser_other, &mut browser_other_leg, "other browser").await,
         Vec::<Message>::new()
     );
-    h.publish(json!([subscribe_op(UNREGISTERED_LEG, &["*"])]))
-        .await;
     assert_eq!(h.broker.connection_count(), 4);
 }
 

@@ -532,8 +532,8 @@ impl NativeWs {
         Ok(())
     }
 
-    /// Applies one publish request's operations in order. Nothing applies
-    /// unless the token passes and the generation is current.
+    /// Applies operations in order after verifying the token, generation and
+    /// ownership of every subscription target.
     pub(super) fn commit_publish(
         &self,
         token: &str,
@@ -544,13 +544,18 @@ impl NativeWs {
         if !self.authorizes(token) {
             return Err(Refusal::Proof);
         }
-        if state
+        let Some(binding) = state
             .binding
             .as_ref()
-            .map(|binding| binding.generation.as_str())
-            != Some(generation)
-        {
+            .filter(|binding| binding.generation == generation)
+        else {
             return Err(Refusal::Stale);
+        };
+        if ops
+            .iter()
+            .any(|op| matches!(op, Op::Subscribe { leg, .. } if !binding.legs.contains_key(leg)))
+        {
+            return Err(Refusal::Proof);
         }
         for op in ops {
             match op {
