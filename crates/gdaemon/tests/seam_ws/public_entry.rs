@@ -455,7 +455,7 @@ async fn native_admission_matches_python_transport_matrix() {
 }
 
 #[tokio::test]
-async fn direct_verifier_failure_preserves_raw_500() {
+async fn direct_entry_preserves_outer_resolver_unavailable() {
     let fixture = EntryFixture::new(Some(settings()), None).await;
     let direct = fixture.listen("direct", ([127, 0, 0, 1], 0).into()).await;
     let (mut stream, head, rest) = connect(
@@ -465,11 +465,11 @@ async fn direct_verifier_failure_preserves_raw_500() {
         &fixture.headers("failing_key"),
     )
     .await;
-    assert_eq!(status(&head), 500, "direct verifier failure: {head}");
-    assert_eq!(
-        body_after(&mut stream, &head, rest).await,
-        b"Internal server error\n"
-    );
+    assert_eq!(status(&head), 503, "direct verifier failure: {head}");
+    let body = body_after(&mut stream, &head, rest).await;
+    let refusal: Value = serde_json::from_slice(&body).expect("front-door refusal JSON");
+    assert_eq!(refusal["code"], "key_resolver_unavailable");
+    assert!(fixture.events.is_empty(), "refused HTTP request ran hooks");
     fixture.assert_no_leg();
 }
 
