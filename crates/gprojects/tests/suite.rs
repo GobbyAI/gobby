@@ -7,3 +7,5 @@
 mod family;
 #[path = "node_admission.rs"]
 mod node_admission;
+#[path = "user_document.rs"]
+mod user_document;

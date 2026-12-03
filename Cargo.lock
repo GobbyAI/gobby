@@ -2648,8 +2648,10 @@ name = "gobby-projects"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "futures-util",
  "gobby-core",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

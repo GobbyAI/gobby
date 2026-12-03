@@ -1,0 +1,447 @@
+//! Native USER.md parity at the Projects request boundary.
+
+use std::convert::Infallible;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::body::{Body, Bytes, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+#[cfg(unix)]
+use futures_util::StreamExt;
+use futures_util::stream;
+use gobby_core::admission::{Admission, Caller, Confinement, ObjectScope, Refusal};
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
+    PublishRefused, config_channel,
+};
+use gobby_core::route_family::RouteFamily;
+use gobby_projects::ProjectsFamily;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::sync::Notify;
+
+const USER_PATH: &str = "/api/files/user-md";
+const PROFILE: &str = "USER.md";
+#[cfg(unix)]
+const DECODED_LIMIT: usize = 1_048_576;
+const WIRE_LIMIT: usize = 6_291_470;
+
+fn create_files_root(path: &Path) {
+    fs::create_dir(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+struct NoFrames;
+
+impl FramePublisher for NoFrames {
+    fn publish_frames(&self, _: &Value, _: Vec<String>) -> Result<(), PublishRefused> {
+        Err(PublishRefused)
+    }
+}
+
+struct Fixture {
+    _directory: TempDir,
+    home: PathBuf,
+    files: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let files = home.join("files");
+        create_files_root(&files);
+        Self {
+            _directory: directory,
+            home,
+            files,
+        }
+    }
+
+    async fn local(&self) -> ProjectsFamily {
+        self.local_at(&self.files).await
+    }
+
+    async fn local_at(&self, files: &Path) -> ProjectsFamily {
+        let path = serde_json::to_string(files.to_str().unwrap()).unwrap();
+        self.start(&format!("datastore_mode: local\nfiles_home: {path}\n"))
+            .await
+    }
+
+    async fn start(&self, bootstrap: &str) -> ProjectsFamily {
+        fs::write(self.home.join("bootstrap.yaml"), bootstrap).unwrap();
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let context = FamilyContext::new(ContextParts {
+            publisher: Arc::new(NoFrames),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: None,
+            config,
+            home: self.home.clone(),
+            degraded: DegradedServices::default(),
+            config_publisher,
+            startup: None,
+            extensions: Extensions::new(),
+        });
+        let family = ProjectsFamily::new();
+        let route_family: &dyn RouteFamily<()> = &family;
+        route_family.start(&context).await.unwrap();
+        family
+    }
+}
+
+fn request(method: Method, body: Body) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(USER_PATH)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(Admission::Admitted(Caller::BreakGlass));
+    request
+}
+
+fn confine(request: &mut Request<Body>) {
+    request
+        .extensions_mut()
+        .insert(Admission::Admitted(Caller::BrowserConfined(Confinement {
+            user_id: "profile-reader".into(),
+            project_id: "3377bd53-f889-40d4-8ca0-fa24f20e8325".into(),
+            session_id: None,
+            run_id: None,
+            expires_at: i64::MAX,
+        })));
+}
+
+async fn reply(family: &dyn RouteFamily<()>, request: Request<Body>) -> (StatusCode, Value) {
+    let claimed = family
+        .route_claims()
+        .iter()
+        .any(|claim| claim.matches(request.method(), request.uri().path(), false));
+    let peer = SocketAddr::from(([127, 0, 0, 1], 0));
+    let response = family
+        .serve_claim(&(), peer, request)
+        .await
+        .expect_err("Projects must answer the native USER.md claim");
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, WIRE_LIMIT).await.unwrap();
+    if parts.status.is_success() {
+        assert!(
+            claimed,
+            "successful native USER.md response must own the route"
+        );
+    }
+    (parts.status, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn profile_body(content: &str) -> Body {
+    Body::from(json!({ "content": content }).to_string())
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn get_matches_python() {
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    fs::write(fixture.files.join(PROFILE), " \r\nhello\r\n地球\r\n ").unwrap();
+    assert_eq!(
+        reply(&family, request(Method::GET, Body::empty())).await,
+        (StatusCode::OK, json!({ "content": "hello\n地球" }))
+    );
+    fs::remove_file(fixture.files.join(PROFILE)).unwrap();
+    assert_eq!(
+        reply(&family, request(Method::GET, Body::empty())).await,
+        (StatusCode::OK, json!({ "content": "" }))
+    );
+    fs::remove_dir(&fixture.files).unwrap();
+    assert_eq!(
+        reply(&family, request(Method::GET, Body::empty())).await,
+        (
+            StatusCode::NOT_FOUND,
+            json!({ "detail": "files_home is missing" })
+        )
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn put_matches_python() {
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let profile = fixture.files.join(PROFILE);
+    let content = "é".repeat(DECODED_LIMIT / 2);
+    let (status, body) = reply(&family, request(Method::PUT, profile_body(&content))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body == json!({ "content": content }),
+        "PUT must echo the exact content"
+    );
+    assert!(
+        fs::read(&profile).unwrap() == content.as_bytes(),
+        "PUT must store the exact bytes"
+    );
+
+    let over_decoded = profile_body(&format!("{content}é"));
+    let cases = [
+        (
+            request(Method::PUT, over_decoded),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "USER.md content exceeds decoded limit",
+        ),
+        (
+            request(Method::PUT, Body::from(vec![b' '; WIRE_LIMIT + 1])),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "USER.md body exceeds wire limit",
+        ),
+        (
+            request(Method::PUT, Body::from("{")),
+            StatusCode::BAD_REQUEST,
+            "USER.md body must be JSON",
+        ),
+        (
+            request(Method::PUT, Body::from(r#"{"content":7}"#)),
+            StatusCode::BAD_REQUEST,
+            "body must be {content: string}",
+        ),
+    ];
+    for (request, status, detail) in cases {
+        assert_eq!(
+            reply(&family, request).await,
+            (status, json!({ "detail": detail }))
+        );
+        assert!(
+            fs::read(&profile).unwrap() == content.as_bytes(),
+            "refused PUT changed the profile"
+        );
+    }
+
+    let mut invalid_length = request(Method::PUT, profile_body("replacement"));
+    invalid_length
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, "invalid".parse().unwrap());
+    assert_eq!(
+        reply(&family, invalid_length).await,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({ "detail": "invalid Content-Length" })
+        )
+    );
+    assert!(
+        fs::read(&profile).unwrap() == content.as_bytes(),
+        "refused PUT changed the profile"
+    );
+}
+
+#[tokio::test]
+async fn user_remote_refuses_before_body() {
+    let fixture = Fixture::new();
+    let downstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = downstream.local_addr().unwrap();
+    let family = fixture
+        .start(&format!(
+            "datastore_mode: remote\nhub_daemon_url: http://{address}\n"
+        ))
+        .await;
+    let polls = Arc::new(AtomicUsize::new(0));
+    for (method, hop) in [
+        (Method::GET, false),
+        (Method::PUT, false),
+        (Method::PUT, true),
+    ] {
+        let body_polls = Arc::clone(&polls);
+        let body = Body::from_stream(stream::once(async move {
+            body_polls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, Infallible>(Bytes::from_static(b"malformed"))
+        }));
+        let mut request = request(method, body);
+        if hop {
+            request
+                .headers_mut()
+                .insert("x-gobby-files-proxy-hop", "1".parse().unwrap());
+        }
+        let response = tokio::select! {
+            biased;
+            _ = downstream.accept() => panic!("USER.md tried to reach the remote files owner"),
+            response = reply(&family, request) => response,
+        };
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            response,
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "detail": {
+                        "error": "remote_target",
+                        "message": "this daemon is not the files owner",
+                    },
+                })
+            )
+        );
+    }
+    assert!(!fixture.files.join(PROFILE).exists());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn storage_refusals_preserve_bytes() {
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let profile = fixture.files.join(PROFILE);
+    fs::write(&profile, "saved profile").unwrap();
+
+    let waiting = Arc::new(Notify::new());
+    let body_waiting = Arc::clone(&waiting);
+    let body = Body::from_stream(
+        stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"{\"content\":"))]).chain(
+            stream::once(async move {
+                body_waiting.notify_one();
+                std::future::pending::<Result<Bytes, Infallible>>().await
+            }),
+        ),
+    );
+    tokio::select! {
+        biased;
+        _ = waiting.notified() => {},
+        response = reply(&family, request(Method::PUT, body)) => {
+            panic!("partial upload finished before the body was cancelled: {response:?}");
+        },
+    }
+    assert_eq!(fs::read_to_string(&profile).unwrap(), "saved profile");
+
+    fs::remove_file(&profile).unwrap();
+    fs::create_dir(&profile).unwrap();
+    let sentinel = profile.join("sentinel");
+    fs::write(&sentinel, "keep me").unwrap();
+    assert_eq!(
+        reply(&family, request(Method::PUT, profile_body("replacement")))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep me");
+
+    #[cfg(unix)]
+    {
+        let other = fixture.home.join("other-files");
+        create_files_root(&other);
+        let protected = other.join(PROFILE);
+        fs::write(&protected, "outside the configured root").unwrap();
+        let alias = fixture.home.join("files-alias");
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        let alias_family = fixture.local_at(&alias).await;
+        assert_eq!(
+            reply(
+                &alias_family,
+                request(Method::PUT, profile_body("replacement"))
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            fs::read_to_string(protected).unwrap(),
+            "outside the configured root"
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(windows)]
+async fn storage_refusals_preserve_bytes() {
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let profile = fixture.files.join(PROFILE);
+    fs::write(&profile, "saved profile").unwrap();
+    assert_eq!(
+        reply(&family, request(Method::GET, Body::empty())).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        reply(&family, request(Method::PUT, profile_body("replacement")))
+            .await
+            .0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(fs::read_to_string(profile).unwrap(), "saved profile");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn confined_user_document_get_is_served() {
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let routes: &dyn RouteFamily<()> = &family;
+    let profile = "visible to the confined browser";
+    fs::write(fixture.files.join(PROFILE), profile).unwrap();
+    assert_eq!(
+        routes
+            .browser_scope()
+            .unwrap()
+            .object_scope(&Method::GET, USER_PATH),
+        Some(ObjectScope::ProjectSelector)
+    );
+    let mut request = request(Method::GET, Body::empty());
+    confine(&mut request);
+    assert_eq!(
+        reply(routes, request).await,
+        (StatusCode::OK, json!({ "content": profile }))
+    );
+}
+
+#[tokio::test]
+async fn confined_non_get_refuses_before_mutation() {
+    let fixture = Fixture::new();
+    let family = fixture.local().await;
+    let routes: &dyn RouteFamily<()> = &family;
+    let profile = fixture.files.join(PROFILE);
+    fs::write(&profile, "saved profile").unwrap();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let body_polls = Arc::clone(&polls);
+    let mut request = request(
+        Method::PUT,
+        Body::from_stream(stream::once(async move {
+            body_polls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, Infallible>(Bytes::from_static(br#"{"content":"replacement"}"#))
+        })),
+    );
+    confine(&mut request);
+    // Apply the same family scope decision the front door uses before dispatch.
+    let scope = routes
+        .browser_scope()
+        .unwrap()
+        .object_scope(request.method(), request.uri().path());
+    let response = if scope == Some(ObjectScope::Refuse) {
+        let response =
+            Refusal::new(StatusCode::FORBIDDEN, Some("browser_route_forbidden")).into_response();
+        let bytes = to_bytes(response.into_body(), WIRE_LIMIT).await.unwrap();
+        (
+            StatusCode::FORBIDDEN,
+            serde_json::from_slice(&bytes).unwrap(),
+        )
+    } else {
+        reply(routes, request).await
+    };
+    assert_eq!(
+        response,
+        (
+            StatusCode::FORBIDDEN,
+            json!({
+                "code": "browser_route_forbidden", "error": "Request rejected",
+            })
+        )
+    );
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+    assert_eq!(fs::read_to_string(profile).unwrap(), "saved profile");
+}
