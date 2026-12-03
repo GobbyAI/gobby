@@ -19,6 +19,7 @@
 //! Errors, returned values and the crate's captured logs are checked for credential material
 //! before any is printed, and failure messages print no bootstrap or grant bytes.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
@@ -28,9 +29,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, ensure};
 use gobby_runtime::managed::{
-    Bootstrap, GrantSigning, IssueRequest, ManagedCredential, ManagedCredentials, NoProbe,
-    OwnerKind, ProbeFuture, ReuseRequest, RotationContext, RotationError, RotationPoint,
-    RotationProbe, materialize_bootstrap, scoped_dsn, write_grant_file,
+    Bootstrap, GrantSigning, IssueRequest, MaintenanceRequest, ManagedCredential,
+    ManagedCredentials, NoProbe, OwnerKind, ProbeFuture, ReuseRequest, RotationContext,
+    RotationError, RotationPoint, RotationProbe, materialize_bootstrap, scoped_dsn,
+    write_grant_file,
 };
 use serde_json::Value;
 use tokio_postgres::Client;
@@ -504,6 +506,10 @@ struct Capture;
 
 static CAPTURE: Capture = Capture;
 static RECORDS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+/// What `tokio_postgres` sent, in order: each statement it prepared and each batch, which is how
+/// it opens and ends a transaction. Its records of executed statements hold parameters, such as
+/// a role's password, and are never kept.
+static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 impl log::Log for Capture {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
@@ -515,6 +521,16 @@ impl log::Log for Capture {
             && let Ok(mut records) = RECORDS.lock()
         {
             records.push((record.level(), format!("{}", record.args())));
+        }
+        if record.target().starts_with("tokio_postgres") {
+            let message = format!("{}", record.args());
+            if ["preparing query ", "executing statement batch: "]
+                .iter()
+                .any(|kind| message.starts_with(kind))
+                && let Ok(mut statements) = STATEMENTS.lock()
+            {
+                statements.push(message);
+            }
         }
     }
 
@@ -2073,6 +2089,109 @@ async fn post_rename_dir_fsync_failure_counts_as_success() -> Result<()> {
         assert_eq!(grant["deployment"]["token"], DEPLOYMENT, "grant deployment");
         assert_eq!(grant["deployment"]["fencing_epoch"], EPOCH, "grant epoch");
         assert_eq!(mode(&path)?, 0o600, "grant mode");
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// The write boundary (R50)
+
+/// The functions that write managed credentials.
+const WRITERS: [&str; 9] = [
+    "cancel_principal_rotation",
+    "force_revoke_principal",
+    "heartbeat_daemon",
+    "issue_maintenance_principal",
+    "issue_principal",
+    "issue_tool_principal",
+    "release_forced_revocation",
+    "revoke_principal",
+    "rotate_principal_if_generation",
+];
+
+/// Every managed write runs in a transaction of its own, as Python's `fetchone` commits each one.
+/// The daemon's lease fence is checked where the pool opens a transaction, so a write on a raw
+/// checkout would go around it.
+#[tokio::test]
+async fn every_managed_write_has_its_own_transaction() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        log_mark();
+        issue_first(&fixture, owner).await?;
+        // A failure after the successor exists also revokes it and cancels the rotation.
+        let probe = Probe::failing(&[RotationPoint::Materialize]);
+        let context = RotationContext {
+            signing: None,
+            probe: &probe,
+        };
+        let _ = fixture
+            .manager
+            .rotate_if_generation(owner.run, 1, SystemTime::now(), expiry(50), &context)
+            .await;
+        let _ = fixture.manager.force_revoke(owner.run).await;
+        let _ = fixture.manager.release_forced_revocation(owner.run).await;
+        // The hub may refuse these two: the transaction is the point.
+        let _ = fixture
+            .manager
+            .issue(IssueRequest {
+                managed_execution_id: Uuid::new_v4(),
+                owner_kind: OwnerKind::ToolChat,
+                session_id: owner.session,
+                agent_run_id: None,
+                expires_at: expiry(30),
+                requested_project_path: None,
+            })
+            .await;
+        let _ = fixture
+            .manager
+            .issue_maintenance(MaintenanceRequest {
+                managed_execution_id: Uuid::new_v4(),
+                project_id: fixture.project,
+                expires_at: expiry(30),
+                code_overlay_project_id: None,
+            })
+            .await;
+
+        let statements = STATEMENTS
+            .lock()
+            .map_or_else(|_| Vec::new(), |statements| statements.clone());
+        let mut seen = BTreeSet::new();
+        let mut outside = BTreeSet::new();
+        // Writes since the open transaction began; `None` outside one.
+        let mut open: Option<usize> = None;
+        for statement in &statements {
+            if let Some(batch) = statement.strip_prefix("executing statement batch: ") {
+                open = batch.starts_with("START TRANSACTION").then_some(0);
+                continue;
+            }
+            let Some(writer) = WRITERS
+                .iter()
+                .find(|writer| statement.contains(&format!(".{writer}(")))
+            else {
+                continue;
+            };
+            seen.insert(*writer);
+            match &mut open {
+                Some(writes) => {
+                    *writes += 1;
+                    assert_eq!(
+                        *writes, 1,
+                        "{writer} shares a transaction with another write"
+                    );
+                }
+                None => {
+                    outside.insert(*writer);
+                }
+            }
+        }
+        assert_eq!(seen, BTreeSet::from(WRITERS), "every writer ran");
+        assert_eq!(
+            outside,
+            BTreeSet::new(),
+            "these writes ran outside a transaction"
+        );
         Ok(())
     })
     .await
