@@ -840,7 +840,7 @@ impl NativeWs {
                     registry,
                     verified: None,
                 };
-                self.pump(&mut relay, claims).await;
+                self.pump(&mut relay, claims, Vec::new()).await;
             }
         }
         self.release(&captured.generation, id);

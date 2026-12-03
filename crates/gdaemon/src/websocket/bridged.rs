@@ -3,14 +3,14 @@
 use std::future::pending;
 use std::sync::Arc;
 
-use futures_util::StreamExt;
 use futures_util::future::FusedFuture;
+use futures_util::{StreamExt, stream};
 use gobby_core::family::websocket::WsFrame;
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-use crate::websocket::broker::Batch;
+use crate::websocket::broker::{Batch, MAX_QUEUED_BATCHES, MAX_QUEUED_BYTES};
 use crate::websocket::connection::Connection;
 use crate::websocket::dispatch::{Claims, Verified};
 use crate::websocket::registry::WsRegistry;
@@ -34,7 +34,7 @@ impl NativeWs {
                 pending::<()>(),
                 move |relay, scheduler, greeting| {
                     Box::pin(async move {
-                        let Some(welcome) = self.welcome(relay).await else {
+                        let Some((welcome, early_frames)) = self.welcome(relay).await else {
                             return;
                         };
                         if !greeting.send(welcome).await {
@@ -50,7 +50,7 @@ impl NativeWs {
                                 connection: context,
                             }),
                         };
-                        self.pump(relay, claims).await;
+                        self.pump(relay, claims, early_frames).await;
                     })
                 },
                 |relay| {
@@ -83,13 +83,42 @@ impl NativeWs {
 
     /// Reads the leg's first application frame. Any earlier end of either side is
     /// handled as the relay handles it and yields none.
-    async fn welcome(&self, relay: &mut Relay) -> Option<WsFrame> {
+    async fn welcome(&self, relay: &mut Relay) -> Option<(WsFrame, Vec<Message>)> {
         let broker = &self.inner.broker;
+        let mut early_frames = Vec::new();
+        let mut early_bytes = 0usize;
         loop {
             tokio::select! {
+                message = relay.public.next() => {
+                    let close = match message {
+                        Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => {
+                            early_bytes = early_bytes.saturating_add(frame.len());
+                            if early_frames.len() < MAX_QUEUED_BATCHES && early_bytes <= MAX_QUEUED_BYTES {
+                                early_frames.push(frame);
+                                continue;
+                            }
+                            broker.retire_overflow(&relay.registration)
+                        }
+                        Some(Ok(Message::Close(frame))) => {
+                            broker.disconnect(&relay.registration);
+                            frame.unwrap_or_else(|| close_frame(CloseCode::Error, ""))
+                        }
+                        Some(Err(WsError::Capacity(_))) => {
+                            broker.retire_with(&relay.registration, CloseCode::Size, TOO_BIG);
+                            close_frame(CloseCode::Size, TOO_BIG)
+                        }
+                        Some(Ok(_)) => continue,
+                        Some(Err(_)) | None => {
+                            broker.disconnect(&relay.registration);
+                            close_frame(CloseCode::Error, "")
+                        }
+                    };
+                    close_leg(&mut relay.leg_tx, close).await;
+                    return None;
+                }
                 message = relay.leg_rx.next() => match message {
-                    Some(Ok(Message::Text(text))) => return Some(WsFrame::Text(text.as_str().to_owned())),
-                    Some(Ok(Message::Binary(bytes))) => return Some(WsFrame::Binary(bytes.to_vec())),
+                    Some(Ok(Message::Text(text))) => return Some((WsFrame::Text(text.as_str().to_owned()), early_frames)),
+                    Some(Ok(Message::Binary(bytes))) => return Some((WsFrame::Binary(bytes.to_vec()), early_frames)),
                     Some(Ok(Message::Close(frame))) => {
                         let frame = frame.unwrap_or_else(|| close_frame(CloseCode::Error, ""));
                         broker.close(&relay.registration, frame);
@@ -119,7 +148,12 @@ impl NativeWs {
     /// family registered. Every exit path either closes or retires the registration
     /// itself. None of them calls `disconnect` after an ordered close, which would drop
     /// the queued close frame ahead of the broker's retirement.
-    pub(super) async fn pump(&self, relay: &mut Relay, mut claims: Claims<'_>) {
+    pub(super) async fn pump(
+        &self,
+        relay: &mut Relay,
+        mut claims: Claims<'_>,
+        early_frames: Vec<Message>,
+    ) {
         let Relay {
             registration,
             public,
@@ -129,6 +163,7 @@ impl NativeWs {
             stop,
             done,
         } = relay;
+        let mut public = stream::iter(early_frames.into_iter().map(Ok)).chain(public);
         let broker = &self.inner.broker;
         let mut keepalive = Keepalive::new(*settings);
         loop {

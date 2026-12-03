@@ -91,6 +91,9 @@ message is `Browser message refused`. Invalid JSON and non-object input keep the
 broker's validation errors.
 
 Browser broadcasts become eligible after the welcome enters the writer queue.
+While a verified bridge awaits the private welcome, it observes public Close
+and EOF. It holds early application frames within the existing socket queue
+limits and replays them in order after the welcome write and connect hooks.
 Connect hooks run after the welcome frame's write receipt. An admitted connection
 runs disconnect hooks once, including after a failed welcome write. A refused
 upgrade never enters that lifecycle. On-loop handlers finish before the next

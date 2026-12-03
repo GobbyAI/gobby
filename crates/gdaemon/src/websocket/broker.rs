@@ -189,12 +189,19 @@ enum Retirement {
     Closed(CloseFrame),
 }
 
+fn overflow_frame() -> CloseFrame {
+    CloseFrame {
+        code: CloseCode::Error,
+        reason: Utf8Bytes::from_static("Broadcast queue overflow"),
+    }
+}
+
 impl Retirement {
     /// Close frame for a peer that may still read it; a disconnected peer
     /// gets none.
     fn close_frame(&self) -> Option<CloseFrame> {
         let (code, reason) = match self {
-            Self::Overflow => (CloseCode::Error, "Broadcast queue overflow"),
+            Self::Overflow => return Some(overflow_frame()),
             Self::SendTimeout => (CloseCode::Error, "Broadcast send timed out"),
             Self::Disconnected => return None,
             Self::Closed(frame) => return Some(frame.clone()),
@@ -537,6 +544,12 @@ impl BroadcastBroker {
             None,
             false,
         );
+    }
+
+    /// Retires the public socket and returns the same overflow close for its private leg.
+    pub(super) fn retire_overflow(&self, registration: &Registration) -> CloseFrame {
+        self.retire_registration(registration, Retirement::Overflow);
+        overflow_frame()
     }
 
     /// Retires `registration` now, with a close frame that skips the queue.

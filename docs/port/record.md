@@ -2709,6 +2709,8 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - C10 unconfined malformed types (ruling `edac421d`). The broker retains `Message type must be a string`. Python gives `Unknown message type: None` for missing or null, uses the value for other hashable types, and answers `Internal server error` if dispatch lookup raises on an unhashable type. A confined object with a missing, non-string or disallowed type receives `Browser message refused` on both transports.
 - C10 malformed encodings and numbers (ruling `48ef863c-9392-47cb-9e00-bd3606024b21`). A binary decode exception reaches Python's generic `Internal server error` response. Python's `surrogatepass` can also decode lone UTF-16/32 surrogates and then lets JSON parsing decide. Rust replies `Invalid JSON format` for undecodable binary, including a lone surrogate, and the socket can still answer ping. Python's `json.loads` accepts `NaN` and `Infinity`, including in otherwise valid ping objects, which can receive pong. Rust's broker replies `Invalid JSON format` for those non-JSON numbers.
 
+- Pre-welcome input. Python starts reading application frames after its welcome and reconnect replay (`src/gobby/servers/websocket/server.py:392-413`, excerpt `03257e66ac22433f81538a344678ddabb8768249474a3be763fedc98dd428a91`). The verified Rust bridge observes public Close and EOF while awaiting the private welcome. It holds early frames within the existing queue limits and replays them after the welcome write and connect hooks. Overflow uses the existing queue close (ruling `47d4f8b6-a5af-41c2-a218-e85a7812f9b5`).
+
 <!-- gport:end debt:SEAM-WS -->
 
 ### GW-1: GW-1: native /mcp gateway with per-tool routing
