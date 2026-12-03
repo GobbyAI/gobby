@@ -25,6 +25,10 @@ use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
 use crate::admin_lifecycle::AdminLifecycleFamily;
 use crate::startup::family::StartupProgressFamily;
 
+#[cfg(all(test, unix))]
+#[path = "registry/tests.rs"]
+mod tests;
+
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
@@ -76,6 +80,10 @@ pub fn selectable(
     home: &Path,
 ) -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
     let mut families = FAMILIES.to_vec();
+    #[cfg(all(test, unix))]
+    if std::env::var_os(tests::CHILD).is_some() {
+        families.push(&tests::WorkerOpsProbe);
+    }
     if let Some(pool) = pool {
         let runtime: &'static RuntimeFamily = Box::leak(Box::new(RuntimeFamily::new(
             Arc::clone(pool),
