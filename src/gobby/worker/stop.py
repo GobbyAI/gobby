@@ -32,7 +32,7 @@ SHUTDOWN_ENTRY: Final = "worker stop: shutdown entry"
 FRAME_WAIT_SECONDS: Final = 1.0
 # How often the stop checks the runner's shutdown flag, as run_daemon's wait loop does.
 REQUEST_POLL_SECONDS: Final = 0.5
-# The intent marker's source when the channel ends with no stop requested.
+# The logged source when the channel ends with no stop requested.
 CHANNEL_EOF_SOURCE: Final = "worker_channel_eof"
 
 
@@ -104,11 +104,11 @@ async def settle_stop(runner: object, *, channel_ended: bool = False) -> None:
 
     A requested stop runs to its end. A request is the event or the runner's shutdown flag,
     which an HTTP stop sets before the stop's poll sees it. ``channel_ended`` means the serve
-    loop ended on its own (end of stream, a broken frame or a lost peer), not by a cancel. The
-    channel is the worker's only notice that gdaemon has gone, so an unrequested end runs the
-    same stop, as Python mode's supervisor watcher does on end of stream: a STOP intent, then
-    ``request_shutdown``, then the shutdown sequence with its child reap and existing budget.
-    An unrequested stop under a cancel is cancelled.
+    loop ended on its own (end of stream, a broken frame or a lost peer), not by a cancel. An
+    unrequested end runs the same stop locally: it logs the source, calls ``request_shutdown``
+    and runs the shutdown sequence with its child reap and existing budget. It writes no shared
+    intent marker, because the end does not prove gdaemon died. An unrequested stop under a
+    cancel is cancelled.
     """
     state = _state(runner)
     task = state.task
@@ -117,12 +117,14 @@ async def settle_stop(runner: object, *, channel_ended: bool = False) -> None:
     if getattr(runner, "_shutdown_requested", False):
         state.event.set()
     if not state.event.is_set() and channel_ended:
-        from gobby.shutdown_intent import ShutdownIntent, write_shutdown_intent
+        from gobby.shutdown_intent import ShutdownIntent
 
         target: Any = runner
-        # The writer logs a failed write; the marker is a record, so the stop runs without it.
-        with contextlib.suppress(OSError):
-            write_shutdown_intent(CHANNEL_EOF_SOURCE, ShutdownIntent.STOP)
+        # A channel end does not prove gdaemon died, so the stop stays local: the shared intent
+        # marker belongs to the supervisor, whose crash handling decides what follows.
+        logger.warning(
+            "worker stop: %s with no stop requested; stopping locally", CHANNEL_EOF_SOURCE
+        )
         target.request_shutdown(ShutdownIntent.STOP)
         state.event.set()
     if not state.event.is_set():
