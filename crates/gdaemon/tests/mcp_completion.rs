@@ -84,6 +84,8 @@ struct Script {
     leases: AtomicUsize,
     /// The session and project each handler call was given.
     handed: Mutex<Vec<(Option<String>, Option<String>)>>,
+    /// The principal each handler call was given.
+    principals: Mutex<Vec<Option<String>>>,
 }
 
 impl Script {
@@ -109,6 +111,10 @@ impl Script {
 
     fn handed(&self) -> Vec<(Option<String>, Option<String>)> {
         self.handed.lock().expect("the handed pairs").clone()
+    }
+
+    fn principals(&self) -> Vec<Option<String>> {
+        self.principals.lock().expect("the principals").clone()
     }
 }
 
@@ -205,6 +211,11 @@ impl FixtureFamily {
             .lock()
             .expect("the handed pairs")
             .push((ctx.session_id.clone(), ctx.project_id.clone()));
+        script
+            .principals
+            .lock()
+            .expect("the principals")
+            .push(ctx.principal.clone());
     }
 }
 
@@ -750,6 +761,20 @@ fn an_in_process_call_carries_a_daemon_owned_scope_takes_no_op_and_never_offload
             0,
         )
     );
+}
+
+/// An in-process call is daemon-owned work, so its handler is given no principal, even when
+/// an API key launched the step.
+#[test]
+fn an_in_process_call_gives_its_handler_no_principal() {
+    let hub = Hub::start();
+    let principals = hub.runtime.block_on(async {
+        let worker = Worker::new([]);
+        let gateway = Gateway::new(&worker, &hub.pool, None);
+        gateway.in_process("large_tool").await;
+        gateway.script.principals()
+    });
+    assert_eq!(principals, [None]);
 }
 
 /// An in-process call whose handler reports another session answers

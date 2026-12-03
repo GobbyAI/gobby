@@ -20,7 +20,7 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver};
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
-use gobby_daemon::mcp::authority::EffectAuthority;
+use gobby_daemon::mcp::authority::{DaemonOwnedAuthority, EffectAuthority};
 use gobby_daemon::mcp::dispatch::CallContext;
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
@@ -155,9 +155,18 @@ impl CallerSessions for Sessions {
             if reference != CALLER_REF || project.is_some_and(|project| project != CALLER_PROJECT) {
                 return None;
             }
+            let context = CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into()));
+            // No request yields daemon-owned execution; its authority is built as the
+            // daemon builds it.
+            if let Some(owned) = self
+                .as_caller
+                .as_ref()
+                .and_then(DaemonOwnedAuthority::from_caller)
+            {
+                return Some(context.with_authority(EffectAuthority::daemon_owned(owned)));
+            }
             let substituted = self.as_caller.as_ref().map(verified_parts);
             let verified = substituted.as_ref().unwrap_or(inbound);
-            let context = CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into()));
             Some(
                 match EffectAuthority::from_verified(verified, &self.pool).await {
                     Ok(authority) => context.with_authority(authority),
@@ -591,10 +600,11 @@ fn a_native_handler_sees_the_operator_for_an_api_key_and_a_class_a_cookie() {
     });
 }
 
-/// Every other authority keeps the principal it had. An agent bearer's call reaches the
-/// Native handler with none. A confined browser session has no outbound form, so it carries
-/// no authority, the allow authorizes nothing and no handler runs. `/mcp` relays both
-/// classes before any resolution, so each is substituted at the caller-session resolver.
+/// Every other authority keeps the principal it had. An agent bearer's call and daemon-owned
+/// work each reach the Native handler with none. A confined browser session has no outbound
+/// form, so it carries no authority, the allow authorizes nothing and no handler runs.
+/// `/mcp` relays the agent and confined classes before any resolution, and no request
+/// yields daemon-owned work, so each is substituted at the caller-session resolver.
 #[tokio::test]
 async fn every_other_authority_keeps_no_principal() {
     let agent = Caller::Agent(AgentClaims {
@@ -620,6 +630,26 @@ async fn every_other_authority_keeps_no_principal() {
     assert_eq!(by_agent.echo().await["isError"], false);
     by_agent.assert_effects(1, 1, &[]);
     assert_eq!(by_agent.principals(), vec![None]);
+
+    // Daemon-owned work launched by an API key is still not the operator.
+    let launcher = Caller::ApiKey {
+        user_id: "user-1".into(),
+        machine_id: "machine-1".into(),
+        key_id: KEY.into(),
+    };
+    let owned = Caller::daemon_owned(Some(&launcher), None, Some("fixture-pipeline".into()));
+    let by_owned = Fixture::with(
+        GatewayMount::Native,
+        allow(),
+        Door {
+            as_caller: Some(owned),
+            ..Door::default()
+        },
+    )
+    .await;
+    assert_eq!(by_owned.echo().await["isError"], false);
+    by_owned.assert_effects(1, 1, &[]);
+    assert_eq!(by_owned.principals(), vec![None]);
 
     let confined = Caller::BrowserConfined(Confinement {
         user_id: CLASS_A_USER.into(),
