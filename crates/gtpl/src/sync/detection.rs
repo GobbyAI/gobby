@@ -4,6 +4,8 @@ use std::path::Path;
 
 use gobby_core::postgres_pool::Pool;
 
+use super::detection_toml;
+
 /// One candidate from the bundled detection directory scan.
 pub struct DetectionFile<'a> {
     pub relative_path: &'a Path,
@@ -28,6 +30,7 @@ pub async fn sync_bundled_detection_manifests(
 }
 
 /// Validate and save a user-owned manifest, returning its provider ID.
-pub async fn save_user_detection_manifest(_pool: &Pool, _contents: &str) -> Result<String, String> {
+pub async fn save_user_detection_manifest(_pool: &Pool, contents: &str) -> Result<String, String> {
+    detection_toml::check_python_dialect(contents)?;
     Ok(String::new())
 }

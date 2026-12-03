@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod detection;
+mod detection_toml;
 mod pipeline_store;
 pub mod pipelines;
 pub mod prompts;
