@@ -13,7 +13,7 @@ use axum::{
     response::IntoResponse,
 };
 use futures_util::{Sink, SinkExt, StreamExt};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{sync::oneshot, time::Instant};
@@ -195,16 +195,22 @@ fn persist_heartbeat(
     tokio::spawn(async move {
         nodes
             .registry
+            // Detached from any request: it runs under the serve pool's binding at its start,
+            // so a channel outliving its lifetime is refused until the next one rebinds.
             .persist(machine, connection, async {
-                let client = nodes.db.get().await?;
-                client
-                    .execute(
-                        "UPDATE machines SET last_heartbeat_at=now(),node_version=$2 \
-                 WHERE id=$1::text::uuid",
-                        &[&machine.to_string(), &version],
-                    )
-                    .await?;
-                Ok(())
+                nodes
+                    .db
+                    .transaction(None, async |txn| {
+                        txn.execute(
+                            "UPDATE machines SET last_heartbeat_at=now(),node_version=$2 \
+                     WHERE id=$1::text::uuid",
+                            &[&machine.to_string(), &version],
+                        )
+                        .await
+                        .map(drop)
+                    })
+                    .await
+                    .map_err(|error: TransactionError| anyhow::Error::from(error))
             })
             .await
     })

@@ -21,13 +21,12 @@ use gobby_core::grant::{
     MACHINE_HEADER, PostgresCapability, PrincipalKind, deployment_token, expected_schema_identity,
 };
 use gobby_core::machine::read_machine_id_from_home;
-use gobby_core::postgres_pool::{Pool, quote_identifier};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError, quote_identifier};
 use gobby_core::schema::auth_schema_for;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::Deserialize;
 use serde_json::json;
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 use url::Url;
 use uuid::Uuid;
@@ -258,26 +257,84 @@ struct Issued {
     password: String,
 }
 
-/// Python's `issue_grant_postgres` for an interactive principal: heartbeat, then one
-/// transaction that issues or reuses the principal and stores or opens its sealed
-/// password. The advisory lock the issuer takes is held until the material is stored.
+/// A failure inside the issuance transaction: an answer already shaped, or the guarded
+/// transaction's own failure (its fence, checkout or commit).
+enum IssueError {
+    Answer(Box<Response<Body>>),
+    Transaction(TransactionError),
+}
+
+impl From<TransactionError> for IssueError {
+    fn from(error: TransactionError) -> Self {
+        Self::Transaction(error)
+    }
+}
+
+impl From<Box<Response<Body>>> for IssueError {
+    fn from(answer: Box<Response<Body>>) -> Self {
+        Self::Answer(answer)
+    }
+}
+
+impl From<Response<Body>> for IssueError {
+    fn from(answer: Response<Body>) -> Self {
+        Self::Answer(Box::new(answer))
+    }
+}
+
+impl IssueError {
+    /// A statement's server error in the issuer's own terms; any other failure is a
+    /// credential failure.
+    fn issuer(error: TransactionError) -> Self {
+        match error {
+            TransactionError::Server(error) => credential_error(error).into(),
+            _ => credential_failed().into(),
+        }
+    }
+
+    fn into_answer(self) -> Box<Response<Body>> {
+        match self {
+            Self::Answer(answer) => answer,
+            Self::Transaction(
+                TransactionError::Server(error) | TransactionError::IndeterminateCommit(error),
+            ) => Box::new(credential_error(error)),
+            Self::Transaction(_) => Box::new(credential_failed()),
+        }
+    }
+}
+
+/// Python's `issue_grant_postgres` for an interactive principal: heartbeat, then issue or
+/// reuse the principal and store or open its sealed password, all in one guarded transaction
+/// under the lease lifetime's write fence. The advisory lock the issuer takes is held until
+/// the material is stored.
 async fn issue_principal(
     pool: &Pool,
     store: &SecretStore,
     principal: &Principal<'_>,
     fresh: String,
 ) -> Result<Issued, Box<Response<Body>>> {
-    let mut client = pool.get().await.map_err(|_| credential_failed())?;
-    let auth = auth_schema(&client).await?;
-    client
+    // Sealing may first create the key material on its own checkout; that happens here,
+    // before the issuance transaction holds one.
+    store.ensure_ready().await.map_err(secret_failure)?;
+    pool.transaction(None, async |transaction| {
+        issue_in(transaction, store, principal, fresh).await
+    })
+    .await
+    .map_err(IssueError::into_answer)
+}
+
+async fn issue_in(
+    transaction: &Transaction<'_>,
+    store: &SecretStore,
+    principal: &Principal<'_>,
+    fresh: String,
+) -> Result<Issued, IssueError> {
+    let auth = auth_schema(transaction).await?;
+    transaction
         .execute(
             &format!("SELECT {auth}.heartbeat_daemon($1::text::uuid, interval '2 minutes')"),
             &[&principal.machine.to_string()],
         )
-        .await
-        .map_err(|_| credential_failed())?;
-    let transaction = client
-        .transaction()
         .await
         .map_err(|_| credential_failed())?;
     let machine = principal.machine.to_string();
@@ -302,7 +359,7 @@ async fn issue_principal(
             ],
         )
         .await
-        .map_err(credential_error)?;
+        .map_err(IssueError::issuer)?;
     let role_name: String = row.try_get(0).map_err(internal)?;
     let generation: i32 = row.try_get(1).map_err(internal)?;
     let reused: bool = row.try_get(2).map_err(internal)?;
@@ -317,7 +374,7 @@ async fn issue_principal(
                 &[&principal.token, &machine, &project, &generation],
             )
             .await
-            .map_err(credential_error)?;
+            .map_err(IssueError::issuer)?;
         let ciphertext: String = row.try_get(0).map_err(internal)?;
         let opened = store
             .open_sealed(&ciphertext, aad.as_bytes())
@@ -345,15 +402,14 @@ async fn issue_principal(
                 ],
             )
             .await
-            .map_err(credential_error)?
+            .map_err(IssueError::issuer)?
             .try_get(0)
             .map_err(internal)?;
         if !stored {
-            return Err(Box::new(credential_failed()));
+            return Err(credential_failed().into());
         }
         fresh
     };
-    transaction.commit().await.map_err(credential_error)?;
     Ok(Issued {
         role_name,
         generation,
@@ -361,8 +417,8 @@ async fn issue_principal(
     })
 }
 
-async fn auth_schema(client: &Client) -> Result<String, Box<Response<Body>>> {
-    let row = client
+async fn auth_schema(transaction: &Transaction<'_>) -> Result<String, Box<Response<Body>>> {
+    let row = transaction
         .query_one("SELECT current_schema()::text", &[])
         .await
         .map_err(|_| credential_failed())?;

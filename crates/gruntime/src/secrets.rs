@@ -10,7 +10,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use fernet::Fernet;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use openssl::md::Md;
 use openssl::pkey::Id;
 use openssl::pkey_ctx::PkeyCtx;
@@ -208,16 +208,19 @@ impl SecretStore {
         let wrapped = Fernet::new(&kek)
             .ok_or(SecretError::Unavailable)?
             .encrypt(dek.as_bytes());
-        let client = self.pool.get().await.map_err(database)?;
-        let inserted = client
-            .query_opt(
-                "INSERT INTO secret_key_material (id, wrapped_dek, kek_posture) \
-                 VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id",
-                &[&KEY_MATERIAL_ID, &wrapped, &POSTURE_KEY_FILE],
-            )
+        // A write: it runs under the lease lifetime's write fence.
+        let inserted = self
+            .pool
+            .transaction(None, async |txn| {
+                txn.query_opt(
+                    "INSERT INTO secret_key_material (id, wrapped_dek, kek_posture) \
+                     VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id",
+                    &[&KEY_MATERIAL_ID, &wrapped, &POSTURE_KEY_FILE],
+                )
+                .await
+            })
             .await
-            .map_err(database)?;
-        drop(client);
+            .map_err(|error: TransactionError| database(error))?;
         if inserted.is_some() {
             return Ok(dek);
         }
