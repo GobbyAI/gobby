@@ -40,7 +40,7 @@ const AGENT_RUN_HEADER: &str = "x-gobby-agent-run-id";
 const MANAGED_EXECUTION_HEADER: &str = "x-gobby-managed-execution-id";
 
 /// Python's `LIVE_SESSION_STATUSES`.
-const LIVE_SESSION_STATUSES: [&str; 8] = [
+pub(crate) const LIVE_SESSION_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",
@@ -52,7 +52,7 @@ const LIVE_SESSION_STATUSES: [&str; 8] = [
 ];
 
 /// Python's `ACTIVE_AGENT_RUN_STATUSES`.
-const ACTIVE_AGENT_RUN_STATUSES: [&str; 3] = ["queued", "pending", "running"];
+pub(crate) const ACTIVE_AGENT_RUN_STATUSES: [&str; 3] = ["queued", "pending", "running"];
 
 /// The deadline on each hub read, as the front door's API key resolver uses. A read that
 /// passes it reads as a failing query.
@@ -291,7 +291,7 @@ async fn bounded<T>(read: impl Future<Output = anyhow::Result<T>>) -> anyhow::Re
 
 /// Whether the one-row `status` that `sql` reads for `id` is one of `statuses`. A missing
 /// row or a NULL status is not.
-async fn status_in(
+pub(crate) async fn status_in(
     client: &Client,
     sql: &str,
     id: &str,
@@ -307,7 +307,7 @@ async fn status_in(
 
 /// Whether the managed execution's principal can log in, through the hub's own
 /// `managed_execution_is_login_capable` in the auth schema that serves this hub.
-async fn login_capable(client: &Client, execution_id: &str) -> anyhow::Result<bool> {
+pub(crate) async fn login_capable(client: &Client, execution_id: &str) -> anyhow::Result<bool> {
     let schema: String = client
         .query_one("SELECT current_schema()::text", &[])
         .await?
