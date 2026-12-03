@@ -5,6 +5,8 @@ mod expression;
 pub mod jobs;
 pub mod model;
 pub mod output_files;
+#[cfg(test)]
+mod output_json;
 pub mod runs;
 pub mod schedule;
 pub mod scheduler;
