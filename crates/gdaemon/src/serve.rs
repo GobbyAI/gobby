@@ -336,7 +336,9 @@ where
             Arc::clone(&auth),
             form,
         );
-        let registry = gobby_core::mcp::ToolRegistry::new(Vec::new())?;
+        let registry = mcp::registry_hook::production_registry(&mcp::registry_hook::ServeDeps {
+            pool: Arc::clone(&pool),
+        })?;
         let compiled = BackendTable::compiled_default(&registry);
         let table = BackendTable::new(
             compiled.entries().map(|(key, backend)| (key.clone(), backend)),
