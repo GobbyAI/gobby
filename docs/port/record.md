@@ -3771,6 +3771,7 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:MEM-1 -->
+- Divergence (MEM-1, malformed JSON bodies on the memory write routes): the native routes answer a JSON syntax error with FastAPI's status 422, `type` `json_invalid` and `msg` `JSON decode error`, but `ctx.error` is always `Invalid JSON`, where Python gives the decoder's own reason, and `loc` holds the character offset where `serde_json` stopped, which can differ from Python's (an unterminated string is located at its end, not its start). `serde_json` also refuses `NaN`, `Infinity`, lone surrogate escapes, numbers beyond a double's range and nesting deeper than 128, which `json.loads` accepts, so those bodies get this 422 before field validation. Undecodable bytes get Python's 400. Accepted for now by the coordinator (`45088009-d977-4da9-a6b0-c42768f94d93`) so that the crate gains no second JSON parser; a shared FastAPI-compatible parser would close it.
 <!-- gport:end debt:MEM-1 -->
 
 ### MEM-2: Memory 2: knowledge graph, index maintenance and reclustering

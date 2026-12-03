@@ -323,10 +323,20 @@ impl Fields {
         if bytes.is_empty() {
             return Ok(None);
         }
-        let body = if is_json(headers) {
-            serde_json::from_slice(bytes).map_err(|cause| {
+        // A body is parsed only when its declared type is JSON, as FastAPI's strict mode requires.
+        let is_json = headers
+            .get(CONTENT_TYPE)
+            .is_some_and(|value| admission::json_media_type(value.as_bytes()));
+        let body = if is_json {
+            let text = admission::json_text(bytes).ok_or_else(|| {
+                error(
+                    StatusCode::BAD_REQUEST,
+                    "There was an error parsing the body",
+                )
+            })?;
+            serde_json::from_str(&text).map_err(|cause| {
                 unprocessable(vec![json!({
-                    "type": "json_invalid", "loc": ["body", cause.column().saturating_sub(1)],
+                    "type": "json_invalid", "loc": ["body", error_position(&text, &cause)],
                     "msg": "JSON decode error", "input": {}, "ctx": {"error": "Invalid JSON"}
                 })])
             })?
@@ -557,22 +567,18 @@ impl Fields {
     }
 }
 
-/// A body without a content type is read as JSON. Any other declared type is not.
-fn is_json(headers: &HeaderMap) -> bool {
-    let Some(value) = headers.get(CONTENT_TYPE) else {
-        return true;
-    };
-    let essence = value
-        .to_str()
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    essence
-        .strip_prefix("application/")
-        .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
+/// The character offset in the document where serde_json stopped. Python can stop elsewhere,
+/// for example at the start of an unterminated string.
+fn error_position(text: &str, cause: &serde_json::Error) -> usize {
+    let line_start: usize = text
+        .split_inclusive('\n')
+        .take(cause.line().saturating_sub(1))
+        .map(str::len)
+        .sum();
+    let stopped = line_start + cause.column().saturating_sub(1);
+    text.char_indices()
+        .take_while(|(index, _)| *index < stopped)
+        .count()
 }
 
 fn unprocessable(errors: Vec<Value>) -> Failure {
@@ -580,4 +586,82 @@ fn unprocessable(errors: Vec<Value>) -> Failure {
         StatusCode::UNPROCESSABLE_ENTITY,
         Json(json!({"detail": errors})),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::to_bytes, http::Request};
+    use gobby_core::admission::{Admission, Caller};
+
+    /// What create answers before its store starts, so a body it accepts gets a 503.
+    async fn post(content_type: Option<&str>, body: impl Into<Bytes>) -> (StatusCode, Value) {
+        let mut request = Request::new(());
+        request
+            .extensions_mut()
+            .insert(Admission::Admitted(Caller::BreakGlass));
+        if let Some(value) = content_type {
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, value.parse().unwrap());
+        }
+        let (parts, ()) = request.into_parts();
+        let response = create(State(StoreState::default()), parts, body.into())
+            .await
+            .into_response();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    // The expected replies are the installed FastAPI's for the same bytes.
+    #[tokio::test]
+    async fn bodies_are_decoded_as_fastapi_decodes_them() {
+        const JSON: Option<&str> = Some("application/json");
+        let valid = r#"{"content":"x","rationale":"y"}"#;
+        let utf16: Vec<u8> = std::iter::once(0xfeff)
+            .chain(valid.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for accepted in [
+            valid.as_bytes().to_vec(),
+            format!("\u{feff}{valid}").into_bytes(),
+            utf16,
+        ] {
+            let (status, _) = post(JSON, accepted).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        let undecodable = b"{\"content\":\"\xff\",\"rationale\":\"y\"}".to_vec();
+        assert_eq!(
+            post(JSON, undecodable).await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"detail": "There was an error parsing the body"})
+            )
+        );
+
+        // Only a declared JSON type is parsed, so a missing one is refused too.
+        for content_type in [None, Some("text/plain")] {
+            let (status, reply) = post(content_type, valid).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(reply["detail"][0]["type"], "model_attributes_type");
+            assert_eq!(reply["detail"][0]["input"], valid);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_located_in_the_whole_document() {
+        for (body, position) in [
+            ("{\n  broken\n}", 4),
+            ("{\"content\":\"\u{e9}\",\n broken}", 17),
+        ] {
+            let (status, reply) = post(Some("application/json"), body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            let error = &reply["detail"][0];
+            assert_eq!(error["type"], "json_invalid");
+            assert_eq!(error["msg"], "JSON decode error");
+            assert_eq!(error["loc"], json!(["body", position]));
+        }
+    }
 }
