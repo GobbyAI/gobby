@@ -191,13 +191,17 @@ test-group = 'serial-db'
 command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", "--bin", "gterm"]
 
 [scripts.setup.gdaemon-test-prereqs]
-command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture"]
+command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "rust_runner_serve_fixture"]
 
 [[profile.default.scripts]]
 filter = '''package(gobby-daemon) & binary(suite) & (
     test(/^full_daemon::/) |
     test(/^loopback_network::/) |
     test(/^startup_no_worker::/) |
-    test(/^lifecycle::/)
+    test(/^lifecycle::/) |
+    test(/^recovery_crash_points::/) |
+    test(/^recovery_serve::/) |
+    test(/^service_drain::/) |
+    test(/^service_lifecycle::/)
 )'''
 setup = ['gdaemon-test-gterm', 'gdaemon-test-prereqs']

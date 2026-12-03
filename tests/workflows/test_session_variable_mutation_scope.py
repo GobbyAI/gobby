@@ -35,6 +35,33 @@ def mutation_session(session_manager: SessionManager, sample_project: dict[str, 
     ).id
 
 
+def test_projecting_more_keys_does_not_reread_large_stored_state(
+    temp_db: HubDatabase, mutation_session: str
+) -> None:
+    temp_db.execute(
+        "INSERT INTO session_variables (session_id, variables, updated_at) "
+        "SELECT %s, jsonb_build_object('ledger', jsonb_object_agg(i::text, md5(i::text)), "
+        "'present', true, 'nil', NULL), CURRENT_TIMESTAMP FROM generate_series(1, 12000) i",
+        (mutation_session,),
+    )
+
+    def buffer_reads(keys: list[str]) -> int:
+        row = temp_db.fetchone(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+            + state_manager._SELECT_SCOPED_VARIABLES_TEXT,
+            (keys, mutation_session),
+        )
+        assert row is not None
+        plan = json.loads(row["QUERY PLAN"])[0]["Plan"]
+        return int(plan["Shared Hit Blocks"]) + int(plan["Shared Read Blocks"])
+
+    small = ["present", "nil"]
+    wider = small + [f"missing_{i}" for i in range(20)]
+    manager = SessionVariableManager(temp_db)
+    assert manager.get_variable_subset(mutation_session, wider) == {"present": True, "nil": None}
+    assert buffer_reads(wider) <= buffer_reads(small)
+
+
 @pytest.mark.parametrize(
     "operation", ["set", "merge", "reconcile", "set-list", "binding", "binding-cleanup"]
 )
