@@ -269,7 +269,8 @@ fn native_reader_uses_only_the_python_restricted_lifecycle_rows() {
         admin
             .execute(
                 "INSERT INTO config_store (key, value, revision, is_secret)
-                 VALUES ('ai.embeddings.model', '\"fixture-restricted\"', 0, true)",
+                 VALUES ('ai.embeddings.model', '\"fixture-restricted\"', 0, true),
+                        ('ai.embeddings.dim', '768', 0, false)",
                 &[],
             )
             .unwrap();
