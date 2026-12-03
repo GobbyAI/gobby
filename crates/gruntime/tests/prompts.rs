@@ -612,3 +612,144 @@ async fn reset_missing_is_404() -> Result<()> {
     })
     .await
 }
+
+/// Python's pool loader hands a jsonb container on as text but a jsonb scalar on
+/// decoded, and `PromptRecord.from_row` then runs `json.loads` on any truthy value.
+/// So a falsy scalar reads as no variables, a string holding JSON decodes to what it
+/// holds, and a truthy number fails every route that reads the row with Python's 500.
+#[tokio::test]
+async fn scalar_variables_rows_read_as_python() -> Result<()> {
+    database_case(async |db| {
+        let client = hub(db).await?;
+        let held = json!({"who": {"type": "str"}});
+        seed(
+            &client,
+            Row {
+                variables: Some(Value::String(held.to_string())),
+                ..Row::new("area/text", "global", "Text", "Text body")
+            },
+        )
+        .await?;
+        seed(
+            &client,
+            Row {
+                variables: Some(json!(0)),
+                ..Row::new("area/zero", "global", "Zero", "Zero body")
+            },
+        )
+        .await?;
+        let (_cwd, _home, family) = projectless_family(db)?;
+        let ok = (StatusCode::OK, json!({"ok": true}));
+        let failed = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"detail": "Internal server error"}),
+        );
+
+        let (status, listed) = send(&family, Method::GET, "/api/config/prompts", None).await;
+        assert_eq!((status, &listed["total"]), (StatusCode::OK, &json!(2)));
+
+        let text = send(
+            &family,
+            Method::GET,
+            "/api/config/prompts/area%2Ftext",
+            None,
+        )
+        .await;
+        assert_eq!(
+            text,
+            (
+                StatusCode::OK,
+                json!({
+                    "path": "area/text",
+                    "description": "Text",
+                    "content": "Text body",
+                    "source": "overridden",
+                    "has_override": true,
+                    "bundled_content": null,
+                    "variables": {"who": {"type": "str", "required": false, "default": null}},
+                }),
+            )
+        );
+        let (status, zero) = send(
+            &family,
+            Method::GET,
+            "/api/config/prompts/area%2Fzero",
+            None,
+        )
+        .await;
+        assert_eq!((status, &zero["variables"]), (StatusCode::OK, &json!({})));
+
+        // A body-only save inherits the decoded variables and stores them as an object.
+        let saved = send(
+            &family,
+            Method::PUT,
+            "/api/config/prompts/area%2Ftext",
+            Some(&json!({"content": "New text"})),
+        )
+        .await;
+        assert_eq!(saved, ok);
+        assert_eq!(
+            overrides(&client, "area/text").await?,
+            [Stored {
+                description: "Text".into(),
+                content: "New text".into(),
+                version: Some("1.0".into()),
+                variables: Some(held),
+                scope: "global".into(),
+                project_id: None,
+            }]
+        );
+        let reset = send(
+            &family,
+            Method::DELETE,
+            "/api/config/prompts/area%2Fzero",
+            None,
+        )
+        .await;
+        assert_eq!(reset, ok);
+
+        // `json.loads` of a truthy number raises, so every route reading the row fails.
+        seed(
+            &client,
+            Row {
+                variables: Some(json!(5)),
+                ..Row::new("area/number", "global", "Number", "Number body")
+            },
+        )
+        .await?;
+        let body = json!({"content": "Other"});
+        let mut answers = Vec::new();
+        for (method, uri, body) in [
+            (Method::GET, "/api/config/prompts", None),
+            (Method::GET, "/api/config/prompts/area%2Fnumber", None),
+            (
+                Method::PUT,
+                "/api/config/prompts/area%2Fnumber",
+                Some(&body),
+            ),
+            (Method::DELETE, "/api/config/prompts/area%2Fnumber", None),
+        ] {
+            let label = format!("{method} {uri}");
+            answers.push((label, send(&family, method, uri, body).await));
+        }
+        let expected: Vec<_> = answers
+            .iter()
+            .map(|(label, _)| (label.clone(), failed.clone()))
+            .collect();
+        assert_eq!(answers, expected);
+        // Neither the failed save nor the failed reset changed the row.
+        assert_eq!(
+            overrides(&client, "area/number").await?,
+            [Stored {
+                description: "Number".into(),
+                content: "Number body".into(),
+                version: Some("1.0".into()),
+                variables: Some(json!(5)),
+                scope: "global".into(),
+                project_id: None,
+            }]
+        );
+        Ok(())
+    })
+    .await
+}

@@ -98,8 +98,9 @@ fn internal(action: &str, error: &Failure) -> Response<Body> {
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
-/// Percent-decodes a request path as the ASGI server does before routing: `%XX`
-/// becomes its byte, anything else stays, and invalid UTF-8 is replaced.
+/// Percent-decodes a request path as the ASGI server does before routing: `%`
+/// and two ASCII hex digits become their byte, anything else stays (so `%+1`
+/// does), and invalid UTF-8 is replaced.
 fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -108,6 +109,7 @@ fn percent_decode(raw: &str) -> String {
         let escaped = (bytes[index] == b'%')
             .then(|| bytes.get(index + 1..index + 3))
             .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
             .and_then(|hex| std::str::from_utf8(hex).ok())
             .and_then(|hex| u8::from_str_radix(hex, 16).ok());
         match escaped {
@@ -137,8 +139,12 @@ fn project_param(project: Option<&String>) -> &(dyn ToSql + Sync) {
     }
 }
 
-/// `PromptRecord.from_row`'s variables: a container decodes, a falsy scalar is no
-/// variables, and a truthy scalar fails as Python's `json.loads` of it does.
+/// `PromptRecord.from_row`'s variables, read through Python's pool loader
+/// (`_JsonContainerTextLoader`), which hands a jsonb container on as JSON text but
+/// a jsonb scalar on decoded. So a container decodes once; a falsy scalar is no
+/// variables; a non-empty string is decoded again by `json.loads`, to whatever it
+/// holds, and fails when it holds no JSON; and a truthy number or `true` fails, as
+/// `json.loads` of a non-string raises `TypeError`.
 fn decode_variables(text: Option<String>) -> Result<Option<Value>, Failure> {
     let Some(text) = text else {
         return Ok(None);
@@ -147,7 +153,8 @@ fn decode_variables(text: Option<String>) -> Result<Option<Value>, Failure> {
     match value {
         Value::Object(_) | Value::Array(_) => Ok(Some(value)),
         scalar if !truthy(&scalar) => Ok(None),
-        _ => Err("prompt variables hold a scalar".into()),
+        Value::String(inner) => Ok(Some(serde_json::from_str(&inner)?)),
+        _ => Err("prompt variables hold a non-string scalar".into()),
     }
 }
 
@@ -785,5 +792,7 @@ mod tests {
         assert_eq!(percent_decode("area%2Fx%20y+z"), "area/x y+z");
         assert_eq!(percent_decode("bad%zz%2"), "bad%zz%2");
         assert_eq!(percent_decode("%C3%A9%FF"), "é\u{fffd}");
+        // Python's `unquote` needs two hex digits; a sign is not one.
+        assert_eq!(percent_decode("a%+1x%-fy%+F"), "a%+1x%-fy%+F");
     }
 }

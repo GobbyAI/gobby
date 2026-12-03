@@ -549,10 +549,9 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
             let class = caller.class();
             let presented = admitted_parts(row, false, Some(Admission::Admitted(caller)));
             actual.push((format!("{route} {class:?}"), claims(&family, &presented)));
-            // Every row serves API keys; the prompt rows also serve unconfined browsers.
-            let served = class == CallerClass::ApiKey
-                || (class == CallerClass::Browser && row.path.starts_with("/api/config/prompts"));
-            expected.push((format!("{route} {class:?}"), served));
+            // A row serves exactly the caller classes it lists, whatever key header
+            // is presented.
+            expected.push((format!("{route} {class:?}"), row.callers.contains(&class)));
         }
         let unadmitted = [
             ("unauthenticated", false, Some(Admission::Unauthenticated)),
@@ -579,6 +578,22 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
     }
 
     assert_eq!(actual, expected);
+    // Every native row serves API keys, and none serves an agent.
+    let listed: Vec<(&str, bool, bool)> = NATIVE_ROUTES
+        .iter()
+        .map(|row| {
+            (
+                row.path,
+                row.callers.contains(&CallerClass::ApiKey),
+                row.callers.contains(&CallerClass::Agent),
+            )
+        })
+        .collect();
+    let expected_listed: Vec<(&str, bool, bool)> = NATIVE_ROUTES
+        .iter()
+        .map(|row| (row.path, true, false))
+        .collect();
+    assert_eq!(listed, expected_listed);
     Ok(())
 }
 
