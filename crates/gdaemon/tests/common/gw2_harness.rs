@@ -270,14 +270,25 @@ impl GatewayHarness {
             None => TcpStream::connect(&authority),
         }
         .expect("connect to the front door");
-        if let Some(deadline) = deadline {
-            stream
-                .set_write_timeout(Some(left(deadline, "write")))
-                .expect("a write timeout");
+        match deadline {
+            Some(deadline) => {
+                let mut unsent = request.as_bytes();
+                while !unsent.is_empty() {
+                    stream
+                        .set_write_timeout(Some(left(deadline, "write")))
+                        .expect("a write timeout");
+                    match stream.write(unsent) {
+                        Ok(0) => panic!("POST {path} request: the front door accepted no bytes"),
+                        Ok(sent) => unsent = &unsent[sent..],
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => panic!("write the POST {path} request: {error}"),
+                    }
+                }
+            }
+            None => stream
+                .write_all(request.as_bytes())
+                .expect("write the POST request"),
         }
-        stream
-            .write_all(request.as_bytes())
-            .expect("write the POST request");
         let mut reader = BufReader::new(stream);
         let mut raw = Vec::new();
         loop {
