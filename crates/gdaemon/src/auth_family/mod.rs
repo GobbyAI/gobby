@@ -2,6 +2,7 @@
 //! limiter, request bodies and the `auth_sessions` store.
 
 pub mod body;
+pub mod bootstrap;
 pub mod keys;
 pub mod limiter;
 pub mod login;
