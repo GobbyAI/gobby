@@ -1,8 +1,9 @@
 use super::*;
-use std::sync::{Arc, Mutex};
+use crate::test_log::capture;
 
 const LOCAL_MACHINE: &str = "local-machine";
 const REMOTE_MACHINE: &str = "c628bfe8-3ed0-4c7b-9ba9-99ca221dbdc9";
+const REMOTE_MACHINE_UPPER: &str = "C628BFE8-3ED0-4C7B-9BA9-99CA221DBDC9";
 const OTHER_MACHINE: &str = "b37ae53c-79e6-48f2-a810-81d6f7d58948";
 
 fn at(seconds: i64) -> OffsetDateTime {
@@ -55,46 +56,36 @@ impl Fixture {
             }),
         );
     }
+
+    async fn replay(&self, scope: Option<Uuid>, id: &str, now: OffsetDateTime) -> Option<Value> {
+        self.ledger
+            .terminal_response_for_machine(id, scope, Some(now))
+            .await
+            .unwrap()
+    }
 }
 
-// The red façade delegates to the pre-port ledger. The green API replaces it.
-async fn read_epoch_for_machine(ledger: &Ledger, _scope: Option<Uuid>) -> Option<OffsetDateTime> {
-    ledger.read_stop_epoch().await.unwrap()
-}
-
-async fn replay(
-    ledger: &Ledger,
-    _scope: Option<Uuid>,
-    id: &str,
-    now: OffsetDateTime,
-) -> Option<Value> {
-    ledger.terminal_response(id, Some(now)).await.unwrap()
-}
-
+/// The hub's order: admission, then the claim, then the epoch.
 async fn hub_session_start(
     ledger: &Ledger,
     hook: &str,
     envelope: Option<&str>,
-    _verified: Option<&str>,
-    hub: Result<&str, &str>,
+    verified: Option<&str>,
+    hub: Result<&str, &MachineIdError>,
     now: OffsetDateTime,
-) -> io::Result<Option<Uuid>> {
-    let scope = envelope
-        .filter(|machine| Some(*machine) != hub.ok())
-        .and_then(|machine| Uuid::parse_str(machine).ok());
-    let _ = ledger.claim("synthetic-claim").await?;
-    if hook == "SessionStart" {
-        ledger.bump_stop_epoch(Some(now)).await?;
-    }
+) -> Result<EpochScope, HookMachineMismatch> {
+    let scope = EpochScope::admit(envelope, verified, hub)?;
+    ledger.claim("synthetic-claim").await.unwrap();
+    ledger
+        .rotate_stop_epoch_for_hub(hook, scope, Some(now))
+        .await;
     Ok(scope)
 }
 
-async fn hub_boot(
-    ledger: &Ledger,
-    _now: OffsetDateTime,
-    _lookup: impl Fn(u32) -> Option<f64>,
-) -> io::Result<()> {
-    ledger.release_previous_process().await
+#[test]
+fn prune_pass_bound() {
+    assert_eq!(pass_bound(usize::MAX), 100_000);
+    assert_eq!(pass_bound(2), 2);
 }
 
 #[tokio::test]
@@ -116,9 +107,9 @@ async fn stop_epoch_is_per_machine() {
     .unwrap();
 
     let epochs = (
-        read_epoch_for_machine(ledger, None).await,
-        read_epoch_for_machine(ledger, remote).await,
-        read_epoch_for_machine(ledger, other).await,
+        ledger.read_stop_epoch().await.unwrap(),
+        ledger.read_stop_epoch_for_machine(remote).await.unwrap(),
+        ledger.read_stop_epoch_for_machine(other).await.unwrap(),
     );
 
     let cases = [
@@ -136,7 +127,7 @@ async fn stop_epoch_is_per_machine() {
     }
     let mut outcomes = Vec::new();
     for (id, scope, _, _, _, expected) in cases {
-        let actual = replay(ledger, scope, id, at(30)).await.is_some();
+        let actual = fixture.replay(scope, id, at(30)).await.is_some();
         let preserved = marker_path(&fixture.processed, id).is_file();
         if (actual, preserved) != (expected, expected) {
             outcomes.push((id, expected, actual, preserved));
@@ -154,111 +145,80 @@ async fn absent_epochs_do_not_cross_scope() {
     let remote = Some(Uuid::parse_str(REMOTE_MACHINE).unwrap());
     fixture.write_epoch(remote, at(20));
     fixture.terminal("local", "Stop", "block", at(19));
-    assert!(
-        replay(&fixture.ledger, None, "local", at(30))
-            .await
-            .is_some()
-    );
+    let local = fixture.ledger.terminal_response("local", Some(at(30)));
+    assert!(local.await.unwrap().is_some());
 
     fixture.write_epoch(None, at(20));
     fs::remove_file(fixture.epoch_path(remote)).unwrap();
     fixture.terminal("missing", "Stop", "block", at(19));
-    let missing = replay(&fixture.ledger, remote, "missing", at(30)).await;
+    let missing = fixture.replay(remote, "missing", at(30)).await;
     fs::create_dir(fixture.epoch_path(remote)).unwrap();
     fixture.terminal("unreadable", "Stop", "block", at(19));
-    let unreadable = replay(&fixture.ledger, remote, "unreadable", at(30)).await;
-    let scoped_epoch = read_epoch_for_machine(&fixture.ledger, remote).await;
-    assert!(missing.is_some() && unreadable.is_some() && scoped_epoch.is_none());
+    let unreadable = fixture.replay(remote, "unreadable", at(30)).await;
+    let scoped_epoch = fixture.ledger.read_stop_epoch_for_machine(remote).await;
+    assert!(missing.is_some() && unreadable.is_some() && scoped_epoch.unwrap().is_none());
 }
 
-#[tokio::test]
-async fn session_start_admission_and_epoch_write() {
+// A plain test owns its runtime, so the log capture covers the thread the hub's log runs on.
+#[test]
+fn session_start_admission_and_epoch_write() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let unreadable = MachineIdError::Read(io::Error::other("denied"));
+    let hub = Ok(LOCAL_MACHINE);
+    let local = Some(LOCAL_MACHINE);
+    let remote = Some(REMOTE_MACHINE);
+    let upper = Some(REMOTE_MACHINE_UPPER);
+    let other = Some(OTHER_MACHINE);
+    let name = Some("remote-name");
+    let admit_remote = Some(remote);
+    let missing = Err(&MachineIdError::Missing);
+    let start = "SessionStart";
     let mut failures = Vec::new();
-    for (name, envelope, verified, hub, hook, expected_scope) in [
-        (
-            "local",
-            Some(LOCAL_MACHINE),
-            None,
-            Ok(LOCAL_MACHINE),
-            "SessionStart",
-            Some(None),
-        ),
-        (
-            "keyed self",
-            Some(LOCAL_MACHINE),
-            Some(LOCAL_MACHINE),
-            Ok(LOCAL_MACHINE),
-            "SessionStart",
-            Some(None),
-        ),
-        (
-            "remote canonical",
-            Some("C628BFE8-3ED0-4C7B-9BA9-99CA221DBDC9"),
-            Some("C628BFE8-3ED0-4C7B-9BA9-99CA221DBDC9"),
-            Ok(LOCAL_MACHINE),
-            "SessionStart",
-            Some(Some(REMOTE_MACHINE)),
-        ),
+    for (case, envelope, verified, hub, hook, expected_scope) in [
+        ("local", local, None, hub, start, Some(None)),
+        ("kebab hook", local, None, hub, "session-start", Some(None)),
+        ("snake hook", local, None, hub, "session_start", Some(None)),
+        ("keyed self", local, local, hub, start, Some(None)),
+        ("remote canonical", upper, upper, hub, start, admit_remote),
         (
             "outer tool event",
-            Some(LOCAL_MACHINE),
+            local,
             None,
-            Ok(LOCAL_MACHINE),
+            hub,
             "PreToolUse",
             Some(None),
         ),
-        (
-            "missing envelope machine",
-            None,
-            None,
-            Ok(LOCAL_MACHINE),
-            "SessionStart",
-            None,
-        ),
-        (
-            "local mismatch",
-            Some(REMOTE_MACHINE),
-            None,
-            Ok(LOCAL_MACHINE),
-            "SessionStart",
-            None,
-        ),
-        (
-            "remote mismatch",
-            Some(REMOTE_MACHINE),
-            Some(OTHER_MACHINE),
-            Ok(LOCAL_MACHINE),
-            "SessionStart",
-            None,
-        ),
-        (
-            "missing hub identity",
-            Some(LOCAL_MACHINE),
-            None,
-            Err("missing"),
-            "SessionStart",
-            None,
-        ),
+        ("missing envelope machine", None, None, hub, start, None),
+        ("empty envelope machine", Some(""), None, hub, start, None),
+        ("empty identities", Some(""), Some(""), hub, start, None),
+        ("empty verified machine", local, Some(""), hub, start, None),
+        ("local mismatch", remote, None, hub, start, None),
+        ("remote mismatch", remote, other, hub, start, None),
+        ("remote key names hub", local, remote, hub, start, None),
+        ("case mismatch", remote, upper, hub, start, None),
+        ("missing hub identity", local, None, missing, start, None),
+        ("keyed missing hub", remote, remote, missing, start, None),
         (
             "unreadable hub identity",
-            Some(REMOTE_MACHINE),
-            Some(REMOTE_MACHINE),
-            Err("unreadable"),
-            "SessionStart",
+            remote,
+            remote,
+            Err(&unreadable),
+            start,
             None,
         ),
-        (
-            "malformed remote identity",
-            Some("remote-name"),
-            Some("remote-name"),
-            Ok(LOCAL_MACHINE),
-            "SessionStart",
-            None,
-        ),
+        ("malformed remote identity", name, name, hub, start, None),
     ] {
         let fixture = Fixture::new();
-        let result =
-            hub_session_start(&fixture.ledger, hook, envelope, verified, hub, at(20)).await;
+        let result = runtime.block_on(hub_session_start(
+            &fixture.ledger,
+            hook,
+            envelope,
+            verified,
+            hub,
+            at(20),
+        ));
         let scope = expected_scope.map(|scope| scope.map(|scope| Uuid::parse_str(scope).unwrap()));
         let epochs: Vec<_> = fs::read_dir(&fixture.processed)
             .unwrap()
@@ -271,54 +231,38 @@ async fn session_start_admission_and_epoch_write() {
             })
             .collect();
         let expected_epochs: Vec<_> = scope
-            .filter(|_| hook == "SessionStart")
+            .filter(|_| hook != "PreToolUse")
             .map(|scope| fixture.epoch_path(scope))
             .into_iter()
             .collect();
         let claimed = marker_path(&fixture.processed, "synthetic-claim").exists();
-        if result.ok() != scope || epochs != expected_epochs || claimed != scope.is_some() {
-            failures.push(name);
+        if result.ok().map(EpochScope::machine) != scope
+            || epochs != expected_epochs
+            || claimed != scope.is_some()
+        {
+            failures.push(case);
         }
     }
+    assert_eq!(HookMachineMismatch::CODE, "hook_machine_mismatch");
 
     let fixture = Fixture::new();
     fs::create_dir(fixture.epoch_path(None)).unwrap();
-    let output = CapturedLog::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer({
-            let output = output.clone();
-            move || output.clone()
-        })
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    let failed_write = hub_session_start(
-        &fixture.ledger,
-        "SessionStart",
-        Some(LOCAL_MACHINE),
-        None,
-        Ok(LOCAL_MACHINE),
-        at(20),
-    )
-    .await;
-    let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let (failed_write, log) = capture(|| {
+        runtime.block_on(hub_session_start(
+            &fixture.ledger,
+            start,
+            local,
+            None,
+            hub,
+            at(20),
+        ))
+    });
     assert!(
-        failures.is_empty() && failed_write.is_ok() && log.contains("epoch"),
+        failures.is_empty()
+            && failed_write == Ok(EpochScope::Local)
+            && log.iter().any(|record| record.message.contains("epoch")),
         "admission or write continuation mismatch: {failures:?}, {failed_write:?}, {log:?}"
     );
-}
-
-#[derive(Clone, Default)]
-struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-
-impl Write for CapturedLog {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[tokio::test]
@@ -349,9 +293,15 @@ async fn hub_boot_preserves_live_or_unexpired_claims() {
     let unreadable_fixture = Fixture::new();
     let unreadable = marker_path(&unreadable_fixture.processed, "unreadable");
     fs::write(&unreadable, [0xff]).unwrap();
-    let lookup = |pid| (pid == live).then_some(50.0);
-    let sweep = hub_boot(&fixture.ledger, at(20), lookup).await;
-    let unreadable_sweep = hub_boot(&unreadable_fixture.ledger, at(20), lookup).await;
+    let lookup = move |pid| (pid == live).then_some(50.0);
+    let sweep = fixture
+        .ledger
+        .release_previous_process_for_hub_with(Some(at(20)), lookup)
+        .await;
+    let unreadable_sweep = unreadable_fixture
+        .ledger
+        .release_previous_process_for_hub_with(Some(at(20)), lookup)
+        .await;
     let mismatches: Vec<_> = expected
         .into_iter()
         .filter(|(id, keep)| marker_path(&fixture.processed, id).exists() != *keep)
@@ -362,26 +312,58 @@ async fn hub_boot_preserves_live_or_unexpired_claims() {
     );
 }
 
-// The legacy API observes the host directly. The shared ledger can inject an
-// unavailable process observation to exercise this fallback on every host.
-#[cfg(target_os = "macos")]
 #[tokio::test]
-async fn legacy_node_sweep_keeps_current_pid() {
+async fn hub_boot_observes_the_real_owner_process() {
     let fixture = Fixture::new();
     let pid = std::process::id();
-    let observed = process_start(pid);
-    for (id, owner) in [("current", pid), ("different", pid + 1)] {
+    let started = process_start(pid).expect("this process has a start time");
+    for (id, started) in [("live", started), ("reused", started - 60.0)] {
         fixture.write_marker(
             id,
             json!({
-                "envelope_id": id, "status": "processing", "owner_pid": owner,
-                "owner_create_time": observed, "lease_expires_at": iso(at(21)).unwrap(),
+                "envelope_id": id, "status": "processing", "owner_pid": pid,
+                "owner_create_time": started, "lease_expires_at": iso(at(19)).unwrap(),
             }),
         );
     }
-    fixture.ledger.release_previous_process().await.unwrap();
-    assert!(marker_path(&fixture.processed, "current").exists());
-    assert!(!marker_path(&fixture.processed, "different").exists());
+    fixture
+        .ledger
+        .release_previous_process_for_hub(Some(at(20)))
+        .await
+        .unwrap();
+    assert!(marker_path(&fixture.processed, "live").exists());
+    assert!(!marker_path(&fixture.processed, "reused").exists());
+}
+
+#[tokio::test]
+async fn legacy_node_sweep_keeps_current_pid() {
+    let pid = std::process::id();
+    let started = process_start(pid);
+    // Without an observation the PID alone decides; with one the start time must match.
+    for (observed, keeps_reused) in [(started, false), (None, true)] {
+        let fixture = Fixture::new();
+        for (id, owner, started) in [
+            ("current", pid, started),
+            ("reused", pid, Some(1.0)),
+            ("different", pid + 1, started),
+        ] {
+            fixture.write_marker(
+                id,
+                json!({
+                    "envelope_id": id, "status": "processing", "owner_pid": owner,
+                    "owner_create_time": started, "lease_expires_at": iso(at(21)).unwrap(),
+                }),
+            );
+        }
+        fixture
+            .ledger
+            .release_previous_process_with(move |_| observed)
+            .await
+            .unwrap();
+        let kept = ["current", "reused", "different"]
+            .map(|id| marker_path(&fixture.processed, id).exists());
+        assert_eq!(kept, [true, keeps_reused, false], "observed {observed:?}");
+    }
 }
 
 #[tokio::test]
@@ -390,7 +372,9 @@ async fn epoch_pruning_preserves_stop_replay_boundary() {
     let scope = Some(Uuid::parse_str(REMOTE_MACHINE).unwrap());
     fixture.write_epoch(scope, at(0));
     let epoch = fixture.epoch_path(scope);
-    File::open(&epoch)
+    File::options()
+        .write(true)
+        .open(&epoch)
         .unwrap()
         .set_modified(UNIX_EPOCH)
         .unwrap();
@@ -398,7 +382,7 @@ async fn epoch_pruning_preserves_stop_replay_boundary() {
     fixture.terminal("after prune", "Stop", "block", at(0));
     let at_retention = at(PROCESSED_MARKER_RETENTION_SECONDS as i64 + 1);
     assert_eq!(
-        replay(&fixture.ledger, scope, "before prune", at_retention).await,
+        fixture.replay(scope, "before prune", at_retention).await,
         None
     );
     fixture
@@ -408,7 +392,7 @@ async fn epoch_pruning_preserves_stop_replay_boundary() {
         .unwrap();
     assert!(!epoch.exists());
     assert_eq!(
-        replay(&fixture.ledger, scope, "after prune", at_retention).await,
+        fixture.replay(scope, "after prune", at_retention).await,
         None
     );
 }
@@ -421,19 +405,17 @@ async fn python_marker_codec_and_grace_are_preserved() {
         .join("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.json");
     assert_eq!(file, marker_path(&fixture.processed, "abc"));
     assert_eq!(lock_path(&file), fixture.processed.join(".locks/.67.lock"));
-    let done = iso(at(0)).unwrap();
-    let naive = done.trim_end_matches('Z').trim_end_matches("+00:00");
     for (raw, now, expected) in [
-        (done.as_str(), 119, true),
-        (naive, 119, true),
-        (&naive[..16], 119, false),
-        (done.as_str(), 120, false),
+        ("2026-05-28T20:26:40.123456+00:00", 119, true),
+        ("2026-05-28T20:26:40Z", 119, true),
+        ("2026-05-28T20:26:40", 119, true),
+        // 100 s old, inside the grace: only the native parser refuses the seconds-less form.
+        ("2026-05-28T20:26", 60, false),
+        ("2026-05-28T20:26:40Z", 120, false),
     ] {
         fs::write(&file, format!("{{\"envelope_id\": \"abc\", \"hook_type\": \"STOP\", \"status\": \"processed\", \"processed_at\": \"{raw}\", \"response\": {{\"decision\": \"DENY\"}}}}\n")).unwrap();
         assert_eq!(
-            replay(&fixture.ledger, None, "abc", at(now))
-                .await
-                .is_some(),
+            fixture.replay(None, "abc", at(now)).await.is_some(),
             expected,
             "{raw} at {now}"
         );

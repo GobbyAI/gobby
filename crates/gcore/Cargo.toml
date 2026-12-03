@@ -25,6 +25,8 @@ graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
 # The `RouteFamily` seam gdaemon and its family crates share.
 route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
+# The hook replay journal and its per-machine STOP epochs.
+hook-ledger = ["dep:time", "dep:tokio"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai"]
 
 [dependencies]
@@ -49,6 +51,7 @@ postgres-openssl = { version = "0.5", optional = true }
 tokio-postgres = { version = "0.7.18", optional = true, features = ["with-uuid-1"] }
 deadpool-postgres = { version = "0.14.2", optional = true, features = ["rt_tokio_1"] }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
+time = { version = "0.3", optional = true, features = ["formatting", "parsing"] }
 # Non-optional + vendored on purpose: `fernet` (always-compiled, used by
 # `secrets`) pulls `openssl`/`openssl-sys` into *every* dependency graph,
 # including graphs that omit the `postgres` feature (ghook's whole graph,
@@ -76,11 +79,13 @@ urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
 
 # The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
+# The hook ledger's: LockFileEx and process start times.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
