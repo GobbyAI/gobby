@@ -11,4 +11,4 @@ pub mod broker;
 pub mod publish;
 pub mod subscriptions;
 pub mod transport;
-mod transport_support;
+pub(crate) mod transport_support;

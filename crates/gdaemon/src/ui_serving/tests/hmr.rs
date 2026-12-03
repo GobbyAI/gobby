@@ -715,6 +715,19 @@ async fn vite_silent_to_pings_ends_the_relay() {
     skip(19).await;
     assert_eq!(receive(&mut client, 1).await, [closed(1000, "")]);
     assert_waited(before, 40..=50);
+
+    let mut length_and_mask = [0; 5];
+    within(
+        "the rest of the ping",
+        dial.stream.read_exact(&mut length_and_mask),
+    )
+    .await
+    .expect("read the ping");
+    assert_eq!(
+        drain(dial.socket().await).await,
+        [closed(1011, "keepalive ping timeout")],
+        "Vite is told why"
+    );
 }
 
 /// `backend.close()` waits 10 s for Vite's answer (`close_timeout`), then drops the

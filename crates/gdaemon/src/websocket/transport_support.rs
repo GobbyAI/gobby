@@ -28,7 +28,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Validates the upgrade request as tungstenite does, plus the checks it
 /// leaves out: no duplicated handshake header, version 13 (426 otherwise), and
 /// a key that decodes to 16 bytes. Every other failure is 400.
-pub(super) fn handshake(request: &Request<Body>) -> Result<Response<Body>, Box<Response<Body>>> {
+pub(crate) fn handshake(request: &Request<Body>) -> Result<Response<Body>, Box<Response<Body>>> {
     let headers = request.headers();
     let duplicated = [
         UPGRADE,
@@ -94,7 +94,7 @@ pub(super) async fn close_leg(leg: &mut SplitSink<Bridge, Message>, frame: Close
     let _ = timeout(CLOSE_TIMEOUT, leg.send(Message::Close(Some(frame)))).await;
 }
 
-pub(super) fn close_frame(code: CloseCode, reason: &'static str) -> CloseFrame {
+pub(crate) fn close_frame(code: CloseCode, reason: &'static str) -> CloseFrame {
     CloseFrame {
         code,
         reason: reason.into(),
@@ -102,7 +102,7 @@ pub(super) fn close_frame(code: CloseCode, reason: &'static str) -> CloseFrame {
 }
 
 /// A response with no body, for refusals that carry only a status.
-pub(super) fn status_only(status: StatusCode) -> Response<Body> {
+pub(crate) fn status_only(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
     response
