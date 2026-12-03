@@ -1078,7 +1078,7 @@ async fn a_switch_completes_in_one_revision_and_then_clears_its_journal() -> Res
             ("ai.embeddings.api_base", r#""http://127.0.0.1:1234/v1""#),
             ("ai.embeddings.catalog_key", r#""new-key""#),
             (COMPLETED, r#"{"run_id": "run-1", "committed_revision": 5}"#),
-            ("ai.embeddings.dim", "1024"),
+            ("ai.embeddings.dim", "768"),
             (MODEL, r#""new""#),
             ("ai.embeddings.query_prefix", r#""query: ""#),
             (JOURNAL, r#"{"run_id": "run-1", "phase": "gc"}"#),
