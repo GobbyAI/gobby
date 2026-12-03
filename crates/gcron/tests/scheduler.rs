@@ -5,6 +5,7 @@ mod support;
 use anyhow::{Context, Result};
 use chrono::TimeDelta;
 use gobby_cron::admission::{AdmissionOwner, ManualAdmission, admit_manual};
+use gobby_cron::executor::ActionResult;
 use gobby_cron::jobs::Jobs;
 use gobby_cron::model::{CronJob, CronRun, RunStatus};
 use gobby_cron::runs::Runs;
@@ -135,15 +136,17 @@ async fn ticks_and_bookkeeping_match_python() -> Result<()> {
     );
 
     let finished = now + TimeDelta::seconds(1);
+    let written = scheduler
+        .finish(
+            &mut db,
+            interval_id,
+            RunOutcome::Failed("fixture\0failure".into()),
+            finished,
+        )
+        .await;
     assert!(
-        scheduler
-            .finish(
-                &mut db,
-                interval_id,
-                RunOutcome::Failed("fixture failure".into()),
-                finished
-            )
-            .await?
+        matches!(written, Ok(true)),
+        "terminal write must succeed: {written:?}"
     );
     assert!(
         scheduler
@@ -151,6 +154,9 @@ async fn ticks_and_bookkeeping_match_python() -> Result<()> {
             .await?
     );
     let changed = stored_job(&fixture, interval).await?;
+    let failed = stored_run(&fixture, interval_id).await?;
+    assert_eq!(failed.error.as_deref(), Some("fixture\u{fffd}failure"));
+    assert_eq!(failed.completed_at, Some(finished));
     assert_eq!(changed.last_run_at, Some(finished));
     assert_eq!(changed.last_status.as_deref(), Some("failed"));
     assert_eq!(changed.consecutive_failures, 1);
@@ -171,12 +177,245 @@ async fn ticks_and_bookkeeping_match_python() -> Result<()> {
     let next_id = Uuid::parse_str(&next[0].run.id)?;
     assert!(
         scheduler
-            .finish(&mut db, next_id, RunOutcome::Completed, next_at)
+            .finish(
+                &mut db,
+                next_id,
+                RunOutcome::Action(ActionResult {
+                    status: RunStatus::Completed,
+                    output: Some("fixture\0output".into()),
+                    error: None,
+                }),
+                next_at,
+            )
             .await?
     );
+    let completed_run = stored_run(&fixture, next_id).await?;
+    assert_eq!(
+        completed_run.output.as_deref(),
+        Some("fixture\u{fffd}output")
+    );
+    assert_eq!(completed_run.completed_at, Some(next_at));
     let completed = stored_job(&fixture, interval).await?;
     assert_eq!(completed.last_status.as_deref(), Some("completed"));
     assert_eq!(completed.consecutive_failures, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retention_unlinks_after_commit_and_retries_owned_staging() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use gobby_cron::output_files::OutputFiles;
+
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [machine, _] = machines(&fixture.client).await?;
+    let root = tempfile::tempdir()?;
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+    let files = OutputFiles::hold(root.path())?;
+    let owner = Uuid::new_v4();
+    let mut scheduler = Scheduler::new(machine, owner);
+    scheduler.set_output_files(files.clone());
+    let mut db = fixture.connect().await?;
+    let now = fixed_now();
+    let config = SchedulerConfig::default();
+    scheduler.reconcile(&mut db, now).await?;
+    let task = job(&fixture, "output-retention").await?;
+    let retired = active(&fixture.client, task, machine, owner).await?;
+    let live_task = job(&fixture, "live-output-retention").await?;
+    let running = active(&fixture.client, live_task, machine, owner).await?;
+
+    let capture = files.capture(retired, &b"terminal output"[..])?;
+    let raw = root.path().join(capture.facts.reference);
+    let receipt = raw.with_extension("identity");
+    let capture = files.capture(running, &b"live output"[..])?;
+    let live = root.path().join(capture.facts.reference);
+    fixture
+        .client
+        .execute(
+            "UPDATE cron_runs SET status = 'completed', created_at = $2 WHERE id = $1",
+            &[&retired, &(now - TimeDelta::days(2))],
+        )
+        .await?;
+    fixture
+        .client
+        .batch_execute(
+            "CREATE FUNCTION refuse_cron_delete() RETURNS trigger LANGUAGE plpgsql AS
+         'BEGIN RAISE EXCEPTION ''fixture rollback''; END';
+         CREATE TRIGGER refuse_cron_delete BEFORE DELETE ON cron_runs
+         FOR EACH ROW EXECUTE FUNCTION refuse_cron_delete()",
+        )
+        .await?;
+    assert!(scheduler.cleanup(&mut db, &config, 1, now).await.is_err());
+    assert_eq!(
+        stored_run(&fixture, retired).await?.status,
+        RunStatus::Completed
+    );
+    assert_eq!(std::fs::read(&raw)?, b"terminal output");
+    assert!(receipt.is_file());
+    fixture
+        .client
+        .batch_execute("DROP TRIGGER refuse_cron_delete ON cron_runs")
+        .await?;
+    scheduler.cleanup(&mut db, &config, 1, now).await?;
+    assert!(!raw.exists());
+    assert!(!receipt.exists());
+    assert_eq!(std::fs::read(&live)?, b"live output");
+
+    let orphan = Uuid::new_v4();
+    let capture = files.capture(orphan, &b"complete stage before interrupted rename"[..])?;
+    let raw = root.path().join(capture.facts.reference);
+    let receipt = raw.with_extension("identity");
+    let staged = raw.with_file_name(format!(".output.raw.{}.tmp", Uuid::new_v4().simple()));
+    std::fs::rename(&raw, &staged)?;
+    std::fs::write(&raw, b"substitute")?;
+    let mut restarted = Scheduler::new(machine, Uuid::new_v4());
+    restarted.set_output_files(files.clone());
+    restarted.reconcile(&mut db, now).await?;
+    assert!(
+        !staged.exists(),
+        "orphaned staged inode must be removed by identity"
+    );
+    assert_eq!(std::fs::read(&raw)?, b"substitute");
+    assert!(!receipt.exists());
+    assert_eq!(std::fs::read(&live)?, b"live output");
+
+    let stage_job = job(&fixture, "interrupted-receipted-stage").await?;
+    let stage_id = active(&fixture.client, stage_job, machine, owner).await?;
+    let unproven_job = job(&fixture, "interrupted-unreceipted-stage").await?;
+    let unproven_id = active(&fixture.client, unproven_job, machine, owner).await?;
+    fixture
+        .client
+        .execute(
+            "UPDATE cron_runs SET started_at = $2, created_at = $2 WHERE id = ANY($1::uuid[])",
+            &[&vec![stage_id, unproven_id], &now],
+        )
+        .await?;
+    let capture = files.capture(stage_id, &b"receipted stage"[..])?;
+    let raw = root.path().join(capture.facts.reference);
+    let receipted = raw.with_file_name(format!(".output.raw.{}.tmp", Uuid::new_v4().simple()));
+    std::fs::rename(&raw, &receipted)?;
+    let directory = root.path().join("cron").join(unproven_id.to_string());
+    std::fs::create_dir(&directory)?;
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    let unreceipted = directory.join(format!(".output.raw.{}.tmp", Uuid::new_v4().simple()));
+    std::fs::write(&unreceipted, b"ownership unproven")?;
+
+    let mut restarted = Scheduler::new(machine, Uuid::new_v4());
+    restarted.set_output_files(files);
+    let report = restarted.reconcile(&mut db, now).await?;
+    assert_eq!(report.staged_captures.len(), 1);
+    assert_eq!(report.staged_captures[0].run_id, stage_id);
+    assert_eq!(report.staged_captures[0].identity, capture.facts.identity);
+    let row = stored_run(&fixture, stage_id).await?;
+    assert_eq!(row.status, RunStatus::Interrupted);
+    assert_eq!(row.completed_at, Some(now));
+    assert_eq!(
+        row.error.as_deref(),
+        Some("Cron run was interrupted by a daemon restart")
+    );
+    assert_eq!(row.output, None);
+    assert!(!raw.exists());
+    assert_eq!(std::fs::read(&receipted)?, b"receipted stage");
+    let row = stored_run(&fixture, unproven_id).await?;
+    assert_eq!(row.status, RunStatus::Interrupted);
+    assert_eq!(row.completed_at, Some(now));
+    assert_eq!(
+        row.error.as_deref(),
+        Some("Cron run was interrupted by a daemon restart. Cron shell output capture is unproven")
+    );
+    assert_eq!(row.output, None);
+    assert_eq!(std::fs::read(&unreceipted)?, b"ownership unproven");
+    scheduler
+        .cleanup(&mut db, &config, 1, now + TimeDelta::days(2))
+        .await?;
+    assert!(!receipted.exists());
+    assert_eq!(std::fs::read(&unreceipted)?, b"ownership unproven");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn orphan_cleanup_continues_after_unlink_failure_and_first_page() -> Result<()> {
+    use std::num::NonZeroUsize;
+    use std::os::unix::fs::PermissionsExt;
+
+    use gobby_core::files_home::{FilesHome, RelPath};
+    use gobby_cron::output_files::OutputFiles;
+
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [machine, _] = machines(&fixture.client).await?;
+    let sandbox = tempfile::tempdir()?;
+    let root = sandbox.path().join("files");
+    std::fs::create_dir(&root)?;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    let blocked = sandbox.path().join(".files.gobby-capture");
+    std::fs::write(&blocked, b"prevents the held unlink capability")?;
+    let old_files = OutputFiles::hold(&root)?;
+    let owner = Uuid::new_v4();
+    let mut scheduler = Scheduler::new(machine, owner);
+    scheduler.set_output_files(old_files.clone());
+    let mut db = fixture.connect().await?;
+    let now = fixed_now();
+    let config = SchedulerConfig::default();
+    scheduler.reconcile(&mut db, now).await?;
+    let cron = root.join("cron");
+    std::fs::create_dir(&cron)?;
+    std::fs::set_permissions(&cron, std::fs::Permissions::from_mode(0o700))?;
+    for _ in 0..501 {
+        let path = cron.join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let home = FilesHome::hold(&root)?;
+    let mut scan = home.scan_directory(&RelPath::new("cron")?)?;
+    let page_size = NonZeroUsize::new(500).context("nonzero page size")?;
+    let first = home.next_directory_page(&mut scan, page_size)?;
+    assert_eq!(first.names.len(), 500);
+    let later = home.next_directory_page(&mut scan, page_size)?;
+    let name = later
+        .names
+        .first()
+        .and_then(|name| name.to_str())
+        .context("second-page UUID")?;
+    let run = Uuid::parse_str(name)?;
+    let task = job(&fixture, "failed-output-unlink").await?;
+    fixture
+        .client
+        .execute(
+            "INSERT INTO cron_runs (id, cron_job_id, machine_id, status, created_at, triggered_at)
+         VALUES ($1, $2, $3, 'completed', $4, $4)",
+            &[&run, &task, &machine, &(now - TimeDelta::days(2))],
+        )
+        .await?;
+    let raw = root.join(
+        old_files
+            .capture(run, &b"retried output"[..])?
+            .facts
+            .reference,
+    );
+    scheduler.cleanup(&mut db, &config, 1, now).await?;
+    assert_eq!(std::fs::read(&raw)?, b"retried output");
+    assert!(
+        fixture
+            .client
+            .query_opt("SELECT id FROM cron_runs WHERE id = $1", &[&run])
+            .await?
+            .is_none(),
+        "the row must commit before the failed unlink"
+    );
+    std::fs::remove_file(blocked)?;
+    let mut restarted = Scheduler::new(machine, Uuid::new_v4());
+    restarted.set_output_files(OutputFiles::hold(&root)?);
+    restarted.reconcile(&mut db, now).await?;
+    assert!(raw.is_file(), "startup processes only the first page");
+    restarted.cleanup(&mut db, &config, 1, now).await?;
+    assert!(!raw.exists(), "cleanup continues from the startup cursor");
+    assert!(!raw.with_extension("identity").exists());
     Ok(())
 }
 
@@ -195,6 +434,7 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
 
     let orphan_job = job(&fixture, "owner-orphan").await?;
     let stale_job = job(&fixture, "stale-local").await?;
+    let tracked_job = job(&fixture, "tracked-local").await?;
     let foreign_job = job(&fixture, "foreign-owner").await?;
     let other_job = job(&fixture, "other-local-owner").await?;
     let finished_job = job(&fixture, "finished-parent").await?;
@@ -211,6 +451,10 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
     .await?;
     let orphan = active(&db, orphan_job, local, owner).await?;
     let stale = active(&db, stale_job, local, other_owner).await?;
+    let tracked = active(&db, tracked_job, local, owner).await?;
+    assert!(scheduler.track(tracked, |mut stop| async move {
+        let _ = stop.wait_for(|stopping| *stopping).await;
+    }));
     let far = active(&db, foreign_job, foreign, owner).await?;
     let other = active(&db, other_job, local, other_owner).await?;
     let finished = active(&db, finished_job, local, owner).await?;
@@ -219,7 +463,7 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
     let stale_at = now - TimeDelta::seconds(config.stale_run_timeout_seconds + 1);
     db.execute(
         "UPDATE cron_runs SET started_at = $1 WHERE id = ANY($2)",
-        &[&stale_at, &vec![stale, far]],
+        &[&stale_at, &vec![stale, far, tracked]],
     )
     .await?;
     db.execute(
@@ -257,6 +501,9 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
         Some("Cron run exceeded running timeout (1560s)")
     );
     assert_eq!(stored_run(&fixture, far).await?.status, RunStatus::Running);
+    let live = stored_run(&fixture, tracked).await?;
+    assert_eq!(live.status, RunStatus::Running);
+    assert!(live.error.is_none());
     assert_eq!(
         stored_run(&fixture, other).await?.status,
         RunStatus::Running
@@ -266,6 +513,7 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
         .await?
         .get(0);
     assert_eq!(state, "deleted");
+    scheduler.stop().await;
     Ok(())
 }
 

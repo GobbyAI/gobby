@@ -2635,6 +2635,7 @@ dependencies = [
  "croner",
  "gobby-core",
  "gobby-test-support",
+ "nix 0.29.0",
  "rand 0.8.6",
  "regex",
  "serde",

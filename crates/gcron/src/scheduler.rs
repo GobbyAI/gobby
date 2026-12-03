@@ -7,14 +7,17 @@ use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::files_home::{DirectoryScan, Identity};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::admission::{AdmissionOwner, ManualAdmission, admit_manual, claim_scheduled};
+use crate::executor::{ActionResult, ShellResult};
 use crate::jobs::{Jobs, storage_error};
 use crate::model::{CronJob, CronRun};
+use crate::output_files::OutputFiles;
 use crate::runs::Runs;
 
 pub const RECONCILIATION_PENDING: &str = "cron_reconciliation_pending";
@@ -50,6 +53,13 @@ pub struct RecoveryReport {
     pub requeued: u64,
     pub dispatched: u64,
     pub held: Vec<HeldRun>,
+    pub staged_captures: Vec<StagedCapture>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedCapture {
+    pub run_id: Uuid,
+    pub identity: Identity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +74,8 @@ pub enum RunOutcome {
     Completed,
     Failed(String),
     Skipped,
+    Action(ActionResult),
+    Shell(ShellResult),
 }
 
 struct LeaseFence {
@@ -100,6 +112,8 @@ pub struct Scheduler {
     lease: Arc<LeaseFence>,
     recovered: Option<RecoveryReport>,
     workers: HashMap<Uuid, JoinHandle<()>>,
+    output_files: Option<OutputFiles>,
+    orphan_scan: Option<DirectoryScan>,
 }
 
 impl Scheduler {
@@ -122,14 +136,23 @@ impl Scheduler {
             }),
             recovered: None,
             workers: HashMap::new(),
+            output_files: None,
+            orphan_scan: None,
         }
+    }
+
+    pub fn set_output_files(&mut self, files: OutputFiles) {
+        self.output_files = Some(files);
+        self.orphan_scan = None;
     }
 
     /// Prepare the next owner on this machine. Its startup recovery requires the
     /// preceding lease's work to have drained.
     pub fn successor(&self, owner_id: Uuid) -> Self {
         let predecessor = (!self.lease.drained()).then(|| Arc::clone(&self.lease));
-        Self::with_predecessor(self.machine_id, owner_id, predecessor)
+        let mut scheduler = Self::with_predecessor(self.machine_id, owner_id, predecessor);
+        scheduler.output_files = self.output_files.clone();
+        scheduler
     }
 
     pub async fn reconcile(
@@ -149,7 +172,11 @@ impl Scheduler {
         if let Some(report) = &self.recovered {
             return Ok(report.clone());
         }
-        let report = recovery::reconcile(db, self.machine_id, now).await?;
+        let report =
+            recovery::reconcile(db, self.machine_id, self.output_files.as_ref(), now).await?;
+        if let Some(files) = &self.output_files {
+            maintenance::retry_orphans(db, files, &mut self.orphan_scan).await?;
+        }
         self.recovered = Some(report.clone());
         Ok(report)
     }
@@ -164,7 +191,7 @@ impl Scheduler {
         if !config.enabled {
             return Ok(Vec::new());
         }
-        Jobs::delete_removed_automation_jobs(db).await?;
+        Jobs::delete_removed_automation_jobs(db, self.output_files.as_ref()).await?;
         self.sweep(db, config, now).await?;
         maintenance::reap_finished_parents(db, self.machine_id, now).await?;
 
@@ -226,15 +253,18 @@ impl Scheduler {
     }
 
     pub async fn cleanup(
-        &self,
-        db: &Client,
+        &mut self,
+        db: &mut Client,
         config: &SchedulerConfig,
         retention_days: i64,
         now: DateTime<Utc>,
     ) -> Result<(), DomainError> {
         self.require_reconciled()?;
         if config.enabled {
-            maintenance::cleanup(db, retention_days, now).await?;
+            maintenance::cleanup(db, self.output_files.as_ref(), retention_days, now).await?;
+            if let Some(files) = &self.output_files {
+                maintenance::retry_orphans(db, files, &mut self.orphan_scan).await?;
+            }
         }
         Ok(())
     }

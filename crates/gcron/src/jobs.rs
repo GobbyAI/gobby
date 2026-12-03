@@ -1,3 +1,5 @@
+mod deletion;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use chrono_tz::Tz;
@@ -9,7 +11,10 @@ use tokio_postgres::{Client, GenericClient, Row};
 use uuid::Uuid;
 
 use crate::model::{ActionType, CronJob};
+use crate::output_files::OutputFiles;
 use crate::schedule::{ScheduleType, compute_next_run, valid_cron_expression};
+
+use self::deletion::{delete_locked_jobs, delete_selected_jobs};
 
 const MIN_INTERVAL_SECONDS: i64 = 60;
 const DEFAULT_LIMIT: u32 = 50;
@@ -215,7 +220,12 @@ impl Jobs {
         Ok(job)
     }
 
-    pub async fn delete(db: &mut Client, project_id: Uuid, id: Uuid) -> Result<bool, DomainError> {
+    pub async fn delete(
+        db: &mut Client,
+        project_id: Uuid,
+        id: Uuid,
+        files: Option<&OutputFiles>,
+    ) -> Result<bool, DomainError> {
         let tx = db.transaction().await.map_err(storage_error)?;
         let Some(job) = lock_job(&tx, Some(project_id), id).await? else {
             return Ok(false);
@@ -223,11 +233,9 @@ impl Jobs {
         if job.is_system {
             return Err(forbidden("System-managed cron jobs cannot be deleted"));
         }
-        tx.execute("DELETE FROM cron_jobs WHERE id = $1", &[&id])
+        delete_locked_jobs(tx, &[id], files)
             .await
-            .map_err(storage_error)?;
-        tx.commit().await.map_err(storage_error)?;
-        Ok(true)
+            .map(|deleted| deleted != 0)
     }
 
     pub async fn park(
@@ -312,14 +320,18 @@ impl Jobs {
     }
 
     /// Remove obsolete system definitions while retaining synthesis history.
-    pub async fn delete_removed_automation_jobs(db: &Client) -> Result<u64, DomainError> {
-        db.execute(
-            "DELETE FROM cron_jobs WHERE is_system = TRUE AND name = ANY($1::text[])
-                    AND name <> 'synthesis-reports'",
+    pub async fn delete_removed_automation_jobs(
+        db: &mut Client,
+        files: Option<&OutputFiles>,
+    ) -> Result<u64, DomainError> {
+        delete_selected_jobs(
+            db,
+            "SELECT id FROM cron_jobs WHERE is_system = TRUE AND name = ANY($1::text[])
+                    AND name <> 'synthesis-reports' FOR UPDATE",
             &[&REMOVED_NAMES],
+            files,
         )
         .await
-        .map_err(storage_error)
     }
 
     pub async fn disable_project_jobs(
@@ -340,28 +352,35 @@ impl Jobs {
     }
 
     pub async fn delete_project_jobs(
-        db: &Client,
+        db: &mut Client,
         project_id: Uuid,
         ids: &[Uuid],
+        files: Option<&OutputFiles>,
     ) -> Result<u64, DomainError> {
-        db.execute(
-            "DELETE FROM cron_jobs WHERE project_id = $1 AND id = ANY($2::uuid[])",
+        delete_selected_jobs(
+            db,
+            "SELECT id FROM cron_jobs WHERE project_id = $1 AND id = ANY($2::uuid[]) FOR UPDATE",
             &[&project_id, &ids],
+            files,
         )
         .await
-        .map_err(storage_error)
     }
 
     pub async fn delete_system_jobs_by_prefix(
-        db: &Client,
+        db: &mut Client,
         project_id: Uuid,
         prefix: &str,
+        files: Option<&OutputFiles>,
     ) -> Result<u64, DomainError> {
         if prefix.is_empty() {
             return Err(validation("Cron job prefix must not be empty"));
         }
-        db.execute("DELETE FROM cron_jobs WHERE project_id = $1 AND is_system = TRUE AND starts_with(name, $2)",
-            &[&project_id, &prefix]).await.map_err(storage_error)
+        delete_selected_jobs(
+            db,
+            "SELECT id FROM cron_jobs WHERE project_id = $1 AND is_system = TRUE AND starts_with(name, $2) FOR UPDATE",
+            &[&project_id, &prefix],
+            files,
+        ).await
     }
 }
 

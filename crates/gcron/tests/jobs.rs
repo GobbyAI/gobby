@@ -116,8 +116,8 @@ async fn crud_and_keyset_filters_match_service_vectors() -> Result<()> {
             .class(),
         Conflict
     );
-    assert!(Jobs::delete(db, project, created.id.parse()?).await?);
-    assert!(!Jobs::delete(db, project, created.id.parse()?).await?);
+    assert!(Jobs::delete(db, project, created.id.parse()?, None).await?);
+    assert!(!Jobs::delete(db, project, created.id.parse()?, None).await?);
 
     let older = now - TimeDelta::days(1);
     let newer = now + TimeDelta::days(1);
@@ -432,7 +432,10 @@ async fn protected_and_retired_rows_keep_policy() -> Result<()> {
         Forbidden
     );
     assert_eq!(
-        Jobs::delete(db, project, system).await.unwrap_err().class(),
+        Jobs::delete(db, project, system, None)
+            .await
+            .unwrap_err()
+            .class(),
         Forbidden
     );
     db.execute(

@@ -2,12 +2,21 @@ use std::io::{self, BufRead, BufReader, Read};
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-const KEYS: &[&[u8]] = &[b"ok", b"success", b"status"];
+#[cfg(unix)]
+mod detail;
+#[cfg(unix)]
+pub(super) use detail::{ShellJsonResult, shell_json_result};
+
+const SIGNAL_KEYS: &[&[u8]] = &[b"ok", b"success", b"status"];
+const DETAIL_KEYS: &[&[u8]] = &[b"error", b"message"];
 const FAILURE_STATUSES: &[&[u8]] = &[b"failed", b"failure", b"error", b"cancelled", b"canceled"];
 const MATCH_LEN: usize = longest_match();
+// CPython's default decimal integer conversion bound, measured through the cron oracle.
+const PYTHON_INT_MAX_STR_DIGITS: u64 = 4_300;
+const INTEGER_LIMIT_SIGNAL: &str = "Python decimal integer conversion limit";
 
 const fn longest_match() -> usize {
-    let lists = [KEYS, FAILURE_STATUSES];
+    let lists = [SIGNAL_KEYS, DETAIL_KEYS, FAILURE_STATUSES];
     let mut longest = 0;
     let mut list = 0;
     while list < lists.len() {
@@ -24,14 +33,39 @@ const fn longest_match() -> usize {
     longest
 }
 
-pub(super) fn indicates_failure(stream: impl Read) -> io::Result<bool> {
+#[derive(Clone, Copy)]
+pub(super) struct ValueSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+enum JsonOutcome {
+    Text,
+    ReportedFailure([Option<ValueSpan>; DETAIL_KEYS.len()]),
+    IntegerLimitExceeded(u64),
+}
+
+fn classify(stream: impl Read) -> io::Result<JsonOutcome> {
     let mut input = ClassificationReader::new(stream);
     let mut json = serde_json::Deserializer::from_reader(&mut input);
     match Validate::deserialize(&mut json).and_then(|_| json.end()) {
-        Ok(()) => Ok(input.failed.into_iter().any(|failed| failed)),
+        Ok(()) if input.failed.into_iter().any(|failed| failed) => {
+            Ok(JsonOutcome::ReportedFailure(input.details))
+        }
+        Err(error) if error.is_data() && error.to_string().starts_with(INTEGER_LIMIT_SIGNAL) => {
+            let digits = input
+                .long_integer
+                .ok_or_else(|| io::Error::other("integer limit signal did not identify a token"))?;
+            Ok(JsonOutcome::IntegerLimitExceeded(digits))
+        }
         Err(error) if error.is_io() => Err(error.into()),
-        Err(_) => Ok(false),
+        _ => Ok(JsonOutcome::Text),
     }
+}
+
+#[cfg(test)]
+fn indicates_failure(stream: impl Read) -> io::Result<bool> {
+    classify(stream).map(|outcome| matches!(outcome, JsonOutcome::ReportedFailure(_)))
 }
 
 // Use the ordinary serde_json map and sequence visitors so its default nesting guard applies.
@@ -60,8 +94,12 @@ impl<'de> Visitor<'de> for Validate {
     fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self, E> {
         Ok(self)
     }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self, E> {
-        Ok(self)
+    fn visit_u64<E: de::Error>(self, number: u64) -> Result<Self, E> {
+        if number == 1 {
+            Err(E::custom(INTEGER_LIMIT_SIGNAL))
+        } else {
+            Ok(self)
+        }
     }
     fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self, E> {
         Ok(self)
@@ -84,9 +122,15 @@ impl<'de> Visitor<'de> for Validate {
 #[derive(Clone, Copy)]
 enum Position {
     Key,
-    Colon(Option<usize>),
-    Value(Option<usize>),
+    Colon(Option<Field>),
+    Value(Option<Field>),
     Rest,
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Signal(usize),
+    Detail(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -190,7 +234,11 @@ struct ClassificationReader<R> {
     section: Section,
     position: Position,
     replacement: &'static [u8],
-    failed: [bool; KEYS.len()],
+    failed: [bool; SIGNAL_KEYS.len()],
+    offset: u64,
+    details: [Option<ValueSpan>; DETAIL_KEYS.len()],
+    active_detail: Option<usize>,
+    long_integer: Option<u64>,
 }
 
 impl<R: Read> ClassificationReader<R> {
@@ -200,7 +248,11 @@ impl<R: Read> ClassificationReader<R> {
             section: Section::Leading,
             position: Position::Key,
             replacement: &[],
-            failed: [false; KEYS.len()],
+            failed: [false; SIGNAL_KEYS.len()],
+            offset: 0,
+            details: [None; DETAIL_KEYS.len()],
+            active_detail: None,
+            long_integer: None,
         }
     }
 
@@ -216,8 +268,15 @@ impl<R: Read> ClassificationReader<R> {
 
     fn raw_byte(&mut self) -> io::Result<Option<u8>> {
         let byte = self.peek_byte()?;
-        self.source.consume(usize::from(byte.is_some()));
+        if byte.is_some() {
+            self.consume_byte();
+        }
         Ok(byte)
+    }
+
+    fn consume_byte(&mut self) {
+        self.source.consume(1);
+        self.offset += 1;
     }
 
     fn first_non_whitespace(&mut self) -> io::Result<Option<u8>> {
@@ -262,13 +321,14 @@ impl<R: Read> ClassificationReader<R> {
     fn digits(&mut self) -> io::Result<bool> {
         let mut consumed = false;
         while matches!(self.peek_byte()?, Some(b'0'..=b'9')) {
-            self.source.consume(1);
+            self.consume_byte();
             consumed = true;
         }
         Ok(consumed)
     }
 
     fn project_number(&mut self, first: u8) -> io::Result<u8> {
+        let start = self.offset - u64::from(first != b'-');
         let integer = if first == b'-' {
             self.raw_byte()?
         } else {
@@ -281,20 +341,28 @@ impl<R: Read> ClassificationReader<R> {
             }
             _ => return Ok(b'!'),
         }
-        if self.peek_byte()? == Some(b'.') {
-            self.source.consume(1);
+        let digits = self.offset - start;
+        let fractional = self.peek_byte()? == Some(b'.');
+        if fractional {
+            self.consume_byte();
             if !self.digits()? {
                 return Ok(b'!');
             }
         }
-        if matches!(self.peek_byte()?, Some(b'e' | b'E')) {
-            self.source.consume(1);
+        let exponent = matches!(self.peek_byte()?, Some(b'e' | b'E'));
+        if exponent {
+            self.consume_byte();
             if matches!(self.peek_byte()?, Some(b'+' | b'-')) {
-                self.source.consume(1);
+                self.consume_byte();
             }
             if !self.digits()? {
                 return Ok(b'!');
             }
+        }
+        if !fractional && !exponent && digits > PYTHON_INT_MAX_STR_DIGITS {
+            // serde reports the signal only if this token is parsed as a value.
+            self.long_integer = Some(digits);
+            return Ok(b'1');
         }
         // No number matches an outcome signal. Validate its syntax without converting it.
         Ok(b'0')
@@ -304,8 +372,11 @@ impl<R: Read> ClassificationReader<R> {
         if depth != 1 || matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
             return StringPurpose::Ignore;
         }
-        if byte == b',' {
-            self.position = Position::Key;
+        if matches!(byte, b',' | b'}') {
+            self.active_detail = None;
+            if byte == b',' {
+                self.position = Position::Key;
+            }
             return StringPurpose::Ignore;
         }
         match std::mem::replace(&mut self.position, Position::Rest) {
@@ -314,14 +385,20 @@ impl<R: Read> ClassificationReader<R> {
                 self.position = Position::Value(field);
                 StringPurpose::Ignore
             }
-            Position::Value(Some(field)) => {
-                let status = KEYS[field] == b"status";
+            Position::Value(Some(Field::Signal(field))) => {
+                let status = SIGNAL_KEYS[field] == b"status";
                 self.failed[field] = !status && byte == b'f';
                 if status && byte == b'"' {
                     StringPurpose::Status(field)
                 } else {
                     StringPurpose::Ignore
                 }
+            }
+            Position::Value(Some(Field::Detail(field))) => {
+                let start = self.offset - 1;
+                self.details[field] = Some(ValueSpan { start, end: start });
+                self.active_detail = Some(field);
+                StringPurpose::Ignore
             }
             _ => StringPurpose::Ignore,
         }
@@ -337,8 +414,13 @@ impl<R: Read> ClassificationReader<R> {
             }
             match quoted.purpose {
                 StringPurpose::Key => {
-                    self.position =
-                        Position::Colon(KEYS.iter().position(|key| *key == quoted.matched()));
+                    let signal = SIGNAL_KEYS.iter().position(|key| *key == quoted.matched());
+                    let detail = DETAIL_KEYS.iter().position(|key| *key == quoted.matched());
+                    self.position = Position::Colon(
+                        signal
+                            .map(Field::Signal)
+                            .or_else(|| detail.map(Field::Detail)),
+                    );
                 }
                 StringPurpose::Status(field) => {
                     self.failed[field] = FAILURE_STATUSES
@@ -378,6 +460,12 @@ impl<R: Read> ClassificationReader<R> {
             b'-' | b'0'..=b'9' => self.project_number(byte)?,
             _ => byte,
         };
+        if !matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+            && let Some(field) = self.active_detail
+            && let Some(span) = &mut self.details[field]
+        {
+            span.end = self.offset;
+        }
         Ok(Some(projected))
     }
 

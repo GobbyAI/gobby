@@ -1,24 +1,94 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::files_home::DirectoryScan;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::admission::locked_transaction;
+use crate::executor::{ActionResult, ShellResult};
 use crate::jobs::{lock_job, storage_error};
+use crate::model::RunStatus;
+use crate::output_files::{OutputFiles, collect_receipts, remove_receipts};
 
 use super::RunOutcome;
 
-pub(super) async fn cleanup(db: &Client, days: i64, now: DateTime<Utc>) -> Result<(), DomainError> {
+pub(super) async fn cleanup(
+    db: &mut Client,
+    files: Option<&OutputFiles>,
+    days: i64,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
     let cutoff = TimeDelta::try_days(days)
         .filter(|age| *age > TimeDelta::zero())
         .and_then(|age| now.checked_sub_signed(age))
         .ok_or_else(|| DomainError::new(DomainErrorClass::Validation, "invalid cron retention"))?;
-    db.execute(
-        "DELETE FROM cron_runs WHERE created_at < $1 AND status NOT IN ('pending', 'running')",
-        &[&cutoff],
-    )
+    if let Some(files) = files {
+        let tx = db.transaction().await.map_err(storage_error)?;
+        let ids: Vec<Uuid> = tx.query(
+            "SELECT id FROM cron_runs WHERE created_at < $1 AND status NOT IN ('pending', 'running') FOR UPDATE",
+            &[&cutoff],
+        ).await.map_err(storage_error)?.into_iter()
+            .map(|row| row.try_get(0).map_err(storage_error)).collect::<Result<_, _>>()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let receipts = collect_receipts(files, ids.clone()).await?;
+        tx.execute("DELETE FROM cron_runs WHERE id = ANY($1::uuid[])", &[&ids])
+            .await
+            .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        remove_receipts(files, receipts).await;
+    } else {
+        db.execute(
+            "DELETE FROM cron_runs WHERE created_at < $1 AND status NOT IN ('pending', 'running')",
+            &[&cutoff],
+        )
+        .await
+        .map_err(storage_error)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn retry_orphans(
+    db: &Client,
+    files: &OutputFiles,
+    cursor: &mut Option<DirectoryScan>,
+) -> Result<(), DomainError> {
+    let reader = files.clone();
+    let mut current = cursor.take();
+    let (continuation, page) = tokio::task::spawn_blocking(move || {
+        let page = reader.orphan_candidates(&mut current);
+        (current, page)
+    })
     .await
-    .map_err(storage_error)?;
+    .map_err(DomainError::internal)?;
+    *cursor = continuation;
+    let ids = match page {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(%error, "could not scan orphaned cron output");
+            return Ok(());
+        }
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let existing: std::collections::HashSet<Uuid> = db
+        .query(
+            "SELECT id FROM cron_runs WHERE id = ANY($1::uuid[])",
+            &[&ids],
+        )
+        .await
+        .map_err(storage_error)?
+        .into_iter()
+        .map(|row| row.try_get(0).map_err(storage_error))
+        .collect::<Result<_, _>>()?;
+    let orphaned = ids
+        .into_iter()
+        .filter(|id| !existing.contains(id))
+        .collect();
+    let receipts = collect_receipts(files, orphaned).await?;
+    remove_receipts(files, receipts).await;
     Ok(())
 }
 
@@ -99,18 +169,48 @@ pub(super) async fn finish(
     outcome: RunOutcome,
     now: DateTime<Utc>,
 ) -> Result<bool, DomainError> {
-    let tx = locked_transaction(db).await?;
-    let (status, error) = match outcome {
-        RunOutcome::Completed => ("completed", None),
-        RunOutcome::Failed(error) => ("failed", Some(error)),
-        RunOutcome::Skipped => ("skipped", None),
+    let (status, output, error, capture) = match outcome {
+        RunOutcome::Completed => (RunStatus::Completed, None, None, None),
+        RunOutcome::Failed(error) => (RunStatus::Failed, None, Some(error), None),
+        RunOutcome::Skipped => (RunStatus::Skipped, None, None, None),
+        RunOutcome::Action(ActionResult {
+            status,
+            output,
+            error,
+        }) => (status, output, error, None),
+        RunOutcome::Shell(ShellResult { action, capture }) => {
+            if capture.run_id != run_id
+                || (capture.input_error.is_some() && action.status != RunStatus::Failed)
+            {
+                return Err(DomainError::new(
+                    DomainErrorClass::Validation,
+                    "cron completion does not match its capture",
+                ));
+            }
+            (action.status, action.output, action.error, Some(capture))
+        }
     };
+    let status = match status {
+        RunStatus::Completed => "completed",
+        RunStatus::Failed => "failed",
+        RunStatus::Skipped => "skipped",
+        _ => {
+            return Err(DomainError::new(
+                DomainErrorClass::Validation,
+                "cron action outcome must be completed, failed, or skipped",
+            ));
+        }
+    };
+    let output = output.map(postgres_text);
+    let error = error.map(postgres_text);
+    let owner = owner_id.to_string();
+    let tx = locked_transaction(db).await?;
     let Some(row) = tx
         .query_opt(
             "SELECT cron_job_id FROM cron_runs
              WHERE id = $1 AND machine_id = $2 AND scheduler_owner = $3
                AND status IN ('pending', 'running')",
-            &[&run_id, &machine_id, &owner_id.to_string()],
+            &[&run_id, &machine_id, &owner],
         )
         .await
         .map_err(storage_error)?
@@ -121,22 +221,38 @@ pub(super) async fn finish(
     let Some(job) = lock_job(&tx, None, job_id).await? else {
         return Ok(false);
     };
-    let changed = tx
-        .execute(
-            "UPDATE cron_runs SET status = $4, completed_at = $5, error = $6
+    let changed = if let Some(capture) = capture {
+        let bytes_seen = i64::try_from(capture.bytes_seen).map_err(DomainError::internal)?;
+        tx.execute(
+            "UPDATE cron_runs SET status = $4, completed_at = $5, error = $6, output = $7,
+                 output_bytes_seen = $8, output_truncated = $9, output_raw_ref = $10
              WHERE id = $1 AND machine_id = $2 AND scheduler_owner = $3
                AND status IN ('pending', 'running')",
             &[
                 &run_id,
                 &machine_id,
-                &owner_id.to_string(),
+                &owner,
                 &status,
                 &now,
                 &error,
+                &output,
+                &bytes_seen,
+                &capture.truncated,
+                &capture.reference,
             ],
         )
         .await
-        .map_err(storage_error)?;
+    } else {
+        tx.execute(
+            "UPDATE cron_runs SET status = $4, completed_at = $5, error = $6,
+                 output = COALESCE($7, output)
+             WHERE id = $1 AND machine_id = $2 AND scheduler_owner = $3
+               AND status IN ('pending', 'running')",
+            &[&run_id, &machine_id, &owner, &status, &now, &error, &output],
+        )
+        .await
+    }
+    .map_err(storage_error)?;
     if changed == 0 {
         return Ok(false);
     }
@@ -155,4 +271,12 @@ pub(super) async fn finish(
     .map_err(storage_error)?;
     tx.commit().await.map_err(storage_error)?;
     Ok(true)
+}
+
+fn postgres_text(text: String) -> String {
+    if text.contains('\0') {
+        text.replace('\0', "\u{fffd}")
+    } else {
+        text
+    }
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use deadpool_postgres::Pool;
+use gobby_cron::output_files::OutputFiles;
 use gobby_cron::scheduler::{ClaimedRun, RecoveryReport, RunOutcome, SchedulerConfig, StopSignal};
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
@@ -31,6 +32,7 @@ pub struct CronBinding {
     capture: Box<dyn Fn() -> Result<CronSettings> + Send + Sync>,
     dispatch: Box<Dispatch>,
     emit: Box<dyn Fn(Uuid) -> Event + Send + Sync>,
+    output_files: Option<OutputFiles>,
 }
 
 impl CronBinding {
@@ -54,7 +56,13 @@ impl CronBinding {
                 Box::pin(dispatch(claimed, settings, stop))
             }),
             emit: Box::new(move |id| Box::pin(emit(id))),
+            output_files: None,
         }
+    }
+
+    pub fn with_output_files(mut self, files: OutputFiles) -> Self {
+        self.output_files = Some(files);
+        self
     }
 }
 
@@ -65,7 +73,10 @@ pub(crate) struct CronLease {
 }
 
 impl CronLease {
-    pub(crate) fn new(binding: Arc<CronBinding>, runtime: CronRuntime) -> Arc<Self> {
+    pub(crate) fn new(binding: Arc<CronBinding>, mut runtime: CronRuntime) -> Arc<Self> {
+        if let Some(files) = &binding.output_files {
+            runtime.scheduler.set_output_files(files.clone());
+        }
         let stop = runtime.scheduler.stop_signal();
         Arc::new(Self {
             binding,
@@ -188,17 +199,17 @@ impl CronLease {
     }
 
     async fn cleanup(&self, settings: &CronSettings) -> Result<()> {
-        let db = self
+        let mut db = self
             .binding
             .pool
             .get()
             .await
             .context("acquire cron history connection")?;
-        let runtime = self.runtime.lock().await;
+        let mut runtime = self.runtime.lock().await;
         runtime
             .scheduler
             .cleanup(
-                &db,
+                &mut db,
                 &settings.scheduler,
                 settings.cleanup_after_days,
                 Utc::now(),

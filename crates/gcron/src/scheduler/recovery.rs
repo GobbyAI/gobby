@@ -5,8 +5,9 @@ use uuid::Uuid;
 
 use crate::admission::locked_transaction;
 use crate::jobs::storage_error;
+use crate::output_files::{InterruptedCapture, OutputFiles};
 
-use super::{HeldRun, RecoveryReport};
+use super::{HeldRun, RecoveryReport, StagedCapture};
 
 const INTERRUPTED: &str = "Cron run was interrupted by a daemon restart";
 const RETRY_DELAY: TimeDelta = TimeDelta::seconds(60);
@@ -14,6 +15,7 @@ const RETRY_DELAY: TimeDelta = TimeDelta::seconds(60);
 pub(super) async fn reconcile(
     db: &mut Client,
     machine_id: Uuid,
+    files: Option<&OutputFiles>,
     now: DateTime<Utc>,
 ) -> Result<RecoveryReport, DomainError> {
     let retry_at = now.checked_add_signed(RETRY_DELAY).ok_or_else(|| {
@@ -50,19 +52,28 @@ pub(super) async fn reconcile(
         .map_err(storage_error)?;
     let interrupted = tx
         .query(
-            "UPDATE cron_runs
-         SET status = 'interrupted', completed_at = COALESCE(completed_at, $2),
-             error = COALESCE(error, $3)
-         WHERE machine_id = $1 AND status IN ('pending', 'running')
-         RETURNING cron_job_id",
+            "UPDATE cron_runs r
+         SET status = 'interrupted', completed_at = COALESCE(r.completed_at, $2),
+             error = COALESCE(r.error, $3)
+         FROM cron_jobs j
+         WHERE r.cron_job_id = j.id AND r.machine_id = $1 AND r.status IN ('pending', 'running')
+         RETURNING r.cron_job_id, r.id, (r.started_at IS NOT NULL AND j.action_type = 'shell')",
             &[&machine_id, &now, &INTERRUPTED],
         )
         .await
         .map_err(storage_error)?;
-    let jobs = interrupted
-        .iter()
-        .map(|row| row.try_get::<_, Uuid>(0).map_err(storage_error))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut jobs = Vec::with_capacity(interrupted.len());
+    let mut shell_runs = Vec::new();
+    for row in &interrupted {
+        jobs.push(row.try_get::<_, Uuid>(0).map_err(storage_error)?);
+        if files.is_some() && row.try_get::<_, bool>(2).map_err(storage_error)? {
+            shell_runs.push(row.try_get::<_, Uuid>(1).map_err(storage_error)?);
+        }
+    }
+    let staged_captures = match files {
+        Some(files) if !shell_runs.is_empty() => inspect_captures(&tx, files, shell_runs).await?,
+        _ => Vec::new(),
+    };
     let requeued = tx
         .execute(
             "UPDATE cron_jobs SET next_run_at = $2
@@ -77,7 +88,47 @@ pub(super) async fn reconcile(
         requeued,
         dispatched,
         held,
+        staged_captures,
     })
+}
+
+async fn inspect_captures(
+    tx: &Transaction<'_>,
+    files: &OutputFiles,
+    shell_runs: Vec<Uuid>,
+) -> Result<Vec<StagedCapture>, DomainError> {
+    let files = files.clone();
+    let (staged, unproven) = tokio::task::spawn_blocking(move || {
+        let mut staged = Vec::new();
+        let mut unproven = Vec::new();
+        for run_id in shell_runs {
+            match files.interrupted_capture(run_id) {
+                Ok(InterruptedCapture::Published) => {}
+                Ok(InterruptedCapture::Staged(identity)) => {
+                    tracing::warn!(%run_id, ?identity, "interrupted cron output remains staged");
+                    staged.push(StagedCapture { run_id, identity });
+                }
+                Ok(InterruptedCapture::Unproven) => unproven.push(run_id),
+                Err(error) => {
+                    tracing::warn!(%run_id, %error, "could not verify interrupted cron output");
+                    unproven.push(run_id);
+                }
+            }
+        }
+        (staged, unproven)
+    })
+    .await
+    .map_err(DomainError::internal)?;
+    if !unproven.is_empty() {
+        tx.execute(
+            "UPDATE cron_runs SET error = error || '. Cron shell output capture is unproven'
+             WHERE id = ANY($1::uuid[])",
+            &[&unproven],
+        )
+        .await
+        .map_err(storage_error)?;
+    }
+    Ok(staged)
 }
 
 async fn reconcile_spawn_identities(

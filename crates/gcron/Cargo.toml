@@ -26,6 +26,10 @@ tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serd
 tracing = "0.1.44"
 uuid = "1"
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", default-features = false, features = ["process", "signal"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "time"] }
+
 [dev-dependencies]
 anyhow = "1"
 gobby-core = { path = "../gcore", features = ["postgres"] }
