@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "a1-config.patch.body-parse-422",
+      "surface": "HTTP PATCH /api/config/values",
+      "behaviour": "Python answers a malformed body with FastAPI's validation list.",
+      "decision": "#25968",
+      "replacement": "422 {\"detail\":\"invalid config patch request\"}"
+    },
+    {
+      "id": "a1-config.template-put.body-parse-422",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python answers a malformed body with FastAPI's validation list.",
+      "decision": "#25968",
+      "replacement": "422 {\"detail\":\"invalid config document request\"}"
+    },
+    {
+      "id": "a1-config.import.body-parse-422",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python answers a malformed body with FastAPI's validation list.",
+      "decision": "#25968",
+      "replacement": "422 {\"detail\":\"invalid config document request\"}"
+    },
+    {
+      "id": "a1-config.patch.validation-detail",
+      "surface": "HTTP PATCH /api/config/values",
+      "behaviour": "Python's per-key 422 message is str(exc), which shows the refused input.",
+      "decision": "#25968",
+      "replacement": "The same 422 with the message in the ConfigMutations._validation_detail form, which shows no input."
+    },
+    {
+      "id": "a1-config.template-put.validation-detail",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python's candidate 422 message is str(exc), which shows the refused input.",
+      "decision": "#25968",
+      "replacement": "The same 422 with the message in the ConfigMutations._validation_detail form, which shows no input."
+    },
+    {
+      "id": "a1-config.import.validation-detail",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python's candidate 422 message is str(exc), which shows the refused input.",
+      "decision": "#25968",
+      "replacement": "The same 422 with the message in the ConfigMutations._validation_detail form, which shows no input."
+    },
+    {
+      "id": "a1-config.template-put.yaml-error-text",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python's 422 for unreadable YAML carries PyYAML's message with a snippet of the document.",
+      "decision": "#25968",
+      "replacement": "422 with `Invalid YAML at line L, column C`, the multiple-document text or `Invalid YAML`, and no snippet."
+    },
+    {
+      "id": "a1-config.import.yaml-error-text",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python's 422 for unreadable YAML carries PyYAML's message with a snippet of the document.",
+      "decision": "#25968",
+      "replacement": "422 with `Invalid YAML at line L, column C`, the multiple-document text or `Invalid YAML`, and no snippet."
+    },
+    {
+      "id": "a1-config.template-put.yaml-limits",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python reads a YAML document nested deeper than 128 collections, or one that repeats aliases more than 100 times for each node.",
+      "decision": "#25968",
+      "replacement": "A typed 400 for a document past either limit. Both limits are the YAML library's own."
+    },
+    {
+      "id": "a1-config.import.yaml-limits",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python reads a YAML document nested deeper than 128 collections, or one that repeats aliases more than 100 times for each node.",
+      "decision": "#25968",
+      "replacement": "A typed 400 for a document past either limit. Both limits are the YAML library's own."
+    },
+    {
+      "id": "a1-config.patch.body-limit-413",
+      "surface": "HTTP PATCH /api/config/values",
+      "behaviour": "Python reads a body of any size.",
+      "decision": "#25968",
+      "replacement": "413 for a body over 2 MiB. Exactly 2 MiB is accepted."
+    },
+    {
+      "id": "a1-config.template-put.body-limit-413",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python reads a body of any size.",
+      "decision": "#25968",
+      "replacement": "413 for a body over 2 MiB. Exactly 2 MiB is accepted."
+    },
+    {
+      "id": "a1-config.import.body-limit-413",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python reads a body of any size.",
+      "decision": "#25968",
+      "replacement": "413 for a body over 2 MiB. Exactly 2 MiB is accepted."
+    },
+    {
+      "id": "a1-config.export.body-limit-413",
+      "surface": "HTTP POST /api/config/export",
+      "behaviour": "Python reads a body of any size.",
+      "decision": "#25968",
+      "replacement": "413 for a body over 2 MiB. Exactly 2 MiB is accepted."
+    },
+    {
+      "id": "a1-config.patch.timezone-names",
+      "surface": "HTTP PATCH /api/config/values",
+      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac.",
+      "decision": "#25968",
+      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling."
+    },
+    {
+      "id": "a1-config.template-put.timezone-names",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac.",
+      "decision": "#25968",
+      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling."
+    },
+    {
+      "id": "a1-config.import.timezone-names",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python accepts a code_index.nightly_repair_timezone that only the host's zone files hold, such as utc, us/pacific or posixrules on a Mac.",
+      "decision": "#25968",
+      "replacement": "The validation 422 for every name that tzdata 2026.1 does not list in that exact spelling."
+    },
+    {
+      "id": "a1-config.values.read-failure",
+      "surface": "HTTP GET /api/config/values",
+      "behaviour": "Python serves its in-memory snapshot when the database cannot be read.",
+      "decision": "#25968",
+      "replacement": "The redacted 503 or 500 body."
+    },
+    {
+      "id": "a1-config.ui-settings.read-failure",
+      "surface": "HTTP GET /api/config/ui-settings",
+      "behaviour": "Python serves its in-memory snapshot when the database cannot be read.",
+      "decision": "#25968",
+      "replacement": "The redacted 503 or 500 body."
+    },
+    {
+      "id": "a1-config.tool-approvals.read-failure",
+      "surface": "HTTP GET /api/config/tool-approvals/global",
+      "behaviour": "Python serves its in-memory snapshot when the database cannot be read.",
+      "decision": "#25968",
+      "replacement": "The redacted 503 or 500 body."
+    }
+  ]
+}
