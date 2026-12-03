@@ -41,8 +41,14 @@ fn source_alone_selects_the_adapter() {
 }
 
 #[test]
-fn capabilities_match_python() {
-    let fixture = support::fixture();
+fn capabilities_match_python_with_ruling_44_retirements() {
+    let mut fixture = support::fixture();
+    let codex_events = fixture["capabilities"]["codex"]["hook_events"]
+        .as_object_mut()
+        .expect("recorded Codex hook events");
+    for retired in ["PreModelRequest", "PostModelRequest"] {
+        assert!(codex_events.remove(retired).is_some(), "{retired}");
+    }
     let profiles = fixture["capabilities"]
         .as_object()
         .expect("provider profiles");
