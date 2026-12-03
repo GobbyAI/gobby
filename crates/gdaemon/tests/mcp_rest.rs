@@ -1392,6 +1392,34 @@ fn a_failed_caller_context_answers_the_typed_unavailable_and_never_relays() {
     });
 }
 
+/// An unmarked Proxy call asks the context for Python's server checks alone, so a context
+/// that is late, malformed or refused asks nothing of it: the call goes to the endpoint as
+/// it would with no context, and Python's answer stands.
+#[test]
+fn a_failed_server_check_context_leaves_an_unmarked_proxy_call_to_the_endpoint() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let route = Duration::from_millis(300);
+        let fixture = Fixture::scaled(&hub, Duration::from_millis(100), route).await;
+        let refused = json!({"detail": "Agent run identity mismatch"});
+        for step in [
+            Ctx::Raw(route * 4, 200, json!({"compat": 1, "session_id": null})),
+            Ctx::Raw(Duration::ZERO, 200, json!({"compat": 1, "session_id": 7})),
+            Ctx::Status(403, refused),
+        ] {
+            fixture.context(step);
+            fixture.endpoint(Ep::Echo(DISPATCH_PROJECT, json!({"success": true, "n": 1})));
+        }
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let request = Req::call(REMOTE, "remote_tool", json!({}));
+            replies.push(fixture.send(&request).await);
+        }
+        assert_eq!(replies, vec![ok(json!({"success": true, "n": 1})); 3]);
+        assert_eq!(fixture.log.events(), ["context", "endpoint"].repeat(3));
+    });
+}
+
 /// A pass-running Proxy call whose caller context has no session is not relayed: it takes
 /// the Proxy path, its op is asked with no session, and the endpoint is sent the decision.
 #[test]
