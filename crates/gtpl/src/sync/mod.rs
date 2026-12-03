@@ -3,6 +3,7 @@
 pub mod agents;
 mod pipeline_store;
 pub mod pipelines;
+pub mod prompts;
 pub(crate) mod python_value;
 pub(crate) mod revisions;
 mod rule_store;
