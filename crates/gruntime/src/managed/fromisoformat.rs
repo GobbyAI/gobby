@@ -207,7 +207,10 @@ fn parse_time(time: &[u8]) -> Option<(i64, i64)> {
         }
         let [hour, minute, second, micro] = parsed.fields;
         let sign = if time[zone] == b'-' { -1 } else { 1 };
-        let offset = sign * ((hour * 3_600 + minute * 60 + second) * MICROS_PER_SECOND + micro);
+        let seconds = hour * 3_600 + minute * 60 + second;
+        // CPython's C parser answers UTC for zero whole seconds, whatever the fraction.
+        let micro = if seconds == 0 { 0 } else { micro };
+        let offset = sign * (seconds * MICROS_PER_SECOND + micro);
         // `timezone()` requires -24h < offset < 24h.
         if offset.abs() >= MICROS_PER_DAY {
             return None;
