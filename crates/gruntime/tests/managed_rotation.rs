@@ -1799,6 +1799,42 @@ async fn assert_compensated(db: &TestDb, owner: Owner, row: &str) -> Result<()> 
     Ok(())
 }
 
+/// Python's `revoke` raising ends the `except` arm, so a rotation that is not a maintenance
+/// renewal never reaches the cancel and the predecessor stays marked for drain.
+#[tokio::test]
+async fn rotation_rollback_stops_when_the_revoke_raises() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        issue_first(&fixture, owner).await?;
+        fs::create_dir(execution_root(&fixture, owner.run).join("revocation-retry.json"))?;
+        let probe = Probe::failing(&[RotationPoint::Materialize]);
+        let context = RotationContext {
+            signing: None,
+            probe: &probe,
+        };
+        let result = fixture
+            .manager
+            .rotate_if_generation(owner.run, 1, SystemTime::now(), expiry(50), &context)
+            .await;
+        let shown = shown(&result, &[], "revoke raises");
+        assert!(
+            matches!(result, Err(RotationError::Credential(_))),
+            "the revoke's own error is answered, got {shown}"
+        );
+        assert_eq!(
+            marks(db, owner.run).await?,
+            [
+                (1, false, true, true, false, None),
+                (2, true, true, false, false, None),
+            ],
+            "the successor is revoked and the cancel never ran"
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// R28's compensating split: every failure after the successor exists restores the predecessor
 /// bootstrap (only when `grant.json` existed), revokes the successor (`rotation-rollback`), runs
 /// `cancel_principal_rotation` and raises `CredentialIssuanceError` (:660-682). The temp write,

@@ -555,6 +555,32 @@ async fn maintenance_reread_failure_revoke_fails() -> Result<()> {
     .await
 }
 
+/// The revoke's SQL commits and its file cleanup fails, so `revoke` answers an error for a
+/// successor that is already revoked. The cancel still runs, and the predecessor stays live.
+#[tokio::test]
+async fn maintenance_reread_failure_revoke_cleanup_fails() -> Result<()> {
+    database_case(async |db| {
+        let seat = seat(db).await?;
+        let (execution, claims) = launched(db, &seat).await?;
+        let retry_record =
+            bootstrap_path(seat.home.path(), execution).with_file_name("revocation-retry.json");
+        fs::create_dir(&retry_record)?;
+
+        let answer = renew_interrupted(db, &seat, (execution, &claims), async || {
+            disable_login(db, execution).await
+        })
+        .await?;
+        assert_refused(&answer, "the revocation's file cleanup failed");
+        assert_eq!(
+            bindings(db, execution).await?,
+            vec![LIVE, SUCCESSOR_REVOKED],
+            "the cancel clears the predecessor's drain marks"
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn maintenance_reread_failure_cancel_fails() -> Result<()> {
     database_case(async |db| {
