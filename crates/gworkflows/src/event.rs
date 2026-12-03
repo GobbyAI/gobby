@@ -47,12 +47,59 @@ pub enum HookEventType {
 }
 
 impl HookEventType {
-    pub fn from_wire(_value: &str) -> Option<Self> {
-        None
+    const WIRE_VALUES: [(Self, &'static str); 37] = [
+        (Self::SessionStart, "session_start"),
+        (Self::SessionEnd, "session_end"),
+        (Self::Setup, "setup"),
+        (Self::BeforeAgent, "before_agent"),
+        (Self::AfterAgent, "after_agent"),
+        (Self::Stop, "stop"),
+        (Self::Interrupt, "interrupt"),
+        (Self::UserPromptExpansion, "user_prompt_expansion"),
+        (Self::BeforeTool, "before_tool"),
+        (Self::AfterTool, "after_tool"),
+        (Self::BeforeToolSelection, "before_tool_selection"),
+        (Self::PostToolBatch, "post_tool_batch"),
+        (Self::BeforeModel, "before_model"),
+        (Self::AfterModel, "after_model"),
+        (Self::PreModelSwitch, "pre_model_switch"),
+        (Self::PostModelSwitch, "post_model_switch"),
+        (Self::PreCompact, "pre_compact"),
+        (Self::PostCompact, "post_compact"),
+        (Self::SubagentStart, "subagent_start"),
+        (Self::SubagentStop, "subagent_stop"),
+        (Self::PermissionRequest, "permission_request"),
+        (Self::PermissionDenied, "permission_denied"),
+        (Self::Notification, "notification"),
+        (Self::MessageDisplay, "message_display"),
+        (Self::DirectoryAdded, "directory_added"),
+        (Self::StopFailure, "stop_failure"),
+        (Self::TaskCreated, "task_created"),
+        (Self::TaskCompleted, "task_completed"),
+        (Self::TeammateIdle, "teammate_idle"),
+        (Self::InstructionsLoaded, "instructions_loaded"),
+        (Self::ConfigChange, "config_change"),
+        (Self::CwdChanged, "cwd_changed"),
+        (Self::FileChanged, "file_changed"),
+        (Self::WorktreeCreate, "worktree_create"),
+        (Self::WorktreeRemove, "worktree_remove"),
+        (Self::Elicitation, "elicitation"),
+        (Self::ElicitationResult, "elicitation_result"),
+    ];
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::WIRE_VALUES
+            .iter()
+            .find(|(_, name)| *name == value)
+            .map(|(variant, _)| *variant)
     }
 
     pub fn as_str(self) -> &'static str {
-        ""
+        Self::WIRE_VALUES
+            .iter()
+            .find(|(variant, _)| *variant == self)
+            .map(|(_, name)| *name)
+            .expect("each variant has a wire value")
     }
 }
 
@@ -69,12 +116,30 @@ pub enum SessionSource {
 }
 
 impl SessionSource {
-    pub fn from_wire(_value: &str) -> Option<Self> {
-        None
+    const WIRE_VALUES: [(Self, &'static str); 8] = [
+        (Self::Agy, "agy"),
+        (Self::Claude, "claude"),
+        (Self::Droid, "droid"),
+        (Self::Git, "git"),
+        (Self::Grok, "grok"),
+        (Self::Codex, "codex"),
+        (Self::Pipeline, "pipeline"),
+        (Self::Unknown, "unknown"),
+    ];
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::WIRE_VALUES
+            .iter()
+            .find(|(_, name)| *name == value)
+            .map(|(variant, _)| *variant)
     }
 
     pub fn as_str(self) -> &'static str {
-        ""
+        Self::WIRE_VALUES
+            .iter()
+            .find(|(variant, _)| *variant == self)
+            .map(|(_, name)| *name)
+            .expect("each variant has a wire value")
     }
 }
 
@@ -105,18 +170,33 @@ pub enum HookDecision {
 }
 
 impl HookDecision {
-    pub fn from_wire(_value: &str) -> Option<Self> {
-        None
+    const WIRE_VALUES: [(Self, &'static str); 5] = [
+        (Self::Allow, "allow"),
+        (Self::Deny, "deny"),
+        (Self::Ask, "ask"),
+        (Self::Block, "block"),
+        (Self::Modify, "modify"),
+    ];
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::WIRE_VALUES
+            .iter()
+            .find(|(_, name)| *name == value)
+            .map(|(variant, _)| *variant)
     }
 
     pub fn as_str(self) -> &'static str {
-        ""
+        Self::WIRE_VALUES
+            .iter()
+            .find(|(variant, _)| *variant == self)
+            .map(|(_, name)| *name)
+            .expect("each variant has a wire value")
     }
 }
 
 pub type ContextPart = (String, String);
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone)]
 pub struct HookResponse {
     pub decision: HookDecision,
     pub context: Option<String>,
@@ -139,12 +219,68 @@ pub struct HookResponse {
     pub context_parts: Vec<ContextPart>,
 }
 
+impl PartialEq for HookResponse {
+    fn eq(&self, other: &Self) -> bool {
+        self.decision == other.decision
+            && self.context == other.context
+            && self.system_message == other.system_message
+            && self.reason == other.reason
+            && self.display_content == other.display_content
+            && self.modified_input == other.modified_input
+            && self.auto_approve == other.auto_approve
+            && self.permission_decision == other.permission_decision
+            && self.updated_permissions == other.updated_permissions
+            && self.retry == other.retry
+            && self.watch_paths == other.watch_paths
+            && self.worktree_path == other.worktree_path
+            && self.elicitation_action == other.elicitation_action
+            && self.elicitation_content == other.elicitation_content
+            && self.elicitation_error == other.elicitation_error
+            && self.modify_args == other.modify_args
+            && self.trigger_action == other.trigger_action
+            && self.metadata == other.metadata
+    }
+}
+
 impl HookResponse {
+    /// Reuse labels while they still describe the current context.
     pub fn context_contributors(&self) -> Vec<ContextPart> {
-        Vec::new()
+        let Some(context) = self.context.as_ref().filter(|text| !text.is_empty()) else {
+            return Vec::new();
+        };
+        if join_context(&self.context_parts) == *context {
+            return self.context_parts.clone();
+        }
+        vec![(String::from("response.context"), context.clone())]
     }
 
-    pub fn add_context(&mut self, _parts: impl IntoIterator<Item = ContextPart>, _prepend: bool) {}
+    /// Add nonempty contributors in order and rebuild the context string.
+    pub fn add_context(&mut self, parts: impl IntoIterator<Item = ContextPart>, prepend: bool) {
+        let mut added: Vec<_> = parts
+            .into_iter()
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        if added.is_empty() {
+            return;
+        }
+        let mut existing = self.context_contributors();
+        self.context_parts = if prepend {
+            added.append(&mut existing);
+            added
+        } else {
+            existing.append(&mut added);
+            existing
+        };
+        self.context = Some(join_context(&self.context_parts));
+    }
+}
+
+fn join_context(parts: &[ContextPart]) -> String {
+    parts
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 #[cfg(test)]

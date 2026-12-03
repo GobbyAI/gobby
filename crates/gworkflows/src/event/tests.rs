@@ -130,8 +130,17 @@ fn corpus_events_round_trip() {
         let document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let cases = document["cases"].as_array().expect("rule corpus cases");
         for case in cases {
+            let primary = if case["kind"] == "seam_caller" {
+                case["input"].get("event")
+            } else {
+                Some(&case["event"])
+            };
             let sequence = case["sequence"].as_array().into_iter().flatten();
-            for (index, spec) in std::iter::once(&case["event"]).chain(sequence).enumerate() {
+            for (spec, is_sequence) in primary
+                .into_iter()
+                .map(|spec| (spec, false))
+                .chain(sequence.map(|spec| (spec, true)))
+            {
                 let event = event_from(spec, None, None, None);
                 assert_eq!(
                     json!(event.event_type.as_str()),
@@ -152,7 +161,7 @@ fn corpus_events_round_trip() {
                     spec.get("metadata").cloned().unwrap_or_else(|| json!({}))
                 );
                 events += 1;
-                sequences += usize::from(index > 0);
+                sequences += usize::from(is_sequence);
             }
             assert_response(&case["expect"]["response"], &defaults, &case["id"]);
             finals += 1;
