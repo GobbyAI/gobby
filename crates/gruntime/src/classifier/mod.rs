@@ -3,13 +3,12 @@
 //!
 //! The public API of this module and of [`shlex`] is frozen for the rule chunks that
 //! consume it. Answers equal Python's, except that a newline right after a redirection
-//! keeps the next command (see the [`shlex`] module documentation), and for characters
-//! whose Unicode category differs between the two Unicode databases.
+//! keeps a next command Python would lose (see the [`shlex`] module documentation), and for
+//! characters whose Unicode category differs between the two Unicode databases.
 //!
-//! Deserializing a configuration trims and refuses what Python's models do: ids and labels
-//! lose their surrounding whitespace and may not be empty, and a matcher with bounded
-//! inputs names its languages.
+//! Deserializing a configuration accepts, normalizes and refuses what Python's models do.
 
+mod config;
 mod matchers;
 mod pystr;
 pub mod shlex;
@@ -17,186 +16,17 @@ pub mod shlex;
 use std::cmp::Reverse;
 use std::sync::OnceLock;
 
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
+use config::default_delimiter;
+pub use config::{
+    ValidationCommandMatcher, ValidationCommandWrapper, ValidationDetectionConfig, WrapperKind,
+};
 use matchers::{ArgumentGrammar, CommandGrammar, LAUNCHERS};
 use shlex::{ParsedShellCommand, is_py_space, parse_shell_command, safe_split};
 
 /// The wrapper nesting depth after which a segment is matched as it stands.
 const MAX_WRAPPER_NORMALIZATION_DEPTH: usize = 8;
-
-/// How a wrapper rule exposes the command it runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WrapperKind {
-    /// The inner command follows the prefix words and the wrapper's options.
-    #[default]
-    Prefix,
-    /// The inner command follows the delimiter word.
-    Delimiter,
-    /// The single word after the prefix is a shell command string.
-    CommandString,
-}
-
-/// One command wrapper that exposes an inner validation command.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ValidationCommandWrapper {
-    /// Stable wrapper id, recorded in a match's wrapper chain.
-    #[serde(deserialize_with = "wrapper_id")]
-    pub id: String,
-    /// Human-readable wrapper label.
-    #[serde(deserialize_with = "wrapper_label")]
-    pub label: String,
-    /// Command prefixes the wrapper answers to.
-    #[serde(default)]
-    pub prefixes: Vec<String>,
-    /// How the inner command is found.
-    #[serde(default)]
-    pub kind: WrapperKind,
-    /// The word that ends a delimiter wrapper's own arguments.
-    #[serde(default = "default_delimiter")]
-    pub delimiter: String,
-    /// Wrapper options that consume the word after them.
-    #[serde(default)]
-    pub strip_options_with_values: Vec<String>,
-}
-
-fn default_delimiter() -> String {
-    "--".to_owned()
-}
-
-fn wrapper_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    required(deserializer, "wrapper id is required")
-}
-
-fn wrapper_label<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    required(deserializer, "wrapper label is required")
-}
-
-fn matcher_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    required(deserializer, "matcher id is required")
-}
-
-fn matcher_label<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    required(deserializer, "matcher label is required")
-}
-
-/// Read a string, trimmed as `str.strip` trims it, refusing an empty one with `reason`.
-fn required<'de, D: Deserializer<'de>>(deserializer: D, reason: &str) -> Result<String, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    let value = value.trim_matches(is_py_space);
-    if value.is_empty() {
-        return Err(D::Error::custom(reason));
-    }
-    Ok(value.to_owned())
-}
-
-/// One validation command matcher.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ValidationCommandMatcher {
-    /// Stable matcher id.
-    pub id: String,
-    /// Human-readable matcher label.
-    pub label: String,
-    /// Whether the matcher takes part in classification.
-    pub enabled: bool,
-    /// Languages the command validates.
-    pub languages: Vec<String>,
-    /// The command reads only `languages` code plus data and unindexed files.
-    pub bounded_inputs: bool,
-    /// Validation categories the command proves.
-    pub categories: Vec<String>,
-    /// Command prefixes the matcher answers to.
-    pub prefixes: Vec<String>,
-    /// Arguments that must all be present.
-    pub required_args_all: Vec<String>,
-    /// Arguments of which one must be present.
-    pub required_args_any: Vec<String>,
-    /// Arguments that refuse the match.
-    pub forbidden_args_any: Vec<String>,
-    /// Arguments that make the command run no validation.
-    pub non_executing_args_any: Vec<String>,
-    /// Arguments that make the evidence need execution confirmation.
-    pub evidence_weakening_args_any: Vec<String>,
-    /// Prefixes after which a bare argument weakens the evidence.
-    pub evidence_weakening_bare_args_after: Vec<String>,
-}
-
-/// The fields [`ValidationCommandMatcher`] is read from, before they are checked together.
-#[derive(Deserialize)]
-#[serde(
-    remote = "ValidationCommandMatcher",
-    rename = "ValidationCommandMatcher",
-    deny_unknown_fields
-)]
-struct MatcherFields {
-    #[serde(deserialize_with = "matcher_id")]
-    id: String,
-    #[serde(deserialize_with = "matcher_label")]
-    label: String,
-    #[serde(default = "enabled_default")]
-    enabled: bool,
-    #[serde(default)]
-    languages: Vec<String>,
-    #[serde(default)]
-    bounded_inputs: bool,
-    #[serde(default)]
-    categories: Vec<String>,
-    #[serde(default)]
-    prefixes: Vec<String>,
-    #[serde(default)]
-    required_args_all: Vec<String>,
-    #[serde(default)]
-    required_args_any: Vec<String>,
-    #[serde(default)]
-    forbidden_args_any: Vec<String>,
-    #[serde(default)]
-    non_executing_args_any: Vec<String>,
-    #[serde(default)]
-    evidence_weakening_args_any: Vec<String>,
-    #[serde(default)]
-    evidence_weakening_bare_args_after: Vec<String>,
-}
-
-impl<'de> Deserialize<'de> for ValidationCommandMatcher {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let matcher = MatcherFields::deserialize(deserializer)?;
-        if matcher.bounded_inputs && matcher.languages.is_empty() {
-            return Err(D::Error::custom("bounded_inputs requires languages"));
-        }
-        Ok(matcher)
-    }
-}
-
-fn enabled_default() -> bool {
-    true
-}
-
-/// Configuration for validation command recognition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ValidationDetectionConfig {
-    /// Whether classification runs at all.
-    #[serde(default = "enabled_default")]
-    pub enabled: bool,
-    /// Whether the built-in matchers take part.
-    #[serde(default = "enabled_default")]
-    pub builtin_matchers_enabled: bool,
-    /// Built-in matcher ids left out.
-    #[serde(default)]
-    pub disabled_builtin_matcher_ids: Vec<String>,
-    /// Extra prefix wrappers, given as command words.
-    #[serde(default)]
-    pub recognized_wrappers: Vec<String>,
-    /// Extra wrapper rules, applied after the default rules.
-    #[serde(default)]
-    pub wrapper_rules: Vec<ValidationCommandWrapper>,
-    /// Matchers applied after the built-ins.
-    #[serde(default)]
-    pub custom_matchers: Vec<ValidationCommandMatcher>,
-}
 
 /// The match metadata for one validation segment of a command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

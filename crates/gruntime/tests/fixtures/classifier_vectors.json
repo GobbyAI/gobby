@@ -5852,6 +5852,198 @@
       ]
     },
     {
+      "input": "pytest >\n \nrm -rf x",
+      "matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest >\n \nrm -rf x",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest"
+          ],
+          "normalized_command": "pytest",
+          "segment_count": 2,
+          "segment_index": 0,
+          "shell_operators": [
+            "\n",
+            "\n"
+          ],
+          "wrapper_chain": []
+        }
+      ],
+      "python_known_bad": true,
+      "python_matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest >\n \nrm -rf x",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest",
+            "rm",
+            "-rf",
+            "x"
+          ],
+          "normalized_command": "pytest rm -rf x",
+          "segment_count": 1,
+          "segment_index": 0,
+          "shell_operators": [],
+          "wrapper_chain": []
+        }
+      ]
+    },
+    {
+      "input": "pytest >\n > out.log",
+      "matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest >\n > out.log",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest"
+          ],
+          "normalized_command": "pytest",
+          "segment_count": 1,
+          "segment_index": 0,
+          "shell_operators": [
+            "\n"
+          ],
+          "wrapper_chain": []
+        }
+      ],
+      "python_known_bad": true,
+      "python_matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest >\n > out.log",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest",
+            "out.log"
+          ],
+          "normalized_command": "pytest out.log",
+          "segment_count": 1,
+          "segment_index": 0,
+          "shell_operators": [],
+          "wrapper_chain": []
+        }
+      ]
+    },
+    {
+      "input": "pytest > \n > out.log rm -rf x",
+      "matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest > \n > out.log rm -rf x",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest"
+          ],
+          "normalized_command": "pytest",
+          "segment_count": 2,
+          "segment_index": 0,
+          "shell_operators": [
+            "\n"
+          ],
+          "wrapper_chain": []
+        }
+      ],
+      "python_known_bad": true,
+      "python_matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": "pytest > \n > out.log rm -rf x",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest",
+            "rm",
+            "-rf",
+            "x"
+          ],
+          "normalized_command": "pytest rm -rf x",
+          "segment_count": 1,
+          "segment_index": 0,
+          "shell_operators": [],
+          "wrapper_chain": []
+        }
+      ]
+    },
+    {
+      "input": ">\nrm pytest",
+      "matches": [],
+      "python_known_bad": true,
+      "python_matches": [
+        {
+          "bounded_inputs": false,
+          "categories": [
+            "test"
+          ],
+          "command": ">\nrm pytest",
+          "evidence_requires_confirmation": false,
+          "label": "Python tests",
+          "languages": [
+            "python"
+          ],
+          "matcher_id": "python-tests",
+          "normalized_argv": [
+            "pytest"
+          ],
+          "normalized_command": "pytest",
+          "segment_count": 1,
+          "segment_index": 0,
+          "shell_operators": [],
+          "wrapper_chain": []
+        }
+      ]
+    },
+    {
       "config": {},
       "input": "rust-token-killer -- 'cargo check'",
       "matches": [
@@ -11522,9 +11714,1784 @@
           ]
         ]
       }
+    },
+    {
+      "input": "pytest >\n \nrm -rf x",
+      "parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [
+          "\n",
+          "\n"
+        ],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest"
+          ],
+          [
+            "rm",
+            "-rf",
+            "x"
+          ]
+        ]
+      },
+      "python_known_bad": true,
+      "python_parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest",
+            "rm",
+            "-rf",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "input": "pytest >\n > out.log",
+      "parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [
+          "\n"
+        ],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest"
+          ]
+        ]
+      },
+      "python_known_bad": true,
+      "python_parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest",
+            "out.log"
+          ]
+        ]
+      }
+    },
+    {
+      "input": "pytest > \n > out.log rm -rf x",
+      "parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [
+          "\n"
+        ],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest"
+          ],
+          [
+            "rm",
+            "-rf",
+            "x"
+          ]
+        ]
+      },
+      "python_known_bad": true,
+      "python_parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest",
+            "rm",
+            "-rf",
+            "x"
+          ]
+        ]
+      }
+    },
+    {
+      "input": ">\nrm pytest",
+      "parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [
+          "\n"
+        ],
+        "redirected": true,
+        "segments": [
+          [
+            "rm",
+            "pytest"
+          ]
+        ]
+      },
+      "python_known_bad": true,
+      "python_parsed": {
+        "commented": false,
+        "expanded": false,
+        "operators": [],
+        "redirected": true,
+        "segments": [
+          [
+            "pytest"
+          ]
+        ]
+      }
     }
   ],
   "python_config": {
+    "accepted": [
+      {
+        "config": "{}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"enabled\": true}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": true}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": true}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": true}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": false}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": false}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": false}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": false}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": 1}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 1}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 1}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 1}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": 0}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 0}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 0}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 0}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": 1.0}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 1.0}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 1.0}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 1.0}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": 0.0}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 0.0}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 0.0}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 0.0}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": -0.0}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": -0.0}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": -0.0}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": -0.0}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"1\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"1\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"1\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"1\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"on\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"on\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"on\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"on\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"t\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"t\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"t\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"t\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"true\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"true\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"true\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"true\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"y\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"y\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"y\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"y\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"yes\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"yes\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"yes\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"yes\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"0\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"0\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"0\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"0\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"off\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"off\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"off\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"off\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"f\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"f\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"f\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"f\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"false\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"false\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"false\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"false\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"n\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"n\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"n\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"n\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"no\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"no\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"no\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"no\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"Yes\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"Yes\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"Yes\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"Yes\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"TRUE\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"TRUE\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"TRUE\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"TRUE\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"oN\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"oN\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"oN\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"oN\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"No\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"No\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"No\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"No\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"FALSE\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"FALSE\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"FALSE\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"FALSE\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"enabled\": \"oFf\"}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"oFf\"}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": false, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"oFf\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": false, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"oFf\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\"python\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": []}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"recognized_wrappers\": []}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [], \"kind\": \"prefix\", \"delimiter\": \"--\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"prefix\", \"delimiter\": \"--\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": []}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": [\" a \", \"\", \"a\", \"a\"]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [\" a \", \"\", \"a\", \"a\"], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"recognized_wrappers\": [\" a \", \"\", \"a\", \"a\"]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [\" a \", \"\", \"a\", \"a\"], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\" a \", \"\", \"a\", \"a\"], \"kind\": \"prefix\", \"delimiter\": \"--\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"prefix\", \"delimiter\": \"--\", \"strip_options_with_values\": [\" a \", \"\", \"a\", \"a\"]}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [\" a \", \"\", \"a\", \"a\"], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\" a \", \"\", \"a\", \"a\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\" a \", \"\", \"a\", \"a\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\" a \", \"\", \"a\", \"a\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [\" a \", \"\", \"a\", \"a\"], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [\" a \", \"\", \"a\", \"a\"], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [\" a \", \"\", \"a\", \"a\"], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [\" a \", \"\", \"a\", \"a\"], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [\" a \", \"\", \"a\", \"a\"], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": [\" a \", \"\", \"a\", \"a\"]}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": [\" a \", \"\", \"a\", \"a\"]}]}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"prefix\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"prefix\", \"delimiter\": \"--\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"delimiter\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"delimiter\", \"delimiter\": \"--\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"command_string\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"command_string\", \"delimiter\": \"--\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"delimiter\": \"\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"prefix\", \"delimiter\": \"\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"delimiter\": \" x \"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"prefix\", \"delimiter\": \" x \", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"enabled\": true, \"enabled\": false}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"enabled\": \"maybe\", \"enabled\": false}",
+        "normalized": "{\"enabled\": false, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": []}"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"\", \"id\": \"b\", \"label\": \"B\", \"label\": \" C \"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [], \"custom_matchers\": [{\"id\": \"b\", \"label\": \"C\", \"enabled\": true, \"languages\": [], \"bounded_inputs\": false, \"categories\": [], \"prefixes\": [], \"required_args_all\": [], \"required_args_any\": [], \"forbidden_args_any\": [], \"non_executing_args_any\": [], \"evidence_weakening_args_any\": [], \"evidence_weakening_bare_args_after\": []}]}"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"a\", \"label\": \"A\", \"kind\": 1, \"kind\": \"delimiter\"}]}",
+        "normalized": "{\"enabled\": true, \"builtin_matchers_enabled\": true, \"disabled_builtin_matcher_ids\": [], \"recognized_wrappers\": [], \"wrapper_rules\": [{\"id\": \"a\", \"label\": \"A\", \"prefixes\": [], \"kind\": \"delimiter\", \"delimiter\": \"--\", \"strip_options_with_values\": []}], \"custom_matchers\": []}"
+      }
+    ],
+    "mistyped": [
+      {
+        "config": "null",
+        "field": ""
+      },
+      {
+        "config": "\"a\"",
+        "field": ""
+      },
+      {
+        "config": "1",
+        "field": ""
+      },
+      {
+        "config": "[]",
+        "field": ""
+      },
+      {
+        "config": "[true]",
+        "field": ""
+      },
+      {
+        "config": "{\"unknown\": 1}",
+        "field": "unknown"
+      },
+      {
+        "config": "{\"Enabled\": true}",
+        "field": "Enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"unknown\": 1}]}",
+        "field": "unknown"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"enabled\": true}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"enabled\": null}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": null}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": null}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": null}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": 2}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 2}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 2}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 2}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": -1}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": -1}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": -1}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": -1}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": 9223372036854775808}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 9223372036854775808}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 9223372036854775808}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 9223372036854775808}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": 1000000000000000000000000000000}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 1000000000000000000000000000000}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 1000000000000000000000000000000}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 1000000000000000000000000000000}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": 0.5}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 0.5}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 0.5}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 0.5}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": 1.0000000000000002}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 1.0000000000000002}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 1.0000000000000002}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 1.0000000000000002}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": 1e+300}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": 1e+300}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": 1e+300}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": 1e+300}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \" \"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \" \"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \" \"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \" \"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \" yes\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \" yes\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \" yes\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \" yes\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"yes \"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"yes \"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"yes \"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"yes \"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"yes\\n\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"yes\\n\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"yes\\n\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"yes\\n\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"maybe\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"maybe\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"maybe\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"maybe\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"01\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"01\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"01\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"01\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"1.0\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"1.0\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"1.0\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"1.0\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"+1\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"+1\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"+1\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"+1\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"-0\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"-0\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"-0\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"-0\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"ye\\u017f\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"ye\\u017f\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"ye\\u017f\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"ye\\u017f\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": \"\\uff11\"}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": \"\\uff11\"}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": \"\\uff11\"}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": \"\\uff11\"}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": []}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": []}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": []}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": []}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": [true]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": [true]}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": [true]}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": [true]}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"enabled\": {}}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"builtin_matchers_enabled\": {}}",
+        "field": "builtin_matchers_enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"enabled\": {}}]}",
+        "field": "enabled"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [\"python\"], \"bounded_inputs\": {}}]}",
+        "field": "bounded_inputs"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": null}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": null}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": null}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": null}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": null}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": null, \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": null}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": null}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": null}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": null}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": null}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": null}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": null}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": \"a\"}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": \"a\"}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": \"a\"}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": \"a\"}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": \"a\"}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": \"a\", \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": \"a\"}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": \"a\"}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": \"a\"}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": \"a\"}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": \"a\"}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": \"a\"}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": \"a\"}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": 1}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": 1}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": 1}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": 1}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": 1}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": 1, \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": 1}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": 1}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": 1}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": 1}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": 1}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": 1}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": 1}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": true}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": true}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": true}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": true}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": true}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": true, \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": true}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": true}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": true}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": true}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": true}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": true}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": true}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": {}}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": {}}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": {}}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": {}}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": {}}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": {}, \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": {}}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": {}}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": {}}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": {}}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": {}}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": {}}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": {}}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": {\"a\": 1}}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": {\"a\": 1}}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": {\"a\": 1}}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": {\"a\": 1}}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": {\"a\": 1}}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": {\"a\": 1}, \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": {\"a\": 1}}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": {\"a\": 1}}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": {\"a\": 1}}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": {\"a\": 1}}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": {\"a\": 1}}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": {\"a\": 1}}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": {\"a\": 1}}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": [1]}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": [1]}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [1]}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": [1]}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [1]}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [1], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [1]}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [1]}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": [1]}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": [1]}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": [1]}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": [1]}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": [1]}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": [null]}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": [null]}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [null]}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": [null]}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [null]}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [null], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [null]}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [null]}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": [null]}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": [null]}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": [null]}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": [null]}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": [null]}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"disabled_builtin_matcher_ids\": [[\"a\"]]}",
+        "field": "disabled_builtin_matcher_ids"
+      },
+      {
+        "config": "{\"recognized_wrappers\": [[\"a\"]]}",
+        "field": "recognized_wrappers"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [[\"a\"]]}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"strip_options_with_values\": [[\"a\"]]}]}",
+        "field": "strip_options_with_values"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"languages\": [[\"a\"]]}]}",
+        "field": "languages"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [[\"a\"]], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "categories"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [[\"a\"]]}]}",
+        "field": "prefixes"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_all\": [[\"a\"]]}]}",
+        "field": "required_args_all"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"required_args_any\": [[\"a\"]]}]}",
+        "field": "required_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"forbidden_args_any\": [[\"a\"]]}]}",
+        "field": "forbidden_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"non_executing_args_any\": [[\"a\"]]}]}",
+        "field": "non_executing_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_args_any\": [[\"a\"]]}]}",
+        "field": "evidence_weakening_args_any"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"], \"evidence_weakening_bare_args_after\": [[\"a\"]]}]}",
+        "field": "evidence_weakening_bare_args_after"
+      },
+      {
+        "config": "{\"custom_matchers\": null}",
+        "field": "custom_matchers"
+      },
+      {
+        "config": "{\"custom_matchers\": \"a\"}",
+        "field": "custom_matchers"
+      },
+      {
+        "config": "{\"custom_matchers\": {}}",
+        "field": "custom_matchers"
+      },
+      {
+        "config": "{\"custom_matchers\": [null]}",
+        "field": "custom_matchers"
+      },
+      {
+        "config": "{\"custom_matchers\": [\"a\"]}",
+        "field": "custom_matchers"
+      },
+      {
+        "config": "{\"custom_matchers\": [[\"a\", \"A\"]]}",
+        "field": "custom_matchers"
+      },
+      {
+        "config": "{\"custom_matchers\": [{}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"a\"}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"wrapper_rules\": null}",
+        "field": "wrapper_rules"
+      },
+      {
+        "config": "{\"wrapper_rules\": \"a\"}",
+        "field": "wrapper_rules"
+      },
+      {
+        "config": "{\"wrapper_rules\": {}}",
+        "field": "wrapper_rules"
+      },
+      {
+        "config": "{\"wrapper_rules\": [null]}",
+        "field": "wrapper_rules"
+      },
+      {
+        "config": "{\"wrapper_rules\": [\"a\"]}",
+        "field": "wrapper_rules"
+      },
+      {
+        "config": "{\"wrapper_rules\": [[\"a\", \"A\"]]}",
+        "field": "wrapper_rules"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"a\"}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": null, \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": 1, \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": 1.5, \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": true, \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": [\"a\"], \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": {}, \"label\": \"Project CI\", \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": null, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": 1, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": 1.5, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": true, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": [\"a\"], \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"custom_matchers\": [{\"id\": \"project-ci\", \"label\": {}, \"categories\": [\"test\"], \"prefixes\": [\"./scripts/ci\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": null, \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": 1, \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": 1.5, \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": true, \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": [\"a\"], \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": {}, \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "id"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": null, \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": 1, \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": 1.5, \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": true, \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": [\"a\"], \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": {}, \"prefixes\": [\"project-wrapper\"]}]}",
+        "field": "label"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"delimiter\": null}]}",
+        "field": "delimiter"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"delimiter\": 1}]}",
+        "field": "delimiter"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"delimiter\": 1.5}]}",
+        "field": "delimiter"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"delimiter\": true}]}",
+        "field": "delimiter"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"delimiter\": [\"a\"]}]}",
+        "field": "delimiter"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"delimiter\": {}}]}",
+        "field": "delimiter"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": null}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": 1}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": 1.5}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": true}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": [\"a\"]}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": {}}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"\"}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \"Prefix\"}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": \" prefix\"}]}",
+        "field": "kind"
+      },
+      {
+        "config": "{\"wrapper_rules\": [{\"id\": \"project-wrapper\", \"label\": \"Project wrapper\", \"prefixes\": [\"project-wrapper\"], \"kind\": {\"prefix\": null}}]}",
+        "field": "kind"
+      }
+    ],
     "refused": [
       {
         "config": {
@@ -12476,6 +14443,21 @@
         }
       },
       {
+        "input": "a\\\nb",
+        "matches": [],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "a\nb"
+            ]
+          ]
+        }
+      },
+      {
         "input": "echo \"a\\\nb\"",
         "matches": [],
         "parsed": {
@@ -13037,6 +15019,645 @@
             ],
             [
               "pytest"
+            ]
+          ]
+        }
+      }
+    ],
+    "newline_after_redirection": [
+      {
+        "input": "pytest >\n \n",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest >\n \n",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > \n \n",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > \n \n",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [
+              "\n"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n"
+          ],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > \n \nrm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > \n \nrm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 0,
+            "shell_operators": [
+              "\n"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            "\n"
+          ],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ],
+            [
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > \n ; rm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > \n ; rm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 0,
+            "shell_operators": [
+              ";"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            ";"
+          ],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ],
+            [
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest >\n ;",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest >\n ;",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest >\n ';'",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest >\n ';'",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest >\n \n ; rm -rf x",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest >\n \n ; rm -rf x",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 0,
+            "shell_operators": [
+              ";"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            ";"
+          ],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ],
+            [
+              "rm",
+              "-rf",
+              "x"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > \n \n\n",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > \n \n\n",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest",
+              "\n\n"
+            ],
+            "normalized_command": "pytest '\n\n'",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest",
+              "\n\n"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > \n > out.log",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > \n > out.log",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest > \n 2> out.log",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest > \n 2> out.log",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest >\n 2> out.log",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest >\n 2> out.log",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "pytest >\n >",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "pytest >\n >",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "> \npytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "> \npytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": ">\n \npytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": ">\n \npytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": true,
+          "segments": [
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "cd web; > \npytest",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "cd web; > \npytest",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 2,
+            "segment_index": 1,
+            "shell_operators": [
+              ";"
+            ],
+            "wrapper_chain": []
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [
+            ";"
+          ],
+          "redirected": true,
+          "segments": [
+            [
+              "cd",
+              "web"
+            ],
+            [
+              "pytest"
+            ]
+          ]
+        }
+      },
+      {
+        "input": "bash -c 'pytest >\n \n'",
+        "matches": [
+          {
+            "bounded_inputs": false,
+            "categories": [
+              "test"
+            ],
+            "command": "bash -c 'pytest >\n \n'",
+            "evidence_requires_confirmation": false,
+            "label": "Python tests",
+            "languages": [
+              "python"
+            ],
+            "matcher_id": "python-tests",
+            "normalized_argv": [
+              "pytest"
+            ],
+            "normalized_command": "pytest",
+            "segment_count": 1,
+            "segment_index": 0,
+            "shell_operators": [],
+            "wrapper_chain": [
+              "bash-c"
+            ]
+          }
+        ],
+        "parsed": {
+          "commented": false,
+          "expanded": false,
+          "operators": [],
+          "redirected": false,
+          "segments": [
+            [
+              "bash",
+              "-c",
+              "pytest >\n \n"
             ]
           ]
         }

@@ -1,6 +1,6 @@
 //! `gruntime::classifier` matches Python's validation classifier for every vector
 //! `tests/config/generate_classifier_vectors.py` recorded, except that a redirection
-//! right before a newline keeps the next command.
+//! right before a newline keeps the next command where Python loses it.
 
 use anyhow::{Context, Result, ensure};
 use gobby_runtime::classifier::shlex::{
@@ -56,6 +56,7 @@ struct PythonLexing {
     escaped_operators: Vec<LexingCase>,
     newline_runs: Vec<LexingCase>,
     operator_after_redirection: Vec<LexingCase>,
+    newline_after_redirection: Vec<LexingCase>,
     quoted_operators: Vec<LexingCase>,
 }
 
@@ -68,8 +69,24 @@ struct LexingCase {
 
 #[derive(Deserialize)]
 struct PythonConfig {
+    accepted: Vec<AcceptedConfig>,
+    mistyped: Vec<MistypedConfig>,
     refused: Vec<RefusedConfig>,
     trimmed: Vec<TrimmedConfig>,
+}
+
+/// `config` is JSON text, which may repeat a key; `normalized` is Python's dump of it.
+#[derive(Deserialize)]
+struct AcceptedConfig {
+    config: String,
+    normalized: String,
+}
+
+/// `field` is the field Python's first error names, empty for the configuration itself.
+#[derive(Deserialize)]
+struct MistypedConfig {
+    config: String,
+    field: String,
 }
 
 #[derive(Deserialize)]
@@ -307,6 +324,18 @@ fn operator_after_redirection_is_its_target_as_python() -> Result<()> {
 }
 
 #[test]
+fn newline_after_redirection_without_a_command_is_its_target_as_python() -> Result<()> {
+    let cases = vectors()?.python_lexing.newline_after_redirection;
+    ensure!(
+        !cases.is_empty(),
+        "no vectors with a newline after a redirection"
+    );
+    let differences = lexing_differences(&cases);
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
 fn backslash_newline_stays_in_words_as_python() -> Result<()> {
     let cases = vectors()?.python_lexing.backslash_newline;
     ensure!(!cases.is_empty(), "no backslash-newline vectors");
@@ -345,6 +374,44 @@ fn config_refuses_what_python_refuses() -> Result<()> {
                 Ok(_) => Some(format!("native accepts {shown}, Python: {reason}")),
                 Err(error) if error.to_string().contains(&reason) => None,
                 Err(error) => Some(format!("native refuses {shown}: {error}, Python: {reason}")),
+            }
+        })
+        .collect();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn config_reads_the_values_python_accepts() -> Result<()> {
+    let cases = vectors()?.python_config.accepted;
+    ensure!(!cases.is_empty(), "no accepted configuration vectors");
+    let mut differences = Vec::new();
+    for AcceptedConfig { config, normalized } in cases {
+        match serde_json::from_str::<ValidationDetectionConfig>(&config) {
+            Ok(read) => {
+                let read = serde_json::to_value(&read)?;
+                if read != serde_json::from_str::<Value>(&normalized)? {
+                    differences.push(format!("{config}: native {read}, Python {normalized}"));
+                }
+            }
+            Err(error) => differences.push(format!("native refuses {config}: {error}")),
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn config_refuses_the_types_python_refuses() -> Result<()> {
+    let cases = vectors()?.python_config.mistyped;
+    ensure!(!cases.is_empty(), "no mistyped configuration vectors");
+    let differences: Vec<String> = cases
+        .into_iter()
+        .filter_map(|MistypedConfig { config, field }| {
+            match serde_json::from_str::<ValidationDetectionConfig>(&config) {
+                Ok(_) => Some(format!("native accepts {config}")),
+                Err(error) if error.to_string().contains(&field) => None,
+                Err(error) => Some(format!("{config}: {error} does not name {field:?}")),
             }
         })
         .collect();

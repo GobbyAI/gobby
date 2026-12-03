@@ -5,8 +5,9 @@ Every expectation comes from calling ``gobby.config.validation_detection`` and
 ``KNOWN_BAD``: a redirection right before a newline and another command. There
 ``_SHELL_REDIRECTION_RE`` ends in ``$``, which matches before a trailing newline, and a
 newline token is skipped as the redirection's target, so Python folds the next command into
-the segment. Python keeps those answers, recorded known-bad, while native keeps the next
-command.
+the segment, or drops its first word. Python keeps those answers, recorded known-bad, while
+native keeps the next command. Where Python folds and drops no word, as with only newlines
+after the redirection, native answers as Python does.
 
 For those rows the vector carries Python's live answer under ``python_parsed`` and
 ``python_matches`` and the native expectation under ``parsed`` and ``matches``, marked
@@ -15,7 +16,9 @@ without the redirection, with the original command kept and ``redirected`` set.
 
 ``python_lexing`` holds, by topic, the commands whose Python tokens lose quoting, escaping
 or newline runs; native answers them as Python does. ``python_config`` holds the
-configurations Python trims and the ones it refuses, with its reason.
+configurations Python trims and the ones it refuses, with its reason. ``accepted`` and
+``mistyped`` there are JSON texts: the values Python takes for every field with what it
+reads from them, and the ones its type checks refuse with the field they name.
 
 Inputs are drawn from ``tests/config/test_validation_detection.py``,
 ``tests/config/test_shell_lexing.py`` and ``tests/tasks/test_transcript_outcomes.py``.
@@ -343,6 +346,10 @@ KNOWN_BAD: dict[str, str] = {
     "pytest >\nrm -rf x": "pytest\nrm -rf x",
     "pytest > \nrm -rf x": "pytest \nrm -rf x",
     "pytest 2>\nrm x": "pytest\nrm x",
+    "pytest >\n \nrm -rf x": "pytest\n \nrm -rf x",
+    "pytest >\n > out.log": "pytest\n > out.log",
+    "pytest > \n > out.log rm -rf x": "pytest \n > out.log rm -rf x",
+    ">\nrm pytest": "\nrm pytest",
 }
 
 PYTHON_LEXING: dict[str, tuple[str, ...]] = {
@@ -378,6 +385,26 @@ PYTHON_LEXING: dict[str, tuple[str, ...]] = {
         "pytest > \n",
         "pytest 2>\n",
     ),
+    # Python takes a newline after a redirection as its target, or the token after that
+    # newline. No word of a later command is folded or dropped here.
+    "newline_after_redirection": (
+        "pytest >\n \n",
+        "pytest > \n \n",
+        "pytest > \n \nrm -rf x",
+        "pytest > \n ; rm -rf x",
+        "pytest >\n ;",
+        "pytest >\n ';'",
+        "pytest >\n \n ; rm -rf x",
+        "pytest > \n \n\n",
+        "pytest > \n > out.log",
+        "pytest > \n 2> out.log",
+        "pytest >\n 2> out.log",
+        "pytest >\n >",
+        "> \npytest",
+        ">\n \npytest",
+        "cd web; > \npytest",
+        "bash -c 'pytest >\n \n'",
+    ),
     # An unquoted backslash-newline is a newline character in a word; inside double
     # quotes both characters stay.
     "backslash_newline": (
@@ -389,6 +416,7 @@ PYTHON_LEXING: dict[str, tuple[str, ...]] = {
         "echo ok \\\npytest",
         "echo ok \\\n",
         "py\\\ntest tests/a.py",
+        "a\\\nb",
         'echo "a\\\nb"',
         'echo ok "\\\n" pytest',
         '"py\\\ntest" tests/a.py',
@@ -553,6 +581,136 @@ REFUSED_CONFIGS: tuple[dict[str, Any], ...] = (
     ),
     {"custom_matchers": [{**_CUSTOM_MATCHER, "bounded_inputs": True}]},
     {"custom_matchers": [{**_CUSTOM_MATCHER, "bounded_inputs": True, "languages": []}]},
+)
+
+# The values pydantic reads as a boolean, and near misses it refuses.
+_TRUE_WORDS = ("1", "on", "t", "true", "y", "yes")
+_FALSE_WORDS = ("0", "off", "f", "false", "n", "no")
+_BOOLEANS: tuple[Any, ...] = (
+    True,
+    False,
+    1,
+    0,
+    1.0,
+    0.0,
+    -0.0,
+    *_TRUE_WORDS,
+    *_FALSE_WORDS,
+    "Yes",
+    "TRUE",
+    "oN",
+    "No",
+    "FALSE",
+    "oFf",
+)
+_NOT_BOOLEANS: tuple[Any, ...] = (
+    None,
+    2,
+    -1,
+    2**63,
+    10**30,
+    0.5,
+    1.0000000000000002,
+    1e300,
+    "",
+    " ",
+    " yes",
+    "yes ",
+    "yes\n",
+    "maybe",
+    "01",
+    "1.0",
+    "+1",
+    "-0",
+    "ye\N{LATIN SMALL LETTER LONG S}",
+    "\N{FULLWIDTH DIGIT ONE}",
+    [],
+    [True],
+    {},
+)
+_NOT_STRINGS: tuple[Any, ...] = (None, 1, 1.5, True, ["a"], {})
+_NOT_STRING_LISTS: tuple[Any, ...] = (None, "a", 1, True, {}, {"a": 1}, [1], [None], [["a"]])
+_NOT_ROWS: tuple[Any, ...] = (None, "a", {}, [None], ["a"], [["a", "A"]], [{}], [{"id": "a"}])
+
+_BOUNDED_MATCHER: dict[str, Any] = {**_CUSTOM_MATCHER, "languages": ["python"]}
+_MATCHER_LISTS = (
+    "languages",
+    "categories",
+    "prefixes",
+    "required_args_all",
+    "required_args_any",
+    "forbidden_args_any",
+    "non_executing_args_any",
+    "evidence_weakening_args_any",
+    "evidence_weakening_bare_args_after",
+)
+
+
+def _with_boolean(value: Any) -> tuple[dict[str, Any], ...]:
+    """Return one configuration per boolean field, with ``value`` in it."""
+    return (
+        {"enabled": value},
+        {"builtin_matchers_enabled": value},
+        {"custom_matchers": [{**_BOUNDED_MATCHER, "enabled": value}]},
+        {"custom_matchers": [{**_BOUNDED_MATCHER, "bounded_inputs": value}]},
+    )
+
+
+def _with_strings(value: Any) -> tuple[dict[str, Any], ...]:
+    """Return one configuration per string-list field, with ``value`` in it."""
+    return (
+        {"disabled_builtin_matcher_ids": value},
+        {"recognized_wrappers": value},
+        {"wrapper_rules": [{**_CUSTOM_WRAPPER, "prefixes": value}]},
+        {"wrapper_rules": [{**_CUSTOM_WRAPPER, "strip_options_with_values": value}]},
+        *({"custom_matchers": [{**_CUSTOM_MATCHER, field: value}]} for field in _MATCHER_LISTS),
+    )
+
+
+ACCEPTED_CONFIGS: tuple[dict[str, Any], ...] = (
+    {},
+    *(config for value in _BOOLEANS for config in _with_boolean(value)),
+    *(config for value in ([], [" a ", "", "a", "a"]) for config in _with_strings(value)),
+    *(
+        {"wrapper_rules": [{**_CUSTOM_WRAPPER, "kind": kind}]}
+        for kind in ("prefix", "delimiter", "command_string")
+    ),
+    *({"wrapper_rules": [{**_CUSTOM_WRAPPER, "delimiter": text}]} for text in ("", " x ")),
+)
+
+# Configurations pydantic's own type checks refuse, before or without a validator's reason.
+MISTYPED_CONFIGS: tuple[Any, ...] = (
+    None,
+    "a",
+    1,
+    [],
+    [True],
+    {"unknown": 1},
+    {"Enabled": True},
+    {"custom_matchers": [{**_CUSTOM_MATCHER, "unknown": 1}]},
+    {"wrapper_rules": [{**_CUSTOM_WRAPPER, "enabled": True}]},
+    *(config for value in _NOT_BOOLEANS for config in _with_boolean(value)),
+    *(config for value in _NOT_STRING_LISTS for config in _with_strings(value)),
+    *({key: value} for key in ("custom_matchers", "wrapper_rules") for value in _NOT_ROWS),
+    *(
+        {key: [{**row, field: value}]}
+        for key, row in (("custom_matchers", _CUSTOM_MATCHER), ("wrapper_rules", _CUSTOM_WRAPPER))
+        for field in ("id", "label")
+        for value in _NOT_STRINGS
+    ),
+    *({"wrapper_rules": [{**_CUSTOM_WRAPPER, "delimiter": value}]} for value in _NOT_STRINGS),
+    *(
+        {"wrapper_rules": [{**_CUSTOM_WRAPPER, "kind": value}]}
+        for value in (*_NOT_STRINGS, "", "Prefix", " prefix", {"prefix": None})
+    ),
+)
+
+# Python keeps a repeated key's last value and never checks the earlier ones.
+REPEATED_KEY_CONFIGS: tuple[str, ...] = (
+    '{"enabled": true, "enabled": false}',
+    '{"enabled": "maybe", "enabled": false}',
+    '{"custom_matchers": [{"id": "", "id": "b", "label": "B", "label": " C "}]}',
+    '{"wrapper_rules": [{"id": "a", "label": "A", "kind": 1, "kind": "delimiter"}]}',
 )
 
 PARSE_INPUTS: tuple[str, ...] = (
@@ -779,6 +937,21 @@ def _refused_config_case(config: dict[str, Any]) -> dict[str, Any]:
     raise AssertionError(f"Python accepts this configuration: {config!r}")
 
 
+def _accepted_config_case(text: str) -> dict[str, str]:
+    detection = ValidationDetectionConfig.model_validate(json.loads(text))
+    return {"config": text, "normalized": json.dumps(detection.model_dump(mode="json"))}
+
+
+def _mistyped_config_case(text: str) -> dict[str, str]:
+    """Return the refused ``text`` and the last field name of its first error, if any."""
+    try:
+        ValidationDetectionConfig.model_validate(json.loads(text))
+    except ValidationError as exc:
+        names = [part for part in exc.errors()[0]["loc"] if isinstance(part, str)]
+        return {"config": text, "field": names[-1] if names else ""}
+    raise AssertionError(f"Python accepts this configuration: {text}")
+
+
 def _env_case(tokens: tuple[str, ...]) -> dict[str, Any]:
     directories: list[str] = []
     result = unwrap_env_tokens(list(tokens), directories=directories)
@@ -799,6 +972,11 @@ def build_document() -> dict[str, Any]:
         ],
         "parse": [_parse_case(text) for text in (*PARSE_INPUTS, *KNOWN_BAD)],
         "python_config": {
+            "accepted": [
+                _accepted_config_case(text)
+                for text in (*map(json.dumps, ACCEPTED_CONFIGS), *REPEATED_KEY_CONFIGS)
+            ],
+            "mistyped": [_mistyped_config_case(json.dumps(config)) for config in MISTYPED_CONFIGS],
             "refused": [_refused_config_case(config) for config in REFUSED_CONFIGS],
             "trimmed": [_trimmed_config_case(config) for config in TRIMMED_CONFIGS],
         },

@@ -1308,9 +1308,11 @@ async fn integers_wider_than_64_bits_round_trip_as_python_stores_them() -> Resul
 /// 3.14: an integer past 4,300 digits or bytes that do not decode are its 400, a body
 /// in UTF-16 reads, and `NaN` in a member the save ignores is no refusal. A refusal of
 /// the request model whose input holds `NaN` cannot render its 422, which is the global
-/// 500. Python's 500 follows when storing fails: `NaN` in the variables, which jsonb
-/// refuses, and a lone surrogate in the content, which UTF-8 cannot encode. A body
-/// without a JSON content type is not read, a 422. Nothing is stored for any refusal.
+/// 500. A lone surrogate in the content is Python's 500 too, since UTF-8 cannot encode it
+/// to store it. `NaN` in the variables is a 500 only here: this save stores the body's
+/// `variables` and jsonb refuses it, while Python's save reads only `content` from the
+/// body and answers 200. A body without a JSON content type is not read, a 422. Nothing
+/// is stored for any refusal.
 #[tokio::test]
 async fn save_bodies_answer_as_fastapi_reads_them() -> Result<()> {
     database_case(async |db| {

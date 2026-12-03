@@ -209,9 +209,10 @@ fn containers_read_sorted_and_strings_read_as_written() {
     assert!(read("true").is_err());
 }
 
-/// Python's inheriting save writes `json.dumps` of what it read, the non-finite floats
-/// and lone surrogate escapes included, for PostgreSQL to refuse; Starlette's render
-/// refuses them itself.
+/// A save that inherits a row's variables stores the text Python's prompt storage writes
+/// for the same value, `json.dumps` with the non-finite floats and lone surrogate escapes
+/// included, for PostgreSQL to refuse; Starlette's render refuses them itself. Python's
+/// own save never inherits: it stores the variables of the content's frontmatter.
 #[test]
 fn stored_text_keeps_what_the_render_refuses() {
     let row = |text: &str| decode(Some(text)).ok().flatten();

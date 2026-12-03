@@ -8,9 +8,10 @@
 //! it is an operator.
 //!
 //! One answer differs. Python skips an unquoted newline right after a redirection as the
-//! redirection's target, or skips the word after it, so `pytest >\nrm -rf x` folds `rm`'s
-//! command into the pytest segment. Here that newline separates when a token follows it, and
-//! the next command keeps its own segment.
+//! redirection's target, or skips the token after it, so `pytest >\nrm -rf x` drops `rm`
+//! and folds its arguments into the pytest segment. Here that newline separates when Python
+//! would drop or fold a word of a later command, which keeps its own segment. With no such
+//! word (`pytest >\n \n`, or a separator next) the answer is Python's.
 
 use super::pystr;
 
@@ -48,7 +49,8 @@ enum State {
 /// One lexed token: its text, and whether it is a run of unquoted operator characters.
 ///
 /// Python has only the text. The flag tells an unquoted newline after a redirection from a
-/// quoted or escaped one, which stays the redirection's target.
+/// quoted or escaped one, which stays the redirection's target, and a command's words from
+/// operator runs such as blank lines.
 struct Token {
     text: String,
     operator: bool,
@@ -238,8 +240,9 @@ pub struct ParsedShellCommand {
     pub commented: bool,
 }
 
-/// `shell_lexing._SHELL_REDIRECTION_RE` without the trailing newline its `$` lets through.
-fn is_redirection(token: &str) -> bool {
+/// `shell_lexing._SHELL_REDIRECTION_RE`, whose `$` lets one trailing newline through.
+fn is_redirection_token(token: &str) -> bool {
+    let token = token.strip_suffix('\n').unwrap_or(token);
     (!token.is_empty() && token.chars().all(|c| c == '<' || c == '>'))
         || matches!(token, "<&" | ">&" | "&<" | "&>")
 }
@@ -258,22 +261,32 @@ pub fn parse_shell_command(command: &str) -> ParsedShellCommand {
     let mut current: Vec<String> = Vec::new();
     let mut skip_redirection_target = false;
     let mut redirected = false;
-    let mut tokens = tokens.into_iter().peekable();
-    while let Some(Token { text, operator }) = tokens.next() {
-        let keeps_next_command = operator && text.ends_with('\n') && tokens.peek().is_some();
-        if std::mem::take(&mut skip_redirection_target) && !(keeps_next_command && text == "\n") {
-            continue;
+    let commands = CommandWords::new(&tokens);
+    for (index, Token { text, operator }) in tokens.into_iter().enumerate() {
+        if std::mem::take(&mut skip_redirection_target) {
+            let keeps_next_command = operator
+                && text == "\n"
+                && !current.is_empty()
+                && commands.reads_word_from(index + 1);
+            if !keeps_next_command {
+                continue;
+            }
         }
         if SEGMENT_SEPARATORS.contains(&text.as_str()) {
             end_segment(&mut segments, &mut current);
             operators.push(text);
             continue;
         }
-        if is_redirection(text.strip_suffix('\n').unwrap_or(&text)) {
+        if is_redirection_token(&text) {
             if current.last().is_some_and(|word| pystr::is_digits(word)) {
                 current.pop();
             }
             redirected = true;
+            // Python skips the token after this newline, whatever it is.
+            let keeps_next_command = operator
+                && text.ends_with('\n')
+                && (commands.holds_word(index + 1)
+                    || (!current.is_empty() && commands.reads_word_from(index + 2)));
             if keeps_next_command {
                 end_segment(&mut segments, &mut current);
                 operators.push("\n".to_owned());
@@ -291,6 +304,46 @@ pub fn parse_shell_command(command: &str) -> ParsedShellCommand {
         redirected,
         expanded: has_shell_expansion(command),
         commented: has_shell_comment(command),
+    }
+}
+
+/// Where Python's reading of a token list reaches the words of a command.
+struct CommandWords {
+    /// Per token, whether it is a word of a command: no operator, no redirection and no
+    /// file-descriptor number before one.
+    words: Vec<bool>,
+    /// Per token, whether Python, reading from it, adds a word to the current segment before
+    /// a separator ends it.
+    reached: Vec<bool>,
+}
+
+impl CommandWords {
+    fn new(tokens: &[Token]) -> Self {
+        let mut words = vec![false; tokens.len()];
+        // Two past the end, where a redirection without a target leads.
+        let mut reached = vec![false; tokens.len() + 2];
+        let mut before_redirection = false;
+        for (index, Token { text, operator }) in tokens.iter().enumerate().rev() {
+            let separator = SEGMENT_SEPARATORS.contains(&text.as_str());
+            let redirection = is_redirection_token(text);
+            let descriptor = before_redirection && pystr::is_digits(text);
+            words[index] = !(*operator || separator || redirection || descriptor);
+            reached[index] = if redirection {
+                reached[index + 2]
+            } else {
+                words[index] || (!separator && reached[index + 1])
+            };
+            before_redirection = redirection;
+        }
+        Self { words, reached }
+    }
+
+    fn holds_word(&self, index: usize) -> bool {
+        self.words.get(index).is_some_and(|word| *word)
+    }
+
+    fn reads_word_from(&self, index: usize) -> bool {
+        self.reached.get(index).is_some_and(|reached| *reached)
     }
 }
 

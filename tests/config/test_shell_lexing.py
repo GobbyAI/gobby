@@ -56,7 +56,15 @@ def test_every_known_bad_row_records_live_python_answer() -> None:
     parse_rows = [case for case in vectors["parse"] if case.get("python_known_bad")]
     classify_rows = [case for case in vectors["classify"] if case.get("python_known_bad")]
 
-    redirections_before_newline = ["pytest >\nrm -rf x", "pytest > \nrm -rf x", "pytest 2>\nrm x"]
+    redirections_before_newline = [
+        "pytest >\nrm -rf x",
+        "pytest > \nrm -rf x",
+        "pytest 2>\nrm x",
+        "pytest >\n \nrm -rf x",
+        "pytest >\n > out.log",
+        "pytest > \n > out.log rm -rf x",
+        ">\nrm pytest",
+    ]
     assert [case["input"] for case in parse_rows] == redirections_before_newline
     assert [case["input"] for case in classify_rows] == redirections_before_newline
     for case in parse_rows:
