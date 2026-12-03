@@ -812,6 +812,41 @@ fn publication_interrupted_at_rename_has_a_durable_identity_receipt() -> Result<
     Ok(())
 }
 
+#[test]
+fn prepublication_callback_error_preserves_old_file_and_cleans_stage() -> Result<(), FilesHomeError>
+{
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let raw = rel("output.raw");
+    let home = FilesHome::hold(&root)?;
+    home.write_stream(&raw, OLD_BYTES, LIMIT, &Cancel::new())?;
+
+    let rejected = home.write_stream_before_publish(&raw, NEW_BYTES, LIMIT, &Cancel::new(), |id| {
+        assert_eq!(
+            bytes_at(&root.join(raw.as_str())).as_deref(),
+            Some(OLD_BYTES)
+        );
+        let staged = names(&root)
+            .into_iter()
+            .map(|name| root.join(name))
+            .find(|path| identity_of(path) == id)
+            .expect("staged file must exist when the callback runs");
+        assert_eq!(bytes_at(&staged).as_deref(), Some(NEW_BYTES));
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "receipt refused").into())
+    });
+    assert!(
+        matches!(rejected, Err(FilesHomeError::Io(ref error))
+            if error.kind() == io::ErrorKind::PermissionDenied && error.to_string() == "receipt refused"),
+        "callback error must propagate: {rejected:?}"
+    );
+    assert_eq!(
+        bytes_at(&root.join(raw.as_str())).as_deref(),
+        Some(OLD_BYTES)
+    );
+    assert_eq!(names(&root), [raw.as_str()]);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Symlinks, special files and hard links.
 // ---------------------------------------------------------------------------------------------

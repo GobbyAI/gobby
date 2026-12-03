@@ -380,8 +380,12 @@ impl FilesHome {
         }
     }
 
-    #[cfg(test)]
-    fn write_stream_before_publish(
+    /// Streams to a private file and syncs it before calling `before_publish` with its identity.
+    ///
+    /// Use the callback to persist metadata needed to recover the published file. If the
+    /// callback fails, publication stops and its error is returned. The callback must sync
+    /// any metadata it needs to survive an interruption.
+    pub fn write_stream_before_publish(
         &self,
         rel: &RelPath,
         src: impl Read,
@@ -389,9 +393,15 @@ impl FilesHome {
         cancel: &Cancel,
         before_publish: impl FnOnce(Identity) -> Result<(), FilesHomeError>,
     ) -> Result<Published, FilesHomeError> {
-        let published = self.write_stream(rel, src, limit, cancel)?;
-        before_publish(published.identity)?;
-        Ok(published)
+        #[cfg(unix)]
+        {
+            self.write_stream_impl(rel, src, limit, cancel, Some(before_publish))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel, src, limit, cancel, before_publish);
+            Err(FilesHomeError::Unsupported)
+        }
     }
 
     /// Unlinks `rel` only when it still names the object `expected` identifies.
@@ -467,6 +477,17 @@ fn directory_scan_is_unsupported_on_native_windows() {
         home.next_directory_page(&mut scan, NonZeroUsize::MIN),
         Err(FilesHomeError::Unsupported)
     ));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn prepublication_callback_is_not_called_on_native_windows() {
+    let home = FilesHome { parked: Vec::new() };
+    let raw = RelPath::new("output.raw").expect("valid descendant");
+    let result = home.write_stream_before_publish(&raw, &b""[..], 0, &Cancel::new(), |_| {
+        panic!("unsupported platform must refuse without recording metadata");
+    });
+    assert!(matches!(result, Err(FilesHomeError::Unsupported)));
 }
 
 /// Test-only fault and swap points, set per held instance.

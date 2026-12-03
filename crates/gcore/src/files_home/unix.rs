@@ -441,14 +441,40 @@ impl FilesHome {
         limit: u64,
         cancel: &Cancel,
     ) -> Result<Published, FilesHomeError> {
+        self.write_stream_impl(
+            rel,
+            src,
+            limit,
+            cancel,
+            None::<fn(Identity) -> Result<(), FilesHomeError>>,
+        )
+    }
+
+    pub(super) fn write_stream_impl(
+        &self,
+        rel: &RelPath,
+        src: impl Read,
+        limit: u64,
+        cancel: &Cancel,
+        before_publish: Option<impl FnOnce(Identity) -> Result<(), FilesHomeError>>,
+    ) -> Result<Published, FilesHomeError> {
         self.revalidate()?;
         let parent = self.open_parent(rel)?;
         let directory = parent.directory.as_raw_fd();
         let leaf = parent.leaf.to_string_lossy();
         let temp = sys::temp_name(&leaf)?;
         let mut file = File::from(sys::open_at(directory, &temp, TEMP_FLAGS, 0o600)?);
-        let staged =
-            stream_into(&mut file, src, limit, cancel).and_then(|()| self.publish(&parent, &temp));
+        let staged = (|| {
+            stream_into(&mut file, src, limit, cancel)?;
+            if let Some(before_publish) = before_publish {
+                let identity = sys::identity(&sys::fstat(file.as_fd())?);
+                before_publish(identity)?;
+                if cancel.is_cancelled() {
+                    return Err(FilesHomeError::Cancelled);
+                }
+            }
+            self.publish(&parent, &temp)
+        })();
         if let Err(error) = staged {
             if let Err(cleanup) = sys::unlink_at(directory, &temp, 0) {
                 log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
