@@ -42,6 +42,7 @@ use gobby_daemon::front_door::admission::agent::HubAgentAuthority;
 use gobby_daemon::front_door::admission::cookie::SessionCookieVerifier;
 use gobby_daemon::front_door::admission::grant_route::match_grant_route;
 use gobby_daemon::front_door::auth::{AuthState, KeyResolver, PostgresKeyResolver};
+use gobby_daemon::front_door::compare::CompareLog;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::selectable;
 use gobby_daemon::front_door::routes::RouteTable;
@@ -81,7 +82,7 @@ const SIGNING_KEY: [u8; 32] = [0x5a; 32];
 /// The seed of the operator's API key, the bootstrap key the recorder's operator presents.
 const OPERATOR_SEED: [u8; 32] = [0x31; 32];
 
-const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+pub(super) const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
 const SIGNED_NONCE_PATH: &str = "/api/runtime/signed-request/nonce";
 const PROTECTED_RUNS_PATH: &str = "/api/admin/cron/protected-runs";
 const SIGN_IN_LINK_PATH: &str = "/api/auth/sign-in-link";
@@ -229,10 +230,10 @@ enum Outcome {
 }
 
 /// One answer from the door: the status, every header and the body bytes.
-struct Answer {
-    status: u16,
+pub(super) struct Answer {
+    pub(super) status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 impl Answer {
@@ -246,7 +247,7 @@ impl Answer {
         (!values.is_empty()).then(|| values.join(", "))
     }
 
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
 
@@ -293,7 +294,11 @@ impl Answer {
 
 /// Sends one request through the door: the replay's Host, then `headers`, then the request's own
 /// headers, with a JSON body as the recorder's client sends one.
-async fn exchange(door: &FrontDoor, spec: &Value, headers: &[(String, String)]) -> Answer {
+pub(super) async fn exchange(
+    door: &FrontDoor,
+    spec: &Value,
+    headers: &[(String, String)],
+) -> Answer {
     let mut spec = spec.clone();
     if spec.get("query").is_none_or(Value::is_null) {
         spec["query"] = json!({});
@@ -349,7 +354,7 @@ async fn exchange(door: &FrontDoor, spec: &Value, headers: &[(String, String)]) 
     }
 }
 
-fn bearer(value: &str) -> (String, String) {
+pub(super) fn bearer(value: &str) -> (String, String) {
     ("Authorization".to_owned(), format!("Bearer {value}"))
 }
 
@@ -990,12 +995,12 @@ async fn replay_case(case: &Case, recipe_base: &RunContext<'_>) -> Outcome {
 }
 
 /// The run a group replays in.
-struct RunContext<'a> {
-    door: &'a FrontDoor,
-    db: &'a Client,
-    home: &'a Path,
-    run_url: &'a str,
-    operator: &'a str,
+pub(super) struct RunContext<'a> {
+    pub(super) door: &'a FrontDoor,
+    pub(super) db: &'a Client,
+    pub(super) home: &'a Path,
+    pub(super) run_url: &'a str,
+    pub(super) operator: &'a str,
     break_glass: &'a str,
 }
 
@@ -1090,12 +1095,55 @@ async fn try_replay_case(case: &Case, run: &RunContext<'_>) -> Result<Outcome, S
     })
 }
 
-/// The production front door over the run: every selectable family plus `extra`, the runtime
-/// family routed Native, the hub's keys, agent authority and session cookies, a dead backend.
+/// A tool seat seeded as `case_name`: its handshake request and its credential's headers.
+pub(super) async fn tool_handshake(
+    run: &RunContext<'_>,
+    case_name: &str,
+) -> Result<(Value, Vec<(String, String)>), String> {
+    let steps = [
+        json!({"project": {}}),
+        json!({"principal": {"kind": "tool", "label": "seat"}}),
+    ];
+    let seeded = seed::seed_case(run.db, run.home, run.run_url, case_name, &steps).await?;
+    let recipe = Recipe {
+        door: run.door,
+        db: run.db,
+        home: run.home,
+        operator: run.operator,
+        break_glass: run.break_glass,
+        seeded: &seeded,
+    };
+    let spec = json!({
+        "method": "POST",
+        "path": HANDSHAKE_PATH,
+        "headers": {},
+        "body": {"machine_id": MACHINE, "project_id": seeded.project_id},
+    });
+    match recipe.headers("tool:seat").await? {
+        Minted::Headers(headers) => Ok((spec, headers)),
+        Minted::Proxied(reason) => Err(reason),
+    }
+}
+
+/// [`hub_door`] with the runtime family routed Native and a dead backend.
 fn native_door(
     pool: &Arc<Pool>,
     home: &Path,
     extra: &[&'static dyn RouteFamily<FrontDoorState>],
+) -> FrontDoor {
+    let backend = DEAD_BACKEND.parse().expect("the dead backend address");
+    hub_door(pool, home, extra, backend, RouteBackend::Native)
+}
+
+/// The production front door over the run: every selectable family plus `extra`, the runtime
+/// family routed `runtime`, the hub's keys, agent authority and session cookies, and `backend`.
+/// A Compare door logs under `home`.
+pub(super) fn hub_door(
+    pool: &Arc<Pool>,
+    home: &Path,
+    extra: &[&'static dyn RouteFamily<FrontDoorState>],
+    backend: SocketAddr,
+    runtime: RouteBackend,
 ) -> FrontDoor {
     let resolver: Arc<dyn KeyResolver> = Arc::new(PostgresKeyResolver::new(Arc::clone(pool)));
     let auth = Arc::new(
@@ -1106,19 +1154,21 @@ fn native_door(
         )
         .expect("auth state"),
     );
-    let backend: SocketAddr = DEAD_BACKEND.parse().expect("the dead backend address");
-    let state = FrontDoorState::new(backend, BackendState::Down, auth)
+    let mut state = FrontDoorState::new(backend, BackendState::Down, auth)
         .with_credential_home(home.to_path_buf())
         .with_session_cookies(Arc::new(SessionCookieVerifier::new(Arc::clone(pool))))
         .with_agent_authority(Arc::new(HubAgentAuthority::new(Arc::clone(pool))));
+    if runtime == RouteBackend::Compare {
+        state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
+    }
     let mut families = selectable(Some(pool), home);
     families.extend_from_slice(extra);
-    let routes = BTreeMap::from([("runtime".to_owned(), RouteBackend::Native)]);
+    let routes = BTreeMap::from([("runtime".to_owned(), runtime)]);
     let table = RouteTable::new(&families, &routes, &state);
     FrontDoor::new(state, table)
 }
 
-fn run_pool(url: &str) -> Arc<Pool> {
+pub(super) fn run_pool(url: &str) -> Arc<Pool> {
     Arc::new(
         Pool::build(
             url,
@@ -1199,7 +1249,7 @@ fn replay_group(
 
 /// Runs `body` in a fresh migrated run database and tears it down, with the roles it created,
 /// before anything is asserted.
-fn in_fresh_run<T>(
+pub(super) fn in_fresh_run<T>(
     extra: &[&'static dyn RouteFamily<FrontDoorState>],
     body: impl AsyncFnOnce(&RunContext<'_>) -> Result<T, String>,
 ) -> T {

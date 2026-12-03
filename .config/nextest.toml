@@ -101,9 +101,9 @@ filter = 'package(gobby-runtime) & binary(suite) & (test(/^active_credentials::/
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
-# The A1 native replay legs and the O59 renewal seed runs whose handshakes and tool and
-# maintenance seats create hub roles.
-filter = 'package(gobby-daemon) & binary(suite) & test(/^a1_native_replay::(native_leg_|maintenance_renewal_follows_o59)/)'
+# The A1 native replay legs, the O59 renewal and the handshake Compare tests seed runs whose
+# handshakes and tool and maintenance seats create hub roles.
+filter = 'package(gobby-daemon) & binary(suite) & (test(/^a1_native_replay::(native_leg_|maintenance_renewal_follows_o59)/) | test(=admission_runtime_public::managed_handshake_compare_rejects_wrong_refusal_or_generation) | test(=admission_runtime_public::interactive_compare_unchanged))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
