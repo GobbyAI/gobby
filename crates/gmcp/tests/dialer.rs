@@ -387,6 +387,62 @@ fn failed_managed_expiry_handshake_returns_the_typed_blocker() -> anyhow::Result
     Ok(())
 }
 
+#[test]
+#[cfg(unix)]
+fn managed_handshake_with_missing_envelope_returns_the_typed_blocker() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_expiry_responses(
+        vec![
+            Response::json(401, json!({})),
+            expired(),
+            Response {
+                delay: std::time::Duration::from_millis(600),
+                ..Response::json(200, json!({"success": true}))
+            },
+            Response::json(200, json!({"unexpected_resend": true})),
+        ],
+        |root, server, dialer| {
+            let envelope = root.join("grant.json");
+            fs::write(
+                &envelope,
+                serde_json::to_vec(&json!({
+                    "managed_api_token": "expired",
+                    "principal": {
+                        "kind": "agent_run",
+                        "execution_id": "run",
+                        "session_id": "seat",
+                        "project_id": "project",
+                    },
+                }))?,
+            )?;
+            fs::set_permissions(&envelope, fs::Permissions::from_mode(0o600))?;
+            temp_env::with_var(
+                "GOBBY_MANAGED_EXECUTION_BOOTSTRAP",
+                envelope.to_str(),
+                || {
+                    let answer = std::thread::scope(|scope| -> anyhow::Result<Value> {
+                        let call = scope
+                            .spawn(|| dialer.request("GET", "/call", None, Default::default()));
+                        server.wait_for_requests(3);
+                        assert_eq!(server.requests()[2].path, HANDSHAKE_PATH);
+                        fs::remove_file(&envelope)?;
+                        Ok(call.join().unwrap())
+                    })?;
+                    assert_eq!(
+                        answer,
+                        capability_expiry_blocker("re-handshake failed (CredentialReloadError)")
+                    );
+                    let requests = server.requests();
+                    assert_eq!(requests.len(), 3, "credential failure must stop the resend");
+                    assert_eq!(requests[2].headers["authorization"], "Bearer expired");
+                    Ok(())
+                },
+            )
+        },
+    )
+}
+
 fn expiry_transport_result(fault: TransportFault) -> anyhow::Result<(Value, Vec<String>)> {
     with_expiry_stub(
         || {
