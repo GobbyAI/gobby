@@ -24,8 +24,9 @@ use sha2::Sha256;
 
 pub use super::confine::confine;
 pub use super::cookie::BROWSER_COOKIE_PREFIX;
-use super::cookie::{session_cookie, token_hash};
+use super::cookie::{py_strip, session_cookie, token_hash};
 use super::is_protected;
+use crate::ui_serving::config::is_loopback_address;
 pub use gobby_core::admission::selectors_match;
 
 /// How long a minted session stays valid, in seconds.
@@ -455,17 +456,17 @@ fn valid_port(port: &str) -> bool {
     digits.len() <= 5 && digits.parse::<u32>().unwrap_or(0) <= 65535
 }
 
-/// Python's `is_loopback_host`: `localhost`, or a loopback IP literal. An IPv4-mapped
-/// loopback address counts, as it does in Python 3.13 and later.
+/// Python's `is_loopback_host` (`src/gobby/config/bootstrap.py:298-306`): `localhost`, or a
+/// loopback IP literal, with either bracket dropped by itself. An IPv4-mapped loopback
+/// address counts, as it does in Python 3.13 and later.
 fn is_loopback_host(host: &str) -> bool {
-    let stripped = host.trim();
+    let stripped = py_strip(host);
     if stripped.eq_ignore_ascii_case("localhost") {
         return true;
     }
     let bare = stripped.strip_prefix('[').unwrap_or(stripped);
     let bare = bare.strip_suffix(']').unwrap_or(bare);
-    bare.parse::<IpAddr>()
-        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    is_loopback_address(bare)
 }
 
 /// What the front door does with a class B decision on one route.

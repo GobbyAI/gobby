@@ -99,23 +99,26 @@ pub fn effective_ui_host<'a>(ui_host: &'a str, bind_host: &'a str) -> &'a str {
 
 /// Whether a bind host is unambiguously local-only: the reserved `localhost` name or a
 /// numeric loopback address, with no hostname resolution.
-///
-/// An IPv6 address may carry a `%` scope suffix, accepted as Python's
-/// `IPv6Address._split_scope_id` accepts it: split at the first `%`, with a non-empty
-/// scope holding no further `%` and otherwise unchecked. An IPv4 address takes no scope.
 pub fn is_loopback_bind_host(host: &str) -> bool {
     let folded = casefold(host);
     let normalized = folded.strip_suffix('.').unwrap_or(&folded);
-    if normalized == "localhost" {
-        return true;
-    }
-    if let Some((address, scope)) = normalized.split_once('%') {
-        if scope.is_empty() || scope.contains('%') {
+    normalized == "localhost" || is_loopback_address(normalized)
+}
+
+/// Python's `ipaddress.ip_address(text).is_loopback`, where text that is no address is not.
+///
+/// An IPv6 address may carry a `%` scope suffix, accepted as Python's
+/// `IPv6Address._split_scope_id` accepts it: split at the first `%`, with a non-empty
+/// scope holding no further `%`. Python refuses a `/` anywhere in the text, so a scope
+/// holds none either, and is otherwise unchecked. An IPv4 address takes no scope.
+pub(crate) fn is_loopback_address(text: &str) -> bool {
+    if let Some((address, scope)) = text.split_once('%') {
+        if scope.is_empty() || scope.contains(['%', '/']) {
             return false;
         }
         return address.parse::<Ipv6Addr>().is_ok_and(is_loopback_v6);
     }
-    match normalized.parse::<IpAddr>() {
+    match text.parse::<IpAddr>() {
         Ok(IpAddr::V4(address)) => address.is_loopback(),
         Ok(IpAddr::V6(address)) => is_loopback_v6(address),
         Err(_) => false,

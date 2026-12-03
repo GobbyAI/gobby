@@ -77,7 +77,8 @@ fn explicit_values_read() {
 /// included; it does not trim or unbracket. A `%` scope suffix on an IPv6 address is
 /// accepted as `IPv6Address._split_scope_id` accepts it: split at the first `%`, the
 /// scope non-empty and free of `%`, its contents otherwise unchecked; an IPv4 address
-/// takes no scope. `effective_ui_host`
+/// takes no scope. `ipaddress` refuses a `/` anywhere, the scope included.
+/// `effective_ui_host`
 /// (`src/gobby/config/ui.py:21-29`) swaps only an exact `localhost` UI host for a
 /// non-loopback bind host. Each vector was read from Python.
 #[test]
@@ -106,6 +107,8 @@ fn effective_host_vectors() {
         ("::1%.", false),
         ("::1%%0", false),
         ("::1%0%1", false),
+        ("::1%x/64", false),
+        ("::1%/", false),
         ("%0", false),
         ("127.0.0.1%0", false),
         ("[::1]%0", false),
