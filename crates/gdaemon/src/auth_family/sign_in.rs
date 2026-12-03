@@ -1,10 +1,12 @@
-//! `POST /api/auth/sign-in-link`: mint a short-lived, one-use loopback browser sign-in link for
-//! a verified operator or managed caller.
+//! Short-lived, one-use loopback browser sign-in links: `POST /api/auth/sign-in-link` mints one
+//! for a verified operator or managed caller, and `GET /api/auth/sign-in` exchanges it for a
+//! session cookie.
 //!
-//! A port of `mint` (`src/gobby/servers/routes/browser_sign_in.py:121-165`). The request must
-//! come from a loopback peer to a loopback origin, then the principal is resolved from the
-//! stamped key, a managed bearer or break-glass, in that order. Cookies are never read. Pending
-//! links are keyed by the token's hash and live in this process alone: a restart drops them.
+//! A port of `mint` and `consume` (`src/gobby/servers/routes/browser_sign_in.py:121-245`). Either
+//! request must come from a loopback peer to a loopback origin. Mint resolves the principal from
+//! the stamped key, a managed bearer or break-glass, in that order, and cookies are never read.
+//! Pending links are keyed by the token's hash and live in this process alone: a restart drops
+//! them. Their lock covers map operations alone, and a link is removed before any database work.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -13,11 +15,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::header::{CACHE_CONTROL, ORIGIN, REFERRER_POLICY};
+use axum::http::header::{CACHE_CONTROL, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use gobby_core::admission::{Admission, AgentClaims, Caller};
+use gobby_core::admission::{Admission, AgentClaims, Caller, query_pairs};
 use gobby_core::postgres_pool::Pool;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -25,6 +27,7 @@ use rand::rngs::OsRng;
 use super::keys::{canonical_uuid, json_response, machine_owner, no_database};
 use super::limiter::{MonotonicClock, SystemClock};
 use super::liveness::HubCapabilityLiveness;
+use super::sessions::AuthSessions;
 use super::status::global_handler_answer;
 use crate::front_door::admission::agent::{
     self, AGENT_RUN_HEADER, AgentRequest, CALLER_PROJECT_HEADER, MANAGED_EXECUTION_HEADER,
@@ -33,7 +36,7 @@ use crate::front_door::admission::agent::{
 use crate::front_door::admission::browser::{
     BrowserTestingRegistry, hostname, is_loopback_host, netloc,
 };
-use crate::front_door::admission::cookie::{bearer_token, latin1, token_hash};
+use crate::front_door::admission::cookie::{SESSION_COOKIE, bearer_token, latin1, token_hash};
 use crate::front_door::admission::local::{BreakGlassRequest, break_glass_admits};
 use crate::front_door::admission::unix_now;
 use crate::front_door::auth::KeyIdentity;
@@ -44,7 +47,14 @@ const LINK_TTL: Duration = Duration::from_secs(120);
 /// The live links that refuse another (`src/gobby/servers/routes/browser_sign_in.py:156`).
 const MAX_PENDING_LINKS: usize = 1024;
 
+/// How long an opened link's session lasts (`_SESSION_SECONDS`,
+/// `src/gobby/servers/routes/browser_sign_in.py:35`).
+const SESSION_TTL: Duration = Duration::from_secs(3600);
+
 const MINT_PATH: &str = "/api/auth/sign-in-link";
+const CONSUME_PATH: &str = "/api/auth/sign-in";
+
+const ORIGIN_REQUIRED: &str = "Loopback origin required";
 
 /// The headers a managed link keeps (`src/gobby/servers/routes/browser_sign_in.py:143-150`).
 const MANAGED_HEADERS: [&str; 6] = [
@@ -143,6 +153,19 @@ impl<C: MonotonicClock> SignInLinks<C> {
         );
         true
     }
+
+    /// Remove and answer the live link stored under `token_hash` if it was minted on `origin`,
+    /// else leave it (`src/gobby/servers/routes/browser_sign_in.py:182-188`). The expired links
+    /// are dropped too, so that no managed caller's bearer waits in memory for the next mint.
+    fn take(&self, token_hash: &str, origin: &str) -> Option<PendingLink> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = self.clock.now();
+        pending.retain(|_, link| link.deadline > now);
+        if pending.get(token_hash)?.origin != origin {
+            return None;
+        }
+        pending.remove(token_hash)
+    }
 }
 
 /// What the sign-in routes read from one request.
@@ -190,7 +213,7 @@ impl<C: MonotonicClock> SignIn<C> {
     /// before it is answered (`src/gobby/servers/routes/browser_sign_in.py:121-165`).
     pub async fn mint(&self, request: SignInRequest<'_>) -> Response<Body> {
         let Some(origin) = origin(&request) else {
-            return refused(StatusCode::FORBIDDEN, "Loopback origin required");
+            return refused(StatusCode::FORBIDDEN, ORIGIN_REQUIRED);
         };
         let principal = match self.principal(&request).await {
             Ok(Some(principal)) => principal,
@@ -200,10 +223,7 @@ impl<C: MonotonicClock> SignIn<C> {
                     "Verified operator or managed credential required",
                 );
             }
-            Err(Unresolved::NoDatabase) => return no_database(),
-            Err(Unresolved::Failed(error)) => {
-                return global_handler_answer("POST", MINT_PATH, &error);
-            }
+            Err(error) => return error.answer("POST", MINT_PATH),
         };
         // `secrets.token_urlsafe(32)`.
         let mut raw = [0u8; 32];
@@ -219,7 +239,7 @@ impl<C: MonotonicClock> SignIn<C> {
         ) {
             return refused(StatusCode::TOO_MANY_REQUESTS, "Too many pending links");
         }
-        audit("browser_sign_in_minted", &principal);
+        audit("browser_sign_in_minted", &principal, None);
         // Neither part needs escaping: the origin's host is one of three names, its port is
         // digits, and the token is base64url.
         no_store(
@@ -231,17 +251,75 @@ impl<C: MonotonicClock> SignIn<C> {
         )
     }
 
-    /// Answer one `GET /api/auth/sign-in` whose raw query string is `query`. A managed caller's
-    /// session is minted in `registry`.
+    /// Answer one `GET /api/auth/sign-in` whose raw query string is `query`: a redirect to `/`
+    /// that sets the session cookie. The link is removed first, so it opens once whatever follows.
+    /// A managed caller's session is minted in `registry`, and an operator's is an `auth_sessions`
+    /// row (`src/gobby/servers/routes/browser_sign_in.py:167-245`).
     pub async fn consume(
         &self,
-        _request: SignInRequest<'_>,
-        _query: Option<&str>,
-        _registry: &BrowserTestingRegistry,
+        request: SignInRequest<'_>,
+        query: Option<&str>,
+        registry: &BrowserTestingRegistry,
     ) -> Response<Body> {
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
-        response
+        let Some(origin) = origin(&request) else {
+            return refused(StatusCode::FORBIDDEN, ORIGIN_REQUIRED);
+        };
+        let Some(PendingLink {
+            principal,
+            managed_headers,
+            ..
+        }) = link_token(query).and_then(|token| self.links.take(&token_hash(&token), &origin))
+        else {
+            return refused(StatusCode::UNAUTHORIZED, "Invalid or expired sign-in link");
+        };
+        let (token, row_id) = if let Some(headers) = &managed_headers {
+            // The mint request again, from its kept headers alone: they hold no stamp.
+            let minting = SignInRequest {
+                headers,
+                stamp: None,
+                ..request
+            };
+            match self.principal(&minting).await {
+                Ok(Some(current)) if current == principal => {}
+                Ok(_) => {
+                    return refused(
+                        StatusCode::UNAUTHORIZED,
+                        "Minting run is no longer authorized",
+                    );
+                }
+                Err(error) => return error.answer("GET", CONSUME_PATH),
+            }
+            // Read again, as Python does: the capability can die after the principal is decided.
+            let Some(claims) = self.verified_agent_claims(headers).await else {
+                return refused(StatusCode::UNAUTHORIZED, "Run expired");
+            };
+            (registry.mint(&principal.user_id, &claims), None)
+        } else {
+            match self.operator_session(&principal.user_id).await {
+                Ok(session) => session,
+                Err(error) => return error.answer("GET", CONSUME_PATH),
+            }
+        };
+        match signed_in(&token, origin.starts_with("https://")) {
+            Ok(response) => {
+                audit("browser_sign_in_consumed", &principal, row_id.as_deref());
+                response
+            }
+            Err(error) => global_handler_answer("GET", CONSUME_PATH, &error),
+        }
+    }
+
+    /// A new session row for `user_id`: its token, and its id for the audit line
+    /// (`src/gobby/servers/routes/browser_sign_in.py:223-233`).
+    async fn operator_session(
+        &self,
+        user_id: &str,
+    ) -> Result<(String, Option<String>), Unresolved> {
+        let pool = self.pool.as_ref().ok_or(Unresolved::NoDatabase)?;
+        let sessions = AuthSessions::new(Arc::clone(pool));
+        let token = sessions.create_lasting(user_id, SESSION_TTL).await?.token;
+        let row_id = sessions.row_id(&token).await?;
+        Ok((token, row_id))
     }
 
     /// `_principal` (`src/gobby/servers/routes/browser_sign_in.py:74-99`). A refused capability,
@@ -318,12 +396,22 @@ impl<C: MonotonicClock> SignIn<C> {
     }
 }
 
-/// Why a principal could not be decided.
+/// Why a principal could not be decided or a session row could not be created.
 enum Unresolved {
     /// `require_hub_database` found no hub database.
     NoDatabase,
-    /// The machine lookup failed: the global handler answers.
+    /// A database operation failed: the global handler answers.
     Failed(anyhow::Error),
+}
+
+impl Unresolved {
+    /// Python's answer for it on `method path`.
+    fn answer(&self, method: &str, path: &str) -> Response<Body> {
+        match self {
+            Self::NoDatabase => no_database(),
+            Self::Failed(error) => global_handler_answer(method, path, error),
+        }
+    }
 }
 
 impl From<anyhow::Error> for Unresolved {
@@ -366,6 +454,36 @@ fn origin(request: &SignInRequest<'_>) -> Option<String> {
     Some(origin)
 }
 
+/// The query's one `token`, blank ones counted, when it is 32 to 128 characters long
+/// (`src/gobby/servers/routes/browser_sign_in.py:174-175`).
+fn link_token(query: Option<&str>) -> Option<String> {
+    let mut tokens = query_pairs(query?)
+        .into_iter()
+        .filter(|(name, _)| name == "token")
+        .map(|(_, value)| value);
+    let token = tokens.next()?;
+    (tokens.next().is_none() && (32..=128).contains(&token.chars().count())).then_some(token)
+}
+
+/// The 303 to `/` that sets the session cookie, `Secure` on an https origin alone. The cookie's
+/// attributes are in `Morsel`'s sorted order
+/// (`src/gobby/servers/routes/browser_sign_in.py:234-243`).
+fn signed_in(token: &str, secure: bool) -> anyhow::Result<Response<Body>> {
+    let cookie = format!(
+        "{SESSION_COOKIE}={token}; HttpOnly; Max-Age={}; Path=/; SameSite=strict{}",
+        SESSION_TTL.as_secs(),
+        if secure { "; Secure" } else { "" }
+    );
+    // Both kinds of token are ASCII letters, digits, `-`, `_` and `.`, always a valid value.
+    let cookie = HeaderValue::from_str(&cookie)?;
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    let headers = response.headers_mut();
+    headers.insert(LOCATION, HeaderValue::from_static("/"));
+    headers.insert(SET_COOKIE, cookie);
+    Ok(with_no_store(response))
+}
+
 /// The headers that verified a managed caller. Python builds them as a dict over every header,
 /// so the last of a repeated one is kept (`src/gobby/servers/routes/browser_sign_in.py:137-151`).
 fn managed_headers(headers: &HeaderMap) -> HeaderMap {
@@ -378,9 +496,9 @@ fn managed_headers(headers: &HeaderMap) -> HeaderMap {
         .collect()
 }
 
-/// `_audit` (`src/gobby/servers/routes/browser_sign_in.py:102-113`) for an event with no auth
-/// session: verified provenance only, never a bearer, a token or a hash.
-fn audit(event: &str, principal: &Principal) {
+/// `_audit` (`src/gobby/servers/routes/browser_sign_in.py:102-113`): verified provenance and the
+/// session row's id, never a bearer, a token or a hash.
+fn audit(event: &str, principal: &Principal, auth_session_id: Option<&str>) {
     let source = match principal.source {
         PrincipalSource::Operator => "operator",
         PrincipalSource::Managed => "managed",
@@ -388,11 +506,12 @@ fn audit(event: &str, principal: &Principal) {
     };
     tracing::info!(
         "{event} user_id={} source={source} session_id={} run_id={} key_id={} \
-         auth_session_id=None",
+         auth_session_id={}",
         principal.user_id,
         principal.session_id.as_deref().unwrap_or("None"),
         principal.run_id.as_deref().unwrap_or("None"),
         principal.key_id.as_deref().unwrap_or("None"),
+        auth_session_id.unwrap_or("None"),
     );
 }
 
@@ -401,9 +520,13 @@ fn refused(status: StatusCode, error: &'static str) -> Response<Body> {
     no_store(status, format!(r#"{{"error":"{error}"}}"#))
 }
 
-/// A JSON answer with `_NO_STORE`'s headers (`src/gobby/servers/routes/browser_sign_in.py:36`).
+/// A JSON answer with `_NO_STORE`'s headers.
 fn no_store(status: StatusCode, body: String) -> Response<Body> {
-    let mut response = json_response(status, body);
+    with_no_store(json_response(status, body))
+}
+
+/// `response` with `_NO_STORE`'s headers (`src/gobby/servers/routes/browser_sign_in.py:36`).
+fn with_no_store(mut response: Response<Body>) -> Response<Body> {
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));

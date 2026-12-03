@@ -52,6 +52,30 @@ impl AuthSessions {
     ///
     /// A `user_id` that is not a UUID, or a statement that fails.
     pub async fn create(&self, user_id: &str, remember_me: bool) -> anyhow::Result<NewSession> {
+        let ttl = if remember_me {
+            REMEMBER_ME_TTL
+        } else {
+            SESSION_TTL
+        };
+        self.insert(user_id, remember_me, ttl).await
+    }
+
+    /// `AuthStore.create_session` with its `duration`: as [`Self::create`], for a session that
+    /// lasts `ttl` and is not remembered.
+    ///
+    /// # Errors
+    ///
+    /// A `user_id` that is not a UUID, or a statement that fails.
+    pub async fn create_lasting(&self, user_id: &str, ttl: Duration) -> anyhow::Result<NewSession> {
+        self.insert(user_id, false, ttl).await
+    }
+
+    async fn insert(
+        &self,
+        user_id: &str,
+        remember_me: bool,
+        ttl: Duration,
+    ) -> anyhow::Result<NewSession> {
         // `os.urandom(32).hex()`.
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
@@ -60,11 +84,6 @@ impl AuthSessions {
         // `str(uuid.UUID(user_id.strip()))`, before any statement.
         let user =
             python_uuid(py_strip(user_id)).context("badly formed hexadecimal UUID string")?;
-        let ttl = if remember_me {
-            REMEMBER_ME_TTL
-        } else {
-            SESSION_TTL
-        };
         // The column keeps microseconds, so the returned expiry is the stored one.
         let expires_at = whole_micros(SystemTime::now() + ttl)?;
         let hash = token_hash(&token);
@@ -119,6 +138,22 @@ impl AuthSessions {
             .await?
             .filter(|(_, expires_at)| SystemTime::now() <= *expires_at)
             .map(|(user_id, _)| user_id))
+    }
+
+    /// The id of the row `token` names, whatever its expiry.
+    ///
+    /// # Errors
+    ///
+    /// A statement that fails.
+    pub async fn row_id(&self, token: &str) -> anyhow::Result<Option<String>> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT id::text FROM auth_sessions WHERE token_hash = $1",
+                &[&token_hash(token)],
+            )
+            .await?;
+        Ok(row.map(|row| row.try_get(0)).transpose()?)
     }
 
     /// `AuthStore.delete_session`: remove the row `token` names, whatever its expiry, and
