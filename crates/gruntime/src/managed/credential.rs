@@ -108,22 +108,23 @@ pub struct MaintenanceRequest {
 
 /// Why a step inside issuance's `try` failed: the hub's SQLSTATE when it refused, else nothing.
 /// It never holds the hub error, whose context can quote a statement.
-enum Failure {
+pub(super) enum Failure {
     Hub(Option<SqlState>),
     Issuance,
 }
 
-fn hub(error: tokio_postgres::Error) -> Failure {
+pub(super) fn hub(error: tokio_postgres::Error) -> Failure {
     Failure::Hub(error.code().cloned())
 }
 
 /// Python's `ManagedCredentialManager` for one machine: the hub pool, the hub conninfo the scoped
-/// DSNs are built from (Python's `HubDatabase.conninfo`), and the managed runtime root.
+/// DSNs are built from (Python's `HubDatabase.conninfo`), and the managed runtime root. The
+/// fields are shared with the sibling rotation module.
 pub struct ManagedCredentials {
-    pool: Arc<Pool>,
-    hub_conninfo: String,
-    machine_id: Uuid,
-    runtime_root: PathBuf,
+    pub(super) pool: Arc<Pool>,
+    pub(super) hub_conninfo: String,
+    pub(super) machine_id: Uuid,
+    pub(super) runtime_root: PathBuf,
 }
 
 impl ManagedCredentials {
@@ -551,7 +552,7 @@ impl ManagedCredentials {
     }
 
     /// `heartbeat` (:123-128): `heartbeat_daemon(machine, 2 minutes)`.
-    async fn heartbeat(&self) -> Result<(), CredentialError> {
+    pub(super) async fn heartbeat(&self) -> Result<(), CredentialError> {
         let client = self
             .pool
             .get()
@@ -572,7 +573,7 @@ impl ManagedCredentials {
 }
 
 /// The quoted agent-auth schema serving the pool's hub schema.
-async fn auth_schema(client: &Client) -> Result<String, Failure> {
+pub(super) async fn auth_schema(client: &Client) -> Result<String, Failure> {
     let row = client
         .query_one("SELECT current_schema()::text", &[])
         .await
@@ -582,7 +583,7 @@ async fn auth_schema(client: &Client) -> Result<String, Failure> {
 }
 
 /// `_validate_expiry` (:834-844): the expiry must be in the future and at most 24 hours out.
-fn validate_expiry(
+pub(super) fn validate_expiry(
     issued_at: SystemTime,
     expires_at: SystemTime,
 ) -> Result<SystemTime, CredentialError> {

@@ -32,6 +32,10 @@ mod managed_credential;
 #[cfg(unix)]
 mod managed_launch;
 
+#[path = "managed_rotation.rs"]
+#[cfg(unix)]
+mod managed_rotation;
+
 #[path = "secrets.rs"]
 mod secrets;
 

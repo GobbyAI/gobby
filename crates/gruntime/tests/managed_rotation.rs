@@ -1,0 +1,1843 @@
+//! Native managed rotation held to Python's `ManagedCredentialManager`
+//! (src/gobby/storage/managed_credentials.py): the reuse fence `reuse_current_during_drain`
+//! (:456-555) with `_rotation_owner_is_live` (:691-759), `_rotate_if_generation`'s failure
+//! outcomes (:612-689), and one attempt of the retry caller (runner_init/servers.py:447-464).
+//!
+//! Rulings: R18 (the negative matrix, one test per row), R28 (the three-way failure split, which
+//! supersedes R18's compensation bullets: every reuse refusal writes nothing), R36.4 (every
+//! check, revoke and cancel uses the successor generation the SQL returned: the rotation fixtures
+//! leave a revoked generation 2, so the successor is 3 while the predecessor is 1) and R36.5
+//! (reuse answers `None` only without a draining binding; a binding that is not live or is
+//! ambiguous, or authority that changed between the reads, refuses as `Authorization`; an unsafe
+//! or mismatched bootstrap as `Issuance`).
+//!
+//! Drain fixtures never go through the rotation under test: the successor is minted with
+//! `rotate_principal_if_generation` on the admin connection and its bootstrap written with
+//! `materialize_bootstrap`. Faults that no file state reaches are injected through the
+//! `RotationProbe` seam; the `grant.json` rows use file state.
+//!
+//! Errors, returned values and the crate's captured logs are checked for credential material
+//! before any is printed, and failure messages print no bootstrap or grant bytes.
+
+use std::fs::{self, OpenOptions, Permissions};
+use std::io;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, anyhow, ensure};
+use gobby_runtime::managed::{
+    Bootstrap, GrantSigning, IssueRequest, ManagedCredential, ManagedCredentials, NoProbe,
+    OwnerKind, ProbeFuture, ReuseRequest, RotationContext, RotationError, RotationPoint,
+    RotationProbe, materialize_bootstrap, scoped_dsn, write_grant_file,
+};
+use serde_json::Value;
+use tokio_postgres::Client;
+use uuid::Uuid;
+
+use super::common::{EPOCH, SECRET, TestDb, database_case, pool};
+use super::vectors_a1::{grant_rewrite_vector, launch_grant};
+
+const NOT_LIVE: &str = "managed rotation binding is not live";
+const DOES_NOT_MATCH: &str = "managed rotation authority does not match";
+const CHANGED: &str = "managed rotation authority changed";
+const BOOTSTRAP_UNAVAILABLE: &str = "managed current bootstrap is unavailable";
+const ROTATION_FAILED: &str = "managed credential rotation failed";
+const NO_BINDING: &str = "managed principal binding does not exist";
+const DEPLOYMENT: &str = "rotation-test-deployment";
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+
+/// A whole-second expiry `minutes` from now, so `isoformat()` has no fraction.
+fn expiry(minutes: u64) -> SystemTime {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    UNIX_EPOCH + Duration::from_secs(now + minutes * 60)
+}
+
+fn test_password() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// One managed owner: its session and agent run, the run being the execution.
+#[derive(Debug, Clone, Copy)]
+struct Owner {
+    session: Uuid,
+    run: Uuid,
+}
+
+struct Fixture {
+    machine: Uuid,
+    project: Uuid,
+    work: tempfile::TempDir,
+    runtime_root: PathBuf,
+    manager: Arc<ManagedCredentials>,
+}
+
+async fn fixture(db: &TestDb) -> Result<Fixture> {
+    let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
+    db.seed_machine(machine).await?;
+    db.seed_project(project).await?;
+    let work = tempfile::tempdir()?;
+    let runtime_root = work.path().join("managed");
+    let manager = Arc::new(ManagedCredentials::new(
+        pool(&db.url)?,
+        db.url.clone(),
+        machine,
+        runtime_root.clone(),
+    ));
+    Ok(Fixture {
+        machine,
+        project,
+        work,
+        runtime_root,
+        manager,
+    })
+}
+
+async fn owner(db: &TestDb, fixture: &Fixture) -> Result<Owner> {
+    let owner = Owner {
+        session: Uuid::new_v4(),
+        run: Uuid::new_v4(),
+    };
+    db.seed_managed_owner(fixture.machine, fixture.project, owner.session, owner.run)
+        .await?;
+    Ok(owner)
+}
+
+fn execution_root(fixture: &Fixture, execution: Uuid) -> PathBuf {
+    fixture.runtime_root.join(execution.to_string())
+}
+
+fn bootstrap_path(fixture: &Fixture, execution: Uuid) -> PathBuf {
+    execution_root(fixture, execution).join("bootstrap.json")
+}
+
+fn grant_path(fixture: &Fixture, execution: Uuid) -> PathBuf {
+    execution_root(fixture, execution).join("grant.json")
+}
+
+/// Generation 1 through the native `issue`, which commit 7 ported.
+async fn issue_first(fixture: &Fixture, owner: Owner) -> Result<ManagedCredential> {
+    fixture
+        .manager
+        .issue(IssueRequest {
+            managed_execution_id: owner.run,
+            owner_kind: OwnerKind::AgentRun,
+            session_id: owner.session,
+            agent_run_id: Some(owner.run),
+            expires_at: expiry(30),
+            requested_project_path: None,
+        })
+        .await
+        .map_err(|error| anyhow!("issuing generation 1 failed: {error}"))
+}
+
+/// `rotate_principal_if_generation` on the admin connection: the role and generation it minted.
+async fn admin_rotate(
+    db: &TestDb,
+    execution: Uuid,
+    expected: i32,
+    expires_at: SystemTime,
+    password: &str,
+) -> Result<(String, i32)> {
+    let row = db
+        .admin()
+        .query_one(
+            &format!(
+                "SELECT role_name::text, credential_generation \
+                 FROM \"{}\".rotate_principal_if_generation($1, $2, $3, $4)",
+                db.auth
+            ),
+            &[&execution, &expected, &expires_at, &password],
+        )
+        .await
+        .map_err(|_| anyhow!("the admin rotation of generation {expected} returned no row"))?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+async fn admin_revoke(db: &TestDb, execution: Uuid, generation: i32) -> Result<i32> {
+    let row = db
+        .admin()
+        .query_one(
+            &format!("SELECT \"{}\".revoke_principal($1, $2)", db.auth),
+            &[&execution, &generation],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+/// A drained rotation: generation 1 marked for drain and generation 2 current, with the
+/// successor bootstrap materialized as Python's rotation leaves it.
+struct Drain {
+    predecessor_bytes: Vec<u8>,
+    predecessor_role: String,
+    role: String,
+    generation: i32,
+    expires_at: SystemTime,
+    password: String,
+}
+
+async fn drained(db: &TestDb, fixture: &Fixture, owner: Owner) -> Result<Drain> {
+    let first = issue_first(fixture, owner).await?;
+    let predecessor_bytes = fs::read(&first.bootstrap_path)?;
+    let expires_at = expiry(40);
+    let password = test_password();
+    let (role, generation) = admin_rotate(db, owner.run, 1, expires_at, &password).await?;
+    write_bootstrap(
+        &fixture.runtime_root,
+        &db.url,
+        owner.run,
+        &role,
+        generation,
+        expires_at,
+        &password,
+    )?;
+    Ok(Drain {
+        predecessor_bytes,
+        predecessor_role: first.role_name,
+        role,
+        generation,
+        expires_at,
+        password,
+    })
+}
+
+fn write_bootstrap(
+    runtime_root: &Path,
+    hub_conninfo: &str,
+    execution: Uuid,
+    role: &str,
+    generation: i32,
+    expires_at: SystemTime,
+    password: &str,
+) -> Result<PathBuf> {
+    let dsn = scoped_dsn(hub_conninfo, role, password, execution)
+        .map_err(|_| anyhow!("the scoped DSN did not render"))?;
+    materialize_bootstrap(
+        runtime_root,
+        &Bootstrap {
+            managed_execution_id: execution,
+            role_name: role,
+            credential_generation: generation,
+            expires_at,
+            scoped_dsn: &dsn,
+        },
+    )
+    .map_err(|_| anyhow!("the fixture bootstrap did not materialize"))
+}
+
+/// A prior rolled-back rotation: generation 2 minted, revoked and cancelled, so generation 1
+/// stays current with no drain marks and the next successor the SQL allocates is 3 (R36.4).
+async fn revoked_gap(db: &TestDb, execution: Uuid) -> Result<()> {
+    admin_rotate(db, execution, 1, expiry(40), &test_password()).await?;
+    ensure!(
+        admin_revoke(db, execution, 2).await? == 1,
+        "the gap generation is revoked"
+    );
+    db.admin()
+        .execute(
+            &format!("SELECT \"{}\".cancel_principal_rotation($1, 1, 2)", db.auth),
+            &[&execution],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Runs `sql` against this case's hub schema on the admin connection.
+async fn admin_sql(db: &TestDb, sql: &str) -> Result<()> {
+    db.admin().batch_execute(sql).await?;
+    Ok(())
+}
+
+/// A launch grant for `principal_execution` at the execution's `grant.json` with `file_mode`,
+/// written by the native `write_grant_file` from the Python-generated launch grant. Returns its
+/// bytes.
+fn place_grant(
+    fixture: &Fixture,
+    execution: Uuid,
+    principal_execution: Uuid,
+    token: Option<&str>,
+    file_mode: u32,
+) -> Result<Vec<u8>> {
+    let mut grant = launch_grant(&grant_rewrite_vector()?)?;
+    grant.principal.execution_id = Some(principal_execution.to_string());
+    let path = grant_path(fixture, execution);
+    write_grant_file(&path, &grant, token).map_err(|error| anyhow!("grant fixture: {error}"))?;
+    fs::set_permissions(&path, Permissions::from_mode(file_mode))?;
+    Ok(fs::read(&path)?)
+}
+
+fn signing(signing_key: Option<&[u8]>) -> GrantSigning<'_> {
+    GrantSigning {
+        deployment_token: DEPLOYMENT,
+        fencing_epoch: EPOCH,
+        signing_secret: SECRET,
+        signing_key,
+    }
+}
+
+fn reuse_request(fixture: &Fixture, owner: Owner) -> ReuseRequest {
+    ReuseRequest {
+        managed_execution_id: owner.run,
+        owner_kind: OwnerKind::AgentRun,
+        session_id: owner.session,
+        project_id: fixture.project,
+    }
+}
+
+fn mode(path: &Path) -> Result<u32> {
+    Ok(fs::symlink_metadata(path)?.permissions().mode() & 0o7777)
+}
+
+fn entries(directory: &Path) -> Result<Vec<String>> {
+    let mut names = fs::read_dir(directory)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<String>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The probe seam
+
+/// Fails at each point in `fail`, and runs `sql` on the admin connection when reuse reaches the
+/// re-read.
+struct Probe<'a> {
+    fail: &'a [RotationPoint],
+    at_reread: Option<(&'a Client, String)>,
+}
+
+impl<'a> Probe<'a> {
+    fn failing(fail: &'a [RotationPoint]) -> Self {
+        Self {
+            fail,
+            at_reread: None,
+        }
+    }
+
+    fn between_reads(client: &'a Client, sql: String) -> Self {
+        Self {
+            fail: &[],
+            at_reread: Some((client, sql)),
+        }
+    }
+}
+
+impl RotationProbe for Probe<'_> {
+    fn reached(&self, point: RotationPoint) -> ProbeFuture<'_> {
+        Box::pin(async move {
+            if self.fail.contains(&point) {
+                return Err(io::Error::other("injected rotation fault"));
+            }
+            if point == RotationPoint::ReuseReread
+                && let Some((client, sql)) = &self.at_reread
+            {
+                client.batch_execute(sql).await.map_err(io::Error::other)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Observation
+
+/// Every hub row and file this execution has: the bindings as JSON, the audit events, the
+/// roles' login state, and each runtime file's kind, mode and bytes.
+#[derive(PartialEq)]
+struct State {
+    hub: Vec<String>,
+    files: Vec<(String, String, u32, Option<Vec<u8>>)>,
+}
+
+impl State {
+    /// The state without file bytes, which name the scoped DSN.
+    fn describe(&self) -> String {
+        let files: Vec<String> = self
+            .files
+            .iter()
+            .map(|(name, kind, mode, _)| format!("{name} {kind} {mode:o}"))
+            .collect();
+        format!("hub {:?}; files {files:?}", self.hub)
+    }
+}
+
+async fn state(db: &TestDb, fixture: &Fixture, execution: Uuid) -> Result<State> {
+    let mut hub = Vec::new();
+    for row in db
+        .admin()
+        .query(
+            &format!(
+                "SELECT row_to_json(pb)::text FROM \"{}\".principal_bindings pb \
+                 WHERE managed_execution_id = $1 ORDER BY credential_generation",
+                db.auth
+            ),
+            &[&execution],
+        )
+        .await?
+    {
+        hub.push(row.try_get::<_, String>(0)?);
+    }
+    for (event, generation) in audit(db, execution).await? {
+        hub.push(format!("audit {event} {generation}"));
+    }
+    for row in db
+        .admin()
+        .query(
+            "SELECT rolname::text, rolcanlogin FROM pg_roles WHERE rolname LIKE $1 \
+             ORDER BY rolname",
+            &[&format!("gobby_agent_{}_%", execution.simple())],
+        )
+        .await?
+    {
+        hub.push(format!(
+            "role {} login {}",
+            row.try_get::<_, String>(0)?,
+            row.try_get::<_, bool>(1)?
+        ));
+    }
+    let mut files = Vec::new();
+    let directory = execution_root(fixture, execution);
+    if directory.is_dir() {
+        for name in entries(&directory)? {
+            let path = directory.join(&name);
+            let metadata = fs::symlink_metadata(&path)?;
+            let kind = metadata.file_type();
+            let (kind, bytes) = if kind.is_symlink() {
+                ("symlink", None)
+            } else if kind.is_fifo() {
+                ("fifo", None)
+            } else if kind.is_file() {
+                ("file", Some(fs::read(&path)?))
+            } else {
+                ("other", None)
+            };
+            files.push((
+                name,
+                kind.to_owned(),
+                metadata.permissions().mode() & 0o7777,
+                bytes,
+            ));
+        }
+    }
+    Ok(State { hub, files })
+}
+
+async fn audit(db: &TestDb, execution: Uuid) -> Result<Vec<(String, i32)>> {
+    db.admin()
+        .query(
+            &format!(
+                "SELECT event_type, credential_generation FROM \"{}\".principal_audit_events \
+                 WHERE managed_execution_id = $1 ORDER BY id",
+                db.auth
+            ),
+            &[&execution],
+        )
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect()
+}
+
+fn events(expected: &[(&str, i32)]) -> Vec<(String, i32)> {
+    expected
+        .iter()
+        .map(|(event, generation)| ((*event).to_owned(), *generation))
+        .collect()
+}
+
+/// Per generation: revoked, revocation requested, drain deadline, retry scheduled, and the last
+/// revocation failure.
+type Marks = (i32, bool, bool, bool, bool, Option<String>);
+
+async fn marks(db: &TestDb, execution: Uuid) -> Result<Vec<Marks>> {
+    db.admin()
+        .query(
+            &format!(
+                "SELECT credential_generation, revoked_at IS NOT NULL, \
+                 revocation_requested_at IS NOT NULL, predecessor_drain_deadline IS NOT NULL, \
+                 next_revocation_retry_at IS NOT NULL, last_revocation_failure \
+                 FROM \"{}\".principal_bindings WHERE managed_execution_id = $1 \
+                 ORDER BY credential_generation",
+                db.auth
+            ),
+            &[&execution],
+        )
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get(0)?,
+                row.try_get(1)?,
+                row.try_get(2)?,
+                row.try_get(3)?,
+                row.try_get(4)?,
+                row.try_get(5)?,
+            ))
+        })
+        .collect()
+}
+
+/// `rolcanlogin` for `role`, or `None` when the role was dropped.
+async fn login(db: &TestDb, role: &str) -> Result<Option<bool>> {
+    Ok(db
+        .admin()
+        .query_opt(
+            "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
+            &[&role],
+        )
+        .await?
+        .map(|row| row.get(0)))
+}
+
+fn role(execution: Uuid, generation: i32) -> String {
+    format!("gobby_agent_{}_{generation}", execution.simple())
+}
+
+// Captured logs: the crate's own records, kept so tests can check them for credential material.
+
+struct Capture;
+
+static CAPTURE: Capture = Capture;
+static RECORDS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+
+impl log::Log for Capture {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target().starts_with("gobby_runtime")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata())
+            && let Ok(mut records) = RECORDS.lock()
+        {
+            records.push((record.level(), format!("{}", record.args())));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Installs the capture once and answers the current record count, a mark for `logs_since`.
+fn log_mark() -> usize {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        if log::set_logger(&CAPTURE).is_ok() {
+            log::set_max_level(log::LevelFilter::Trace);
+        }
+    });
+    RECORDS.lock().map_or(0, |records| records.len())
+}
+
+fn logs_since(mark: usize) -> Vec<(log::Level, String)> {
+    RECORDS
+        .lock()
+        .map(|records| records.get(mark..).unwrap_or_default().to_vec())
+        .unwrap_or_default()
+}
+
+/// True when `text` names no credential material: no DSN, no password key, no hub login and none
+/// of `secrets`.
+fn secret_free(text: &str, secrets: &[&str]) -> bool {
+    ["://", "password", "gobby_test"]
+        .iter()
+        .chain(secrets)
+        .all(|secret| secret.is_empty() || !text.contains(secret))
+}
+
+fn assert_logs_secret_free(mark: usize, secrets: &[&str], what: &str) {
+    assert!(
+        logs_since(mark)
+            .iter()
+            .all(|(_, message)| secret_free(message, secrets)),
+        "{what}: a captured log carries credential material"
+    );
+}
+
+/// The outcome as text, once it is known to carry no credential material.
+fn shown<T: std::fmt::Debug>(
+    result: &Result<T, RotationError>,
+    secrets: &[&str],
+    what: &str,
+) -> String {
+    let text = match result {
+        Ok(value) => format!("Ok({value:?})"),
+        Err(error) => format!("Err({error:?}: {error})"),
+    };
+    assert!(
+        secret_free(&text, secrets),
+        "{what}: the returned value or error carries credential material"
+    );
+    text
+}
+
+fn is_authorization<T>(result: &Result<T, RotationError>, message: &str) -> bool {
+    matches!(result, Err(RotationError::Authorization(found)) if *found == message)
+}
+
+fn is_issuance<T>(result: &Result<T, RotationError>, message: &str) -> bool {
+    matches!(result, Err(RotationError::Issuance(found)) if *found == message)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The reuse negative matrix (R18, R28, R36.5)
+
+/// Python's outcome for one reuse row.
+#[derive(Debug, Clone, Copy)]
+enum Expect {
+    None,
+    Authorization(&'static str),
+    Issuance(&'static str),
+}
+
+/// Runs one reuse refusal and holds it to Python: the expected outcome, no grant, nothing
+/// written (R28 zero-write), and no credential material in the result or the logs.
+async fn refuses_reuse(
+    db: &TestDb,
+    fixture: &Fixture,
+    request: ReuseRequest,
+    drain: &Drain,
+    expect: Expect,
+    row: &str,
+) -> Result<()> {
+    let execution = request.managed_execution_id;
+    let before = state(db, fixture, execution).await?;
+    let mark = log_mark();
+    let result = fixture
+        .manager
+        .reuse_current_during_drain(&request, &NoProbe)
+        .await;
+    let shown = shown(&result, &[&drain.password], row);
+    assert_logs_secret_free(mark, &[&drain.password], row);
+    let matched = match expect {
+        Expect::None => matches!(result, Ok(None)),
+        Expect::Authorization(message) => is_authorization(&result, message),
+        Expect::Issuance(message) => is_issuance(&result, message),
+    };
+    assert!(
+        matched,
+        "{row}: Python's reuse_current_during_drain answers {expect:?} \
+         (managed_credentials.py:456-555, R36.5), got {shown}"
+    );
+    let after = state(db, fixture, execution).await?;
+    assert!(
+        before == after,
+        "{row}: a reuse refusal writes nothing (R28 zero-write)\nbefore {}\nafter  {}",
+        before.describe(),
+        after.describe()
+    );
+    Ok(())
+}
+
+/// Python compares the requested owner kind with the current binding's (:494-504).
+#[tokio::test]
+async fn reuse_refuses_owner_kind_substitution() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let mut request = reuse_request(&fixture, owner);
+        request.owner_kind = OwnerKind::ToolChat;
+        refuses_reuse(
+            db,
+            &fixture,
+            request,
+            &drain,
+            Expect::Authorization(DOES_NOT_MATCH),
+            "owner kind",
+        )
+        .await
+    })
+    .await
+}
+
+/// Python compares the requested session with the current binding's (:496).
+#[tokio::test]
+async fn reuse_refuses_session_substitution() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let mut request = reuse_request(&fixture, owner);
+        request.session_id = Uuid::new_v4();
+        refuses_reuse(
+            db,
+            &fixture,
+            request,
+            &drain,
+            Expect::Authorization(DOES_NOT_MATCH),
+            "session",
+        )
+        .await
+    })
+    .await
+}
+
+/// Python compares the requested project with the current binding's (:497).
+#[tokio::test]
+async fn reuse_refuses_project_substitution() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let mut request = reuse_request(&fixture, owner);
+        request.project_id = Uuid::new_v4();
+        refuses_reuse(
+            db,
+            &fixture,
+            request,
+            &drain,
+            Expect::Authorization(DOES_NOT_MATCH),
+            "project",
+        )
+        .await
+    })
+    .await
+}
+
+/// Both bindings name another live run: owner liveness passes (that run is pending), and the
+/// current binding's run is not the execution an agent-run reuse requires (:498-499).
+#[tokio::test]
+async fn reuse_refuses_run_substitution() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let other = self::owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        admin_sql(
+            db,
+            &format!(
+                "UPDATE \"{}\".principal_bindings SET agent_run_id = '{}' \
+                 WHERE managed_execution_id = '{}'",
+                db.auth, other.run, owner.run
+            ),
+        )
+        .await?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Authorization(DOES_NOT_MATCH),
+            "run",
+        )
+        .await
+    })
+    .await
+}
+
+/// The current binding moved to another machine: this machine's `managed_binding_states` lists
+/// only the draining predecessor, so the two-binding guard refuses it as not live (:482).
+#[tokio::test]
+async fn reuse_refuses_machine_substitution() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let other_machine = Uuid::new_v4();
+        db.seed_machine(other_machine).await?;
+        admin_sql(
+            db,
+            &format!(
+                "UPDATE \"{}\".principal_bindings SET issuing_machine_id = '{other_machine}' \
+                 WHERE managed_execution_id = '{}' AND credential_generation = {}",
+                db.auth, owner.run, drain.generation
+            ),
+        )
+        .await?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Authorization(NOT_LIVE),
+            "machine",
+        )
+        .await
+    })
+    .await
+}
+
+/// The current binding names another code overlay than its predecessor: owner liveness compares
+/// `code_overlay_project_id` (:731-738) and refuses as not live.
+#[tokio::test]
+async fn reuse_refuses_overlay_substitution() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        admin_sql(
+            db,
+            &format!(
+                "UPDATE \"{}\".principal_bindings SET code_overlay_project_id = '{}' \
+                 WHERE managed_execution_id = '{}' AND credential_generation = {}",
+                db.auth,
+                Uuid::new_v4(),
+                owner.run,
+                drain.generation
+            ),
+        )
+        .await?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Authorization(NOT_LIVE),
+            "overlay",
+        )
+        .await
+    })
+    .await
+}
+
+/// `bootstrap.json` is a symlink to a valid copy: `O_NOFOLLOW` refuses it (:509-511).
+#[tokio::test]
+async fn reuse_refuses_bootstrap_symlink() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let path = bootstrap_path(&fixture, owner.run);
+        let target = fixture.work.path().join("bootstrap-target.json");
+        fs::copy(&path, &target)?;
+        fs::set_permissions(&target, Permissions::from_mode(0o600))?;
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "symlink",
+        )
+        .await
+    })
+    .await
+}
+
+/// `bootstrap.json` is a FIFO: the `O_NONBLOCK` open returns at once and `fstat` refuses a
+/// non-regular file (:509-518). A blocking open would hang, so the call runs on a worker with a
+/// bound, and a hung open is released by opening the FIFO's write end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reuse_refuses_bootstrap_fifo() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let path = bootstrap_path(&fixture, owner.run);
+        fs::remove_file(&path)?;
+        let made = std::process::Command::new("mkfifo").arg(&path).status()?;
+        ensure!(made.success(), "mkfifo made the bootstrap FIFO");
+        let before = state(db, &fixture, owner.run).await?;
+        let mark = log_mark();
+        let manager = Arc::clone(&fixture.manager);
+        let request = reuse_request(&fixture, owner);
+        let task =
+            tokio::spawn(
+                async move { manager.reuse_current_during_drain(&request, &NoProbe).await },
+            );
+        let abort = task.abort_handle();
+        let result = match tokio::time::timeout(Duration::from_secs(10), task).await {
+            Ok(joined) => joined?,
+            Err(_) => {
+                let release = path.clone();
+                tokio::task::spawn_blocking(move || OpenOptions::new().write(true).open(release))
+                    .await??;
+                abort.abort();
+                panic!("reuse blocked opening a FIFO bootstrap; Python opens with O_NONBLOCK");
+            }
+        };
+        let shown = shown(&result, &[&drain.password], "fifo");
+        assert_logs_secret_free(mark, &[&drain.password], "fifo");
+        assert!(
+            is_issuance(&result, BOOTSTRAP_UNAVAILABLE),
+            "fifo: Python refuses a non-regular bootstrap as CredentialIssuanceError, got {shown}"
+        );
+        let after = state(db, &fixture, owner.run).await?;
+        assert!(
+            before == after,
+            "fifo: a reuse refusal writes nothing\nbefore {}\nafter  {}",
+            before.describe(),
+            after.describe()
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A bootstrap owned by another uid (:516). Only a root-capable run can chown it; otherwise the
+/// row is skipped as unproven (ruling 31) and passes without asserting.
+#[tokio::test]
+async fn reuse_refuses_bootstrap_wrong_uid() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let path = bootstrap_path(&fixture, owner.run);
+        if fs::metadata(&path)?.uid() != 0 {
+            eprintln!(
+                "reuse_refuses_bootstrap_wrong_uid: skipped as unproven (ruling 31); \
+                 chown to another uid needs a root-capable run"
+            );
+            return Ok(());
+        }
+        std::os::unix::fs::chown(&path, Some(1), None)?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "wrong uid",
+        )
+        .await
+    })
+    .await
+}
+
+/// A 0640 bootstrap: Python requires exactly 0600 (:515).
+#[tokio::test]
+async fn reuse_refuses_bootstrap_mode_0640() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        fs::set_permissions(
+            bootstrap_path(&fixture, owner.run),
+            Permissions::from_mode(0o640),
+        )?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "mode 0640",
+        )
+        .await
+    })
+    .await
+}
+
+/// The bootstrap holds another execution's payload, otherwise the current authority (:523).
+#[tokio::test]
+async fn reuse_refuses_other_execution_payload() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let other = Uuid::new_v4();
+        let scratch = fixture.work.path().join("scratch");
+        let written = write_bootstrap(
+            &scratch,
+            &db.url,
+            other,
+            &drain.role,
+            drain.generation,
+            drain.expires_at,
+            &drain.password,
+        )?;
+        fs::write(bootstrap_path(&fixture, owner.run), fs::read(written)?)?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "other execution payload",
+        )
+        .await
+    })
+    .await
+}
+
+/// The bootstrap still names the predecessor, generation − 1 (:524).
+#[tokio::test]
+async fn reuse_refuses_predecessor_generation_payload() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        fs::write(
+            bootstrap_path(&fixture, owner.run),
+            &drain.predecessor_bytes,
+        )?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "generation - 1",
+        )
+        .await
+    })
+    .await
+}
+
+/// The bootstrap names another role at the current generation (:525).
+#[tokio::test]
+async fn reuse_refuses_payload_role() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        write_bootstrap(
+            &fixture.runtime_root,
+            &db.url,
+            owner.run,
+            &drain.predecessor_role,
+            drain.generation,
+            drain.expires_at,
+            &drain.password,
+        )?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "role",
+        )
+        .await
+    })
+    .await
+}
+
+/// The bootstrap's expiry is not the binding's (:526).
+#[tokio::test]
+async fn reuse_refuses_payload_expiry() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        write_bootstrap(
+            &fixture.runtime_root,
+            &db.url,
+            owner.run,
+            &drain.role,
+            drain.generation,
+            drain.expires_at + Duration::from_secs(60),
+            &drain.password,
+        )?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+            "expiry",
+        )
+        .await
+    })
+    .await
+}
+
+/// The bootstrap DSN names another host, or another database, than the scoped DSN Python
+/// rebuilds from the hub conninfo (:529-530).
+#[tokio::test]
+async fn reuse_refuses_payload_dsn_host_or_db() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let host = db.url.replacen("@127.0.0.1:", "@localhost:", 1);
+        let database = db.url.replacen("/gobby_test?", "/gobby_test_other?", 1);
+        ensure!(
+            host != db.url && database != db.url,
+            "the hub URL names the isolated host and database"
+        );
+        for (name, conninfo) in [("dsn host", host), ("dsn db", database)] {
+            write_bootstrap(
+                &fixture.runtime_root,
+                &conninfo,
+                owner.run,
+                &drain.role,
+                drain.generation,
+                drain.expires_at,
+                &drain.password,
+            )?;
+            refuses_reuse(
+                db,
+                &fixture,
+                reuse_request(&fixture, owner),
+                &drain,
+                Expect::Issuance(BOOTSTRAP_UNAVAILABLE),
+                name,
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Three unrevoked bindings, one draining: the two-binding guard refuses as not live (:482).
+/// `rotate_principal` refuses while two bindings are active (baseline.sql:1517-1524), so the
+/// third row is written directly, a copy of the current binding at generation 3 with no role.
+#[tokio::test]
+async fn reuse_refuses_three_bindings() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        admin_sql(
+            db,
+            &format!(
+                "INSERT INTO \"{auth}\".principal_bindings (role_name, owner_kind, \
+                 managed_execution_id, agent_run_id, session_id, project_id, issuing_machine_id, \
+                 expires_at, credential_generation) \
+                 SELECT '{third}', owner_kind, managed_execution_id, agent_run_id, session_id, \
+                 project_id, issuing_machine_id, expires_at, 3 \
+                 FROM \"{auth}\".principal_bindings \
+                 WHERE managed_execution_id = '{run}' AND credential_generation = {generation}",
+                auth = db.auth,
+                third = role(owner.run, 3),
+                run = owner.run,
+                generation = drain.generation,
+            ),
+        )
+        .await?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Authorization(NOT_LIVE),
+            "three bindings",
+        )
+        .await
+    })
+    .await
+}
+
+/// Two current bindings and none draining. Python's reuse answers `None` before any guard
+/// (:474-481), the one `None` R36.5 keeps; the caller then rotates, which this row does not run.
+#[tokio::test]
+async fn reuse_refuses_two_current_bindings() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        admin_sql(
+            db,
+            &format!(
+                "UPDATE \"{}\".principal_bindings \
+                 SET revocation_requested_at = NULL, predecessor_drain_deadline = NULL \
+                 WHERE managed_execution_id = '{}' AND credential_generation = 1",
+                db.auth, owner.run
+            ),
+        )
+        .await?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::None,
+            "two current",
+        )
+        .await
+    })
+    .await
+}
+
+/// The predecessor's drain deadline lies beyond five minutes of its request: owner liveness
+/// refuses (:725) and reuse raises not live.
+#[tokio::test]
+async fn reuse_refuses_predecessor_deadline_beyond_five_minutes() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        admin_sql(
+            db,
+            &format!(
+                "UPDATE \"{}\".principal_bindings \
+                 SET predecessor_drain_deadline = revocation_requested_at + interval '6 minutes' \
+                 WHERE managed_execution_id = '{}' AND credential_generation = 1",
+                db.auth, owner.run
+            ),
+        )
+        .await?;
+        refuses_reuse(
+            db,
+            &fixture,
+            reuse_request(&fixture, owner),
+            &drain,
+            Expect::Authorization(NOT_LIVE),
+            "deadline beyond 5 min",
+        )
+        .await
+    })
+    .await
+}
+
+/// Runs reuse with `sql` applied between the bootstrap read and the re-read, and holds it to
+/// Python's `authority changed` refusal (:536-547): no grant, the bootstrap and runtime files as
+/// they were, and only the probe's own audit events added.
+async fn refuses_changed_between_reads(
+    db: &TestDb,
+    fixture: &Fixture,
+    owner: Owner,
+    drain: &Drain,
+    sql: String,
+    added: &[(&str, i32)],
+    row: &str,
+) -> Result<()> {
+    let before = state(db, fixture, owner.run).await?;
+    let mut expected_audit = audit(db, owner.run).await?;
+    expected_audit.extend(events(added));
+    let mark = log_mark();
+    let probe = Probe::between_reads(db.admin(), sql);
+    let result = fixture
+        .manager
+        .reuse_current_during_drain(&reuse_request(fixture, owner), &probe)
+        .await;
+    let shown = shown(&result, &[&drain.password], row);
+    assert_logs_secret_free(mark, &[&drain.password], row);
+    assert!(
+        is_authorization(&result, CHANGED),
+        "{row}: Python's re-read refuses changed authority as CredentialAuthorizationError \
+         (managed_credentials.py:546-547), got {shown}"
+    );
+    let after = state(db, fixture, owner.run).await?;
+    assert!(
+        before.files == after.files,
+        "{row}: the refusal leaves the runtime files as they were\nbefore {}\nafter  {}",
+        before.describe(),
+        after.describe()
+    );
+    assert_eq!(
+        audit(db, owner.run).await?,
+        expected_audit,
+        "{row}: only the change made between the reads is recorded"
+    );
+    Ok(())
+}
+
+/// The run ends between the bootstrap read and the re-read.
+#[tokio::test]
+async fn reuse_refuses_run_ended_between_reads() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let sql = format!(
+            "UPDATE \"{}\".agent_runs SET status = 'success' WHERE id = '{}'",
+            db.schema, owner.run
+        );
+        refuses_changed_between_reads(db, &fixture, owner, &drain, sql, &[], "run ended").await
+    })
+    .await
+}
+
+/// The predecessor binding is revoked between the reads.
+#[tokio::test]
+async fn reuse_refuses_binding_revoked_between_reads() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let sql = format!(
+            "SELECT \"{}\".revoke_principal('{}'::uuid, 1)",
+            db.auth, owner.run
+        );
+        refuses_changed_between_reads(
+            db,
+            &fixture,
+            owner,
+            &drain,
+            sql,
+            &[("revoke", 1)],
+            "binding revoked",
+        )
+        .await
+    })
+    .await
+}
+
+/// Another process publishes a successor between the reads. The SQL rotates only with one
+/// active binding (baseline.sql:1517-1524), so the drain ends first: the predecessor is revoked
+/// and the current generation rotated to the next.
+#[tokio::test]
+async fn reuse_refuses_successor_published_between_reads() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let sql = format!(
+            "SELECT \"{auth}\".revoke_principal('{run}'::uuid, 1); \
+             SELECT * FROM \"{auth}\".rotate_principal_if_generation(\
+             '{run}'::uuid, {generation}, now() + interval '45 minutes', '{password}')",
+            auth = db.auth,
+            run = owner.run,
+            generation = drain.generation,
+            password = test_password()
+        );
+        refuses_changed_between_reads(
+            db,
+            &fixture,
+            owner,
+            &drain,
+            sql,
+            &[("revoke", 1), ("rotate", drain.generation + 1)],
+            "successor published",
+        )
+        .await
+    })
+    .await
+}
+
+/// The positive control of the fence: a bootstrap owned by this process's uid, 0600, naming the
+/// current binding exactly, is reused as Python returns it (:548-555), with nothing written.
+///
+/// Python compares `st_uid` with `os.getuid()`, the real uid (:516, R28), and native uses
+/// `libc::getuid()`. A test process that is not setuid has equal real and effective uids, so this
+/// test cannot tell them apart; the split is recorded as unproven (ruling 31) and the call is
+/// reviewed at commit 11.
+#[tokio::test]
+async fn reuse_uid_check_uses_real_uid() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        let drain = drained(db, &fixture, owner).await?;
+        let before = state(db, &fixture, owner.run).await?;
+        let mark = log_mark();
+        let result = fixture
+            .manager
+            .reuse_current_during_drain(&reuse_request(&fixture, owner), &NoProbe)
+            .await;
+        let shown = shown(&result, &[&drain.password], "reuse");
+        assert_logs_secret_free(mark, &[&drain.password], "reuse");
+        let reused = match result {
+            Ok(Some(credential)) => credential,
+            _ => panic!(
+                "a bootstrap owned by this uid naming the current binding is reused \
+                 (managed_credentials.py:548-555), got {shown}"
+            ),
+        };
+        assert_eq!(reused.managed_execution_id, owner.run, "execution");
+        assert_eq!(reused.role_name, drain.role, "the current role");
+        assert_eq!(
+            reused.credential_generation, drain.generation,
+            "the current generation"
+        );
+        assert_eq!(reused.expires_at, drain.expires_at, "the binding's expiry");
+        assert_eq!(
+            reused.bootstrap_path,
+            bootstrap_path(&fixture, owner.run),
+            "the bootstrap path"
+        );
+        let after = state(db, &fixture, owner.run).await?;
+        assert!(
+            before == after,
+            "reuse writes nothing\nbefore {}\nafter  {}",
+            before.describe(),
+            after.describe()
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// R36.5: each reuse raise ends the retry caller's attempt (runner_init/servers.py:447-482). The
+/// attempt returns the raise, no issue or rotation follows, and the raise is not one the retry
+/// loop retries (`_transient_rotation_failure`, :425-429).
+#[tokio::test]
+async fn failed_reuse_guard_cannot_continue_to_issue_or_rotate() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        for row in [
+            "not live",
+            "does not match",
+            "bootstrap unavailable",
+            "changed",
+        ] {
+            let owner = owner(db, &fixture).await?;
+            let drain = drained(db, &fixture, owner).await?;
+            let mut request = reuse_request(&fixture, owner);
+            let mut sql = None;
+            let mut added = Vec::new();
+            match row {
+                "not live" => {
+                    admin_sql(
+                        db,
+                        &format!(
+                            "UPDATE \"{}\".principal_bindings SET predecessor_drain_deadline = \
+                             revocation_requested_at + interval '6 minutes' \
+                             WHERE managed_execution_id = '{}' AND credential_generation = 1",
+                            db.auth, owner.run
+                        ),
+                    )
+                    .await?;
+                }
+                "does not match" => request.session_id = Uuid::new_v4(),
+                "bootstrap unavailable" => fs::set_permissions(
+                    bootstrap_path(&fixture, owner.run),
+                    Permissions::from_mode(0o640),
+                )?,
+                _ => {
+                    sql = Some(format!(
+                        "SELECT \"{}\".revoke_principal('{}'::uuid, 1)",
+                        db.auth, owner.run
+                    ));
+                    added.push(("revoke", 1));
+                }
+            }
+            let bindings_before = marks(db, owner.run).await?.len();
+            let mut expected_audit = audit(db, owner.run).await?;
+            expected_audit.extend(events(&added));
+            let probe = match sql {
+                Some(sql) => Probe::between_reads(db.admin(), sql),
+                None => Probe::failing(&[]),
+            };
+            let context = RotationContext {
+                signing: Some(signing(None)),
+                probe: &probe,
+            };
+            let mark = log_mark();
+            let result = fixture
+                .manager
+                .issue_or_rotate(&request, expiry(50), &context)
+                .await;
+            let shown = shown(&result, &[&drain.password], row);
+            assert_logs_secret_free(mark, &[&drain.password], row);
+            let raised = match row {
+                "not live" => is_authorization(&result, NOT_LIVE),
+                "does not match" => is_authorization(&result, DOES_NOT_MATCH),
+                "bootstrap unavailable" => is_issuance(&result, BOOTSTRAP_UNAVAILABLE),
+                _ => is_authorization(&result, CHANGED),
+            };
+            assert!(
+                raised,
+                "{row}: the attempt returns reuse's raise as Python's attempt() propagates it, \
+                 got {shown}"
+            );
+            assert!(
+                result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| !error.is_transient()),
+                "{row}: the retry loop stops on this raise (servers.py:469-471)"
+            );
+            assert_eq!(
+                marks(db, owner.run).await?.len(),
+                bindings_before,
+                "{row}: no binding is issued or rotated after the raise"
+            );
+            assert_eq!(
+                audit(db, owner.run).await?,
+                expected_audit,
+                "{row}: no issue or rotate event follows the raise"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rotation failure outcomes (R28, R36.4)
+
+/// R28's zero-write split: the owner is not live (:620-621) and the SQL's lost race (:636-637)
+/// answer `None`; a predecessor bootstrap read failure raises before the SQL (:628-629, :682);
+/// `rotate` without a live binding refuses (:443-445). Nothing is written in any case.
+#[tokio::test]
+async fn rotation_zero_write_cases_touch_nothing() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let context = RotationContext {
+            signing: Some(signing(None)),
+            probe: &NoProbe,
+        };
+        for row in ["owner not live", "bootstrap read fails", "lost race"] {
+            let owner = owner(db, &fixture).await?;
+            issue_first(&fixture, owner).await?;
+            place_grant(&fixture, owner.run, owner.run, None, 0o600)?;
+            let mut expected_generation = 1;
+            match row {
+                "owner not live" => {
+                    admin_sql(
+                        db,
+                        &format!(
+                            "UPDATE \"{}\".agent_runs SET status = 'success' WHERE id = '{}'",
+                            db.schema, owner.run
+                        ),
+                    )
+                    .await?;
+                }
+                "bootstrap read fails" => fs::remove_file(bootstrap_path(&fixture, owner.run))?,
+                _ => expected_generation = 2,
+            }
+            let before = state(db, &fixture, owner.run).await?;
+            let mark = log_mark();
+            let result = fixture
+                .manager
+                .rotate_if_generation(
+                    owner.run,
+                    expected_generation,
+                    SystemTime::now(),
+                    expiry(50),
+                    &context,
+                )
+                .await;
+            let shown = shown(&result, &[], row);
+            assert_logs_secret_free(mark, &[], row);
+            let matched = if row == "bootstrap read fails" {
+                is_issuance(&result, ROTATION_FAILED)
+            } else {
+                matches!(result, Ok(None))
+            };
+            assert!(
+                matched,
+                "{row}: Python's _rotate_if_generation outcome (R28 zero-write), got {shown}"
+            );
+            let after = state(db, &fixture, owner.run).await?;
+            assert!(
+                before == after,
+                "{row}: nothing is written, revoked or cancelled\nbefore {}\nafter  {}",
+                before.describe(),
+                after.describe()
+            );
+        }
+
+        let unbound = Uuid::new_v4();
+        let result = fixture.manager.rotate(unbound, expiry(50), &context).await;
+        let shown = shown(&result, &[], "no binding");
+        assert!(
+            is_authorization(&result, NO_BINDING),
+            "rotate without a live binding raises CredentialAuthorizationError \
+             (managed_credentials.py:443-445), got {shown}"
+        );
+        assert!(
+            marks(db, unbound).await?.is_empty() && audit(db, unbound).await?.is_empty(),
+            "no binding: nothing is issued"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// The launch grant a compensating case starts with.
+#[derive(Debug, Clone, Copy)]
+enum LaunchGrant {
+    Absent,
+    Valid,
+    WithToken,
+    Mode0640,
+    OtherExecution,
+}
+
+/// Places the case's launch grant; its bytes, or `None` when absent.
+fn launch_grant_for(
+    fixture: &Fixture,
+    owner: Owner,
+    grant: LaunchGrant,
+) -> Result<Option<Vec<u8>>> {
+    Ok(match grant {
+        LaunchGrant::Absent => None,
+        LaunchGrant::Valid => Some(place_grant(fixture, owner.run, owner.run, None, 0o600)?),
+        LaunchGrant::WithToken => Some(place_grant(
+            fixture,
+            owner.run,
+            owner.run,
+            Some("launch-capability-token"),
+            0o600,
+        )?),
+        LaunchGrant::Mode0640 => Some(place_grant(fixture, owner.run, owner.run, None, 0o640)?),
+        LaunchGrant::OtherExecution => Some(place_grant(
+            fixture,
+            owner.run,
+            Uuid::new_v4(),
+            None,
+            0o600,
+        )?),
+    })
+}
+
+/// The rows Python leaves after a compensated rotation of generation 1 whose successor is 3: the
+/// predecessor current with its drain marks cleared by `cancel_principal_rotation`, the gap and
+/// the successor revoked, and only the successor's `rotation-rollback` revoke added.
+async fn assert_compensated(db: &TestDb, owner: Owner, row: &str) -> Result<()> {
+    assert_eq!(
+        marks(db, owner.run).await?,
+        [
+            (1, false, false, false, false, None),
+            (2, true, true, false, false, None),
+            (3, true, true, false, false, None),
+        ],
+        "{row}: successor 3 (the SQL's generation, R36.4) revoked and the predecessor's drain \
+         marks cleared by cancel_principal_rotation(execution, 1, 3)"
+    );
+    assert_eq!(
+        audit(db, owner.run).await?,
+        events(&[
+            ("issue", 1),
+            ("rotate", 2),
+            ("revoke", 2),
+            ("rotate", 3),
+            ("revoke", 3),
+        ]),
+        "{row}: the rotation and its rollback revoke of the successor"
+    );
+    assert_eq!(
+        login(db, &role(owner.run, 3)).await?,
+        None,
+        "{row}: the successor role is dropped"
+    );
+    assert_eq!(
+        login(db, &role(owner.run, 1)).await?,
+        Some(true),
+        "{row}: the predecessor role still logs in"
+    );
+    Ok(())
+}
+
+/// R28's compensating split: every failure after the successor exists restores the predecessor
+/// bootstrap (only when `grant.json` existed), revokes the successor (`rotation-rollback`), runs
+/// `cancel_principal_rotation` and raises `CredentialIssuanceError` (:660-682). The temp write,
+/// sync and rename failures inside `write_grant_file` all surface as the rewrite raising
+/// (launch.py:31-64), injected at the rewrite.
+#[tokio::test]
+async fn rotation_compensates_after_successor_issued() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        // (row, launch grant, signing context bound, injected faults)
+        let cases: [(&str, LaunchGrant, bool, &[RotationPoint]); 7] = [
+            (
+                "materialize fails without a launch grant",
+                LaunchGrant::Absent,
+                true,
+                &[RotationPoint::Materialize],
+            ),
+            (
+                "materialize fails over a launch grant",
+                LaunchGrant::Valid,
+                true,
+                &[RotationPoint::Materialize],
+            ),
+            ("no grant signing context", LaunchGrant::Valid, false, &[]),
+            (
+                "managed signing key missing",
+                LaunchGrant::WithToken,
+                true,
+                &[],
+            ),
+            ("grant.json not private", LaunchGrant::Mode0640, true, &[]),
+            (
+                "grant.json names another execution",
+                LaunchGrant::OtherExecution,
+                true,
+                &[],
+            ),
+            (
+                "grant temp write, sync or rename fails",
+                LaunchGrant::Valid,
+                true,
+                &[RotationPoint::Rewrite],
+            ),
+        ];
+        for (row, grant, signed, fail) in cases {
+            let owner = owner(db, &fixture).await?;
+            let first = issue_first(&fixture, owner).await?;
+            let predecessor_bytes = fs::read(&first.bootstrap_path)?;
+            revoked_gap(db, owner.run).await?;
+            let grant_bytes = launch_grant_for(&fixture, owner, grant)?;
+            let grant_mode = match grant_bytes {
+                Some(_) => Some(mode(&grant_path(&fixture, owner.run))?),
+                None => None,
+            };
+            let probe = Probe::failing(fail);
+            let context = RotationContext {
+                signing: signed.then(|| signing(None)),
+                probe: &probe,
+            };
+            let mark = log_mark();
+            let result = fixture
+                .manager
+                .rotate_if_generation(owner.run, 1, SystemTime::now(), expiry(50), &context)
+                .await;
+            let shown = shown(&result, &[], row);
+            assert_logs_secret_free(mark, &[], row);
+            assert!(
+                is_issuance(&result, ROTATION_FAILED),
+                "{row}: Python raises CredentialIssuanceError after compensating, got {shown}"
+            );
+            assert_compensated(db, owner, row).await?;
+            assert!(
+                fs::read(bootstrap_path(&fixture, owner.run))
+                    .is_ok_and(|bytes| bytes == predecessor_bytes),
+                "{row}: bootstrap.json holds the predecessor bytes"
+            );
+            let mut expected_entries = vec!["bootstrap.json".to_owned()];
+            if let (Some(bytes), Some(file_mode)) = (&grant_bytes, grant_mode) {
+                let path = grant_path(&fixture, owner.run);
+                assert!(
+                    fs::read(&path).is_ok_and(|after| &after == bytes),
+                    "{row}: grant.json is unchanged"
+                );
+                assert_eq!(mode(&path)?, file_mode, "{row}: grant.json keeps its mode");
+                expected_entries.push("grant.json".to_owned());
+            }
+            assert_eq!(
+                entries(&execution_root(&fixture, owner.run))?,
+                expected_entries,
+                "{row}: no temp file or retry record is left"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// R28's restore-fails row: the restore failure is logged, and the successor is still revoked
+/// and the rotation cancelled (:662-681). Python's `revoke(generation=s)` then deletes the
+/// bootstrap naming s (:346, :936-951), so no bootstrap is left; R28's "bootstrap.json is left
+/// naming the revoked successor" does not hold in Python, which governs (R28's own first line).
+#[tokio::test]
+async fn rotation_restore_failure_still_revokes_successor() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        issue_first(&fixture, owner).await?;
+        revoked_gap(db, owner.run).await?;
+        let grant_bytes = place_grant(&fixture, owner.run, owner.run, None, 0o640)?;
+        let probe = Probe::failing(&[RotationPoint::Restore]);
+        let context = RotationContext {
+            signing: Some(signing(None)),
+            probe: &probe,
+        };
+        let mark = log_mark();
+        let result = fixture
+            .manager
+            .rotate_if_generation(owner.run, 1, SystemTime::now(), expiry(50), &context)
+            .await;
+        let shown = shown(&result, &[], "restore fails");
+        assert_logs_secret_free(mark, &[], "restore fails");
+        assert!(
+            is_issuance(&result, ROTATION_FAILED),
+            "a failed restore still raises CredentialIssuanceError, got {shown}"
+        );
+        assert_compensated(db, owner, "restore fails").await?;
+        assert!(
+            logs_since(mark)
+                .iter()
+                .any(|(level, _)| *level <= log::Level::Warn),
+            "the restore failure is logged (managed_credentials.py:665-668)"
+        );
+        assert!(
+            !bootstrap_path(&fixture, owner.run).exists(),
+            "the successor revoke deletes the bootstrap naming it (managed_credentials.py:346)"
+        );
+        let path = grant_path(&fixture, owner.run);
+        assert!(
+            fs::read(&path).is_ok_and(|after| after == grant_bytes),
+            "grant.json is unchanged"
+        );
+        assert_eq!(
+            entries(&execution_root(&fixture, owner.run))?,
+            ["grant.json"],
+            "no temp file or retry record is left"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// R28's post-rename row (R4 item 4): the native directory sync after the grant rename fails, is
+/// logged, and the rotation counts as done with no compensation. The successor is the SQL's
+/// generation 3 (R36.4), the predecessor drains, and both runtime files name the successor.
+#[tokio::test]
+async fn post_rename_dir_fsync_failure_counts_as_success() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        issue_first(&fixture, owner).await?;
+        revoked_gap(db, owner.run).await?;
+        place_grant(&fixture, owner.run, owner.run, None, 0o600)?;
+        let probe = Probe::failing(&[RotationPoint::GrantDirectorySync]);
+        let context = RotationContext {
+            signing: Some(signing(None)),
+            probe: &probe,
+        };
+        let expires_at = expiry(50);
+        let mark = log_mark();
+        let result = fixture
+            .manager
+            .rotate_if_generation(owner.run, 1, SystemTime::now(), expires_at, &context)
+            .await;
+        let bootstrap: Value = fs::read(bootstrap_path(&fixture, owner.run))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Value::Null);
+        let password = bootstrap["database_url"]
+            .as_str()
+            .and_then(|dsn| dsn.parse::<tokio_postgres::Config>().ok())
+            .and_then(|config| config.get_password().map(<[u8]>::to_vec))
+            .and_then(|password| String::from_utf8(password).ok())
+            .unwrap_or_default();
+        let shown = shown(&result, &[&password], "dir fsync");
+        assert_logs_secret_free(mark, &[&password], "dir fsync");
+        let successor_role = role(owner.run, 3);
+        let rotated = match result {
+            Ok(Some(credential)) => credential,
+            _ => panic!(
+                "a failed directory sync after the rename counts as success (R4 item 4, R28), \
+                 got {shown}"
+            ),
+        };
+        assert_eq!(rotated.credential_generation, 3, "the SQL's generation");
+        assert_eq!(rotated.role_name, successor_role, "the successor role");
+        assert_eq!(rotated.expires_at, expires_at, "the requested expiry");
+        assert!(
+            logs_since(mark)
+                .iter()
+                .any(|(level, _)| *level <= log::Level::Warn),
+            "the directory sync failure is logged"
+        );
+        assert_eq!(
+            marks(db, owner.run).await?,
+            [
+                (1, false, true, true, false, None),
+                (2, true, true, false, false, None),
+                (3, false, false, false, false, None),
+            ],
+            "the predecessor drains and the successor is current; nothing is compensated"
+        );
+        assert_eq!(
+            audit(db, owner.run).await?,
+            events(&[("issue", 1), ("rotate", 2), ("revoke", 2), ("rotate", 3)]),
+            "no rollback revoke"
+        );
+        assert_eq!(
+            login(db, &successor_role).await?,
+            Some(true),
+            "the successor logs in"
+        );
+        assert_eq!(
+            bootstrap["credential_generation"], 3,
+            "bootstrap generation"
+        );
+        assert_eq!(
+            bootstrap["role_name"],
+            successor_role.as_str(),
+            "bootstrap role"
+        );
+        let path = grant_path(&fixture, owner.run);
+        let grant: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let postgres = &grant["capabilities"]["postgres"];
+        assert_eq!(postgres["credential_generation"], 3, "grant generation");
+        assert_eq!(postgres["role_name"], successor_role.as_str(), "grant role");
+        assert_eq!(grant["deployment"]["token"], DEPLOYMENT, "grant deployment");
+        assert_eq!(grant["deployment"]["fencing_epoch"], EPOCH, "grant epoch");
+        assert_eq!(mode(&path)?, 0o600, "grant mode");
+        Ok(())
+    })
+    .await
+}
