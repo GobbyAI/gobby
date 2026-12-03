@@ -1073,6 +1073,18 @@ async def test_context_on_rest_carries_the_call_routes_server_checks(
     assert oracle.json()["error"] == missed["error"]
     assert oracle.json()["error_code"] == missed["error_code"]
 
+    # A null or empty server id names no server, as on the route: the name is checked.
+    for absent in (None, ""):
+        unknown = {**global_body, "server_id": absent}
+        assert await checks(unknown, world.operator_bare) == {"route": None, "unresolved": None}
+        oracle = await _python_route(world, {**unknown, "arguments": {}}, world.operator_bare)
+        assert oracle.json()["error"] == f"Unknown MCP server: '{EXTERNAL_SERVER}'"
+        unresolved = {**aliased, "server_id": absent}
+        assert await checks(unresolved, world.agent) == {
+            "route": EXTERNAL_SERVER,
+            "unresolved": missed,
+        }
+
     # A body naming a server id, or no tool, carries no checks.
     assert await checks({"server_id": "an-id", "tool_name": "x"}, world.agent) is None
     assert await checks({"server_name": EXTERNAL_SERVER}, world.agent) is None

@@ -2559,6 +2559,78 @@ fn the_call_route_answers_pythons_server_checks_before_any_pass() {
     });
 }
 
+/// A null or empty `server_id` names no server: the call route answers the same server
+/// checks for the name, marked or unmarked, before any pass.
+#[test]
+fn a_null_or_empty_server_id_takes_the_name_s_server_checks() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let missing = "fixture-rest-missing";
+        let scoped = json!({
+            "success": false,
+            "error": format!("Server '{missing}' not found in project scope {DISPATCH_PROJECT}"),
+            "error_code": "SERVER_NOT_FOUND", "server_name": missing, "tool_name": "probe",
+        });
+        let named = |id: Value| {
+            let body = json!({
+                "server_name": missing, "tool_name": "probe", "arguments": {}, "server_id": id,
+            });
+            Req::post(CALL_PATH, &body)
+        };
+        let mut requests = Vec::new();
+        for id in [Value::Null, json!("")] {
+            for unresolved in [Value::Null, scoped.clone()] {
+                let route = (!unresolved.is_null()).then_some(missing);
+                for wrapped in [false, true] {
+                    fixture.context(checked(route, unresolved.clone()));
+                    let request = named(id.clone());
+                    requests.push(if wrapped { request.wrapped() } else { request });
+                }
+            }
+        }
+        let (replies, counted) = moved(async {
+            let mut replies = Vec::new();
+            for request in &requests {
+                replies.push(fixture.send(request).await);
+            }
+            replies
+        })
+        .await;
+        let unknown =
+            ok(json!({"success": false, "error": format!("Unknown MCP server: '{missing}'")}));
+        let one = [unknown.clone(), unknown, ok(scoped.clone()), ok(scoped)];
+        assert_eq!(replies, [one.clone(), one].concat());
+        assert_eq!(counted, [8, 0, 4]);
+        assert_eq!(fixture.log.events(), vec!["context"; 8]);
+    });
+}
+
+/// An unmarked call whose name the call route resolves to a Native entry is a Native call:
+/// its handler is given the context's session and dispatch project.
+#[test]
+fn an_unmarked_call_resolved_to_a_native_entry_takes_the_context_pair() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.context(checked(Some(NATIVE), Value::Null));
+        let upper = NATIVE.to_uppercase();
+        let reply = fixture
+            .send(&Req::call(&upper, "native_tool", json!({"a": 1})))
+            .await;
+        assert_eq!(reply, ok(json!({"success": true, "echo": {"a": 1}})));
+        assert_eq!(fixture.log.events(), ["context", "native native_tool"]);
+        assert_eq!(
+            fixture.log.handed(),
+            [(
+                Some(CALLER_SESSION.to_owned()),
+                Some(DISPATCH_PROJECT.to_owned()),
+                json!({"a": 1})
+            )]
+        );
+    });
+}
+
 /// Every `SERVER_NOT_FOUND` the endpoint or the op answers is the failed result it is,
 /// counted as failed:
 /// - the per-tool route has no route check (`execution.py:747-771`);
