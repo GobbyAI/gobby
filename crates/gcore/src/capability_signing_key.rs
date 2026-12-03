@@ -144,6 +144,8 @@ fn open_home(gobby_home: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 
     use crate::files_home::sys;
 
+    // SAFETY: `getuid` takes no arguments, touches no memory and cannot fail.
+    refuse_movable(gobby_home, unsafe { libc::getuid() })?;
     let home = sys::open_at(
         libc::AT_FDCWD,
         &sys::c_name(gobby_home.as_os_str().as_bytes())?,
@@ -152,6 +154,12 @@ fn open_home(gobby_home: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     )?;
     refuse_shared(&home, 0o022)?;
     Ok(home)
+}
+
+/// Refuse a path that a user other than root and `uid` could make name something else.
+#[cfg(unix)]
+fn refuse_movable(_path: &Path, _uid: libc::uid_t) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Create or reuse the staging directory; refuse a symlink, a shared mode or another

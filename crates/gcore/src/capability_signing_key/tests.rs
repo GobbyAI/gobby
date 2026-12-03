@@ -534,3 +534,48 @@ fn a_restrictive_umask_leaves_no_unusable_key_or_staging_directory() {
         "a home first tried under the restrictive umask still gets its key"
     );
 }
+
+/// Whoever can write to a directory on the way to Gobby home can move the home, and the key with
+/// it, out of the paths that agent sandboxes deny.
+#[test]
+fn a_gobby_home_under_a_parent_others_can_write_to_gets_no_key() {
+    for (parent_mode, usable) in [(0o770, false), (0o702, false), (0o755, true)] {
+        let root = home();
+        let shared = root.path().join("shared");
+        let direct = shared.join("home");
+        let linked = shared.join("link");
+        let target = root.path().join("target");
+        private_dir(&shared);
+        private_dir(&direct);
+        private_dir(&target);
+        std::os::unix::fs::symlink(&target, &linked).expect("link home");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(parent_mode)).expect("set mode");
+        for gobby_home in [&direct, &linked] {
+            assert_eq!(
+                (ensure_bytes(gobby_home).is_some(), entries(gobby_home) != 0),
+                (usable, usable),
+                "parent mode {parent_mode:o}, home {gobby_home:?}: a refused home is left as it was"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_gobby_home_below_the_root_owned_sticky_tmp_gets_its_key() {
+    let home = tempfile::tempdir_in("/tmp").expect("home below /tmp");
+    assert!(ensure_bytes(home.path()).is_some());
+}
+
+/// Every directory on this path is root's, so only the link's own owner decides.
+#[test]
+fn a_symlink_that_another_user_owns_in_a_sticky_directory_is_refused() {
+    let place = tempfile::Builder::new()
+        .make_in("/tmp", |path| std::os::unix::fs::symlink("/", path))
+        .expect("link below /tmp");
+    let uid = fs::symlink_metadata(place.path()).expect("stat link").uid();
+    assert!(refuse_movable(place.path(), uid).is_ok(), "its own link");
+    assert!(
+        refuse_movable(place.path(), uid + 1).is_err(),
+        "another user's link"
+    );
+}
