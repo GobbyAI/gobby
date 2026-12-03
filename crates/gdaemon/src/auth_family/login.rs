@@ -6,15 +6,35 @@
 //! against the user's stored hash, or the dummy hash for an unknown or malformed email
 //! (`src/gobby/servers/auth_service.py:739-747`).
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, Response, StatusCode};
+use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use gobby_core::admission::{Refusal, py_strip};
 use gobby_core::postgres_pool::Pool;
 
-use super::limiter::{KeyConfig, LoginLimiter, MonotonicClock, SystemClock};
-use super::password::{Argon2idKdf, PasswordKdf};
+use super::body::{LoginRequest, read_request_body};
+use super::limiter::{
+    KeyConfig, LoginLimiter, MonotonicClock, SystemClock, lockout_response, login_client_key,
+};
+use super::password::{Argon2idKdf, DUMMY_PASSWORD_HASH, PasswordKdf, verify_password_hash_with};
+use super::sessions::AuthSessions;
+use crate::front_door::admission::cookie::SESSION_COOKIE;
+
+/// The 401 for a failed verification (`src/gobby/servers/routes/auth.py:149-152`).
+const INVALID_CREDENTIALS_BODY: &str = r#"{"ok":false,"error":"Invalid email or password"}"#;
+/// The 200 for a login that opened a session (`src/gobby/servers/routes/auth.py:162`).
+const SUCCESS_BODY: &str = r#"{"ok":true}"#;
+/// The cookie's `Max-Age` with remember-me: 30 days (`src/gobby/servers/routes/auth.py:172`).
+const REMEMBER_ME_MAX_AGE: u64 = 30 * 24 * 60 * 60;
+/// The deadline on the user lookup, as the sessions store's statements use.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest email `normalize_user_email` accepts (`src/gobby/identity.py:44`).
+const MAX_EMAIL_LEN: usize = 254;
 
 /// What login reads besides the request: the hub's users and sessions, the failed-login
 /// limiter it shares with `keys/bootstrap`, and the password derivation.
@@ -35,6 +55,11 @@ where
     }
 
     /// Answer one login request from `peer`, keyed under `config` as Python keys it.
+    ///
+    /// A database error answers 503 `key_resolver_unavailable`, the front door's form for an
+    /// unavailable hub, where Python's global handler answers 500. The limiter moves as
+    /// Python's does around the failing call: a failed user lookup counts nothing, and a
+    /// failed session insert follows the reset.
     pub async fn serve(
         &self,
         peer: Option<IpAddr>,
@@ -42,17 +67,173 @@ where
         headers: &HeaderMap,
         body: Body,
     ) -> Response<Body> {
-        let _ = (
-            &self.pool,
-            &self.limiter,
-            &self.kdf,
-            peer,
-            config,
-            headers,
-            body,
+        // FastAPI reads and validates the body before the handler runs.
+        let request = match read_request_body(headers, body).await {
+            Ok(read) => match read.validate::<LoginRequest>() {
+                Ok(request) => request,
+                Err(answer) => return *answer,
+            },
+            Err(answer) => return *answer,
+        };
+        let client_id = login_client_key(peer, headers, config);
+        if let Some(retry_after) = self.limiter.retry_after(&client_id) {
+            return lockout_response(retry_after);
+        }
+        let user_id = match self.verify(&request.email, &request.password).await {
+            Ok(Some(user_id)) => user_id,
+            Ok(None) => {
+                self.limiter.record_failure(&client_id);
+                tracing::warn!(client_id = %client_id, "Failed login attempt");
+                return json_response(StatusCode::UNAUTHORIZED, INVALID_CREDENTIALS_BODY);
+            }
+            Err(error) => {
+                tracing::warn!(client_id = %client_id, error = %error, "login user lookup failed");
+                return unavailable();
+            }
+        };
+        self.limiter.reset(&client_id);
+        let session = match AuthSessions::new(Arc::clone(&self.pool))
+            .create(&user_id, request.remember_me)
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::warn!(client_id = %client_id, error = %error, "login session insert failed");
+                return unavailable();
+            }
+        };
+        let mut response = json_response(StatusCode::OK, SUCCESS_BODY);
+        match HeaderValue::from_str(&session_cookie(&session.token, request.remember_me)) {
+            Ok(cookie) => {
+                response.headers_mut().insert(SET_COOKIE, cookie);
+            }
+            // The token is 64 hex digits, always a valid header value.
+            Err(_) => return unavailable(),
+        }
+        tracing::info!(
+            client_id = %client_id,
+            remember_me = request.remember_me,
+            "Login succeeded"
         );
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
         response
     }
+
+    /// `AuthService.verify_password`: the id of the user whose stored hash `password`
+    /// matches. An email `normalize_user_email` refuses, or one no user holds, is checked
+    /// against the dummy hash, so it costs the same derivation as a wrong password.
+    ///
+    /// # Errors
+    ///
+    /// The user lookup failed.
+    async fn verify(&self, email: &str, password: &str) -> anyhow::Result<Option<String>> {
+        let user = match normalize_user_email(email) {
+            Some(email) => self.user_by_email(email).await?,
+            None => None,
+        };
+        let stored_hash = user
+            .as_ref()
+            .map_or(DUMMY_PASSWORD_HASH, |(_, hash)| hash.as_str())
+            .to_owned();
+        let kdf = Arc::clone(&self.kdf);
+        let password = password.to_owned();
+        // Argon2id is CPU-bound work, as Python runs it in `run_db`'s thread.
+        let matches = tokio::task::spawn_blocking(move || {
+            verify_password_hash_with(kdf.as_ref(), &password, &stored_hash)
+        })
+        .await?;
+        Ok(user.filter(|_| matches).map(|(user_id, _)| user_id))
+    }
+
+    /// `LocalUserManager.get_by_email` after normalization: the id and stored hash of the
+    /// user whose email matches case-insensitively (`src/gobby/storage/users.py:113-119`).
+    async fn user_by_email(&self, email: &str) -> anyhow::Result<Option<(String, String)>> {
+        let client = self.pool.get().await?;
+        let row = tokio::time::timeout(
+            STATEMENT_TIMEOUT,
+            client.query_opt(
+                "SELECT id::text, password_hash FROM users WHERE lower(email) = lower($1) LIMIT 1",
+                &[&email],
+            ),
+        )
+        .await??;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let user_id: String = row.try_get(0)?;
+        // `User.from_row` stores `str(row["password_hash"])`, so a NULL is the text `None`,
+        // which no verification matches.
+        let hash: Option<String> = row.try_get(1)?;
+        Ok(Some((user_id, hash.unwrap_or_else(|| "None".to_owned()))))
+    }
+}
+
+/// `normalize_user_email` (`src/gobby/identity.py:40-47`): the email stripped of Python's
+/// whitespace, or `None` where Python raises `ValueError`.
+pub fn normalize_user_email(email: &str) -> Option<&str> {
+    let normalized = py_strip(email);
+    (!normalized.is_empty()
+        && normalized.chars().count() <= MAX_EMAIL_LEN
+        && matches_email_pattern(normalized))
+    .then_some(normalized)
+}
+
+/// `_EMAIL_PATTERN` (`src/gobby/identity.py:18-22`): dot-separated atoms of the RFC 5322
+/// atext characters, `@`, then two or more labels of 1 to 63 ASCII letters, digits or
+/// hyphens that start and end with a letter or digit.
+fn matches_email_pattern(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    let atom_char = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+/=?^_`{|}~-".contains(c);
+    let local_ok = local
+        .split('.')
+        .all(|atom| !atom.is_empty() && atom.chars().all(atom_char));
+    let label_ok = |label: &str| {
+        let bytes = label.as_bytes();
+        match (bytes.first(), bytes.last()) {
+            (Some(first), Some(last)) => {
+                bytes.len() <= 63
+                    && first.is_ascii_alphanumeric()
+                    && last.is_ascii_alphanumeric()
+                    && bytes
+                        .iter()
+                        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+            }
+            _ => false,
+        }
+    };
+    let labels: Vec<&str> = domain.split('.').collect();
+    local_ok && labels.len() >= 2 && labels.into_iter().all(label_ok)
+}
+
+/// Starlette's `set_cookie` line for the session token: `HttpOnly; Path=/; SameSite=lax`,
+/// with `Max-Age` only for remember-me and no `Secure`, attributes in `Morsel`'s sorted
+/// order (`src/gobby/servers/routes/auth.py:163-174`).
+fn session_cookie(token: &str, remember_me: bool) -> String {
+    if remember_me {
+        format!(
+            "{SESSION_COOKIE}={token}; HttpOnly; Max-Age={REMEMBER_ME_MAX_AGE}; Path=/; SameSite=lax"
+        )
+    } else {
+        format!("{SESSION_COOKIE}={token}; HttpOnly; Path=/; SameSite=lax")
+    }
+}
+
+fn json_response(status: StatusCode, body: &'static str) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+/// The 503 for a database error, in the front door's form for an unavailable hub.
+fn unavailable() -> Response<Body> {
+    Refusal {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: Some("key_resolver_unavailable"),
+        message: Cow::Borrowed("API key resolver unavailable"),
+    }
+    .into_response()
 }
