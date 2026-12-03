@@ -355,6 +355,15 @@ fn snapshot_reads_global_and_per_row_revisions_with_json_nulls() {
 
 #[test]
 fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
+    assert_python_lifecycle_binding(true);
+}
+
+#[test]
+fn serving_binding_accepts_python_completion_with_absent_default_overrides() {
+    assert_python_lifecycle_binding(false);
+}
+
+fn assert_python_lifecycle_binding(has_previous_overrides: bool) {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => return,
@@ -411,13 +420,15 @@ fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
             "physical_names": {"memories": physical, "tool_embeddings": "tool_embeddings@1024-cafe4080"}
         }),
     );
-    client
-        .batch_execute(
-            "INSERT INTO config_store (key, value, revision, is_secret) VALUES
-          ('ai.embeddings.model', '\"fixture-restricted\"', 0, true),
-          ('ai.embeddings.dim', '768', 0, false);",
-        )
-        .expect("persist the old dimension and seed an unrelated secret-marked key");
+    if has_previous_overrides {
+        client
+            .batch_execute(
+                "INSERT INTO config_store (key, value, revision, is_secret) VALUES
+                 ('ai.embeddings.model', '\"fixture-restricted\"', 0, true),
+                 ('ai.embeddings.dim', '768', 0, false);",
+            )
+            .expect("persist the old dimension and seed an unrelated secret-marked key");
+    }
     let staged = runtime
         .block_on(EmbeddingGenerationSnapshot::read(&pool))
         .unwrap();
@@ -432,6 +443,16 @@ fn snapshot_reads_python_lifecycle_rows_and_excludes_other_secret_rows() {
     let revision = python_lifecycle(run.url(), "complete", &Value::Null)
         .as_i64()
         .expect("Python completion revision");
+    if !has_previous_overrides {
+        let defaults_absent: bool = client
+            .query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM config_store WHERE key IN ($1, $2))",
+                &[&MODEL, &DIM],
+            )
+            .expect("check whether Python stored default overrides")
+            .get(0);
+        assert!(defaults_absent, "Python should omit the default overrides");
+    }
     let completed = runtime
         .block_on(EmbeddingGenerationSnapshot::read(&pool))
         .unwrap();

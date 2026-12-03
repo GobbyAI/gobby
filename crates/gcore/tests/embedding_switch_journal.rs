@@ -340,6 +340,14 @@ fn native_reader_uses_only_the_python_restricted_lifecycle_rows() {
 #[test]
 fn completion_commits_five_keys_proof_and_gc_obligation_together() {
     with_journal(|dsn, pool, state, runtime| {
+        let mut admin = connect_readwrite_without_grant(dsn).unwrap();
+        admin
+            .batch_execute(
+                "INSERT INTO config_store (key, value, revision) VALUES
+                 ('ai.embeddings.model', '\"nomic-embed-text\"', 0),
+                 ('ai.embeddings.dim', '768', 0);",
+            )
+            .expect("seed overrides that differ from the completing model and dimension");
         let stored = python_journal(dsn, "seed", &flipping_journal());
         let before = runtime
             .block_on(EmbeddingGenerationSnapshot::read(pool))
@@ -349,7 +357,6 @@ fn completion_commits_five_keys_proof_and_gc_obligation_together() {
         listener
             .batch_execute("LISTEN gobby_config_changed")
             .unwrap();
-        let mut admin = connect_readwrite_without_grant(dsn).unwrap();
         admin
             .batch_execute(
                 r#"
