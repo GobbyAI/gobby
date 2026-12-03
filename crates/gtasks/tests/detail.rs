@@ -703,6 +703,12 @@ fn git_refuses_outside_machine_and_project_before_spawn() -> Result<()> {
             resolve_task_repo_path(&client, &scope(Some(leak(&overlay)))).await?,
             Ok(overlay.clone()),
         );
+        // A `..` that stays inside the root is accepted with its spelling kept.
+        let in_root = repo.join(".git/../.git/objects");
+        assert_eq!(
+            resolve_task_repo_path(&client, &scope(Some(leak(&in_root)))).await?,
+            Ok(in_root.clone()),
+        );
         let before = spawns();
 
         // Every refusal answers before any spawn (task_repo_paths.py:279-437,
@@ -713,8 +719,17 @@ fn git_refuses_outside_machine_and_project_before_spawn() -> Result<()> {
         let refusals = [
             (Some(leak(&outside)), outside_message.to_owned()),
             (Some(leak(&foreign_overlay)), outside_message.to_owned()),
+            // `..` leaves the root although the spelling starts inside it.
+            (Some(leak(&repo.join("../outside"))), outside_message.to_owned()),
             (
                 Some(leak(&repo.join("escape"))),
+                format!(
+                    "project_path contains symlink component: {}",
+                    text(&repo.join("escape"))
+                ),
+            ),
+            (
+                Some(leak(&repo.join("escape/.."))),
                 format!(
                     "project_path contains symlink component: {}",
                     text(&repo.join("escape"))
