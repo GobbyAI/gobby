@@ -1,7 +1,380 @@
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 
-pub(super) fn indicates_failure(_stream: impl Read) -> io::Result<bool> {
-    Ok(false)
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+
+const KEYS: &[&[u8]] = &[b"ok", b"success", b"status"];
+const FAILURE_STATUSES: &[&[u8]] = &[b"failed", b"failure", b"error", b"cancelled", b"canceled"];
+const MATCH_LEN: usize = longest_match();
+
+const fn longest_match() -> usize {
+    let lists = [KEYS, FAILURE_STATUSES];
+    let mut longest = 0;
+    let mut list = 0;
+    while list < lists.len() {
+        let mut word = 0;
+        while word < lists[list].len() {
+            let len = lists[list][word].len();
+            if len > longest {
+                longest = len;
+            }
+            word += 1;
+        }
+        list += 1;
+    }
+    longest
+}
+
+pub(super) fn indicates_failure(stream: impl Read) -> io::Result<bool> {
+    let mut input = ClassificationReader::new(stream);
+    let mut json = serde_json::Deserializer::from_reader(&mut input);
+    match Validate::deserialize(&mut json).and_then(|_| json.end()) {
+        Ok(()) => Ok(input.failed.into_iter().any(|failed| failed)),
+        Err(error) if error.is_io() => Err(error.into()),
+        Err(_) => Ok(false),
+    }
+}
+
+// Use the ordinary serde_json map and sequence visitors so its default nesting guard applies.
+// The reader shortens string tokens before serde sees them. No JSON values are retained here.
+struct Validate;
+
+impl<'de> Deserialize<'de> for Validate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for Validate {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self, A::Error> {
+        while sequence.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<String, Self>()?.is_some() {}
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Position {
+    Key,
+    Colon(Option<usize>),
+    Value(Option<usize>),
+    Rest,
+}
+
+#[derive(Clone, Copy)]
+enum StringPurpose {
+    Key,
+    Status(usize),
+    Ignore,
+}
+
+#[derive(Clone, Copy)]
+enum Escape {
+    Plain,
+    Slash,
+    Unicode { remaining: u8, value: u16 },
+}
+
+struct Quoted {
+    purpose: StringPurpose,
+    escape: Escape,
+    bytes: [u8; MATCH_LEN],
+    len: usize,
+}
+
+impl Quoted {
+    fn new(purpose: StringPurpose) -> Self {
+        Self {
+            purpose,
+            escape: Escape::Plain,
+            bytes: [0; MATCH_LEN],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> Option<bool> {
+        match self.escape {
+            Escape::Plain => match byte {
+                b'"' => return Some(true),
+                b'\\' => self.escape = Escape::Slash,
+                0..=0x1f => return None,
+                other => self.retain(u16::from(other)),
+            },
+            Escape::Slash => {
+                self.escape = Escape::Plain;
+                match byte {
+                    b'u' => {
+                        self.escape = Escape::Unicode {
+                            remaining: 4,
+                            value: 0,
+                        }
+                    }
+                    // Every simple escape is outside the ASCII key and status sets.
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.retain(u16::MAX),
+                    _ => return None,
+                }
+            }
+            Escape::Unicode { remaining, value } => {
+                let digit = char::from(byte).to_digit(16)? as u16;
+                let value = (value << 4) | digit;
+                if remaining == 1 {
+                    self.escape = Escape::Plain;
+                    self.retain(value);
+                } else {
+                    self.escape = Escape::Unicode {
+                        remaining: remaining - 1,
+                        value,
+                    };
+                }
+            }
+        }
+        Some(false)
+    }
+
+    fn retain(&mut self, value: u16) {
+        if matches!(self.purpose, StringPurpose::Ignore) || self.len > self.bytes.len() {
+            return;
+        }
+        if value <= u16::from(u8::MAX)
+            && let Some(byte) = self.bytes.get_mut(self.len)
+        {
+            *byte = value as u8;
+            self.len += 1;
+        } else {
+            self.len = self.bytes.len() + 1;
+        }
+    }
+
+    fn matched(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or_default()
+    }
+}
+
+enum Section {
+    Leading,
+    Object(usize),
+    Trailing,
+    Done,
+}
+
+struct ClassificationReader<R> {
+    source: BufReader<R>,
+    section: Section,
+    position: Position,
+    replacement: &'static [u8],
+    failed: [bool; KEYS.len()],
+}
+
+impl<R: Read> ClassificationReader<R> {
+    fn new(stream: R) -> Self {
+        Self {
+            source: BufReader::new(stream),
+            section: Section::Leading,
+            position: Position::Key,
+            replacement: &[],
+            failed: [false; KEYS.len()],
+        }
+    }
+
+    fn peek_byte(&mut self) -> io::Result<Option<u8>> {
+        loop {
+            match self.source.fill_buf() {
+                Ok(bytes) => return Ok(bytes.first().copied()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn raw_byte(&mut self) -> io::Result<Option<u8>> {
+        let byte = self.peek_byte()?;
+        self.source.consume(usize::from(byte.is_some()));
+        Ok(byte)
+    }
+
+    fn first_non_whitespace(&mut self) -> io::Result<Option<u8>> {
+        while let Some(first) = self.raw_byte()? {
+            let width = match first {
+                0..=0x7f => 1,
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return Ok(Some(b'!')),
+            };
+            let mut bytes = [first; 4];
+            for slot in &mut bytes[1..width] {
+                let Some(next) = self.raw_byte()? else {
+                    return Ok(Some(b'!'));
+                };
+                *slot = next;
+            }
+            let whitespace = std::str::from_utf8(&bytes[..width]).is_ok_and(|value| {
+                value
+                    .chars()
+                    .all(|ch| ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch))
+            });
+            if !whitespace {
+                return Ok(Some(first));
+            }
+        }
+        Ok(None)
+    }
+
+    fn nonfinite(&mut self, suffix: &[u8]) -> io::Result<u8> {
+        for &expected in suffix {
+            if self.raw_byte()? != Some(expected) {
+                return Ok(b'!');
+            }
+        }
+        // Non-finite numbers are accepted by Python and match none of the failure signals.
+        self.replacement = b"ull";
+        Ok(b'n')
+    }
+
+    fn match_token(&mut self, byte: u8, depth: usize) -> StringPurpose {
+        if depth != 1 || matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+            return StringPurpose::Ignore;
+        }
+        if byte == b',' {
+            self.position = Position::Key;
+            return StringPurpose::Ignore;
+        }
+        match std::mem::replace(&mut self.position, Position::Rest) {
+            Position::Key if byte == b'"' => StringPurpose::Key,
+            Position::Colon(field) if byte == b':' => {
+                self.position = Position::Value(field);
+                StringPurpose::Ignore
+            }
+            Position::Value(Some(field)) => {
+                let status = KEYS[field] == b"status";
+                self.failed[field] = !status && byte == b'f';
+                if status && byte == b'"' {
+                    StringPurpose::Status(field)
+                } else {
+                    StringPurpose::Ignore
+                }
+            }
+            _ => StringPurpose::Ignore,
+        }
+    }
+
+    fn project_string(&mut self, purpose: StringPurpose) -> io::Result<u8> {
+        let mut quoted = Quoted::new(purpose);
+        while let Some(byte) = self.raw_byte()? {
+            match quoted.push(byte) {
+                Some(false) => continue,
+                None => return Ok(b'!'),
+                Some(true) => {}
+            }
+            match quoted.purpose {
+                StringPurpose::Key => {
+                    self.position =
+                        Position::Colon(KEYS.iter().position(|key| *key == quoted.matched()));
+                }
+                StringPurpose::Status(field) => {
+                    self.failed[field] = FAILURE_STATUSES
+                        .iter()
+                        .any(|status| status.eq_ignore_ascii_case(quoted.matched()));
+                }
+                StringPurpose::Ignore => {}
+            }
+            self.replacement = b"\"";
+            return Ok(b'"');
+        }
+        Ok(b'!')
+    }
+
+    fn object_byte(&mut self, depth: usize) -> io::Result<Option<u8>> {
+        let Some(byte) = self.raw_byte()? else {
+            return Ok(None);
+        };
+        let purpose = self.match_token(byte, depth);
+        let projected = match byte {
+            b'"' => self.project_string(purpose)?,
+            b'{' | b'[' => {
+                self.section = Section::Object(depth + 1);
+                byte
+            }
+            b'}' | b']' => {
+                self.section = if depth == 1 {
+                    Section::Trailing
+                } else {
+                    Section::Object(depth - 1)
+                };
+                byte
+            }
+            b'N' => self.nonfinite(b"aN")?,
+            b'I' => self.nonfinite(b"nfinity")?,
+            b'-' if self.peek_byte()? == Some(b'I') => self.nonfinite(b"Infinity")?,
+            _ => byte,
+        };
+        Ok(Some(projected))
+    }
+
+    fn next(&mut self) -> io::Result<Option<u8>> {
+        if let Some((&byte, rest)) = self.replacement.split_first() {
+            self.replacement = rest;
+            return Ok(Some(byte));
+        }
+        match self.section {
+            Section::Leading => {
+                if self.first_non_whitespace()? == Some(b'{') {
+                    self.section = Section::Object(1);
+                    Ok(Some(b'{'))
+                } else {
+                    self.section = Section::Done;
+                    Ok(None)
+                }
+            }
+            Section::Object(depth) => self.object_byte(depth),
+            Section::Trailing => {
+                self.section = Section::Done;
+                self.first_non_whitespace().map(|byte| byte.map(|_| b'!'))
+            }
+            Section::Done => Ok(None),
+        }
+    }
+}
+
+impl<R: Read> Read for ClassificationReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(slot) = buffer.first_mut() else {
+            return Ok(0);
+        };
+        let Some(byte) = self.next()? else {
+            return Ok(0);
+        };
+        *slot = byte;
+        Ok(1)
+    }
 }
 
 #[cfg(test)]
@@ -67,6 +440,73 @@ mod tests {
         let huge = "x".repeat(INLINE_BUDGET);
         let output = format!(r#"{{"{huge}":false,"status":"{huge}","\u006f\u006b":false}}"#);
         assert!(indicates_failure(output.as_bytes())?);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_json_matches_only_top_level_failure_signals() -> io::Result<()> {
+        let huge = "x".repeat(INLINE_BUDGET);
+        for flags in [
+            r#""success":false"#,
+            r#""status":"Error""#,
+            r#""status":"Canceled""#,
+        ] {
+            let output = format!(r#"{{"padding":"{huge}",{flags}}}"#);
+            assert!(indicates_failure(output.as_bytes())?, "{flags}");
+        }
+        for fields in [
+            r#""ok":0"#,
+            r#""ok":null"#,
+            r#""ok":"false""#,
+            r#""inner":{"ok":false}"#,
+            r#""status":"error ""#,
+        ] {
+            let output = format!(r#"{{"padding":"{huge}",{fields}}}"#);
+            assert!(!indicates_failure(output.as_bytes())?, "{fields}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_utf8_in_a_json_string_does_not_hide_a_failure() -> io::Result<()> {
+        let mut output = Vec::from(br#"{"padding":""#.as_slice());
+        output.extend(std::iter::repeat_n(b'x', INLINE_BUDGET));
+        output.push(0xff);
+        output.extend_from_slice(br#"","ok":false}"#);
+        assert!(indicates_failure(output.as_slice())?);
+        Ok(())
+    }
+
+    #[test]
+    fn an_io_failure_behind_a_failure_signal_stays_an_error() {
+        struct BrokenOutput;
+        impl Read for BrokenOutput {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("fixture read failed"))
+            }
+        }
+
+        let result = indicates_failure(br#"{"ok":false,"#.as_slice().chain(BrokenOutput));
+        assert_eq!(
+            result.expect_err("read error must propagate").to_string(),
+            "fixture read failed"
+        );
+    }
+
+    #[test]
+    fn arrays_and_objects_use_the_default_serde_nesting_guard() -> io::Result<()> {
+        for (open, close) in [("[", "]"), (r#"{"key":"#, "}")] {
+            for padding in ["", &"x".repeat(INLINE_BUDGET)] {
+                for nesting in [126, 127] {
+                    let output = format!(
+                        r#"{{"padding":"{padding}","ok":false,"nested":{}0{}}}"#,
+                        open.repeat(nesting),
+                        close.repeat(nesting),
+                    );
+                    assert_eq!(indicates_failure(output.as_bytes())?, nesting == 126);
+                }
+            }
+        }
         Ok(())
     }
 }
