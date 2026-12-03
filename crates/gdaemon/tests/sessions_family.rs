@@ -495,6 +495,220 @@ fn reregistration_revives_only_the_resolved_http_caller() -> anyhow::Result<()> 
 }
 
 #[test]
+fn http_status_update_serves_cross_project_api_keys_and_cookies() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, _, _| {
+        let cookie = format!("gobby_session={COOKIE}");
+        for (seq, variant, credential) in [
+            (1_i32, "api_key", ("authorization", API_KEY)),
+            (2_i32, "cookie", ("cookie", cookie.as_str())),
+        ] {
+            let mut case = recording(&format!(
+                "sessions_http_admission_post_sessions_update_status_{variant}"
+            ));
+            let expected = &mut case["response"]["body"]["session"];
+            let external_id = expected["external_id"].as_str().unwrap().to_owned();
+            let id: uuid::Uuid = expected["id"].as_str().unwrap().parse()?;
+            expected["project_id"] = json!(FOREIGN_PROJECT);
+            expected["machine_id"] = json!(MACHINE);
+            expected["seq_num"] = json!(seq);
+            expected["ref"] = json!(format!("sessions-family-foreign#{seq}"));
+            pool.get().await?.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                       status, transcript_processed, created_at, updated_at, last_activity)
+                 VALUES ($1, $2, $3::text::uuid, 'claude', $4::text::uuid, $5, 'active', true,
+                         '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00',
+                         '2100-01-01T00:00:00+00:00')",
+                &[&id, &external_id, &MACHINE, &FOREIGN_PROJECT, &seq],
+            ).await?;
+
+            let (status, mut body) = elected_request(door, &case, Some(credential)).await;
+            assert_eq!(
+                json!(status),
+                case["response"]["status"],
+                "{variant}: {body}"
+            );
+            let updated_at = body["session"]["updated_at"]
+                .as_str()
+                .expect("session timestamp");
+            let row = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT status, project_id::text, seq_num,
+                        updated_at = $2::text::timestamptz AND updated_at > created_at
+                 FROM sessions WHERE id = $1",
+                    &[&id, &updated_at],
+                )
+                .await?;
+            assert_eq!(row.get::<_, String>(0), "paused");
+            assert_eq!(row.get::<_, String>(1), FOREIGN_PROJECT);
+            assert_eq!(row.get::<_, i32>(2), seq);
+            assert!(
+                row.get::<_, bool>(3),
+                "response timestamp matches the stored update"
+            );
+            body["session"]["updated_at"] = json!("@mask@");
+            assert_eq!(body, case["response"]["body"], "{variant}");
+        }
+        Ok(())
+    })
+}
+
+async fn session_row_snapshot(pool: &Pool, id: uuid::Uuid) -> anyhow::Result<String> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT to_jsonb(s)::text FROM sessions AS s WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+#[test]
+fn http_status_update_errors_match_python_and_preserve_the_row() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, _, _| {
+        let invalid = recording("sessions_http_update_status_invalid_transition");
+        let id: uuid::Uuid = invalid["request"]["body"]["session_id"]
+            .as_str()
+            .unwrap()
+            .parse()?;
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ($1, 'expired-status', $2::text::uuid, 'claude', $3::text::uuid, 'expired')",
+                &[&id, &MACHINE, &FOREIGN_PROJECT],
+            )
+            .await?;
+        let before = session_row_snapshot(pool, id).await?;
+        let mut terminal_transition = invalid.clone();
+        terminal_transition["request"]["body"]["status"] = json!("paused");
+        for case in [
+            recording("sessions_http_update_status_missing_fields"),
+            recording("sessions_http_update_status_unknown"),
+            invalid,
+            terminal_transition,
+        ] {
+            let (status, body) =
+                elected_request(door, &case, Some(("authorization", API_KEY))).await;
+            assert_eq!(
+                json!(status),
+                case["response"]["status"],
+                "{}: {body}",
+                case["name"]
+            );
+            assert_eq!(body, case["response"]["body"]);
+            assert_eq!(session_row_snapshot(pool, id).await?, before);
+        }
+        let count: i64 = pool
+            .get()
+            .await?
+            .query_one("SELECT count(*) FROM sessions", &[])
+            .await?
+            .get(0);
+        assert_eq!(count, 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn http_bulk_move_serves_cross_project_api_keys_and_cookies() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, _, _| {
+        let cookie = format!("gobby_session={COOKIE}");
+        for (seq, name, credential) in [
+            (
+                1_i32,
+                "sessions_http_admission_post_sessions_bulk_move_api_key",
+                ("authorization", API_KEY),
+            ),
+            (
+                2_i32,
+                "sessions_http_admission_post_sessions_bulk_move_cookie",
+                ("cookie", cookie.as_str()),
+            ),
+            (
+                3_i32,
+                "sessions_http_bulk_move_row_errors",
+                ("authorization", API_KEY),
+            ),
+        ] {
+            let mut case = recording(name);
+            case["request"]["body"]["target_project_id"] = json!(PROJECT);
+            let id: uuid::Uuid = case["request"]["body"]["session_ids"][0]
+                .as_str()
+                .unwrap()
+                .parse()?;
+            pool.get().await?.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+                 VALUES ($1, $2, $3::text::uuid, 'claude', $4::text::uuid, $5, 'active')",
+                &[&id, &name, &MACHINE, &FOREIGN_PROJECT, &seq],
+            ).await?;
+            let (status, body) = elected_request(door, &case, Some(credential)).await;
+            assert_eq!(json!(status), case["response"]["status"], "{name}: {body}");
+            assert_eq!(body, case["response"]["body"], "{name}");
+            let row = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT project_id::text, seq_num, status FROM sessions WHERE id = $1",
+                    &[&id],
+                )
+                .await?;
+            assert_eq!(
+                (
+                    row.get::<_, String>(0),
+                    row.get::<_, i32>(1),
+                    row.get::<_, String>(2)
+                ),
+                (PROJECT.to_owned(), seq, "active".to_owned())
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn http_bulk_move_errors_match_python_and_preserve_the_row() -> anyhow::Result<()> {
+    with_sessions_hub(async |door, pool, _, _| {
+        let unknown = recording("sessions_http_bulk_move_unknown_target");
+        let id: uuid::Uuid = unknown["request"]["body"]["session_ids"][0]
+            .as_str()
+            .unwrap()
+            .parse()?;
+        pool.get().await?.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ($1, 'unmoved', $2::text::uuid, 'claude', $3::text::uuid, 1, 'active')",
+            &[&id, &MACHINE, &FOREIGN_PROJECT],
+        ).await?;
+        let before = session_row_snapshot(pool, id).await?;
+        let (status, body) =
+            elected_request(door, &unknown, Some(("authorization", API_KEY))).await;
+        assert_eq!(json!(status), unknown["response"]["status"], "{body}");
+        assert_eq!(body, unknown["response"]["body"]);
+        assert_eq!(session_row_snapshot(pool, id).await?, before);
+
+        let mut missing = unknown;
+        for fields in [
+            json!({"session_ids": [id]}),
+            json!({"target_project_id": PROJECT}),
+        ] {
+            missing["request"]["body"] = fields;
+            assert_eq!(
+                elected_request(door, &missing, Some(("authorization", API_KEY))).await,
+                (
+                    400,
+                    json!({"detail": "Required: session_ids (list) and target_project_id"})
+                ),
+            );
+            assert_eq!(session_row_snapshot(pool, id).await?, before);
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn expire_at_the_front_door_preserves_cross_project_admission_and_effects() -> anyhow::Result<()> {
     with_sessions_hub(async |door, pool, agent, confined| {
         let browser = format!("gobby_session={COOKIE}");
