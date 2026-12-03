@@ -318,7 +318,7 @@ mod managed {
     use axum::http::{Request, StatusCode};
     use gobby_core::admission::{Admission, AgentClaims, Caller, Refusal};
     use gobby_core::grant::presentation::sign_grant;
-    use gobby_core::grant::{GrantBundle, PostgresCapability, PrincipalKind};
+    use gobby_core::grant::{GrantBundle, PostgresCapability, PrincipalKind, deployment_token};
     use gobby_core::route_family::ProxiedCheck;
     use gobby_runtime::RuntimeFamily;
     use gobby_runtime::managed::MaintenanceRequest;
@@ -328,7 +328,7 @@ mod managed {
     use super::super::challenge::{
         MANAGED_CASES, NONCE, challenge, home_with_key, rejection, runtime, signing_key, vector,
     };
-    use super::super::common::{EPOCH, SECRET, TestDb, database_case};
+    use super::super::common::{CONFIG_REVISION, EPOCH, SECRET, TestDb, database_case};
     use super::super::handshake_maintenance::change;
     use super::super::handshake_managed::{
         Seat, answered, bootstrap_path, caller_request, claimed_body, expiry, manager, run_claims,
@@ -586,6 +586,123 @@ mod managed {
                     claims.kind
                 );
             }
+            Ok(())
+        })
+        .await
+    }
+
+    /// A moved revision leaves only the capabilities unchecked.
+    #[tokio::test]
+    async fn moved_config_revision_still_checks_the_grant() -> Result<()> {
+        database_case(async |db| {
+            let seat = seat(db).await?;
+            let claims = run_claims(&seat, 600);
+            let body = claimed_body(&claims);
+            let response = issued(&seat, &claims, &body).await?;
+            let mut forged = response.clone();
+            forged["grant"]["signature"] = json!("0".repeat(64));
+            let other_session = resigned(&response, |grant| {
+                grant.principal.session_id = Some(Uuid::new_v4().to_string());
+            })?;
+            let late = resigned(&response, |grant| grant.expires_at = claims.exp + 1)?;
+            let other_generation = resigned(&response, |grant| {
+                if let PostgresCapability::Direct {
+                    credential_generation,
+                    ..
+                } = &mut grant.capabilities.postgres
+                {
+                    *credential_generation += 1;
+                }
+            })?;
+
+            db.set_revision(&deployment_token(seat.home.path()), CONFIG_REVISION + 1)
+                .await?;
+            let mut checks = Vec::new();
+            for answer in [&response, &forged, &other_session, &late, &other_generation] {
+                let agent = Caller::Agent(claims.clone());
+                checks.push(handshake_check(&seat, agent, &body, StatusCode::OK, answer).await?);
+            }
+            assert_eq!(
+                checks,
+                [
+                    ProxiedCheck::Skipped,
+                    mismatch("/grant/signature"),
+                    mismatch("/grant/principal/session_id"),
+                    mismatch("/grant/expires_at"),
+                    mismatch("/grant/capabilities/postgres/credential_generation"),
+                ]
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// Python gives a grant one second at least, so a token that expired before issuance still
+    /// has a correct answer (R29, as amended).
+    #[tokio::test]
+    async fn expired_token_allows_a_one_second_grant() -> Result<()> {
+        database_case(async |db| {
+            let seat = seat(db).await?;
+            let mut claims = run_claims(&seat, 600);
+            let body = claimed_body(&claims);
+            let response = issued(&seat, &claims, &body).await?;
+            // Issued ahead of the clock, so the short grants have not expired when checked.
+            let issued_at = claims.iat + 60;
+            claims.exp = issued_at - 1;
+            let mut checks = Vec::new();
+            for lifetime in [1, 2] {
+                let answer = resigned(&response, |grant| {
+                    grant.issued_at = issued_at;
+                    grant.expires_at = issued_at + lifetime;
+                })?;
+                let agent = Caller::Agent(claims.clone());
+                checks.push(handshake_check(&seat, agent, &body, StatusCode::OK, &answer).await?);
+            }
+            assert_eq!(
+                checks,
+                [ProxiedCheck::Verified, mismatch("/grant/expires_at")]
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// The pure checks read no database, so a refusal is compared without one.
+    #[tokio::test]
+    async fn refusals_are_checked_without_a_pool() -> Result<()> {
+        database_case(async |db| {
+            let seat = seat(db).await?;
+            let claims = run_claims(&seat, 600);
+            let own = claimed_body(&claims);
+            let mut foreign = own.clone();
+            foreign["project_id"] = json!(Uuid::new_v4().to_string());
+            let family = RuntimeFamily::without_service(seat.home.path().to_owned());
+            let mismatched = rejection("claims_mismatch", "any message");
+            let failed = rejection("credential_issuance_failed", "credential issuance failed");
+
+            let forbidden = StatusCode::FORBIDDEN;
+            let mut checks = Vec::new();
+            for (body, status, answer) in [
+                (&foreign, forbidden, &mismatched),
+                (&foreign, forbidden, &failed),
+                (&own, forbidden, &failed),
+                (&own, forbidden, &mismatched),
+                (&own, StatusCode::OK, &json!({})),
+            ] {
+                let request = caller_request(Caller::Agent(claims.clone()), body);
+                let body = body.to_string();
+                checks.push(checked(&family, request, body.as_bytes(), status, answer).await?);
+            }
+            assert_eq!(
+                checks,
+                [
+                    ProxiedCheck::Verified,
+                    mismatch("/code"),
+                    ProxiedCheck::Verified,
+                    mismatch("/code"),
+                    ProxiedCheck::Skipped,
+                ]
+            );
             Ok(())
         })
         .await
