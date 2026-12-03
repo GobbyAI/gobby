@@ -524,11 +524,6 @@ impl BroadcastBroker {
         deliver(&mut self.entries(), registration, batch, None, false);
     }
 
-    /// In the raw bridge, the first application reply is the welcome.
-    pub(super) fn relay_reply(&self, registration: &Registration, batch: Batch) {
-        deliver(&mut self.entries(), registration, batch, None, true);
-    }
-
     pub(super) fn greet(
         &self,
         registration: &Registration,

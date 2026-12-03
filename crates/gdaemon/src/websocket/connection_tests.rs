@@ -930,18 +930,18 @@ mod leg_free {
         );
         let ignored = json!({"type": "terminal_event", "terminal_id": "fixture"});
         let eligible = json!({"type": "terminal_output", "terminal_id": "fixture"});
+        // This live socket is the transport's first connection. It has no private leg, so
+        // the Python generation cannot widen its subscriptions.
+        let mut ops = vec![Op::Subscribe {
+            leg: ConnectionId::new(1),
+            events: vec!["*".to_owned()],
+        }];
+        ops.extend([&ignored, &eligible].map(|filter| Op::Publish {
+            filter: filter.clone(),
+            batch: Batch::new(vec![filter.to_string()]).expect("bounded publish batch"),
+        }));
         native
-            .commit_publish(
-                TOKEN,
-                GENERATION,
-                [&ignored, &eligible]
-                    .into_iter()
-                    .map(|filter| Op::Publish {
-                        filter: filter.clone(),
-                        batch: Batch::new(vec![filter.to_string()]).expect("bounded publish batch"),
-                    })
-                    .collect(),
-            )
+            .commit_publish(TOKEN, GENERATION, ops)
             .expect("active Python generation may publish");
         assert_eq!(read_json(&mut client).await, eligible);
 

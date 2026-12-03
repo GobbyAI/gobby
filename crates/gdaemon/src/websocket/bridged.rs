@@ -231,7 +231,7 @@ impl NativeWs {
                 },
                 message = leg_rx.next() => match message {
                     Some(Ok(Message::Text(text))) => match Batch::text(text) {
-                        Ok(batch) => broker.relay_reply(registration, batch),
+                        Ok(batch) => broker.reply(registration, batch),
                         Err(_) => {
                             broker.retire_with(registration, CloseCode::Size, TOO_BIG);
                             close_leg(leg_tx, close_frame(CloseCode::Size, TOO_BIG)).await;
@@ -239,7 +239,7 @@ impl NativeWs {
                         }
                     },
                     Some(Ok(Message::Binary(bytes))) => match Batch::binary(bytes) {
-                        Ok(batch) => broker.relay_reply(registration, batch),
+                        Ok(batch) => broker.reply(registration, batch),
                         Err(_) => {
                             broker.retire_with(registration, CloseCode::Size, TOO_BIG);
                             close_leg(leg_tx, close_frame(CloseCode::Size, TOO_BIG)).await;

@@ -532,8 +532,8 @@ impl NativeWs {
         Ok(())
     }
 
-    /// Applies operations in order after verifying the token, generation and
-    /// ownership of every subscription target.
+    /// Applies operations in order once the token passes and the generation is
+    /// current. A subscription for a connection outside the binding is skipped.
     pub(super) fn commit_publish(
         &self,
         token: &str,
