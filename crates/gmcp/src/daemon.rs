@@ -849,12 +849,13 @@ pub fn exchange_thread_credential(
 }
 
 /// The local answer for an unspawned client with no session-bound credential. Nothing
-/// was sent, so nothing ran.
+/// was sent, so nothing ran. Python's text also says a Codex TUI on the shared app-server
+/// cannot be bound; gmcp binds those threads, so that sentence is left out.
 fn unbound_refusal() -> Value {
     json!({
         "success": false,
         "error_code": "session_credential_unbound",
-        "error": "this session has no session-bound credential, so the request was not sent; start the session from its CLI so its SessionStart hook stores one. A Codex thread on Codex's shared app-server binds once its start has registered it to that worker and its session exists; if it still cannot, relaunch it with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)",
+        "error": "no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act.",
     })
 }
 
