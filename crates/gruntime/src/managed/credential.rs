@@ -779,7 +779,7 @@ fn normpath(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::normpath;
+    use super::{canonical_path, normpath};
 
     #[test]
     fn normpath_matches_python() {
@@ -797,6 +797,24 @@ mod tests {
             ("./", "."),
         ] {
             assert_eq!(normpath(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn canonical_path_follows_dangling_links_as_python() {
+        // os.path.realpath(os.path.normpath(path)), where `link` names a missing target.
+        let home = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(home.path()).expect("real tempdir");
+        std::os::unix::fs::symlink("nested/absent", root.join("link")).expect("symlink");
+        for (path, expected) in [
+            ("link", "nested/absent"),
+            ("link/child", "nested/absent/child"),
+            // normpath runs first, so `..` drops the link itself.
+            ("link/../sibling", "sibling"),
+        ] {
+            let given = format!("{}/{path}", root.display());
+            let expected = format!("{}/{expected}", root.display());
+            assert_eq!(canonical_path(&given), Some(expected), "{path}");
         }
     }
 }

@@ -423,6 +423,21 @@ mod tests {
         }
     }
 
+    /// CPython reads an offset of zero whole seconds as UTC and drops its fraction.
+    #[test]
+    fn zero_second_offsets_drop_their_fraction_as_python() {
+        for (text, expected) in [
+            ("2026-12-02T10:00:00+00:00:00.9", instant(BASE, 0)),
+            ("2026-12-02T10:00:00-00:00:00.9", instant(BASE, 0)),
+            ("2026-12-02T10+00:00:00.9", instant(BASE, 0)),
+            // A nonzero whole-second offset keeps its fraction.
+            ("2026-12-02T10:00:00+00:00:01.5", instant(BASE - 2, 500_000)),
+            ("2026-12-02T10:00:00-00:00:01.5", instant(BASE + 1, 500_000)),
+        ] {
+            assert_eq!(fromisoformat_instant(text), expected, "{text}");
+        }
+    }
+
     /// Python parses this instant; native has no `SystemTime` before the epoch, and no binding
     /// expiry is there, so the comparison answers unequal either way.
     #[test]
