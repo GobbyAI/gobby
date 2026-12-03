@@ -4,13 +4,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
-use axum::http::{Response, request::Parts};
-use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
+use axum::http::{HeaderMap, HeaderValue, Request, Response, request::Parts};
+use gobby_core::admission::{
+    Admission, AgentClaims, Caller, Confinement, InternalCall, InternalCallError, OutboundRequest,
+};
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
+use gobby_daemon::front_door::auth::KeyIdentity;
 use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver};
@@ -23,7 +28,7 @@ use gobby_daemon::mcp::preflight::{POLICY_OP, WorkerHandle};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::serve_policy;
-use gobby_daemon::mcp::session::EffectBarrier;
+use gobby_daemon::mcp::session::{EffectBarrier, OwnerKey};
 use gobby_daemon::mcp::surface::GatewayMount;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -32,6 +37,7 @@ use crate::mcp_intercept::{
     CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, Gap, Probe, SESSION, api_key_owner, auth,
     json_response, send, stub_backend,
 };
+use crate::mcp_mount::{CLASS_A_USER, class_a_database};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 const SERVER: &str = "fixture-policy-bind";
@@ -42,6 +48,8 @@ const KEY: &str = "fixture-policy-key";
 struct Effects {
     dispatches: AtomicUsize,
     leases: Mutex<Vec<(String, String)>>,
+    /// The principal each dispatch's handler was given.
+    principals: Mutex<Vec<Option<String>>>,
 }
 
 struct Family(Arc<Effects>);
@@ -55,8 +63,13 @@ impl ToolFamily for Family {
             vec![ToolDefinition::new(
                 TOOL,
                 "Fixture echo",
-                move |_context: ToolContext, arguments: Value| {
+                move |context: ToolContext, arguments: Value| {
                     effects.dispatches.fetch_add(1, Ordering::SeqCst);
+                    effects
+                        .principals
+                        .lock()
+                        .expect("principals")
+                        .push(context.principal);
                     async move { Ok(json!({"echo": arguments["input"]})) }
                 },
             )],
@@ -80,7 +93,56 @@ impl LeaseStore for Effects {
     }
 }
 
-struct Sessions(Pool);
+/// Resolves the fixture caller with the authority of the verified request, or, when
+/// `as_caller` names one, of that caller as the front door would have verified it. As in
+/// production, a request with no outbound form resolves with no authority.
+struct Sessions {
+    pool: Pool,
+    as_caller: Option<Caller>,
+}
+
+/// The credential the front door verifies for `caller`, as admission attaches it.
+fn credential(caller: &Caller) -> Option<VerifiedCredential> {
+    match caller {
+        Caller::ApiKey {
+            user_id,
+            machine_id,
+            key_id,
+        } => Some(VerifiedCredential::ApiKey(KeyIdentity {
+            user_id: user_id.clone(),
+            machine_id: machine_id.clone(),
+            key_id: key_id.clone(),
+        })),
+        Caller::Browser { .. } => Some(VerifiedCredential::BrowserCookie("tok-a".into())),
+        Caller::BrowserConfined(_) => {
+            Some(VerifiedCredential::BrowserConfinedCookie("tok-b".into()))
+        }
+        Caller::Agent(claims) => {
+            let mut bound = HeaderMap::new();
+            bound.insert(
+                "x-gobby-session-id",
+                HeaderValue::from_str(&claims.session_id).expect("a session header"),
+            );
+            Some(VerifiedCredential::Bearer {
+                authorization: HeaderValue::from_static(
+                    "Bearer gobby-agent-v1.eyJraW5kIjoiYWdlbnQifQ.c2ln",
+                ),
+                bound,
+            })
+        }
+        Caller::BreakGlass | Caller::Internal { .. } | Caller::DaemonOwned { .. } => None,
+    }
+}
+
+/// The request parts of `caller` as the front door admitted and verified it.
+fn verified_parts(caller: &Caller) -> Parts {
+    let mut parts = Request::new(()).into_parts().0;
+    parts.extensions.insert(Admission::Admitted(caller.clone()));
+    if let Some(credential) = credential(caller) {
+        parts.extensions.insert(credential);
+    }
+    parts
+}
 
 impl CallerSessions for Sessions {
     fn resolve<'a>(
@@ -93,12 +155,14 @@ impl CallerSessions for Sessions {
             if reference != CALLER_REF || project.is_some_and(|project| project != CALLER_PROJECT) {
                 return None;
             }
-            let authority = EffectAuthority::from_verified(inbound, &self.0)
-                .await
-                .ok()?;
+            let substituted = self.as_caller.as_ref().map(verified_parts);
+            let verified = substituted.as_ref().unwrap_or(inbound);
+            let context = CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into()));
             Some(
-                CallContext::new(CALLER_SESSION, Some(CALLER_PROJECT.into()))
-                    .with_authority(authority),
+                match EffectAuthority::from_verified(verified, &self.pool).await {
+                    Ok(authority) => context.with_authority(authority),
+                    Err(_) => context,
+                },
             )
         })
     }
@@ -178,8 +242,35 @@ struct Fixture {
     _status: watch::Sender<BackendStatus>,
 }
 
+/// Who the fixture's MCP session is held for and how its callers are verified.
+struct Door {
+    /// The owner the MCP session entry is admitted for.
+    owner: OwnerKey,
+    /// The class A cookie verifier, when cookie callers are verified.
+    cookies: Option<Arc<SessionCookieVerifier>>,
+    /// The caller whose authority each resolved call carries in place of the request's.
+    as_caller: Option<Caller>,
+    /// The database caller authorities are read from.
+    database_url: String,
+}
+
+impl Default for Door {
+    fn default() -> Self {
+        Self {
+            owner: api_key_owner(KEY),
+            cookies: None,
+            as_caller: None,
+            database_url: "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test".into(),
+        }
+    }
+}
+
 impl Fixture {
     async fn new(mount: GatewayMount, reply: Value) -> Self {
+        Self::with(mount, reply, Door::default()).await
+    }
+
+    async fn with(mount: GatewayMount, reply: Value, door: Door) -> Self {
         let effects = Arc::new(Effects::default());
         let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&effects)))])
             .expect("fixture tool registry");
@@ -202,17 +293,18 @@ impl Fixture {
             "production policy must admit a Native entry: {:?}",
             built.as_ref().err()
         );
-        let sessions = Sessions(
-            Pool::build(
-                "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test",
+        let sessions = Sessions {
+            pool: Pool::build(
+                &door.database_url,
                 PoolSettings {
                     max_size: 2,
                     application_name: "gobby-gdaemon-mcp-policy-bind-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
             )
-            .expect("lazy pool for API key authority"),
-        );
+            .expect("lazy pool for caller authority"),
+            as_caller: door.as_caller,
+        };
         let tools = NativeTools::new(registry, built.expect("bound table"), Arc::new(sessions))
             .with_leases(Arc::new(Leases::new(
                 Arc::clone(&effects) as Arc<dyn LeaseStore>
@@ -231,13 +323,16 @@ impl Fixture {
                 .extension::<NativeRuntime>()
                 .expect("native runtime");
             let sessions = runtime.sessions().expect("MCP session table");
-            sessions.admit(SESSION, api_key_owner(KEY), &sessions.snapshot());
+            sessions.admit(SESSION, door.owner, &sessions.snapshot());
         }
         let (backend, _) = stub_backend(Arc::new(Mutex::new(200))).await;
-        let state = FrontDoorState {
+        let mut state = FrontDoorState {
             context: Arc::new(context),
             ..FrontDoorState::new(backend, BackendState::Down, auth(Arc::new(FixedKey(KEY))))
         };
+        if let Some(cookies) = door.cookies {
+            state = state.with_session_cookies(cookies);
+        }
         let routes = RouteTable::new(&mount.families(FAMILIES), &BTreeMap::new(), &state);
         Self {
             door: FrontDoor::new(state, routes),
@@ -272,14 +367,24 @@ impl Fixture {
         );
     }
 
+    fn principals(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut *self.effects.principals.lock().expect("principals"))
+    }
+
     async fn rpc(&self, method: &str, params: Value) -> Value {
-        let answered = send(
-            &self.door,
-            &Probe::post(&json!({
-                "jsonrpc": "2.0", "id": 2, "method": method, "params": params,
-            })),
-        )
-        .await;
+        self.rpc_as(method, params, |probe| probe).await
+    }
+
+    async fn rpc_as(
+        &self,
+        method: &str,
+        params: Value,
+        credential: impl FnOnce(Probe) -> Probe,
+    ) -> Value {
+        let probe = credential(Probe::post(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": method, "params": params,
+        })));
+        let answered = send(&self.door, &probe).await;
         assert_eq!(answered.status, 200, "{answered:?}");
         let data = answered
             .body
@@ -301,12 +406,17 @@ impl Fixture {
     }
 
     async fn echo(&self) -> Value {
-        self.call(
-            "call_tool",
-            json!({
+        self.echo_as(|probe| probe).await
+    }
+
+    async fn echo_as(&self, credential: impl FnOnce(Probe) -> Probe) -> Value {
+        self.rpc_as(
+            "tools/call",
+            json!({"name": "call_tool", "arguments": {
                 "server_name": SERVER, "tool_name": TOOL, "session_id": CALLER_REF,
                 "arguments": {"input": "fixture"},
-            }),
+            }}),
+            credential,
         )
         .await
     }
@@ -427,4 +537,107 @@ async fn a_policy_invalid_answer_latches_only_while_its_worker_generation_is_pub
         );
         stale.assert_effects(1, 0, &[]);
     }
+}
+
+/// The two classes `/mcp` intercepts, an API key and a class A cookie, each through the real
+/// front door, reach the Native handler as the operator: Python's request principal for
+/// both is `None`, the operator (`src/gobby/servers/auth_service.py:578-595`). The class A
+/// session lives in a run database on the test hub.
+#[test]
+fn a_native_handler_sees_the_operator_for_an_api_key_and_a_class_a_cookie() {
+    // A fixed fixture value with no secret in it.
+    let token = "class-a-principal-fixture-".repeat(3);
+    let run = class_a_database(&token);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let by_key = Fixture::new(GatewayMount::Native, allow()).await;
+        assert_eq!(by_key.echo().await["isError"], false);
+        by_key.assert_effects(1, 1, &[]);
+        assert_eq!(by_key.principals(), vec![Some("operator".to_owned())]);
+
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-policy-bind-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let door = Door {
+            owner: OwnerKey::Browser {
+                user_id: CLASS_A_USER.into(),
+                cookie_session: token_hash(&token),
+            },
+            cookies: Some(Arc::new(SessionCookieVerifier::new(Arc::new(pool)))),
+            as_caller: None,
+            database_url: run.url().to_owned(),
+        };
+        let by_cookie = Fixture::with(GatewayMount::Native, allow(), door).await;
+        let answer = by_cookie
+            .echo_as(|probe| {
+                probe
+                    .without("authorization")
+                    .set("cookie", &format!("gobby_session={token}"))
+            })
+            .await;
+        assert_eq!(answer["isError"], false, "{answer}");
+        by_cookie.assert_effects(1, 1, &[]);
+        assert_eq!(by_cookie.principals(), vec![Some("operator".to_owned())]);
+    });
+}
+
+/// Every other authority keeps the principal it had. An agent bearer's call reaches the
+/// Native handler with none. A confined browser session has no outbound form, so it carries
+/// no authority, the allow authorizes nothing and no handler runs. `/mcp` relays both
+/// classes before any resolution, so each is substituted at the caller-session resolver.
+#[tokio::test]
+async fn every_other_authority_keeps_no_principal() {
+    let agent = Caller::Agent(AgentClaims {
+        kind: "session".into(),
+        session_id: CALLER_SESSION.into(),
+        project_id: CALLER_PROJECT.into(),
+        // Not a UUID, so no machine row is read.
+        machine_id: "fixture-machine".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 1_700_000_000,
+        exp: 1_700_003_600,
+    });
+    let by_agent = Fixture::with(
+        GatewayMount::Native,
+        allow(),
+        Door {
+            as_caller: Some(agent),
+            ..Door::default()
+        },
+    )
+    .await;
+    assert_eq!(by_agent.echo().await["isError"], false);
+    by_agent.assert_effects(1, 1, &[]);
+    assert_eq!(by_agent.principals(), vec![None]);
+
+    let confined = Caller::BrowserConfined(Confinement {
+        user_id: CLASS_A_USER.into(),
+        project_id: CALLER_PROJECT.into(),
+        session_id: Some(CALLER_SESSION.into()),
+        run_id: None,
+        expires_at: 1_700_003_600,
+    });
+    let by_confined = Fixture::with(
+        GatewayMount::Native,
+        allow(),
+        Door {
+            as_caller: Some(confined),
+            ..Door::default()
+        },
+    )
+    .await;
+    assert_eq!(by_confined.echo().await["isError"], true);
+    by_confined.assert_effects(1, 0, &[]);
+    assert_eq!(by_confined.principals(), Vec::<Option<String>>::new());
 }
