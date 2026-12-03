@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
+use std::thread::ThreadId;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -30,8 +32,12 @@ struct Waiter {
     secret: Option<String>,
 }
 
-/// One notification and the callbacks registered when it was read, in order.
-pub(super) type Delivery = (CodexNotification, Vec<CodexNotificationCallback>);
+/// One notification and the callbacks registered when it was read, in order. The
+/// global callback has no subscription.
+pub(super) type Delivery = (
+    CodexNotification,
+    Vec<(Option<u64>, CodexNotificationCallback)>,
+);
 
 struct Link {
     state: CodexConnectionState,
@@ -68,6 +74,10 @@ pub(super) struct Shared {
     /// Frame writes, request handlers and abandoned-turn interrupts; `None` once stopped.
     tasks: Mutex<Option<JoinSet<()>>>,
     pub(super) handlers: Mutex<Handlers>,
+    /// Held while a notification callback starts, so that `unsubscribe` can wait for it.
+    starting: Mutex<()>,
+    /// The thread that holds `starting`.
+    starter: Mutex<Option<ThreadId>>,
     runs: Mutex<Vec<RunQueue>>,
     pub(super) context: Mutex<NotificationContext>,
     pub(super) credentials: Vec<String>,
@@ -90,6 +100,8 @@ impl Shared {
                 subscriptions: Vec::new(),
                 next_subscription: 0,
             }),
+            starting: Mutex::new(()),
+            starter: Mutex::new(None),
             runs: Mutex::new(Vec::new()),
             context: Mutex::new(NotificationContext::default()),
             credentials,
@@ -99,6 +111,53 @@ impl Shared {
     /// Mask the child's credentials in a complete diagnostic.
     pub(super) fn redact(&self, text: &str) -> String {
         redact(text, &self.credentials)
+    }
+
+    pub(super) fn unsubscribe(&self, subscription: u64) {
+        lock(&self.handlers)
+            .subscriptions
+            .retain(|(id, _, _)| *id != subscription);
+        // A callback may have passed its check already; let it start first. A callback
+        // that unsubscribes while it starts must not wait for itself.
+        if *lock(&self.starter) != Some(std::thread::current().id()) {
+            drop(lock(&self.starting));
+        }
+    }
+
+    fn subscribed(&self, subscription: u64) -> bool {
+        let handlers = lock(&self.handlers);
+        let mut subscriptions = handlers.subscriptions.iter();
+        subscriptions.any(|(id, _, _)| *id == subscription)
+    }
+
+    /// Run one callback unless it was removed. The check, the call and the first poll
+    /// are one step for `unsubscribe`.
+    async fn call(
+        &self,
+        subscription: Option<u64>,
+        callback: CodexNotificationCallback,
+        notification: &CodexNotification,
+    ) {
+        let mut started = None;
+        let result = std::future::poll_fn(|cx| {
+            if let Some(call) = &mut started {
+                return Future::poll(std::pin::Pin::as_mut(call), cx);
+            }
+            let _starting = lock(&self.starting);
+            if subscription.is_some_and(|id| !self.subscribed(id)) {
+                return Poll::Ready(Ok(()));
+            }
+            *lock(&self.starter) = Some(std::thread::current().id());
+            let call = started.insert(callback(notification.clone()));
+            let polled = call.as_mut().poll(cx);
+            *lock(&self.starter) = None;
+            polled
+        })
+        .await;
+        if let Err(error) = result {
+            let message = self.callback_failure(&notification.method, &error.0);
+            log::warn!("{message}");
+        }
     }
 
     pub(super) fn callback_failure(&self, method: &str, error: &str) -> String {
@@ -315,8 +374,9 @@ impl Shared {
                 .subscriptions
                 .iter()
                 .filter(|(_, method, _)| *method == notification.method)
-                .map(|(_, _, callback)| callback);
-            handlers.global.iter().chain(subscribed).cloned().collect()
+                .map(|(id, _, callback)| (Some(*id), callback.clone()));
+            let global = handlers.global.iter().map(|global| (None, global.clone()));
+            global.chain(subscribed).collect()
         };
         if !callbacks.is_empty() {
             let _ = deliveries.send((notification.clone(), callbacks));
@@ -358,18 +418,15 @@ impl Drop for Reading {
 }
 
 /// Run notification callbacks one at a time, in the order their frames were read,
-/// until the reader has gone and everything it read is delivered.
+/// until `stop` cancels it or the reader has gone and everything it read is delivered.
 pub(super) async fn deliver(
     shared: Arc<Shared>,
     mut deliveries: mpsc::UnboundedReceiver<Delivery>,
 ) {
     let reading = Reading(shared);
     while let Some((notification, callbacks)) = deliveries.recv().await {
-        for callback in callbacks {
-            if let Err(error) = callback(notification.clone()).await {
-                let message = reading.0.callback_failure(&notification.method, &error.0);
-                log::warn!("{message}");
-            }
+        for (subscription, callback) in callbacks {
+            reading.0.call(subscription, callback, &notification).await;
         }
     }
 }
@@ -401,5 +458,78 @@ pub(super) async fn read(
                 line.len()
             ),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::super::CodexSubscription;
+    use super::super::tests::{TWO_NOTES, fake};
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsubscribe_waits_for_a_callback_that_is_starting() {
+        let client = Arc::new(fake(TWO_NOTES, &[("TRAP", "-")]).await);
+        let (entered, starting) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let started = Arc::new(AtomicBool::new(false));
+        let seen = started.clone();
+        let handler: CodexNotificationCallback = Arc::new(move |_| {
+            let (entered, held, seen) = (entered.clone(), held.clone(), seen.clone());
+            Box::pin(async move {
+                entered.send(()).unwrap();
+                let _ = lock(&held).recv();
+                seen.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        let subscription = client.add_notification_handler("note", handler);
+        client.account_status().await.unwrap();
+        starting.recv().unwrap();
+        let remover = client.clone();
+        let (returned, removed) = std::sync::mpsc::channel();
+        let removal = std::thread::spawn(move || {
+            remover.remove_notification_handler(subscription);
+            returned.send(started.load(Ordering::SeqCst)).unwrap();
+        });
+        let early = removed.recv_timeout(Duration::from_millis(50));
+        release.send(()).unwrap();
+        assert!(early.is_err(), "removal overtook the callback");
+        assert!(removed.recv().unwrap());
+        removal.join().unwrap();
+        client.stop().await.unwrap();
+        // Notification 2 was already read, and its call never started.
+        assert!(starting.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn callback_can_unsubscribe_itself_while_it_starts() {
+        let client = Arc::new(fake(TWO_NOTES, &[("TRAP", "-")]).await);
+        let (sender, mut calls) = mpsc::unbounded_channel();
+        let other = sender.clone();
+        let inner = Arc::downgrade(&client);
+        let own = Arc::new(Mutex::new(None::<CodexSubscription>));
+        let subscription = own.clone();
+        let once: CodexNotificationCallback = Arc::new(move |_| {
+            let client = inner.upgrade().unwrap();
+            client.remove_notification_handler(lock(&subscription).unwrap());
+            let _ = sender.send("once");
+            Box::pin(async { Ok(()) })
+        });
+        *lock(&own) = Some(client.add_notification_handler("note", once));
+        let always: CodexNotificationCallback = Arc::new(move |_| {
+            let _ = other.send("always");
+            Box::pin(async { Ok(()) })
+        });
+        client.add_notification_handler("note", always);
+        client.account_status().await.unwrap();
+        for expected in ["once", "always", "always"] {
+            assert_eq!(calls.recv().await, Some(expected));
+        }
+        client.stop().await.unwrap();
     }
 }

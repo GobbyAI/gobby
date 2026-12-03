@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::process::Child;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::claude::terminate;
@@ -118,12 +119,11 @@ pub struct CodexNotification {
 /// A connected `codex app-server`.
 pub struct CodexClient {
     shared: Arc<Shared>,
-    child: tokio::sync::Mutex<Child>,
     stderr: StderrDrain,
-    reader: Mutex<Option<JoinHandle<()>>>,
-    /// Runs notification callbacks. It ends by itself once the reader has gone.
-    delivery: tokio::sync::Mutex<JoinHandle<()>>,
-    stopped: tokio::sync::OnceCell<()>,
+    /// Taken by the first `stop`.
+    running: Mutex<Option<Running>>,
+    /// Closes when the teardown has ended.
+    stopped: watch::Receiver<()>,
 }
 
 impl CodexClient {
@@ -175,15 +175,19 @@ impl CodexClient {
             return Err(start_failure("stdio was not piped", &[], &credentials));
         };
         let shared = Arc::new(Shared::new(Writer::new(stdin), callbacks, credentials));
-        let (deliveries, queue) = tokio::sync::mpsc::unbounded_channel();
-        let reader = tokio::spawn(rpc::read(shared.clone(), stdout, deliveries));
+        let (deliveries, queue) = mpsc::unbounded_channel();
+        let (stopping, stopped) = watch::channel(());
+        let running = Running {
+            child,
+            reader: tokio::spawn(rpc::read(shared.clone(), stdout, deliveries)),
+            delivery: tokio::spawn(rpc::deliver(shared.clone(), queue)),
+            stopping,
+        };
         let client = Self {
-            reader: Mutex::new(Some(reader)),
-            delivery: tokio::sync::Mutex::new(tokio::spawn(rpc::deliver(shared.clone(), queue))),
             shared,
-            child: tokio::sync::Mutex::new(child),
             stderr: StderrDrain::start(stderr),
-            stopped: tokio::sync::OnceCell::new(),
+            running: Mutex::new(Some(running)),
+            stopped,
         };
         if let Err(error) = client.initialize(options.experimental_api).await {
             client.stderr.wait_finished(STDERR_GRACE).await;
@@ -235,10 +239,11 @@ impl CodexClient {
         CodexSubscription(id)
     }
 
+    /// Once this returns, no call of the handler starts, even for a notification that
+    /// was already read. A call that has started may still finish. This blocks while a
+    /// callback starts, up to its first suspension, so do not hold a lock it takes.
     pub fn remove_notification_handler(&self, subscription: CodexSubscription) {
-        lock(&self.shared.handlers)
-            .subscriptions
-            .retain(|(id, _, _)| *id != subscription.0);
+        self.shared.unsubscribe(subscription.0);
     }
 
     /// Answer server requests that have no exact handler.
@@ -461,63 +466,72 @@ impl CodexClient {
         self.shared.request("account/status", json!({})).await
     }
 
-    /// Fail pending requests, stop the reader and handlers, then terminate and reap
-    /// the child (`client_lifecycle.py:109-165`). Notifications already read still reach
-    /// their callbacks, which get a forced-close wait of their own after the child's and
-    /// are then aborted. A callback may itself call `stop`, which does not wait for it.
-    /// Concurrent callers wait for the same teardown; a cancelled call leaves it for the
-    /// next caller.
+    /// Stop the connection and reap the child (`client_lifecycle.py:109-165`). The
+    /// teardown runs on its own task, so it finishes even if this call is cancelled,
+    /// and every caller waits for the same one. It cancels running callbacks and
+    /// handlers, including one that called `stop`, and drops undelivered notifications.
     pub async fn stop(&self) -> Result<(), ClientError> {
-        self.stopped.get_or_init(|| self.teardown()).await;
+        if let Some(running) = lock(&self.running).take() {
+            tokio::spawn(teardown(self.shared.clone(), running));
+        }
+        // The teardown drops the sender when it ends.
+        let mut stopped = self.stopped.clone();
+        while stopped.changed().await.is_ok() {}
+        self.stderr.stop();
         Ok(())
     }
+}
 
-    /// Every step tolerates a repeat after a cancelled call.
-    async fn teardown(&self) {
-        self.shared.disconnect();
-        let reader = lock(&self.reader).take();
-        if let Some(reader) = reader {
-            reader.abort();
-            let _ = reader.await;
-        }
-        if let Some(mut tasks) = self.shared.take_tasks() {
-            tasks.shutdown().await;
-        }
-        let mut child = self.child.lock().await;
-        if matches!(child.try_wait(), Ok(None)) {
-            terminate(&mut child);
-            if wait_for(CodexClock::ForcedClose, child.wait())
-                .await
-                .is_err()
-            {
-                // Python kills here without reaping; the native client also reaps.
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
-        self.stderr.stop();
-        self.shared.writer.close().await;
-        let mut delivery = self.delivery.lock().await;
-        if !delivery.is_finished()
-            && tokio::task::try_id() != Some(delivery.id())
-            && wait_for(CodexClock::ForcedClose, &mut *delivery)
-                .await
-                .is_err()
-        {
-            log::warn!("Codex notification callbacks did not finish; aborting them");
-            delivery.abort();
-        }
+/// What `stop` hands over to `teardown`.
+struct Running {
+    child: Child,
+    reader: JoinHandle<()>,
+    /// Runs notification callbacks.
+    delivery: JoinHandle<()>,
+    stopping: watch::Sender<()>,
+}
+
+/// Fail pending requests, stop the reader, callbacks and handlers, then terminate and
+/// reap the child.
+async fn teardown(shared: Arc<Shared>, running: Running) {
+    let Running {
+        mut child,
+        reader,
+        delivery,
+        stopping,
+    } = running;
+    shared.disconnect();
+    reader.abort();
+    delivery.abort();
+    let _ = reader.await;
+    if let Some(mut tasks) = shared.take_tasks() {
+        tasks.shutdown().await;
     }
+    if matches!(child.try_wait(), Ok(None)) {
+        terminate(&mut child);
+    }
+    // One wait covers the child and the cancelled callback.
+    let ended = wait_for(CodexClock::ForcedClose, async {
+        let _ = tokio::join!(child.wait(), delivery);
+    });
+    if ended.await.is_err() {
+        // Python kills here without reaping; the native client also reaps.
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    shared.writer.close().await;
+    drop(stopping);
 }
 
 impl Drop for CodexClient {
     fn drop(&mut self) {
         self.shared.disconnect();
-        if let Some(reader) = lock(&self.reader).take() {
-            reader.abort();
+        // A teardown that has started finishes by itself.
+        if let Some(running) = lock(&self.running).take() {
+            running.reader.abort();
+            running.delivery.abort();
         }
         drop(self.shared.take_tasks());
-        self.delivery.get_mut().abort();
         self.stderr.stop();
     }
 }
@@ -670,7 +684,7 @@ mod tests {
     /// A client of a shell script that answers `initialize`, runs `body`, then reads on.
     /// Each `read` in `body` takes one client frame; request ids start at 2.
     #[cfg(unix)]
-    async fn fake(body: &str, env: &[(&str, &str)]) -> CodexClient {
+    pub(super) async fn fake(body: &str, env: &[(&str, &str)]) -> CodexClient {
         let script = format!(
             "{body_prefix}\n{body}\nwhile read -r frame; do :; done",
             body_prefix =
@@ -690,20 +704,56 @@ mod tests {
             .unwrap()
     }
 
+    /// Answers request 2 with the fake's pid.
+    #[cfg(unix)]
+    const PID: &str = r#"read -r frame; echo "{\"id\":2,\"result\":$$}""#;
+
+    /// Whether the child is gone. A zombie still counts as present.
+    #[cfg(unix)]
+    fn reaped(pid: &Value) -> bool {
+        let pid = libc::pid_t::try_from(pid.as_i64().unwrap()).unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        let found = unsafe { libc::kill(pid, 0) } == 0;
+        !found && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_kills_and_reaps_a_child_that_ignores_sigterm() {
-        use std::os::unix::process::ExitStatusExt;
-
-        // The empty trap ignores SIGTERM.
-        let client = fake("", &[("TRAP", "")]).await;
+        // The empty trap ignores SIGTERM, so only SIGKILL can end the child.
+        let client = fake(PID, &[("TRAP", "")]).await;
+        let pid = client.account_status().await.unwrap();
+        assert!(!reaped(&pid));
         tokio::time::pause();
         let started = tokio::time::Instant::now();
         client.stop().await.unwrap();
         assert_eq!(started.elapsed().as_secs(), 5);
-        // tokio keeps the status only of a child it has reaped.
-        let status = client.child.lock().await.try_wait().unwrap().unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(reaped(&pid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_called_by_a_request_handler_still_reaps_the_child() {
+        let body = format!(r#"{PID}; echo '{{"id":9,"method":"please/stop","params":{{}}}}'"#);
+        let client = Arc::new(fake(&body, &[("TRAP", "-")]).await);
+        let inner = Arc::downgrade(&client);
+        let handler: CodexRequestCallback = Arc::new(move |_| {
+            let client = inner.upgrade().unwrap();
+            Box::pin(async move {
+                client.stop().await.unwrap();
+                Ok(Value::Null)
+            })
+        });
+        client.register_request_handler("please/stop", handler);
+        let pid = client.account_status().await.unwrap();
+        // No second `stop` helps, and the client outlives the wait.
+        let mut stopped = client.stopped.clone();
+        let ended = wait_for(CodexClock::ForcedClose, async {
+            while stopped.changed().await.is_ok() {}
+        });
+        assert!(ended.await.is_ok(), "the teardown did not finish");
+        assert!(reaped(&pid));
+        assert_eq!(client.state(), CodexConnectionState::Disconnected);
     }
 
     #[cfg(unix)]
@@ -732,75 +782,98 @@ mod tests {
 
     /// Two notifications, then the reply that shows both were read.
     #[cfg(unix)]
-    const TWO_NOTES: &str = r#"read -r frame; echo '{"method":"note","params":{"n":1}}'
+    pub(super) const TWO_NOTES: &str = r#"read -r frame; echo '{"method":"note","params":{"n":1}}'
         echo '{"method":"note","params":{"n":2}}'; echo '{"id":2,"result":{}}'"#;
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn stop_fails_callback_requests_and_delivers_what_was_read() {
-        let client = Arc::new(fake(TWO_NOTES, &[("TRAP", "-")]).await);
-        let delivered = Arc::new(Mutex::new(Vec::new()));
-        let (inner, seen) = (Arc::downgrade(&client), delivered.clone());
-        let handler: CodexNotificationCallback = Arc::new(move |note| {
-            let (client, seen) = (inner.upgrade().unwrap(), seen.clone());
-            Box::pin(async move {
-                // The fake never answers this.
-                let failed = client.account_status().await.is_err();
-                lock(&seen).push((note.params["n"].as_i64(), failed));
-                Ok(())
-            })
-        });
-        client.add_notification_handler("note", handler);
-        client.account_status().await.unwrap();
-        client.stop().await.unwrap();
-        assert_eq!(*lock(&delivered), [(Some(1), true), (Some(2), true)]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stop_aborts_a_callback_that_never_finishes() {
+    async fn removed_callback_skips_a_notification_that_was_already_read() {
         let client = fake(TWO_NOTES, &[("TRAP", "-")]).await;
         let (sender, mut calls) = tokio::sync::mpsc::unbounded_channel();
-        let handler: CodexNotificationCallback = Arc::new(move |note| {
-            let sender = sender.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (held, started) = (release.clone(), sender.clone());
+        let first: CodexNotificationCallback = Arc::new(move |note| {
+            let (held, started) = (held.clone(), started.clone());
             Box::pin(async move {
-                let _ = sender.send(note.params["n"].as_i64());
-                std::future::pending().await
+                let _ = started.send(("first started", note.params["n"].as_i64()));
+                held.notified().await;
+                let _ = started.send(("first finished", note.params["n"].as_i64()));
+                Ok(())
             })
         });
-        let subscription = client.add_notification_handler("note", handler);
+        let second: CodexNotificationCallback = Arc::new(move |note| {
+            let _ = sender.send(("second", note.params["n"].as_i64()));
+            Box::pin(async { Ok(()) })
+        });
+        let first = client.add_notification_handler("note", first);
+        client.add_notification_handler("note", second);
+        // The reply follows both notifications, so both were read.
         client.account_status().await.unwrap();
-        client.remove_notification_handler(subscription);
-        assert_eq!(calls.recv().await, Some(Some(1)));
-        tokio::time::pause();
+        assert_eq!(calls.recv().await, Some(("first started", Some(1))));
+        client.remove_notification_handler(first);
+        release.notify_one();
+        // The call that had started finishes; notification 2 skips the callback.
+        for expected in [("first finished", 1), ("second", 1), ("second", 2)] {
+            let (name, n) = expected;
+            assert_eq!(calls.recv().await, Some((name, Some(n))));
+        }
         client.stop().await.unwrap();
-        // The aborted task dropped every sender without starting the second call.
-        assert_eq!(calls.recv().await, None);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn notification_callback_can_stop_its_client() {
-        let client = Arc::new(fake(TWO_NOTES, &[("TRAP", "")]).await);
-        let (sender, mut calls) = tokio::sync::mpsc::unbounded_channel();
-        let inner = Arc::downgrade(&client);
+    async fn stop_cancels_and_joins_callbacks_within_the_child_wait() {
+        // The child takes the whole 5 s; the callback never finishes.
+        let client = fake(TWO_NOTES, &[("TRAP", "")]).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let running = Arc::new(());
+        let (seen, token) = (calls.clone(), running.clone());
         let handler: CodexNotificationCallback = Arc::new(move |note| {
-            let (client, sender) = (inner.upgrade().unwrap(), sender.clone());
+            lock(&seen).push(note.params["n"].as_i64());
+            let token = token.clone();
             Box::pin(async move {
-                let started = tokio::time::Instant::now();
-                client.stop().await.unwrap();
-                let waited = started.elapsed().as_secs();
-                let _ = sender.send((note.params["n"].as_i64(), client.state(), waited));
+                std::future::pending::<()>().await;
+                drop(token);
                 Ok(())
             })
         });
         client.add_notification_handler("note", handler);
+        client.account_status().await.unwrap();
+        while lock(&calls).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&running), 3);
         tokio::time::pause();
-        // `stop` may come before this reply.
-        let _ = client.account_status().await;
-        // The child's 5 s only: waiting for this callback too would make it 10 s.
-        let call = calls.recv().await.unwrap();
-        assert_eq!(call, (Some(1), CodexConnectionState::Disconnected, 5));
+        let started = tokio::time::Instant::now();
+        client.stop().await.unwrap();
+        assert_eq!(started.elapsed().as_secs(), 5);
+        // The running call was dropped and notification 2 never delivered.
+        assert_eq!(Arc::strong_count(&running), 2);
+        assert_eq!(*lock(&calls), [Some(1)]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_called_by_a_notification_callback_still_reaps_the_child() {
+        let body = format!(r#"{PID}; echo '{{"method":"note","params":{{}}}}'"#);
+        let client = Arc::new(fake(&body, &[("TRAP", "-")]).await);
+        let inner = Arc::downgrade(&client);
+        let handler: CodexNotificationCallback = Arc::new(move |_| {
+            let client = inner.upgrade().unwrap();
+            Box::pin(async move {
+                client.stop().await.unwrap();
+                Ok(())
+            })
+        });
+        client.add_notification_handler("note", handler);
+        let pid = client.account_status().await.unwrap();
+        let mut stopped = client.stopped.clone();
+        let ended = wait_for(CodexClock::ForcedClose, async {
+            while stopped.changed().await.is_ok() {}
+        });
+        assert!(ended.await.is_ok(), "the teardown did not finish");
+        assert!(reaped(&pid));
+        assert_eq!(client.state(), CodexConnectionState::Disconnected);
     }
 
     #[cfg(unix)]
