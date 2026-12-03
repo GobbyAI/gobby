@@ -2682,6 +2682,170 @@ async fn code_index_file_read_takes_plain_slashes_only() {
     answers.check(&dials);
 }
 
+/// Each grant route requires its own brokered operation. A request with several faults is
+/// refused for the first one in Python's order, and no refusal reaches the backend. An agent
+/// presents only its own project's grant, and an operator only its own machine's. Every request
+/// is forwarded while the family is proxied.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_grant_mutations_keep_refusal_order_and_agent_scope() {
+    use code_index::{Answers, Callers, FORWARDED, GRANT_ROUTES, Grants, NATIVE, Presenter};
+
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = Callers::new();
+    let native = callers.grant_door(target, NATIVE, Grants::Valid, None);
+    let unreadable = callers.grant_door(target, NATIVE, Grants::Unreadable, None);
+    let proxied = callers.grant_door(target, &[], Grants::Valid, None);
+    let project = Some(code_index::PROJECT);
+    let served = "503 Code indexer not available";
+    let mut answers = Answers::default();
+    for route in GRANT_ROUTES {
+        let right = route.operation();
+        let mut other_kind = right.clone();
+        other_kind.name = "other_projection".into();
+        for presenter in Presenter::operators()
+            .into_iter()
+            .chain(Presenter::agents())
+        {
+            // A grant with every fault, then one fault fewer at each step.
+            let mut grant = presenter.grant(route.store, other_kind.clone());
+            if presenter.is_agent() {
+                grant.principal.project_id = code_index::OTHER_PROJECT.into();
+            } else {
+                grant.principal.machine_id = "another-machine".into();
+            }
+            let forged = code_index::signed(&grant);
+            grant.deployment.fencing_epoch -= 1;
+            let stale = code_index::signed(&grant);
+            let nobody = Presenter::nobody();
+            let mut rows = vec![
+                (&native, &nobody, Some(stale.clone()), "401 missing_auth"),
+                (&native, &presenter, None, "401 missing_grant"),
+                (
+                    &native,
+                    &presenter,
+                    Some("not a grant".to_owned()),
+                    "401 invalid_signature",
+                ),
+                (&unreadable, &presenter, Some(stale), "409 stale_epoch"),
+                (
+                    &unreadable,
+                    &presenter,
+                    Some(forged.clone()),
+                    "503 runtime_grant_authority_unavailable",
+                ),
+                (&native, &presenter, Some(forged), "401 forged_identity"),
+            ];
+            // An operation that differs in one part is another operation.
+            let mut other_method = right.clone();
+            other_method.method = "PUT".into();
+            let mut other_path = right.clone();
+            other_path.path.push_str("/other");
+            let other_store = GRANT_ROUTES
+                .iter()
+                .map(|other| other.store)
+                .find(|store| *store != route.store)
+                .expect("the routes change two stores");
+            for (store, operation, answer) in [
+                (route.store, other_kind.clone(), "401 wrong_capability"),
+                (route.store, other_method, "401 wrong_capability"),
+                (route.store, other_path, "401 wrong_capability"),
+                (other_store, right.clone(), "401 wrong_capability"),
+                (route.store, right.clone(), served),
+            ] {
+                let grant = code_index::signed(&presenter.grant(store, operation));
+                rows.push((&native, &presenter, Some(grant), answer));
+            }
+            for (door, presenter, grant, answer) in rows {
+                let caller = format!("{}, expecting {answer}", presenter.name);
+                let request = || presenter.post(route, project, grant.as_deref());
+                answers.send(door, &caller, request(), answer).await;
+                answers
+                    .send(&proxied, "proxied", request(), FORWARDED)
+                    .await;
+            }
+        }
+    }
+    answers.check(&dials);
+}
+
+/// A caller with no agent bearer names its project. The grant's own project is neither a
+/// default nor a limit, and the same holds for break-glass beside an agent bearer, where Python
+/// would use the bearer's project.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_grant_without_bearer_project_requires_project_id() {
+    use code_index::{Answers, Callers, GRANT_ROUTES, Grants, Hub, NATIVE, Presenter};
+
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = Callers::new();
+    let native = callers.grant_door(target, NATIVE, Grants::Valid, Some(&hub));
+    let mut answers = Answers::default();
+    for route in GRANT_ROUTES {
+        for presenter in Presenter::operators() {
+            let grant = code_index::signed(&presenter.grant(route.store, route.operation()));
+            for project in route.without_project() {
+                let request = presenter.post(route, *project, Some(&grant));
+                answers
+                    .send(
+                        &native,
+                        presenter.name,
+                        request,
+                        "400 project_id is required",
+                    )
+                    .await;
+            }
+            for project in [code_index::PROJECT, code_index::OTHER_PROJECT] {
+                let request = presenter.post(route, Some(project), Some(&grant));
+                let answer = route.not_indexed(project);
+                answers
+                    .send(&native, presenter.name, request, &answer)
+                    .await;
+            }
+        }
+    }
+    answers.check(&dials);
+}
+
+/// An agent bearer's project is the one its request changes, whatever owns the bearer. A
+/// request naming any other project is refused, an empty one included.
+#[cfg(unix)]
+#[tokio::test]
+async fn code_index_grant_uses_verified_bearer_project() {
+    use code_index::{Answers, Callers, GRANT_ROUTES, Grants, Hub, NATIVE, Presenter};
+
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let (target, dials) =
+        common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
+    let callers = Callers::new();
+    let native = callers.grant_door(target, NATIVE, Grants::Valid, Some(&hub));
+    let mut answers = Answers::default();
+    for route in GRANT_ROUTES {
+        for presenter in Presenter::agents() {
+            let grant = code_index::signed(&presenter.grant(route.store, route.operation()));
+            let named = [code_index::PROJECT, code_index::OTHER_PROJECT].map(Some);
+            for project in named.iter().chain(route.without_project()) {
+                let answer = match *project {
+                    None | Some(code_index::PROJECT) => route.not_indexed(code_index::PROJECT),
+                    Some(_) => "403 Project does not match agent capability".to_owned(),
+                };
+                let request = presenter.post(route, *project, Some(&grant));
+                answers
+                    .send(&native, presenter.name, request, &answer)
+                    .await;
+            }
+        }
+    }
+    answers.check(&dials);
+}
+
 /// The text of the item `signature` opens in `source`, through the first closing brace at
 /// column zero after it.
 fn item_text<'a>(source: &'a str, signature: &str) -> &'a str {
