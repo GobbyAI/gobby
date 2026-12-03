@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -628,8 +629,7 @@ impl GmcpStdio {
     /// runs in its checkout when given; otherwise none is stored and gmcp runs in the
     /// daemon's project directory.
     pub fn call(&self, name: &str, arguments: &Value, binding: Option<&BoundSession>) -> Value {
-        let _ = (name, arguments, binding);
-        Value::Null
+        self.exchange(StdioServer::Gmcp, name, arguments, binding)
     }
 
     /// [`GmcpStdio::call`] through Python's stdio MCP server, the server gmcp replaces, run by
@@ -720,8 +720,80 @@ impl GmcpStdio {
     /// named `<case>-<alias>`, and an HTTP seed is sent as the operator with its `project_id`
     /// naming the aliased project. Any other seed or credential is refused.
     pub fn replay(&self, case: &Value) -> Result<Value, String> {
-        let _ = case;
-        Ok(Value::Null)
+        let harness = &self.0;
+        let name = case["name"].as_str().ok_or("a case names itself")?;
+        let mut case_project: Option<SeededProject> = None;
+        let mut aliases = BTreeMap::new();
+        let mut principals = BTreeMap::new();
+        for step in case["seed"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let Some((kind, body)) = step.as_object().and_then(|step| step.iter().next()) else {
+                return Err(format!("{name}: a seed step is not one seed object"));
+            };
+            match kind.as_str() {
+                "project" if body["as"].is_string() => {
+                    let alias = body["as"].as_str().unwrap_or_default();
+                    let project = harness.seeded_project(&format!("{name}-{alias}"));
+                    aliases.insert(alias.to_owned(), project.id);
+                }
+                "principal" if body["kind"] == "session" => {
+                    let label = body["label"].as_str().unwrap_or_default().to_owned();
+                    let project = case_project
+                        .get_or_insert_with(|| harness.seeded_project(name))
+                        .clone();
+                    principals.insert(label, harness.bound_session(&project));
+                }
+                "http" => {
+                    let mut sent = body["body"].clone();
+                    if sent.get("project_id").is_some() {
+                        let projects: Vec<&String> = aliases.values().collect();
+                        let [alias] = projects.as_slice() else {
+                            return Err(format!(
+                                "{name}: an HTTP seed names a project, but the case aliases {} \
+                                 projects",
+                                projects.len()
+                            ));
+                        };
+                        sent["project_id"] = json!(alias);
+                    }
+                    if body["credential"] != "operator" {
+                        return Err(format!("{name}: an HTTP seed is sent as the operator only"));
+                    }
+                    let (status, answer) = harness.request(
+                        body["method"].as_str().unwrap_or("POST"),
+                        body["path"].as_str().unwrap_or_default(),
+                        json!({"Authorization": format!("Bearer {}", harness.operator_key())}),
+                        sent,
+                    );
+                    if status >= 300 {
+                        return Err(format!("{name}: the HTTP seed answered {status}: {answer}"));
+                    }
+                }
+                other => return Err(format!("{name}: the gmcp driver applies no {other} seed")),
+            }
+        }
+        let binding = match case["credential"].as_str() {
+            Some("operator") => None,
+            Some(credential) => {
+                let label = credential.strip_prefix("session:").ok_or_else(|| {
+                    format!("{name}: the gmcp driver binds no {credential} credential")
+                })?;
+                Some(
+                    principals
+                        .get(label)
+                        .ok_or_else(|| format!("{name}: no seeded session principal {label}"))?,
+                )
+            }
+            None => return Err(format!("{name}: the case names no credential")),
+        };
+        let invocation = &case["invocation"];
+        let tool = invocation["tool"]
+            .as_str()
+            .ok_or_else(|| format!("{name}: no tool"))?;
+        Ok(self.call(tool, &invocation["arguments"], binding))
     }
 }
 

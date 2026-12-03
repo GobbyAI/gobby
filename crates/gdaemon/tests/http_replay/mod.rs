@@ -241,7 +241,7 @@ pub async fn observe_on(
             Some("http") => {
                 mcp_session::mcp_session_observe(case, home, window, backend, door).await
             }
-            Some("stdio") => Err(DriverError::Differential(mcp_session::unsupported(case))),
+            Some("stdio") => observe_stdio(case, window, transports).await,
             _ => {
                 let request = mcp_request(case)?;
                 // The MCP recording is the JSON-RPC body alone, served with a 200 JSON answer.
@@ -256,6 +256,32 @@ pub async fn observe_on(
         Kind::Ws => observe_ws(case, window, transports).await,
         Kind::Cli => cli_observe::observe_cli(case, window, transports),
     }
+}
+
+/// Observe a stdio MCP case over the stdio transport: the workspace-built gmcp, driven by
+/// `transports.gmcp` against its harness daemon, answers the case's call, and that JSON-RPC
+/// reply is the observation. With no gmcp driver the case is refused, so it is never replayed
+/// over another transport.
+async fn observe_stdio(
+    case: &Case,
+    window: &Window,
+    transports: &Transports,
+) -> Result<Observation, DriverError> {
+    let Some(gmcp) = transports.gmcp.clone() else {
+        return Err(DriverError::Differential(mcp_session::unsupported(case)));
+    };
+    let path = v3_manifest().with_file_name(format!("{}.json", case.name));
+    let raw: Value = serde_json::from_slice(&std::fs::read(&path).map_err(DriverError::Io)?)
+        .map_err(|error| shape(format!("{}: {error}", path.display())))?;
+    let response = tokio::task::spawn_blocking(move || gmcp.replay(&raw))
+        .await
+        .map_err(|error| shape(format!("{}: the gmcp driver panicked: {error}", case.name)))?
+        .map_err(shape)?;
+    Ok(Observation {
+        response,
+        db_delta: self_db_delta(case, window)?,
+        side_effects: self_side_effects(case, window)?,
+    })
 }
 
 /// Classify one observation of `case` against the case's recording. The recorded
