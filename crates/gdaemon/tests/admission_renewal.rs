@@ -19,6 +19,7 @@ use bytes::Bytes;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
+use gobby_daemon::front_door::admission::agent::HubAgentAuthority;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::RouteTable;
@@ -140,8 +141,11 @@ fn door(
         )
         .expect("auth state"),
     );
+    // Production's agent authority (serve.rs:508), over the same unreachable hub, so a bearer
+    // reaches token verification.
     let state = FrontDoorState::new(target, BackendState::Down, auth)
-        .with_credential_home(home.path().to_path_buf());
+        .with_credential_home(home.path().to_path_buf())
+        .with_agent_authority(Arc::new(HubAgentAuthority::new(unreachable_pool())));
     let routes = BTreeMap::from([("runtime".to_owned(), backend)]);
     let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [runtime];
     let table = RouteTable::new(&families, &routes, &state);
