@@ -409,6 +409,8 @@ struct Setup<'a> {
     /// The `front_door.routes` entry of the family; `None` leaves its default.
     backend: Option<RouteBackend>,
     bind_host: &'a str,
+    /// Whether the door is the WebSocket port's, which serves upgrades alone.
+    ws_listener: bool,
     /// Families beside the auth one.
     others: &'a [&'static dyn RouteFamily<FrontDoorState>],
 }
@@ -421,6 +423,7 @@ impl<'a> Setup<'a> {
             owner: BrowserTestingOwner::Native,
             backend: Some(RouteBackend::Native),
             bind_host: "127.0.0.1",
+            ws_listener: false,
             others: &[],
         }
     }
@@ -453,9 +456,13 @@ impl Daemon {
         write_break_glass(home.path());
         std::fs::write(home.path().join("machine_id"), LOCAL_MACHINE).expect("write machine_id");
         let bootstrap_path = home.path().join("bootstrap.yaml");
+        // Only a daemon with TLS may bind beyond loopback.
         std::fs::write(
             &bootstrap_path,
-            format!("daemon_port: 60887\nbind_host: {}\n", setup.bind_host),
+            format!(
+                "daemon_port: 60887\nbind_host: {}\nfront_door:\n  tls:\n    mode: self-signed\n",
+                setup.bind_host
+            ),
         )
         .expect("write the bootstrap file");
         read_hub_database_bootstrap_file(&bootstrap_path).expect("a bootstrap file gdaemon reads");
@@ -503,6 +510,7 @@ impl Daemon {
                 .with_agent_authority(Arc::new(HubAgentAuthority::new(Arc::clone(pool))));
         }
         state.context = Arc::clone(&context);
+        state.ws_listener = setup.ws_listener;
         let table = || RouteTable::new(&families, &routes, &state);
         let (lookup, served) = (table(), table());
         Self {
@@ -517,6 +525,11 @@ impl Daemon {
     }
 
     fn send(&self, call: &Call) -> Served {
+        self.send_over(call, false)
+    }
+
+    /// `call` over TLS when `https` is set.
+    fn send_over(&self, call: &Call, https: bool) -> Served {
         let request = call.request();
         let claimed_by = self
             .table
@@ -524,7 +537,7 @@ impl Daemon {
         let peer: SocketAddr = PEER.parse().expect("the peer address");
         let mut answer = self
             .runtime
-            .block_on(async { outcome(self.door.handle(request, peer, false).await).await });
+            .block_on(async { outcome(self.door.handle(request, peer, https).await).await });
         answer
             .headers
             .retain(|(name, _)| name != "vary" && name != "date");
@@ -763,6 +776,34 @@ fn requests_beside_the_nine_routes_reach_python() {
         expected.push((answer, vec![format!("{method} {target}")]));
     }
     assert_eq!(observed, expected);
+}
+
+/// No auth route is a WebSocket, so an upgrade to one reaches the backend. The WebSocket port's
+/// door serves upgrades alone, so there no route is claimed and a plain request is told to upgrade.
+#[test]
+fn upgrades_and_the_websocket_port_stay_outside_the_family() {
+    let daemon = Daemon::new(Setup::native(None));
+    let upgrade = status()
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket");
+    assert_eq!(
+        daemon.send(&upgrade).forwarded,
+        ["GET /api/auth/status"],
+        "an upgrade"
+    );
+
+    let websocket_port = Daemon::new(Setup {
+        ws_listener: true,
+        ..Setup::native(None)
+    });
+    for (method, path) in ROWS {
+        let served = websocket_port.send(&Call::new(method, path));
+        assert_eq!(
+            (served.answer.status, served.forwarded),
+            (426, Vec::new()),
+            "{method} {path}"
+        );
+    }
 }
 
 /// The front door answers the preflight of a request the native family serves, and Python answers
@@ -1170,6 +1211,34 @@ fn native_mint_and_consume_one_authority() {
             ),
             (false, true),
             "{label} after logout"
+        );
+    }
+}
+
+/// Over TLS a link names an https origin and the session cookie it sets is `Secure`
+/// (`src/gobby/servers/routes/browser_sign_in.py:63`, `:240`), whatever `X-Forwarded-Proto` the
+/// client sent.
+#[test]
+fn sign_in_over_tls_sets_a_secure_cookie() {
+    let Some(fx) = Fixture::open() else {
+        return;
+    };
+    let daemon = Daemon::new(Setup::native(Some(fx.run.url())));
+    for (https, claimed) in [(true, "http"), (false, "https")] {
+        let label = format!("https {https}");
+        let origin = if https {
+            LOOPBACK_ORIGIN.replacen("http://", "https://", 1)
+        } else {
+            LOOPBACK_ORIGIN.to_owned()
+        };
+        let over = |call: Call| daemon.send_over(&call.header("x-forwarded-proto", claimed), https);
+        let link = Answer(over(sign_in_link().api_key()).answer).token(&label, &origin);
+        let opened = over(sign_in(&link));
+        let cookie = session_token(&label, &opened.answer, https);
+        assert_eq!(
+            (opened.forwarded, over(status().cookie(&cookie))),
+            (Vec::new(), native(plain_answer(200, TRUE_BODY))),
+            "{label}"
         );
     }
 }

@@ -20,6 +20,7 @@ use gobby_core::postgres_pool::Pool;
 use tokio::sync::Semaphore;
 
 use super::body::{LoginRequest, PyStr, UnicodeEncodeError, read_request_body};
+use super::keys::no_database;
 use super::limiter::{
     KeyConfig, LoginLimiter, MonotonicClock, SystemClock, lockout_response, login_client_key,
 };
@@ -31,7 +32,7 @@ use super::status::{global_handler_answer, log_uncaught};
 use crate::front_door::admission::cookie::SESSION_COOKIE;
 
 const METHOD: &str = "POST";
-const PATH: &str = "/api/auth/login";
+pub(super) const PATH: &str = "/api/auth/login";
 
 /// The 401 for a failed verification (`src/gobby/servers/routes/auth.py:149-152`).
 const INVALID_CREDENTIALS_BODY: &str = r#"{"ok":false,"error":"Invalid email or password"}"#;
@@ -46,7 +47,7 @@ const MAX_EMAIL_LEN: usize = 254;
 /// permits and failed-login limiter it shares with `keys/bootstrap`, and the password
 /// derivation.
 pub struct Login<K = Argon2idKdf, C = SystemClock> {
-    pool: Arc<Pool>,
+    pool: Option<Arc<Pool>>,
     verifications: Arc<Semaphore>,
     limiter: Arc<LoginLimiter<C>>,
     kdf: Arc<K>,
@@ -57,10 +58,10 @@ where
     K: PasswordKdf + Send + Sync + 'static,
     C: MonotonicClock + 'static,
 {
-    /// Login over the hub `pool`, verifying with `kdf` under one of `verifications`' permits
-    /// and counting failures in `limiter`.
+    /// Login over the hub `pool`, or with no hub database when `pool` is `None`, verifying with
+    /// `kdf` under one of `verifications`' permits and counting failures in `limiter`.
     pub fn new(
-        pool: Arc<Pool>,
+        pool: Option<Arc<Pool>>,
         verifications: Arc<Semaphore>,
         limiter: Arc<LoginLimiter<C>>,
         kdf: Arc<K>,
@@ -79,7 +80,8 @@ where
     /// unavailable hub, where Python's global handler answers 500. The limiter moves as
     /// Python's does around the failing call: a failed user lookup counts nothing, and a
     /// failed session insert follows the reset. A password Python cannot encode is no database
-    /// error: it answers the global handler's 500 and counts nothing.
+    /// error: it answers the global handler's 500 and counts nothing. Neither is a lookup with no
+    /// hub database to read, which answers the same.
     pub async fn serve(
         &self,
         peer: Option<IpAddr>,
@@ -100,7 +102,7 @@ where
             return lockout_response(retry_after);
         }
         let verified = verify_password(
-            Some(&self.pool),
+            self.pool.as_deref(),
             &self.verifications,
             &self.kdf,
             &request.email,
@@ -114,13 +116,17 @@ where
                 tracing::warn!(client_id = %client_id, "Failed login attempt");
                 return json_response(StatusCode::UNAUTHORIZED, INVALID_CREDENTIALS_BODY);
             }
-            Err(error) if error.is::<UnicodeEncodeError>() => {
+            Err(error) if self.pool.is_none() || error.is::<UnicodeEncodeError>() => {
                 return global_handler_answer(METHOD, PATH, &error);
             }
             Err(error) => return unavailable(&error),
         };
         self.limiter.reset(&client_id);
-        let session = match AuthSessions::new(Arc::clone(&self.pool))
+        // `_get_auth_store`'s 503, never reached: only a hub verifies a user.
+        let Some(pool) = &self.pool else {
+            return no_database();
+        };
+        let session = match AuthSessions::new(Arc::clone(pool))
             .create(&user_id, request.remember_me)
             .await
         {

@@ -113,7 +113,7 @@ impl Fixture {
     /// The routes over `pool`, with this fixture's home.
     fn routes_over(&self, pool: Arc<Pool>) -> StatusRoutes {
         StatusRoutes::new(
-            pool,
+            Some(pool),
             Some(self.home.path().to_path_buf()),
             self.home.path().join("bootstrap.yaml"),
         )
@@ -176,6 +176,7 @@ impl Fixture {
                         headers,
                         peer: Some(peer),
                         stamped,
+                        class_b: false,
                     })
                     .await,
             )
@@ -194,7 +195,7 @@ impl Fixture {
     }
 
     fn logout_through(&self, routes: &StatusRoutes, headers: &HeaderMap) -> Answer {
-        self.on(async { answer(routes.logout(headers).await).await })
+        self.on(async { answer(routes.logout(headers, None).await).await })
     }
 
     fn logout(&self, headers: &HeaderMap) -> Answer {

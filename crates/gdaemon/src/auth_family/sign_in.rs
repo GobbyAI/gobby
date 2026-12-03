@@ -51,8 +51,8 @@ const MAX_PENDING_LINKS: usize = 1024;
 /// `src/gobby/servers/routes/browser_sign_in.py:35`).
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 
-const MINT_PATH: &str = "/api/auth/sign-in-link";
-const CONSUME_PATH: &str = "/api/auth/sign-in";
+pub(super) const MINT_PATH: &str = "/api/auth/sign-in-link";
+pub(super) const CONSUME_PATH: &str = "/api/auth/sign-in";
 
 const ORIGIN_REQUIRED: &str = "Loopback origin required";
 

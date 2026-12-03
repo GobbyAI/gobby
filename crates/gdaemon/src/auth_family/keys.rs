@@ -46,7 +46,7 @@ const AUTH_REQUIRED: &str = "Authentication required. Use an API key through gda
 const NOT_OWNED_BODY: &str =
     r#"{"error":"This machine is not owned by the caller","code":"machine_not_owned"}"#;
 
-const KEYS_PATH: &str = "/api/auth/keys";
+pub(super) const KEYS_PATH: &str = "/api/auth/keys";
 const KEY_PATH: &str = "/api/auth/keys/{key_id}";
 
 /// Python's `isoformat()` of a column's UTC value, rendered by the hub with six fractional

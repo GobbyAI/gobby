@@ -163,7 +163,7 @@ fn stand_in_hash(password: &str) -> String {
 fn family(pool: &Arc<Pool>) -> &'static LoginFamily {
     Box::leak(Box::new(LoginFamily {
         login: Arc::new(Login::new(
-            Arc::clone(pool),
+            Some(Arc::clone(pool)),
             Arc::new(Semaphore::new(MIN_EXECUTOR_WORKERS as usize)),
             Arc::new(LoginLimiter::with_clock(FrozenClock(Instant::now()))),
             Arc::new(StandInKdf),

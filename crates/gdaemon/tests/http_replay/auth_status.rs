@@ -77,6 +77,7 @@ impl RouteFamily<FrontDoorState> for StatusFamily {
                                     headers: &headers,
                                     peer: Some(peer.ip()),
                                     stamped: false,
+                                    class_b: false,
                                 })
                                 .await
                         }
@@ -87,7 +88,7 @@ impl RouteFamily<FrontDoorState> for StatusFamily {
                 "/api/auth/logout",
                 post(move |headers: HeaderMap| {
                     let routes = Arc::clone(&logout);
-                    async move { routes.logout(&headers).await }
+                    async move { routes.logout(&headers, None).await }
                 }),
             )
     }
@@ -179,7 +180,7 @@ fn recorded_status_and_logout_cases_replay_natively() {
     });
     let family: &'static StatusFamily = Box::leak(Box::new(StatusFamily {
         routes: Arc::new(StatusRoutes::new(
-            Arc::new(pool),
+            Some(Arc::new(pool)),
             None,
             home.path().join("bootstrap.yaml"),
         )),

@@ -156,7 +156,7 @@ impl Fixture {
         clock: TestClock,
     ) -> Login<K, TestClock> {
         Login::new(
-            Arc::clone(&self.pool),
+            Some(Arc::clone(&self.pool)),
             Arc::new(Semaphore::new(MIN_EXECUTOR_WORKERS as usize)),
             Arc::new(LoginLimiter::with_clock(clock)),
             kdf,

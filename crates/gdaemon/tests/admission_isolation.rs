@@ -736,16 +736,19 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// The routes Python serves to a confined caller today that a registered family answers
 /// natively, as (family, method, path). Python's `/api/health` route answers GET only (a
 /// FastAPI route adds no HEAD, so Python answers HEAD with 405), and its `/ws` endpoint
-/// takes a class B upgrade. Every other registered route a confined caller reaches is one
-/// Python does not serve it.
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 2] = [
+/// takes a class B upgrade. Under `/api/auth/` its allowlist names status and logout alone
+/// (`src/gobby/servers/browser_sessions.py:81-84`). Every other registered route a confined
+/// caller reaches is one Python does not serve it.
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 4] = [
+    ("auth", "GET", "/api/auth/status"),
+    ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),
     ("ws_native", "GET", "/ws"),
 ];
 
-/// The methods a confined caller may send: Python's class B route allowlist admits only
-/// these outside its auth and user routes.
-const CONFINED_METHODS: [Method; 3] = [Method::GET, Method::HEAD, Method::OPTIONS];
+/// The methods a confined caller may send: Python's class B route allowlist admits these, and
+/// POST for logout alone (`src/gobby/servers/browser_sessions.py:81-87`).
+const CONFINED_METHODS: [Method; 4] = [Method::GET, Method::HEAD, Method::OPTIONS, Method::POST];
 
 /// The paths a claim row matching every path is walked at: the WebSocket entries a native
 /// family takes upgrades on, Python's publish bridge, and a plain API route.

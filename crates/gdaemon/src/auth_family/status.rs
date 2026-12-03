@@ -8,13 +8,15 @@
 //!
 //! Neither route catches a database error: Python's global handler answers it
 //! (`src/gobby/servers/exception_handlers.py:74-145`), 503 for a hub pool outage and 500 for
-//! anything else, with no cookie set.
+//! anything else, with no cookie set. With no hub database at all a cookie's lookup is status's
+//! 500 and logout's 503 `Database not available` (`src/gobby/servers/routes/auth.py:93-95`).
 
 use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
@@ -22,13 +24,18 @@ use deadpool_postgres::tokio_postgres;
 use gobby_core::postgres_pool::{Pool, PoolError};
 use time::OffsetDateTime;
 
+use super::keys::no_database;
 use super::sessions::AuthSessions;
+use crate::front_door::admission::browser::BrowserTestingRegistry;
 use crate::front_door::admission::cookie::{
     BROWSER_COOKIE_PREFIX, SESSION_COOKIE, bearer_token, session_cookie,
 };
 use crate::front_door::admission::local::{
     BreakGlassRequest, break_glass_admits, presents_machine_bearer, presents_session_selector,
 };
+
+pub(super) const STATUS_PATH: &str = "/api/auth/status";
+pub(super) const LOGOUT_PATH: &str = "/api/auth/logout";
 
 /// Status's answers (`src/gobby/servers/routes/auth.py:194-198`).
 const AUTHENTICATED_BODY: &str = r#"{"authenticated":true}"#;
@@ -53,22 +60,29 @@ pub struct StatusRequest<'a> {
     pub peer: Option<IpAddr>,
     /// Whether the front door resolved a stamped API key for this request.
     pub stamped: bool,
+    /// Whether the front door admitted this request's class B cookie.
+    pub class_b: bool,
 }
 
 /// Status and logout over the hub's `auth_sessions`, with the break-glass credential home and
 /// the bootstrap file that holds the machine key.
 pub struct StatusRoutes {
-    sessions: AuthSessions,
+    sessions: Option<AuthSessions>,
     credential_home: Option<PathBuf>,
     bootstrap_path: PathBuf,
 }
 
 impl StatusRoutes {
-    /// Status and logout over `pool`, reading break-glass from `credential_home` and the
-    /// machine key from the bootstrap file at `bootstrap_path`.
-    pub fn new(pool: Arc<Pool>, credential_home: Option<PathBuf>, bootstrap_path: PathBuf) -> Self {
+    /// Status and logout over `pool`, or with no hub database when `pool` is `None`, reading
+    /// break-glass from `credential_home` and the machine key from the bootstrap file at
+    /// `bootstrap_path`.
+    pub fn new(
+        pool: Option<Arc<Pool>>,
+        credential_home: Option<PathBuf>,
+        bootstrap_path: PathBuf,
+    ) -> Self {
         Self {
-            sessions: AuthSessions::new(pool),
+            sessions: pool.map(AuthSessions::new),
             credential_home,
             bootstrap_path,
         }
@@ -80,18 +94,30 @@ impl StatusRoutes {
         match self.authenticated(&request).await {
             Ok(true) => json_response(StatusCode::OK, AUTHENTICATED_BODY),
             Ok(false) => json_response(StatusCode::OK, UNAUTHENTICATED_BODY),
-            Err(error) => global_handler_answer("GET", "/api/auth/status", &error),
+            Err(error) => global_handler_answer("GET", STATUS_PATH, &error),
         }
     }
 
-    /// Answer one `POST /api/auth/logout`: delete the row a truthy `gobby_session` cookie
-    /// names, whatever its expiry, then 200 `{"ok": true}` clearing the cookie. Every other
-    /// credential is ignored (`src/gobby/servers/routes/auth.py:181-192`).
-    pub async fn logout(&self, headers: &HeaderMap) -> Response<Body> {
-        if let Some(token) = session_cookie(headers).filter(|token| !token.is_empty())
-            && let Err(error) = self.sessions.delete(&token).await
-        {
-            return global_handler_answer("POST", "/api/auth/logout", &error);
+    /// Answer one `POST /api/auth/logout`: end the class B session and delete the row a truthy
+    /// `gobby_session` cookie names, whatever its expiry, then 200 `{"ok": true}` clearing the
+    /// cookie. Every other credential is ignored (`src/gobby/servers/routes/auth.py:181-192`).
+    /// `registry` holds this process's class B sessions, when it owns any. Its session ends
+    /// before the store is read, so it ends even when the row cannot be deleted.
+    pub async fn logout(
+        &self,
+        headers: &HeaderMap,
+        registry: Option<&BrowserTestingRegistry>,
+    ) -> Response<Body> {
+        if let Some(token) = session_cookie(headers).filter(|token| !token.is_empty()) {
+            if let Some(registry) = registry {
+                registry.revoke(&token);
+            }
+            let Some(sessions) = &self.sessions else {
+                return no_database();
+            };
+            if let Err(error) = sessions.delete(&token).await {
+                return global_handler_answer("POST", LOGOUT_PATH, &error);
+            }
         }
         let mut response = json_response(StatusCode::OK, LOGGED_OUT_BODY);
         if let Ok(value) = HeaderValue::from_str(&cleared_cookie(OffsetDateTime::now_utc())) {
@@ -105,14 +131,13 @@ impl StatusRoutes {
     async fn authenticated(&self, request: &StatusRequest<'_>) -> anyhow::Result<bool> {
         let headers = request.headers;
         let cookie = session_cookie(headers);
-        // A class B cookie is decided before anything else (`:297-300`). The front door
-        // declines every class B request to Python, so one that reaches this handler is one
-        // no registry here admitted: `session_invalid`, without a query.
+        // A class B cookie is decided before anything else (`:297-316`), and the front door has
+        // decided it: one it did not admit is `session_invalid`, without a query.
         if cookie
             .as_deref()
             .is_some_and(|token| token.starts_with(BROWSER_COOKIE_PREFIX))
         {
-            return Ok(false);
+            return Ok(request.class_b);
         }
         let break_glass = self.credential_home.as_deref().is_some_and(|home| {
             break_glass_admits(
@@ -143,8 +168,15 @@ impl StatusRoutes {
         if bearer_token(headers).is_some() {
             return Ok(false);
         }
-        match cookie {
-            Some(token) => self.sessions.validate(&token).await,
+        // `validate_session` refuses an empty token before it names the database (`:731-737`).
+        match cookie.filter(|token| !token.is_empty()) {
+            Some(token) => {
+                self.sessions
+                    .as_ref()
+                    .context("no hub database is configured")?
+                    .validate(&token)
+                    .await
+            }
             None => Ok(false),
         }
     }

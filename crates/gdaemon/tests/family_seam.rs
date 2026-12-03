@@ -671,7 +671,13 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .collect();
     assert_eq!(
         selected,
-        ["health", "projects", "startup_progress", "terminal_ws"]
+        [
+            "auth",
+            "health",
+            "projects",
+            "startup_progress",
+            "terminal_ws"
+        ]
     );
 
     let mut ranked: Vec<(u8, usize, &str)> = FAMILIES
@@ -721,7 +727,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 4, "one family per line in FAMILIES");
+    assert_eq!(entries.len(), 5, "one family per line in FAMILIES");
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -768,7 +774,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
         .filter(|family| family.browser_scope().is_some())
         .map(|family| family.name())
         .collect();
-    assert_eq!(scoped, ["health", "projects", "ws_native"]);
+    assert_eq!(scoped, ["auth", "health", "projects", "ws_native"]);
 }
 
 #[test]
@@ -776,7 +782,13 @@ fn families_list_holds_no_surface() {
     let names: Vec<&str> = FAMILIES.iter().map(|family| family.name()).collect();
     assert_eq!(
         names,
-        ["health", "projects", "startup_progress", "terminal_ws"]
+        [
+            "auth",
+            "health",
+            "projects",
+            "startup_progress",
+            "terminal_ws"
+        ]
     );
 }
 
@@ -1262,7 +1274,13 @@ fn activation_plan_excludes_surfaces() {
     let names: Vec<&str> = resolved.iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names,
-        ["health", "projects", "startup_progress", "terminal_ws"],
+        [
+            "auth",
+            "health",
+            "projects",
+            "startup_progress",
+            "terminal_ws"
+        ],
         "no surface is activated"
     );
 
@@ -1296,7 +1314,13 @@ async fn composition_preserves_startup() {
     let families = selectable(None, home);
     assert_eq!(
         family_names(&families),
-        ["health", "projects", "startup_progress", "terminal_ws"],
+        [
+            "auth",
+            "health",
+            "projects",
+            "startup_progress",
+            "terminal_ws"
+        ],
         "projects sits at its sorted place without a pool"
     );
     #[cfg(unix)]
@@ -1316,6 +1340,7 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "auth",
                 "health",
                 "projects",
                 "startup_progress",

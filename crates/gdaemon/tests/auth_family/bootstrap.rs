@@ -229,7 +229,7 @@ impl Fixture {
         limiter: &Arc<LoginLimiter<TestClock>>,
     ) -> Login<StandInKdf, TestClock> {
         Login::new(
-            Arc::clone(&self.pool),
+            Some(Arc::clone(&self.pool)),
             Arc::clone(&self.verifications),
             Arc::clone(limiter),
             Arc::clone(kdf),

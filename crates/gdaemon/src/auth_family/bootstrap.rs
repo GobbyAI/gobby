@@ -44,7 +44,7 @@ use super::sessions::whole_micros;
 use super::status::global_handler_answer;
 
 const METHOD: &str = "POST";
-const PATH: &str = "/api/auth/keys/bootstrap";
+pub(super) const PATH: &str = "/api/auth/keys/bootstrap";
 
 /// The 401 for a failed verification (`src/gobby/servers/routes/api_keys.py:128-132`).
 const INVALID_CREDENTIALS_BODY: &str = r#"{"ok":false,"error":"Invalid email or password"}"#;

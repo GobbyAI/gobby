@@ -24,11 +24,13 @@ use super::surfaces::{
     MachinesFamily, NodeChannelFamily, NodeInternalFamily, RuntimeChallengeFamily, WsBridgeFamily,
     WsNativeFamily,
 };
+use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
+    &AUTH,
     &HealthFamily,
     &PROJECTS,
     &StartupProgressFamily,
