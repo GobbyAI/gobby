@@ -1,3 +1,4 @@
+use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -167,35 +168,36 @@ fn registration_keeps_an_expiry_that_commits_while_it_waits() -> Result<()> {
             git_branch: Some("late-branch"),
             ..root_session(PROJECT)
         };
-        let registration = pool.transaction(None, async |tx| -> Result<_> {
+        let mut registration = pin!(pool.transaction(None, async |tx| -> Result<_> {
             Ok(register_session_in(tx, &same).await?)
-        });
-        let commit_once_awaited = async {
-            let awaited = async {
-                loop {
-                    let waiting: bool = expiry
-                        .query_one(
-                            "SELECT EXISTS (
-                                 SELECT 1 FROM pg_locks
-                                 WHERE NOT granted AND locktype = 'transactionid'
-                                   AND transactionid = pg_current_xact_id()::xid)",
-                            &[],
-                        )
-                        .await?
-                        .get(0);
-                    if waiting {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+        }));
+        let awaited = async {
+            loop {
+                let waiting: bool = expiry
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_locks
+                             WHERE NOT granted AND locktype = 'transactionid'
+                               AND transactionid = pg_current_xact_id()::xid)",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if waiting {
+                    return Ok::<_, anyhow::Error>(());
                 }
-            };
-            tokio::time::timeout(Duration::from_secs(10), awaited).await??;
-            expiry.commit().await?;
-            Ok::<_, anyhow::Error>(())
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         };
-        let (registered, committed) = tokio::join!(registration, commit_once_awaited);
-        committed?;
-        let registered = registered?;
+        tokio::select! {
+            early = &mut registration => {
+                early?;
+                return Err(anyhow!("the registration finished without waiting for the expiry"));
+            }
+            seen = awaited => seen?,
+        }
+        expiry.commit().await?;
+        let registered = registration.await?;
         assert_eq!(registered.id, SESSION);
         assert_eq!(registered.status.as_deref(), Some("expired"));
         assert_eq!(registered.git_branch, None);
