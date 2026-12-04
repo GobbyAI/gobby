@@ -572,7 +572,7 @@ fn a_relative_home_gets_a_signing_key_unless_it_names_a_parent() -> Result<()> {
         let seen = wait_accept(&mut served, root.ports.http);
         assert!(
             seen.accepted,
-            "{label}: the boot is admitted ({seen:?})\nfixture stderr:\n{}",
+            "{label}: the port accepts connections ({seen:?})\nfixture stderr:\n{}",
             served.stderr()
         );
         assert_eq!(

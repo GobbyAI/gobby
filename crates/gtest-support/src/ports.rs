@@ -4,6 +4,7 @@
 //! WebSocket listener uses the same layout. Ports the shared stack owns and the isolated test hub
 //! (60891, 60892) are never handed out.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::TcpListener;
 use std::ops::Range;
 
@@ -15,6 +16,9 @@ use crate::hub_guard::SHARED_PORTS;
 /// ranges, backends included. The worker binds its backend port seconds after the probe, and on
 /// a busy host an outbound connection's kernel-chosen local port could take it in that gap.
 const LAUNCH_PORTS: Range<u16> = 20_000..32_000;
+
+/// The ports of one nextest slot's slice, backends included: 40 slices in `LAUNCH_PORTS`.
+const SLICE_PORTS: u16 = 300;
 
 /// The live hub's and the test hub's ports, which no launch may use.
 pub const HUB_PORTS: [u16; 2] = [60891, 60892];
@@ -63,10 +67,31 @@ pub fn ephemeral_port() -> std::io::Result<u16> {
     }
 }
 
-/// Four distinct free ports in one layout: the public pair and each pair's backend at `+100`,
-/// all from `LAUNCH_PORTS`. Returns `None` when no layout is free after `attempts` tries.
+/// Four distinct free ports in one layout: the public pair and each pair's backend at `+100`.
+/// Under nextest they come from the running test's own slice of `LAUNCH_PORTS`, elsewhere from
+/// the whole range. Returns `None` when no layout is free after `attempts` tries.
 pub fn daemon_ports(attempts: usize) -> std::io::Result<Option<DaemonPorts>> {
-    Ok(layout_from(LAUNCH_PORTS, attempts))
+    let slot = std::env::var("NEXTEST_TEST_GLOBAL_SLOT")
+        .ok()
+        .and_then(|slot| slot.parse().ok());
+    let public = match (slot, std::env::var("NEXTEST_RUN_ID")) {
+        (Some(slot), Ok(run)) => slice_public_ports(slot, &run),
+        _ => LAUNCH_PORTS,
+    };
+    Ok(layout_from(public, attempts))
+}
+
+/// The public ports of one slot's slice. Two tests of a run never share a slot at the same time,
+/// so neither can take a port the other has probed and not yet bound. The run's id rotates the
+/// slices, so that runs in two checkouts seldom start on the same one.
+fn slice_public_ports(slot: usize, run: &str) -> Range<u16> {
+    let mut hasher = DefaultHasher::new();
+    run.hash(&mut hasher);
+    let slices = LAUNCH_PORTS.len() / usize::from(SLICE_PORTS);
+    let rotation = hasher.finish() as usize % slices;
+    let index = (slot + rotation) % slices;
+    let start = LAUNCH_PORTS.start + index as u16 * SLICE_PORTS;
+    start..start + SLICE_PORTS - BACKEND_OFFSET
 }
 
 /// A free layout whose public ports come from `public`, or `None` after `attempts` draws.
@@ -113,6 +138,23 @@ mod tests {
                     (1024..FIRST_EPHEMERAL).contains(&port) && !is_excluded(port),
                     "{port} in {ports:?} can be taken by an outbound connection's local port"
                 );
+            }
+        }
+    }
+
+    /// Backends included, the slices of one run's slots are disjoint and stay in the range.
+    #[test]
+    fn slots_of_one_run_never_share_a_port() {
+        for run in ["run-a", "run-b"] {
+            let mut slices: Vec<_> = (0..40)
+                .map(|slot| slice_public_ports(slot, run))
+                .map(|public| public.start..public.end + BACKEND_OFFSET)
+                .collect();
+            slices.sort_by_key(|slice| slice.start);
+            assert_eq!(slices[0].start, LAUNCH_PORTS.start);
+            assert_eq!(slices[39].end, LAUNCH_PORTS.end);
+            for pair in slices.windows(2) {
+                assert_eq!(pair[0].end, pair[1].start, "{pair:?}");
             }
         }
     }
