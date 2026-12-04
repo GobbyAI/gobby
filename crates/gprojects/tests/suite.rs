@@ -16,5 +16,8 @@ mod family;
 mod files_migration;
 #[path = "node_admission.rs"]
 mod node_admission;
+#[cfg(unix)]
+#[path = "project_reads.rs"]
+mod project_reads;
 #[path = "user_document.rs"]
 mod user_document;
