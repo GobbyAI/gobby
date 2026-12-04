@@ -914,25 +914,32 @@ fn stop_spares_a_process_that_got_the_pid_of_a_child_within_a_second() {
 }
 
 /// `_find_gobby_ui_port_holder` (`src/gobby/cli/utils_ui.py:156-175`) takes a listening
-/// socket of either IP version and no connected one.
+/// socket of either IP version and no connected one. Another program may listen on the same
+/// port number of another address, so this looks only for its own pid.
 #[test]
 fn listeners_are_found_by_port() {
-    let me = std::process::id();
+    let listens = |port| {
+        SystemProcesses
+            .listening_on(port)
+            .contains(&std::process::id())
+    };
     let port = |listener: &TcpListener| listener.local_addr().expect("an address").port();
     let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind IPv4");
-    let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind IPv6");
     let held = port(&v4);
     let client = TcpStream::connect((Ipv4Addr::LOCALHOST, held)).expect("connect");
     let (accepted, _) = v4.accept().expect("accept");
 
-    assert_eq!(SystemProcesses.listening_on(held), [me]);
-    assert_eq!(SystemProcesses.listening_on(port(&v6)), [me]);
+    assert!(listens(held), "the IPv4 listener");
     let connected = client.local_addr().expect("an address").port();
-    assert_eq!(SystemProcesses.listening_on(connected), Vec::<u32>::new());
+    assert!(!listens(connected), "the connected client");
     // The accepted connection keeps the listener's port.
     drop(v4);
-    assert_eq!(SystemProcesses.listening_on(held), Vec::<u32>::new());
+    assert!(!listens(held), "the dropped listener");
     drop(accepted);
+
+    // Bound last, because it may get the number of one of the ports above.
+    let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind IPv6");
+    assert!(listens(port(&v6)), "the IPv6 listener");
 }
 
 /// Shell processes that run while a file exists, or that [`Server`] ends. Dropping this
