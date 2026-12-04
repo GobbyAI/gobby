@@ -59,7 +59,8 @@ pub async fn rotate_due(
 
 /// [`rotate_due`] for the daemon at `home`, over a pool of its own that closes when the sweep
 /// ends. Every write runs under `fence`, the lease lifetime's, when one is given. Without a
-/// deployment row, or with an empty signing secret, no launch grant is rewritten.
+/// deployment row, with an empty signing secret, or when their read fails, no launch grant is
+/// rewritten: a candidate with one is refused, and the others are still served.
 pub async fn rotate_due_on_hub(
     database_url: &str,
     home: &Path,
@@ -81,7 +82,11 @@ pub async fn rotate_due_on_hub(
     });
     let deployment_token = deployment_token(home);
     let signing = read_fence(&pool, &deployment_token)
-        .await?
+        .await
+        .unwrap_or_else(|error| {
+            log::error!("Managed credential rotation has no grant signing context: {error}");
+            None
+        })
         .filter(|fence| !fence.secret.is_empty())
         .map(|fence| OwnedGrantSigning {
             deployment_token,
