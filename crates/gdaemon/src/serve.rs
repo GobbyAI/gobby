@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
-    HubDatabaseBootstrap, RouteBackend, read_hub_database_bootstrap_file,
+    HubDatabaseBootstrap, RouteBackend, TlsMode, read_hub_database_bootstrap_file,
 };
 #[cfg(unix)]
 use gobby_core::bootstrap::{RunMode, backend_ports, bootstrap_path};
@@ -236,8 +236,9 @@ where
             let mut heartbeat = crate::heartbeat::HeartbeatHost::new();
             crate::nodes::hooks::drain::register_jobs(&mut heartbeat, node.clone())?;
             crate::nodes::agents::reports::register_jobs(&mut heartbeat, node.clone())?;
-            let http = bind_listeners(&bootstrap.bind_host, bootstrap.daemon_port).await?;
-            let ws = bind_listeners(&bootstrap.bind_host, bootstrap.websocket_port).await?;
+            let (host, tls_mode) = (&bootstrap.bind_host, bootstrap.front_door.tls.mode);
+            let http = bind_listeners(host, bootstrap.daemon_port, tls_mode).await?;
+            let ws = bind_listeners(host, bootstrap.websocket_port, tls_mode).await?;
             let doors = http
                 .into_iter()
                 .map(|listener| (listener, FrontDoor::node(node.clone(), false)))
@@ -403,6 +404,7 @@ where
         let mut listeners = bind(
             &bootstrap.bind_host,
             bootstrap.daemon_port,
+            bootstrap.front_door.tls.mode,
             backend_http,
             false,
         )
@@ -411,6 +413,7 @@ where
             bind(
                 &bootstrap.bind_host,
                 bootstrap.websocket_port,
+                bootstrap.front_door.tls.mode,
                 backend_http,
                 true,
             )
@@ -698,11 +701,12 @@ pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
 pub async fn bind(
     host: &str,
     port: u16,
+    tls_mode: TlsMode,
     backend_port: u16,
     ws_listener: bool,
 ) -> Result<Vec<PublicListener>> {
     let backend = SocketAddr::from(([127, 0, 0, 1], backend_port));
-    Ok(bind_listeners(host, port)
+    Ok(bind_listeners(host, port, tls_mode)
         .await?
         .into_iter()
         .map(|listener| PublicListener {
@@ -713,7 +717,7 @@ pub async fn bind(
         .collect())
 }
 
-async fn bind_listeners(host: &str, port: u16) -> Result<Vec<TcpListener>> {
+async fn bind_listeners(host: &str, port: u16, _tls_mode: TlsMode) -> Result<Vec<TcpListener>> {
     let listener = TcpListener::bind(bind_addr(host, port).await?)
         .await
         .with_context(|| format!("failed to bind {host}:{port}"))?;
