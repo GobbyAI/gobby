@@ -323,7 +323,8 @@ async def test_credential_ownership_and_private_channel_refusal(
 
     # Direct entry admits the operator bearer key and nothing else.
     assert await _refused_status(direct) == 401
-    assert await _refused_status(direct, [("Authorization", "Bearer not-a-real-key")]) == 401
+    # A bearer that is not in key format passes the front door, and the worker refuses it.
+    assert await _refused_status(direct, [("Authorization", "Bearer not-a-real-key")]) == 403
     assert await _refused_status(direct, session) == 401
     operator_direct = await _welcome(direct, bearer)
 
@@ -334,11 +335,12 @@ async def test_credential_ownership_and_private_channel_refusal(
     browser_user = (await _welcome(browser, session))["user_id"]
     assert LOCAL_WEB_ID.fullmatch(browser_user), browser_user
 
-    # An invalid key refuses at the front door even beside a valid cookie.
+    # A key with a wrong checksum is refused by the worker even beside a valid cookie.
     invalid = token[:-1] + ("A" if token[-1] != "A" else "B")
     invalid_bearer = [("Authorization", f"Bearer {invalid}")]
-    assert await _refused_status(direct, invalid_bearer + session) == 401
-    assert await _refused_status(browser, invalid_bearer + session) == 401
+    assert await _refused_status(direct, invalid_bearer + session) == 403
+    # The first receive must be the close, so no welcome frame or event came before it.
+    assert (await _upgrade_close(browser, invalid_bearer + session))[0] == 4401
 
     # A revoked key is live before revocation and refused after it, beside the cookie.
     async with httpx.AsyncClient(base_url=daemon_instance.http_url, timeout=10.0) as client:

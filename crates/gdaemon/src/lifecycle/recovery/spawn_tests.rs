@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use axum::Router;
 use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::FamilyContext;
-use gobby_core::family::lifecycle::{ActivationEntry, HookError, SpawnKind};
+use gobby_core::family::lifecycle::{ActivationEntry, HookError, PublicRefusal, SpawnKind};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{
     DrainFields, NativeRecoveryStep, Reached, RecoveryProgress, RecoveryRegistry, RecoverySlot,
@@ -1442,7 +1442,28 @@ async fn a_fatal_pre_spawn_error_that_a_relaunch_could_clear_spawns_nothing_and_
 /// and spawns no child.
 #[tokio::test]
 async fn a_fatal_pre_spawn_error_a_relaunch_cannot_clear_refuses_the_backend() {
-    let step = Scripted::new(|_| Err(fatal(false)));
+    pre_spawn_refusal_shows(|_| Err(fatal(false)), FAMILY).await;
+}
+
+/// A refused pre-spawn step refuses the backend with its public reason and spawns no child.
+#[tokio::test]
+async fn a_refused_pre_spawn_step_shows_its_public_reason() {
+    pre_spawn_refusal_shows(
+        |_| {
+            Err(HookError::Refused {
+                message: "the private cause".into(),
+                public_reason: PublicRefusal("the public reason".into()),
+            })
+        },
+        "the public reason",
+    )
+    .await;
+}
+
+/// Runs a pre-spawn step that gives `answer`: the backend is refused with exactly `reason`,
+/// and no child is spawned.
+async fn pre_spawn_refusal_shows(answer: fn(usize) -> Result<StepOutput, HookError>, reason: &str) {
+    let step = Scripted::new(answer);
     let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), Vec::new());
     let (statuses, collector) = Statuses::collect(&rig.supervisor);
     let (exit, ()) = supervise_to_exit(&mut rig.supervisor, async {
@@ -1459,11 +1480,7 @@ async fn a_fatal_pre_spawn_error_a_relaunch_cannot_clear_refuses_the_backend() {
         "the supervisor refused: {:?}",
         statuses.list()
     );
-    assert_eq!(
-        statuses.refused(),
-        Some(FAMILY.to_owned()),
-        "the refusal names the family"
-    );
+    assert_eq!(statuses.refused().as_deref(), Some(reason));
     assert_eq!(statuses.starts(), 0, "no child was spawned");
 }
 
