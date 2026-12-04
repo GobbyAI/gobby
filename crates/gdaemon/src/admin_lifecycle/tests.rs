@@ -153,6 +153,48 @@ async fn python_mode_still_proxies_admin_lifecycle_requests() {
     }
 }
 
+/// A caller with a valid key still gets the typed 503 of a worker that is not serving. Only a
+/// caller with no credential is refused first, with 401.
+#[tokio::test]
+async fn a_valid_key_with_the_worker_down_answers_typed_503() {
+    use axum::http::header::AUTHORIZATION;
+    use support::key;
+
+    let target = stub_target().await;
+    for path in ROWS {
+        let (stop, _requests) = StopControl::new();
+        let script = Arc::new(Script::default());
+        let context = context(Path::new(""), RunnerMode::Rust, Some(ports(script, stop)));
+        let mut state = state(target, context);
+        let admission = admission(AdmissionState::Pending);
+        let expected = json!({
+            "status": "unavailable",
+            "backend": {
+                "state": "down",
+                "target": target.to_string(),
+                "admission": admission.snapshot().report(),
+            }
+        });
+        state.admission = Some(admission);
+        let door = native_door(state, FAMILIES);
+
+        let keyless = request(path).body(Body::empty()).unwrap();
+        let refused = door.handle(keyless, peer(), false).await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{path}");
+
+        let keyed = request(path)
+            .header(AUTHORIZATION, format!("Bearer {}", key()))
+            .body(Body::empty())
+            .unwrap();
+        let response = door.handle(keyed, peer(), false).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(response.headers()[RETRY_AFTER], "1", "{path}");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, expected, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn restart_answers_worker_pid() {
     use axum::http::header::AUTHORIZATION;

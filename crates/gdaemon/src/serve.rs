@@ -166,6 +166,9 @@ where
     use rand::RngCore;
     crate::startup::progress::shared();
     let path = bootstrap_path().context("cannot resolve the Gobby home directory")?;
+    // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
+    // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
+    let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     match raise_nofile_limit(NOFILE_TARGET) {
         Ok((before, after)) => {

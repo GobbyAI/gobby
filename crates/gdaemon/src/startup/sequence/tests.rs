@@ -7,7 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use axum::Router;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::lifecycle::HookError;
+use gobby_core::capability_signing_key::capability_signing_key_path;
+use gobby_core::family::lifecycle::{HookError, PublicRefusal};
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext, FramePublisher, PublishRefused};
 use gobby_core::hub_identity::IdentityError;
 use gobby_core::route_family::{BoxFut, RouteFamily};
@@ -614,6 +615,82 @@ async fn fatal_hook_refuses_or_exits_as_its_form_says() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refused_hook_refuses_with_its_public_reason() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let family = rig.family(|_ctx| {
+            Err(HookError::Refused {
+                message: "the private cause".into(),
+                public_reason: PublicRefusal("the public reason".into()),
+            })
+        });
+
+        let result = rig.start(form, RunnerMode::Python, family).await;
+
+        assert_eq!(
+            describe(&result),
+            "Refused(the public reason)",
+            "{form:?}: the refusal is the public reason alone"
+        );
+    }
+}
+
+/// The form is in the context whatever the family's backend; a proxied family's hook never runs.
+#[tokio::test(start_paused = true)]
+async fn the_start_form_reaches_the_family_context() {
+    for (form, other) in [
+        (StartForm::Worker, StartForm::NoWorker),
+        (StartForm::NoWorker, StartForm::Worker),
+    ] {
+        for backend in [
+            RouteBackend::Native,
+            RouteBackend::Compare,
+            RouteBackend::Proxy,
+        ] {
+            let rig = Rig::new();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let hook_seen = Arc::clone(&seen);
+            let family = rig.family(move |ctx| {
+                hook_seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(ctx.extension::<StartForm>().as_deref().copied());
+                Ok(())
+            });
+            let mut prepare = rig.inputs(family);
+            prepare.routes = BTreeMap::from([(FAMILY.to_owned(), backend)]);
+            prepare.extensions.insert(other);
+
+            let result = rig
+                .start_over(form, RunnerMode::Python, prepare, &rig.content)
+                .await;
+
+            let in_context = match &result {
+                Ok(StartOutcome::Admitted(families)) => {
+                    families.ctx.extension::<StartForm>().as_deref().copied()
+                }
+                _ => None,
+            };
+            assert_eq!(
+                in_context,
+                Some(form),
+                "{form:?} {backend:?}: the started form replaces the caller's: {}",
+                describe(&result)
+            );
+            let expected = match backend {
+                RouteBackend::Proxy => Vec::new(),
+                RouteBackend::Native | RouteBackend::Compare => vec![Some(form)],
+            };
+            assert_eq!(
+                *seen.lock().unwrap_or_else(PoisonError::into_inner),
+                expected,
+                "{form:?} {backend:?}: what the start hook saw"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn before_bind_runs_no_gate() {
     for form in [StartForm::Worker, StartForm::NoWorker] {
         let rig = Rig::new();
@@ -776,5 +853,55 @@ async fn python_mode_writes_nothing() {
             !credential_written(rig.home.path()),
             "{form:?}: a Python-mode start writes no credential; Python writes its own"
         );
+        assert!(
+            !capability_signing_key_path(rig.home.path()).exists(),
+            "{form:?}: a Python-mode start creates no signing key; Python creates its own"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn signing_key_is_created_once_in_both_rust_arms() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let path = capability_signing_key_path(rig.home.path());
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let result = rig.start(form, RunnerMode::Rust, rig.family(passes)).await;
+            assert!(
+                matches!(result, Ok(StartOutcome::Admitted(_))),
+                "{form:?}: the Rust start is admitted: {}",
+                describe(&result)
+            );
+            keys.push(std::fs::read(&path).expect("the start created the signing key"));
+        }
+
+        assert_eq!(keys[0], keys[1], "{form:?}: a second start keeps the key");
+        let mode = std::fs::metadata(&path)
+            .expect("the key's metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{form:?}: the key is owner-only");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unusable_signing_key_does_not_stop_the_start() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let path = capability_signing_key_path(rig.home.path());
+        std::fs::create_dir(&path).expect("a directory where the key belongs");
+
+        let result = rig.start(form, RunnerMode::Rust, rig.family(passes)).await;
+
+        assert!(
+            matches!(result, Ok(StartOutcome::Admitted(_))),
+            "{form:?}: the start is admitted without a signing key: {}",
+            describe(&result)
+        );
+        assert!(path.is_dir(), "{form:?}: the start replaced nothing");
     }
 }

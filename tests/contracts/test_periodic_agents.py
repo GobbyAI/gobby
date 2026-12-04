@@ -8,7 +8,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from gobby import runner_lifecycle_callbacks, runner_lifecycle_reconcile
+from gobby import (
+    runner_lifecycle_agents,
+    runner_lifecycle_callbacks,
+    runner_lifecycle_reconcile,
+)
 from gobby.worker.periodic import agents
 from gobby.worker.periodic.runtime import AttemptRunner
 
@@ -35,9 +39,13 @@ def monitor(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, list[str]
         runner_lifecycle_reconcile, "_rotate_due_managed_credentials", recorder("rotate")
     )
     monkeypatch.setattr(runner_lifecycle_callbacks, "_tear_down_closed_teams", recorder("teardown"))
+    monkeypatch.setattr(
+        runner_lifecycle_agents, "_retry_parked_non_task_resumes", recorder("resume")
+    )
     instance = SimpleNamespace(
         **{name: recorder(name) for name in [*CALLS, SWEEP]},
-        _non_task_resume_callback=recorder("resume"),
+        # Only Python mode's init_subsystems sets this, and a worker never runs it.
+        _non_task_resume_callback=None,
     )
     return SimpleNamespace(agent_lifecycle_monitor=instance), calls
 
@@ -95,6 +103,28 @@ async def test_two_iterations_preserve_order_and_cadence(
         owner.agent_lifecycle_monitor.check_attention_agents.assert_awaited_with(
             reuse_for_idle=True
         )
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_the_worker_retries_parked_non_task_runs_without_a_monitor_callback(
+    monitor: tuple[SimpleNamespace, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The step calls the retry with the worker's runner, and a failure is reported in the
+    # segment's reply without ending the monitor pass.
+    owner, calls = monitor
+    retry = AsyncMock(side_effect=RuntimeError("resume failed"))
+    monkeypatch.setattr(runner_lifecycle_agents, "_retry_parked_non_task_resumes", retry)
+    runner = _runner(owner)
+    try:
+        assert (await _segment(runner, 1, 0))["ok"] is True
+        reply = await _segment(runner, 1, 2)
+        retry.assert_awaited_once_with(owner)
+        assert reply["error"] == "resume failed"
+        assert reply["skip_rest"] is False
+        assert calls == ["rotate", "teardown", *CALLS]
     finally:
         await runner.close()
 

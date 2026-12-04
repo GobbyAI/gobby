@@ -931,14 +931,14 @@ mod tests {
         assert_eq!(body_text(proxied).await, PYTHON_HEALTH);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Every shipped family stays proxied until bootstrap opts it in.
+        // The two rows that follow the Rust runner default are native. Every other shipped
+        // family stays proxied until bootstrap opts it in.
         for family in FAMILIES {
-            assert_eq!(
-                family.default_backend(),
-                RouteBackend::Proxy,
-                "{}",
-                family.name()
-            );
+            let expected = match family.name() {
+                "admin_lifecycle" | "startup_progress" => RouteBackend::Native,
+                _ => RouteBackend::Proxy,
+            };
+            assert_eq!(family.default_backend(), expected, "{}", family.name());
         }
     }
 }

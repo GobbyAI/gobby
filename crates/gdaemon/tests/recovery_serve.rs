@@ -1,11 +1,11 @@
 //! A whole Rust-mode serve runs the recovery order over its worker: the listeners answer while
-//! the order is parked, a whole start drains with the bind instant, and the default serve runs no
-//! recovery op at all.
+//! the order is parked, a whole start drains with the bind instant, and a Python-mode serve runs
+//! no recovery op at all.
 //!
-//! The serve is `examples/rust_runner_serve_fixture` (Rust mode) or the real gdaemon at its
-//! default, on the full-daemon harness, with the backend script set to the fixture worker
-//! `tests/fixtures/recovery_worker.py`. Tests print the skip line and return when `DATABASE_URL`
-//! is unset.
+//! The serve is `examples/rust_runner_serve_fixture` (Rust mode) or
+//! `examples/python_runner_serve_fixture` (Python mode), on the full-daemon harness, with the
+//! backend script set to the fixture worker `tests/fixtures/recovery_worker.py`. Tests print the
+//! skip line and return when `DATABASE_URL` is unset.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +15,7 @@ use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_s
 use gobby_test_support::http_sender::{agent, get_status};
 use serde_json::{Value, json};
 
+use super::common::{python_serve, rust_serve};
 use super::full_daemon::python_seed;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
@@ -44,19 +45,6 @@ update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", native_row)
 
 fn test_hub() -> Option<String> {
     test_hub_url_or_skip(&|name| std::env::var(name).ok())
-}
-
-fn rust_serve() -> PathBuf {
-    let example = Path::new(GDAEMON)
-        .parent()
-        .expect("the target directory")
-        .join("examples/rust_runner_serve_fixture");
-    assert!(
-        example.is_file(),
-        "build the examples first: {} is missing",
-        example.display()
-    );
-    example
 }
 
 fn now_ms() -> i64 {
@@ -99,15 +87,13 @@ fn seed(
     }
 }
 
-fn start(serve: Option<&Path>, script: Value) -> FullDaemon {
-    let builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+/// Starts `serve`. `native_row` routes the startup-progress row native, as a Rust leg reads it.
+fn start(serve: &Path, native_row: bool, script: Value) -> FullDaemon {
+    FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(FIXTURE_WORKER)
-        .ready_on_file(BOOTED);
-    let builder = match serve {
-        Some(binary) => builder.serve_binary(binary).seed(seed(script, true)),
-        None => builder.seed(seed(script, false)),
-    };
-    builder
+        .ready_on_file(BOOTED)
+        .serve_binary(serve)
+        .seed(seed(script, native_row))
         .start()
         .expect("the daemon starts with the fixture worker")
 }
@@ -178,8 +164,7 @@ fn wait_until(ceiling: Duration, mut probe: impl FnMut() -> bool) -> bool {
 #[test]
 fn listeners_answer_while_the_drain_is_parked() {
     let Some(_url) = test_hub() else { return };
-    let serve = rust_serve();
-    let daemon = start(Some(&serve), json!({(DRAIN): {"park": true}}));
+    let daemon = start(&rust_serve(), true, json!({(DRAIN): {"park": true}}));
     let home = home(&daemon);
     let answered = wait_until(RECOVERY_WAIT, || {
         startup_progress(&daemon).is_some_and(|(status, _)| status == 200)
@@ -212,7 +197,7 @@ fn a_whole_start_drains_with_the_bind_instant() {
     let Some(_url) = test_hub() else { return };
     let serve = rust_serve();
     let launched_ms = now_ms();
-    let daemon = start(Some(&serve), json!({}));
+    let daemon = start(&serve, true, json!({}));
     let mut connected_ms = None;
     let answered = wait_until(RECOVERY_WAIT, || {
         let answered = front_door_answers(&daemon);
@@ -249,12 +234,11 @@ fn a_whole_start_drains_with_the_bind_instant() {
     assert!(!report.processes_alive_at_drop);
 }
 
-/// The real gdaemon at its default runs no recovery op: the fixture starts unmarked and records
-/// no op.
+/// A Python-mode serve runs no recovery op: the fixture starts unmarked and records no op.
 #[test]
-fn the_default_serve_runs_no_recovery_op() {
+fn a_python_mode_serve_runs_no_recovery_op() {
     let Some(_url) = test_hub() else { return };
-    let daemon = start(None, json!({}));
+    let daemon = start(&python_serve(), false, json!({}));
     let home = home(&daemon);
     // Watch the settle window for any record or marked boot; none may come.
     let marked = |boot: &Value| boot["marked"] == json!(true);

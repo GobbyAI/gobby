@@ -35,6 +35,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def serviceless_start_refusal() -> str | None:
+    """Name why `gobby start` would refuse this caller, when no service restarts the daemon.
+
+    ``hub-backup``, ``pack`` and ``unpack`` restart through an installed service, which asks
+    nothing of the caller, and otherwise through `gobby start`, which does.
+    """
+    from gobby.cli.installers.service import get_service_status
+    from gobby.releases.activation import agent_activation_refusal
+
+    refusal = agent_activation_refusal("start")
+    if refusal is None or get_service_status().get("installed"):
+        return None
+    return f"{refusal}."
+
+
 def restart_start_refusal(
     runtime: CliRuntime,
     gdaemon: Path | None = None,

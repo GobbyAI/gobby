@@ -1,4 +1,33 @@
 {
   "schema_version": 1,
-  "waivers": []
+  "waivers": [
+    {
+      "id": "admin-lifecycle.restart.worker-down-keyless",
+      "surface": "HTTP POST /api/admin/restart",
+      "behaviour": "With the worker down, a request with no credential gets 401 missing_auth, where the proxied row answered the typed 503. The native row checks the credential before it looks at the worker (D84, ruling 876de85c).",
+      "decision": "#25955",
+      "replacement": "A request with a valid key still gets the typed 503 with retry-after 1. Callers: (1) `gobby restart` from an operator's terminal posts with the managed run token or the api_key, and only after GET /api/health answers 200; health answers 503 while the worker is down, so it takes its fallback and never posts. (2) `gobby restart` from a spawned seat makes the same health check and sends the three signed headers; a signed restart skips key authentication and gets 503 with the worker down. (3) The web UI posts with the session cookie and shows any failure status as an error. Residual: a caller with no api_key whose worker dies between the health check and the POST gets 401 and a refused stop; a second try takes the fallback."
+    },
+    {
+      "id": "admin-lifecycle.restart.already-restarting",
+      "surface": "HTTP POST /api/admin/restart",
+      "behaviour": "A restart posted after another restart has committed its stop gets the typed 503 shutdown_in_progress, where Python answers 200 already_restarting until its shutdown sequence closes HTTP admission (DR6-1 in docs/port/record.md).",
+      "decision": "#25955",
+      "replacement": "The native row answers 200 already_restarting only while the first restart is still in its preflight. From the moment a stop is reserved it answers 503 shutdown_in_progress, which Python also answers once its admission is closed. Callers: (1) `gobby restart` from an operator's terminal treats any 503 as no backend restart and takes its full stop and start, where it refused on already_restarting. (2) `gobby restart` from a spawned seat refuses and names the 503. (3) The web UI shows the failure status as an error."
+    },
+    {
+      "id": "admin-lifecycle.shutdown.worker-down-keyless",
+      "surface": "HTTP POST /api/admin/shutdown",
+      "behaviour": "With the worker down, a request with no credential gets 401 missing_auth, where the proxied row answered the typed 503. The native row checks the credential before it looks at the worker (D84, ruling 876de85c).",
+      "decision": "#25955",
+      "replacement": "A request with a valid key still gets the typed 503 with retry-after 1. Callers: `gobby stop`, `gobby restart --full`, `gobby cutover` and `gobby rollback` post with the managed run token or the api_key, and only after GET /api/health answers 200; health answers 503 while the worker is down, so they take their fallback and never post. Residual: a caller with no api_key whose worker dies between the health check and the POST gets 401 and a refused stop; a second try takes the fallback."
+    },
+    {
+      "id": "admin-lifecycle.lease-handoff.worker-down-keyless",
+      "surface": "HTTP POST /api/admin/lease/handoff",
+      "behaviour": "With the worker down, a request with no credential gets 401 missing_auth, where the proxied row answered the typed 503. The native row checks the credential before it looks at the worker (D84, ruling 876de85c).",
+      "decision": "#25955",
+      "replacement": "A request with a valid key still gets the typed 503 with retry-after 1. Callers: none in the product."
+    }
+  ]
 }

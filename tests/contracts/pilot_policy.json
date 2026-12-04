@@ -1628,6 +1628,11 @@
         "a1_config_yaml11_bool",
         "a1_config_yaml11_octal",
         "a1_config_yaml11_sexagesimal",
+        "a1_config_export_d18_strings",
+        "a1_config_import_ok",
+        "a1_config_import_secret_ok",
+        "a1_config_patch_restart_required",
+        "a1_config_patch_secret_ok",
         "config_values_patch"
       ],
       "handling": "isolated",
