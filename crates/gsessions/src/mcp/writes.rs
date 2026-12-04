@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::failed;
+use crate::claim_hold;
 use crate::events::StatusEffects;
 use crate::family::SESSIONS;
+use crate::feedback;
 use crate::http::mutations::resolve;
 use crate::model::{SessionRow, session_ref};
 use crate::mutate::{StatusSink, python_error_text};
@@ -35,6 +37,10 @@ returns the existing session instead of creating a duplicate.
 
 machine_id and project_id are auto-resolved from the local environment if omitted.";
 const SET_STATUS_LINE: &str = "Set or clear the one-line status this session shows about its current work. The override lasts until the next nonblank assistant text. Pass null or a blank line to clear it. At most 120 characters. Only the calling session's own line can be set.";
+
+const HOLD_SESSION_CLAIMS: &str = "Root terminal operators only: keep a parked seat's task claims through its absence (e.g. a directed CLI update) until release, proven resume, or the revival horizon. Returns the fixed expiry. Only the placing session may renew a live hold.";
+const RELEASE_SESSION_CLAIMS_HOLD: &str = "Root terminal operators only: release a seat's claim hold. Only the placing session may release a live hold.";
+const FEEDBACK: &str = "Store zero or more structured Gobby feedback observations atomically.";
 
 /// Python records an optional argument as its plain type, so its proxy refuses an explicit
 /// null, and an integer carries no format.
@@ -84,7 +90,27 @@ struct SetStatusLineArgs {
     session_id: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct HoldSessionClaimsArgs {
+    session_id: String,
+    reason: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReleaseSessionClaimsHoldArgs {
+    session_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(transform = feedback::published_schema)]
+struct FeedbackArgs {
+    #[schemars(with = "Value")]
+    observations: Vec<feedback::Observation>,
+}
+
 pub(super) fn tools(pool: &Arc<Pool>, flusher: &Arc<TranscriptFlusher>) -> Vec<ToolDefinition> {
+    let (hold_pool, release_pool) = (Arc::clone(pool), Arc::clone(pool));
+    let feedback_pool = Arc::clone(pool);
     let register_pool = Arc::clone(pool);
     let (status_pool, flusher) = (Arc::clone(pool), Arc::clone(flusher));
     vec![
@@ -93,6 +119,34 @@ pub(super) fn tools(pool: &Arc<Pool>, flusher: &Arc<TranscriptFlusher>) -> Vec<T
         }),
         ToolDefinition::new("set_status_line", SET_STATUS_LINE, move |ctx, args| {
             set_status_line(Arc::clone(&status_pool), Arc::clone(&flusher), ctx, args)
+        }),
+        ToolDefinition::new(
+            "hold_session_claims",
+            HOLD_SESSION_CLAIMS,
+            move |ctx: ToolContext, args: HoldSessionClaimsArgs| {
+                let pool = Arc::clone(&hold_pool);
+                async move {
+                    let (target, reason) = (&args.session_id, &args.reason);
+                    claim_hold::hold(&pool, caller_ref(&ctx), target, reason)
+                        .await
+                        .map_err(failed)
+                }
+            },
+        ),
+        ToolDefinition::new(
+            "release_session_claims_hold",
+            RELEASE_SESSION_CLAIMS_HOLD,
+            move |ctx: ToolContext, args: ReleaseSessionClaimsHoldArgs| {
+                let pool = Arc::clone(&release_pool);
+                async move {
+                    claim_hold::release(&pool, caller_ref(&ctx), &args.session_id)
+                        .await
+                        .map_err(failed)
+                }
+            },
+        ),
+        ToolDefinition::new("feedback", FEEDBACK, move |ctx, args| {
+            submit_feedback(Arc::clone(&feedback_pool), ctx, args)
         }),
     ]
 }
@@ -104,6 +158,12 @@ fn sink() -> StatusSink {
         || Arc::new(|_| {}) as StatusSink,
         |services| services.sink(),
     )
+}
+
+fn caller_ref(ctx: &ToolContext) -> Option<&str> {
+    ctx.session_id
+        .as_deref()
+        .filter(|caller| !caller.is_empty())
 }
 
 /// This daemon's machine. Before the family starts only the gateway's verified machine is
@@ -271,21 +331,34 @@ async fn register_session(
     Ok(result)
 }
 
+/// The calling session. Python resolves it without a project, so a bare `#N` names nobody.
+async fn resolved_caller(pool: &Pool, ctx: &ToolContext) -> Result<Option<Uuid>, ToolError> {
+    match caller_ref(ctx) {
+        Some(reference) => resolve(pool, reference, None).await.map_err(failed),
+        None => Ok(None),
+    }
+}
+
+async fn submit_feedback(
+    pool: Arc<Pool>,
+    ctx: ToolContext,
+    args: FeedbackArgs,
+) -> Result<Value, ToolError> {
+    let Some(caller) = resolved_caller(&pool, &ctx).await? else {
+        return Ok(json!({"success": false, "error": "No session context available"}));
+    };
+    feedback::submit(&pool, caller, args.observations)
+        .await
+        .map_err(|error| failed(error.message()))
+}
+
 async fn set_status_line(
     pool: Arc<Pool>,
     flusher: Arc<TranscriptFlusher>,
     ctx: ToolContext,
     args: SetStatusLineArgs,
 ) -> Result<Value, ToolError> {
-    // Python resolves the caller without a project, so a bare `#N` names nobody.
-    let caller = match ctx
-        .session_id
-        .as_deref()
-        .filter(|caller| !caller.is_empty())
-    {
-        Some(reference) => resolve(&pool, reference, None).await.map_err(failed)?,
-        None => None,
-    };
+    let caller = resolved_caller(&pool, &ctx).await?;
     status_line::set_status_line(
         &pool,
         caller,

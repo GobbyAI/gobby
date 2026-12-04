@@ -435,6 +435,9 @@ async fn native_schemas_match_the_recorded_hashes() {
         ("get_session", true),
         ("get_current_session", true),
         ("register_session", false),
+        ("hold_session_claims", false),
+        ("release_session_claims_hold", false),
+        ("feedback", false),
     ] {
         let tool = registry.tool(MCP_SERVER, name).expect("registered tool");
         let definition = json!({

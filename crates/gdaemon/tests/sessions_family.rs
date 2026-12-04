@@ -2088,7 +2088,7 @@ fn claim_hold_and_release_require_owner() -> anyhow::Result<()> {
 
 #[test]
 fn feedback_batch_and_epoch_are_atomic() -> anyhow::Result<()> {
-    use gobby_core::mcp::ToolContext;
+    use gobby_core::mcp::{ToolContext, ToolError};
     use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 
     const FOREIGN: &str = "32000000-0000-4000-8000-000000000019";
@@ -2131,11 +2131,11 @@ fn feedback_batch_and_epoch_are_atomic() -> anyhow::Result<()> {
         let simple = &recorded["invocation"]["arguments"]["observations"][0];
         let fixed = json!({
             "source": " gobby-sessions:feedback ",
-            "kind": " useful ",
+            "kind": "useful",
             "evidence": " Verified the fix in #1. ",
             "impact": " Fixed the fixture. ",
-            "frequency": " once ",
-            "disposition": " fixed ",
+            "frequency": "once",
+            "disposition": "fixed",
         });
         let batch = json!([simple, fixed]);
         let mut mismatches = Vec::new();
@@ -2167,6 +2167,24 @@ fn feedback_batch_and_epoch_are_atomic() -> anyhow::Result<()> {
                 &[&SESSION],
             )
             .await?;
+        // The published schema lists these values, so the registry refuses a padded one.
+        for field in ["kind", "frequency", "disposition"] {
+            let mut padded = fixed.clone();
+            padded[field] = json!(format!(
+                " {} ",
+                fixed[field].as_str().expect("listed value")
+            ));
+            let refused = call(json!([simple, padded])).await;
+            assert!(
+                matches!(refused, Err(ToolError::InvalidArguments(_))),
+                "padded {field}: {refused:?}"
+            );
+            assert_eq!(
+                state(client.query_one(STATE, &[&SESSION]).await?),
+                (0, None),
+                "padded {field} changed feedback or epoch"
+            );
+        }
         let lock_key = format!("session_variable:{SESSION}");
         let txn = client.transaction().await?;
         txn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock_key])
@@ -2182,6 +2200,8 @@ fn feedback_batch_and_epoch_are_atomic() -> anyhow::Result<()> {
                 let waiter = waiter?;
                 assert_eq!(state(txn.query_one(STATE, &[&SESSION]).await?), (0, None),
                     "feedback rows were visible before the epoch write");
+                // The pool's runtime role may not cancel a connection that logged in as a superuser.
+                txn.execute("SET LOCAL ROLE NONE", &[]).await?;
                 let cancelled: bool = txn.query_one("SELECT pg_cancel_backend($1)", &[&waiter]).await?.get(0);
                 assert!(cancelled, "cancel the isolated submission waiting to write its epoch");
                 submission.await

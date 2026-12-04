@@ -69,11 +69,14 @@ fn the_production_hook_contributes_the_sessions_tools_and_keeps_every_tool_on_pr
                 "get_current_session",
                 "register_session",
                 "set_status_line",
+                "hold_session_claims",
+                "release_session_claims_hold",
+                "feedback",
             ]
         )]
     );
     let table = BackendTable::compiled_default(&registry);
-    assert_eq!(table.entries().count(), 4);
+    assert_eq!(table.entries().count(), 7);
     assert!(
         table
             .entries()

@@ -224,7 +224,7 @@ pub struct SessionActivity {
 }
 
 /// Python's `LIVE_SESSION_STATUS_ORDER`, which `TERMINAL_OWNER_STATUSES` names.
-const TERMINAL_OWNER_STATUSES: [&str; 8] = [
+pub(crate) const TERMINAL_OWNER_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",

@@ -1,4 +1,4 @@
-//! The `unlocked_tools` lease write shared with the Python daemon.
+//! The session variable write shared with the Python daemon, and its `unlocked_tools` lease.
 //!
 //! Python's schema gate reads `session_variables.variables["unlocked_tools"]`
 //! on every call, so the native write takes the same transaction-scoped
@@ -90,18 +90,50 @@ pub async fn append_unlocked_tool(
 ) -> Result<(), SessionVariableError> {
     let lock = SessionVariableMutation { session_id };
     pool.transaction(Some(&lock), async |txn| {
-        append_in(txn, session_id, entry).await
+        mutate_in(txn, session_id, &[UNLOCKED_TOOLS], true, |variables| {
+            let mut ordered: Vec<Value> = Vec::new();
+            if let Some(Value::Array(stored)) = variables.get(UNLOCKED_TOOLS) {
+                for item in stored {
+                    if item.is_string() && !ordered.contains(item) {
+                        ordered.push(item.clone());
+                    }
+                }
+            }
+            let entry = Value::String(entry.to_string());
+            if !ordered.contains(&entry) {
+                ordered.push(entry);
+            }
+            variables.insert(UNLOCKED_TOOLS.to_string(), Value::Array(ordered));
+            ((), true)
+        })
+        .await
     })
     .await
 }
 
-async fn append_in(
+/// Python's `_mutate_variables` in the caller's transaction. `mutator` sees the stored `keys`
+/// and the two selection keys, over their defaults when `apply_defaults`, and returns its
+/// result and whether to write.
+///
+/// It takes the session's variable lock before it reads, so a second call for the session
+/// waits for the first transaction to end and then reads what that one committed.
+pub async fn mutate_in<T>(
     txn: &Transaction<'_>,
     session_id: Uuid,
-    entry: &str,
-) -> Result<(), SessionVariableError> {
-    // Python sorts the declared key with the two selection keys it always adds.
-    let scope: &[&str] = &[ACTIVE_TASK_ID, TASK_SELECTION_HISTORY, UNLOCKED_TOOLS];
+    keys: &[&str],
+    apply_defaults: bool,
+    mutator: impl FnOnce(&mut Map<String, Value>) -> (T, bool),
+) -> Result<T, SessionVariableError> {
+    txn.acquire_lock(&SessionVariableMutation { session_id })
+        .await?;
+    // Python sorts the declared keys with the two selection keys it always adds.
+    let mut scope: Vec<String> = keys
+        .iter()
+        .chain(&[ACTIVE_TASK_ID, TASK_SELECTION_HISTORY])
+        .map(|key| key.replace('\0', "\u{FFFD}"))
+        .collect();
+    scope.sort_unstable();
+    scope.dedup();
     let row = txn.query_opt(SELECT_SCOPED, &[&scope, &session_id]).await?;
     let exists = row.is_some();
     let mut variables = match row {
@@ -113,28 +145,23 @@ async fn append_in(
     };
     let previous_task_id = present(&variables, ACTIVE_TASK_ID);
     let previous_history = present(&variables, TASK_SELECTION_HISTORY);
-    let defaults = load_defaults(txn, session_id).await?;
-    for key in scope {
-        if let Some(value) = defaults.get(*key)
-            && !variables.contains_key(*key)
+    let defaults = if apply_defaults {
+        load_defaults(txn, session_id).await?
+    } else {
+        Map::new()
+    };
+    for key in &scope {
+        if let Some(value) = defaults.get(key)
+            && !variables.contains_key(key)
         {
-            variables.insert((*key).to_string(), value.clone());
+            variables.insert(key.clone(), value.clone());
         }
     }
 
-    let mut ordered: Vec<Value> = Vec::new();
-    if let Some(Value::Array(stored)) = variables.get(UNLOCKED_TOOLS) {
-        for item in stored {
-            if item.is_string() && !ordered.contains(item) {
-                ordered.push(item.clone());
-            }
-        }
+    let (result, changed) = mutator(&mut variables);
+    if !changed {
+        return Ok(result);
     }
-    let entry = Value::String(entry.to_string());
-    if !ordered.contains(&entry) {
-        ordered.push(entry);
-    }
-    variables.insert(UNLOCKED_TOOLS.to_string(), Value::Array(ordered));
 
     let now: String = txn.query_one(SELECT_NOW, &[]).await?.get(0);
     match previous_history {
@@ -158,7 +185,7 @@ async fn append_in(
         )
         .await?;
     }
-    Ok(())
+    Ok(result)
 }
 
 /// Python's `variables.get(key)`: a missing key and a JSON null are both `None`.
@@ -168,7 +195,7 @@ fn present(variables: &Map<String, Value>, key: &str) -> Option<Value> {
 
 /// `SessionVariableDefaultManager.get_defaults_map`: globals first, so a
 /// project default replaces the global one of its name.
-async fn load_defaults(
+pub async fn load_defaults(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Map<String, Value>, SessionVariableError> {

@@ -25,6 +25,72 @@ pub enum SessionReference {
     Ambiguous(Vec<Uuid>),
 }
 
+impl SessionReference {
+    /// The session, or the text of Python's `ValueError` for `reference` in `project_id`.
+    pub(crate) fn or_python_error(
+        self,
+        reference: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Uuid, String> {
+        // Python prints the parsed number, without leading zeros.
+        let number = |digits: &str| match digits.trim_start_matches('0') {
+            "" => "0".to_owned(),
+            digits => digits.to_owned(),
+        };
+        let sequence = reference.strip_prefix('#').unwrap_or(reference);
+        Err(match self {
+            Self::Found(id) => return Ok(id),
+            Self::NotFound if reference.is_empty() => "Empty session reference".to_owned(),
+            Self::NotFound => match qualified(reference) {
+                Some((project, sequence)) => format!(
+                    "Session #{} not found in project '{project}'",
+                    number(sequence)
+                ),
+                None if is_digits(sequence) => format!(
+                    "Session #{} not found in project. #N refs are project-scoped; \
+                     address a session in another project as '<project>#N' \
+                     (project name or UUID) or by its full session UUID.",
+                    number(sequence)
+                ),
+                None => format!("Session '{reference}' not found"),
+            },
+            Self::UnknownProject(project) => {
+                format!("Cannot resolve session '{reference}': project '{project}' not found")
+            }
+            Self::ProjectRequired => format!(
+                "Cannot resolve session #{}: project context is required for #N lookups. \
+                 Pass a full UUID or ensure project context is set.",
+                number(sequence)
+            ),
+            Self::Ambiguous(ids) => {
+                let shown: Vec<_> = ids.iter().take(3).map(Uuid::to_string).collect();
+                let shown = shown.join(", ");
+                let uuid = python_uuid(reference).is_some();
+                if !uuid && ids.iter().all(|id| id.to_string().starts_with(reference)) {
+                    return Err(format!(
+                        "Ambiguous session '{reference}' matches: {shown}..."
+                    ));
+                }
+                let (kind, matched) = if uuid {
+                    ("reference", "external_id matches")
+                } else {
+                    ("prefix", "external_id prefix matches")
+                };
+                let scope = project_id.map_or_else(
+                    || "database".to_owned(),
+                    |project| format!("project {project}"),
+                );
+                let suffix = if ids.len() > 3 { "..." } else { "" };
+                format!(
+                    "Ambiguous session {kind} '{reference}' — {matched} {} sessions in {scope} \
+                     (ids: {shown}{suffix}). Pass the primary-key UUID to disambiguate.",
+                    ids.len()
+                )
+            }
+        })
+    }
+}
+
 /// Resolve `#N`, `<project>#N`, `N`, a UUID or a prefix to a session's primary
 /// key. `project_id` scopes `#N` lookups (and is required for them) and the
 /// external ID fallbacks; ID prefixes and qualified references ignore it.
@@ -153,7 +219,7 @@ fn like_prefix(prefix: &str) -> String {
 /// An active project by UUID, then by name, as Python's `_resolve_project_id`. The
 /// UUID lookup passes the reference as written, so a spelling Python's `uuid.UUID`
 /// takes and PostgreSQL's uuid input refuses is a failing statement, as in Python.
-async fn resolve_project(
+pub(crate) async fn resolve_project(
     tx: &Transaction<'_>,
     project_ref: &str,
 ) -> Result<Option<Uuid>, TransactionError> {

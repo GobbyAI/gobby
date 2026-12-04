@@ -1,13 +1,16 @@
 //! Session records and the Sessions route family.
 
+mod claim_hold;
 pub mod events;
 mod family;
+mod feedback;
 pub mod http;
 pub mod lineage;
 pub mod lookup;
 pub mod mcp;
 pub mod model;
 pub mod mutate;
+mod operator;
 pub mod ports;
 pub mod refs;
 pub mod register;

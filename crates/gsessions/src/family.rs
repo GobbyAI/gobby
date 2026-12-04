@@ -14,6 +14,7 @@ use crate::events::StatusEffects;
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
+use crate::ports::DefinitionCapabilities;
 
 /// Hands one op and its parameters to the Python worker. The daemon inserts it as a
 /// context extension.
@@ -78,6 +79,9 @@ fn publish_session_event(publisher: &dyn FramePublisher, effects: &StatusEffects
 pub trait SessionsHost: Clone + Send + Sync + 'static {
     /// `None` without a serve pool.
     fn session_services(&self) -> Option<SessionServices>;
+
+    /// The installed agent definitions, `None` without a serve pool.
+    fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>>;
 }
 
 /// Process-local binding, initialized by the family startup hook.

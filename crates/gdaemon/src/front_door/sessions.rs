@@ -6,10 +6,13 @@ use std::sync::Arc;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::SessionVariableError;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
-use gobby_sessions::ports::{ProjectScope, TaskRead, Worktree};
+use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, Worktree};
+use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
+use serde_json::Value;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -24,6 +27,55 @@ pub fn services() -> Option<&'static SessionServices> {
 impl SessionsHost for FrontDoorState {
     fn session_services(&self) -> Option<SessionServices> {
         SessionServices::from_context(&self.context)
+    }
+
+    fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>> {
+        let pool = self.context.serve_pool()?;
+        Some(Arc::new(InstalledDefinitions { pool }))
+    }
+}
+
+/// The agent definitions installed in the hub.
+struct InstalledDefinitions {
+    pool: Arc<Pool>,
+}
+
+impl DefinitionCapabilities for InstalledDefinitions {
+    /// A project's definition replaces the global one of its name, even when it is disabled.
+    /// Capabilities that are not a list of texts grant nothing.
+    fn holds<'a>(
+        &'a self,
+        session_id: Uuid,
+        capability: &'a str,
+    ) -> BoxFut<'a, Result<bool, DomainError>> {
+        Box::pin(async move {
+            let granted = self
+                .pool
+                .transaction(None, async |tx| -> Result<_, SessionVariableError> {
+                    let role = match stored_or_default(tx, session_id, "_agent_type").await? {
+                        Some(Value::String(role)) if !role.is_empty() => role,
+                        _ => return Ok(None),
+                    };
+                    let row = tx
+                        .query_opt(
+                            "SELECT d.enabled, d.definition_json -> 'capabilities'
+                             FROM agent_definitions d JOIN sessions s ON s.id = $1
+                             WHERE d.name = $2 AND d.deleted_at IS NULL
+                               AND (d.project_id = s.project_id OR d.project_id IS NULL)
+                             ORDER BY d.project_id IS NULL LIMIT 1",
+                            &[&session_id, &role],
+                        )
+                        .await?;
+                    Ok(row.filter(|row| row.get(0)).and_then(|row| row.get(1)))
+                })
+                .await
+                .map_err(DomainError::internal)?;
+            let Some(Value::Array(granted)) = granted else {
+                return Ok(false);
+            };
+            Ok(granted.iter().all(Value::is_string)
+                && granted.iter().any(|name| name == "*" || name == capability))
+        })
     }
 }
 

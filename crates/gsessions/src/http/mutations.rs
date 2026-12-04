@@ -33,18 +33,12 @@ use crate::register::{
 };
 use crate::terminal_kill;
 
-const PREFIX: &str = "/api/sessions/";
+pub(super) const PREFIX: &str = "/api/sessions/";
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Routes served here only to refuse a caller. Their other requests stay Python's until
 /// each route is ported.
-const REFUSALS: [&str; 5] = [
-    "release-composer",
-    "variables/get",
-    "variables/set",
-    "dirty-path-approvals",
-    "native-terminal-binding",
-];
+const REFUSALS: [&str; 2] = ["release-composer", "native-terminal-binding"];
 
 pub(super) fn router<S: SessionsHost>() -> Router<S> {
     let mut router = Router::new()
@@ -79,25 +73,18 @@ pub(super) fn claims(parts: &Parts) -> bool {
         "expire" => parts.method == Method::POST,
         "stop" => {
             [Method::POST, Method::GET, Method::DELETE].contains(&parts.method)
-                && refusal(admission::of(parts), action).is_some()
+                && refusal(admission::of(parts)).is_some()
         }
         _ => {
             parts.method == Method::POST
                 && REFUSALS.contains(&action)
-                && refusal(admission::of(parts), action).is_some()
+                && refusal(admission::of(parts)).is_some()
         }
     }
 }
 
 /// The refusal a route not served here yet gives this caller, if any.
-fn refusal(admission: &Admission, action: &str) -> Option<Response<Body>> {
-    // Agents reach the variables of their own session only. Python decides which session a
-    // reference names.
-    if matches!(admission, Admission::Admitted(Caller::Agent(_)))
-        && action.starts_with("variables/")
-    {
-        return None;
-    }
+fn refusal(admission: &Admission) -> Option<Response<Body>> {
     // Python admits a confined browser to reads only, through its own route list.
     if matches!(admission, Admission::Admitted(Caller::BrowserConfined(_))) {
         return None;
@@ -107,14 +94,8 @@ fn refusal(admission: &Admission, action: &str) -> Option<Response<Body>> {
 
 async fn refuse(request: Request) -> Response<Body> {
     let (parts, _) = request.into_parts();
-    parts
-        .uri
-        .path()
-        .strip_prefix(PREFIX)
-        .and_then(|rest| rest.split_once('/'))
-        .and_then(|(_, action)| refusal(admission::of(&parts), action))
-        // `claims` admits only refused requests to this handler.
-        .unwrap_or_else(internal_error)
+    // `claims` admits only refused requests to this handler.
+    refusal(admission::of(&parts)).unwrap_or_else(internal_error)
 }
 
 async fn retired_statusline(request: Request) -> Response<Body> {
@@ -125,7 +106,7 @@ async fn retired_statusline(request: Request) -> Response<Body> {
     }
 }
 
-fn unavailable() -> Response<Body> {
+pub(super) fn unavailable() -> Response<Body> {
     detail(
         StatusCode::SERVICE_UNAVAILABLE,
         "Session manager not available",
@@ -290,7 +271,7 @@ async fn register<S: SessionsHost>(State(host): State<S>, request: Request) -> R
     let Ok(bytes) = to_bytes(body, usize::MAX).await else {
         return internal_error();
     };
-    let body = match register_body_value(&parts.headers, &bytes)
+    let body = match body_value(&parts.headers, &bytes)
         .and_then(|body| validated_register_body(body).map_err(unprocessable))
     {
         Ok(body) => body,
@@ -483,7 +464,7 @@ async fn current_branch(directory: &Path) -> Option<String> {
 }
 
 /// FastAPI's answer to a request its models refuse.
-fn unprocessable(errors: Vec<Value>) -> (StatusCode, Value) {
+pub(super) fn unprocessable(errors: Vec<Value>) -> (StatusCode, Value) {
     (
         StatusCode::UNPROCESSABLE_ENTITY,
         json!({ "detail": errors }),
@@ -492,7 +473,7 @@ fn unprocessable(errors: Vec<Value>) -> (StatusCode, Value) {
 
 /// The value FastAPI hands to the model: the decoded JSON, the text itself when the content
 /// type is not JSON, or null for an empty body.
-fn register_body_value(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, (StatusCode, Value)> {
+pub(super) fn body_value(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, (StatusCode, Value)> {
     if bytes.is_empty() {
         return Ok(Value::Null);
     }
@@ -538,24 +519,65 @@ fn register_body_value(headers: &HeaderMap, bytes: &[u8]) -> Result<Value, (Stat
     })
 }
 
-/// The body as Python's `SessionRegisterRequest`, or FastAPI's list of errors.
-fn validated_register_body(body: Value) -> Result<Map<String, Value>, Vec<Value>> {
-    let error = |kind: &str, loc: Value, message: &str, input: &Value| json!({"type": kind, "loc": loc, "msg": message, "input": input});
-    let body = match body {
-        Value::Object(body) => body,
+/// One entry of FastAPI's error list.
+pub(super) fn error(kind: &str, loc: Value, message: &str, input: &Value) -> Value {
+    json!({"type": kind, "loc": loc, "msg": message, "input": input})
+}
+
+/// The fields of a body that a model reads, or FastAPI's list of errors.
+pub(super) fn body_fields(body: Value) -> Result<Map<String, Value>, Vec<Value>> {
+    match body {
+        Value::Object(body) => Ok(body),
         Value::Null => {
             let loc = json!(["body"]);
-            return Err(vec![error("missing", loc, "Field required", &Value::Null)]);
+            Err(vec![error("missing", loc, "Field required", &Value::Null)])
         }
-        other => {
-            return Err(vec![error(
-                "model_attributes_type",
-                json!(["body"]),
-                "Input should be a valid dictionary or object to extract fields from",
-                &other,
-            )]);
+        other => Err(vec![error(
+            "model_attributes_type",
+            json!(["body"]),
+            "Input should be a valid dictionary or object to extract fields from",
+            &other,
+        )]),
+    }
+}
+
+/// FastAPI's error for a text field, if it has one.
+pub(super) fn text_error(body: &Map<String, Value>, field: &str, required: bool) -> Option<Value> {
+    let loc = json!(["body", field]);
+    match body.get(field) {
+        None if required => {
+            let input = Value::Object(body.clone());
+            Some(error("missing", loc, "Field required", &input))
         }
+        None | Some(Value::String(_)) => None,
+        Some(Value::Null) if !required => None,
+        Some(other) => Some(error(
+            "string_type",
+            loc,
+            "Input should be a valid string",
+            other,
+        )),
+    }
+}
+
+/// FastAPI's error for a value that is no lax boolean, if it is none.
+pub(super) fn bool_error(field: &str, value: &Value) -> Option<Value> {
+    if lax_bool(value).is_some() {
+        return None;
+    }
+    let (kind, message) = match value {
+        Value::String(_) | Value::Number(_) => (
+            "bool_parsing",
+            "Input should be a valid boolean, unable to interpret input",
+        ),
+        _ => ("bool_type", "Input should be a valid boolean"),
     };
+    Some(error(kind, json!(["body", field]), message, value))
+}
+
+/// The body as Python's `SessionRegisterRequest`, or FastAPI's list of errors.
+fn validated_register_body(body: Value) -> Result<Map<String, Value>, Vec<Value>> {
+    let body = body_fields(body)?;
     let mut errors = Vec::new();
     for field in [
         "external_id",
@@ -568,41 +590,10 @@ fn validated_register_body(body: Value) -> Result<Map<String, Value>, Vec<Value>
         "git_branch",
         "cwd",
     ] {
-        let loc = json!(["body", field]);
-        match body.get(field) {
-            None if field == "external_id" => {
-                let input = Value::Object(body.clone());
-                errors.push(error("missing", loc, "Field required", &input));
-            }
-            None | Some(Value::String(_)) => {}
-            Some(Value::Null) if field != "external_id" => {}
-            Some(other) => {
-                errors.push(error(
-                    "string_type",
-                    loc,
-                    "Input should be a valid string",
-                    other,
-                ));
-            }
-        }
+        errors.extend(text_error(&body, field, field == "external_id"));
     }
-    if let Some(value) = body.get("sandbox_enabled").filter(|value| !value.is_null())
-        && lax_bool(value).is_none()
-    {
-        let (kind, message) = match value {
-            Value::String(_) | Value::Number(_) => (
-                "bool_parsing",
-                "Input should be a valid boolean, unable to interpret input",
-            ),
-            _ => ("bool_type", "Input should be a valid boolean"),
-        };
-        errors.push(error(
-            kind,
-            json!(["body", "sandbox_enabled"]),
-            message,
-            value,
-        ));
-    }
+    let sandbox = body.get("sandbox_enabled").filter(|value| !value.is_null());
+    errors.extend(sandbox.and_then(|value| bool_error("sandbox_enabled", value)));
     if errors.is_empty() {
         Ok(body)
     } else {
@@ -611,7 +602,7 @@ fn validated_register_body(body: Value) -> Result<Map<String, Value>, Vec<Value>
 }
 
 /// Pydantic's lax boolean.
-fn lax_bool(value: &Value) -> Option<bool> {
+pub(super) fn lax_bool(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(flag) => Some(*flag),
         Value::Number(number) => match number.as_f64() {
