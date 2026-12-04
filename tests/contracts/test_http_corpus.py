@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -10,9 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psutil
 import pytest
 
 from gobby.runtime_grants.handshake import encode_grant_header
+from gobby.worker.channel import WORKER_MARKER_ENV
 from scripts.parity_waivers import (
     DIFF,
     NATIVE_EXTENSION,
@@ -38,6 +41,18 @@ RECORD_ENV = "GOBBY_RECORD_HTTP_CONTRACTS"
 # A deployment token is 16 hex digits; a repeated digit keeps secret scanners quiet.
 SYNTHETIC_DEPLOYMENT_TOKEN = "f" * 16
 PYTHON_CASES = http_corpus.load_cases()
+# The object Rust mode adds to the recorded health body (docs/contracts/worker-protocol.md, the
+# admission report).
+RUST_MODE_HEALTH = {
+    "admission": {
+        "generation": 1,
+        "state": "open",
+        "failing_slot": None,
+        "incomplete_generations": 0,
+        "opened_worker_live": True,
+    },
+    "degraded": [],
+}
 
 
 @pytest.fixture
@@ -66,6 +81,26 @@ def e2e_pre_daemon_setup(postgres_db: Any, postgres_schema: str) -> None:
         (TEST_USER_ID, TEST_USER_EMAIL, TEST_USER_NAME, TEST_USER_PASSWORD_HASH),
     )
     _seed_identity_rows(postgres_db, E2E_MACHINE_ID, TEST_USER_ID)
+
+
+def _runs_rust_runner(harness: BoundaryHarness) -> bool:
+    """Whether gdaemon marked the worker it started, which it does only in Rust mode.
+
+    The worker is the one child that runs the fixture's backend command. An absent, ambiguous or
+    unreadable worker fails the test, so an unknown mode never counts as Python mode.
+    """
+    backend = json.loads(harness.daemon.env["GOBBY_BACKEND_COMMAND"])
+    workers = []
+    for child in psutil.Process(harness.daemon.process.pid).children():
+        # A child that ends during the scan is not the worker, or the count below fails.
+        with contextlib.suppress(psutil.NoSuchProcess):
+            if child.cmdline()[1:] == backend[1:]:
+                workers.append(child)
+    assert len(workers) == 1, f"expected one worker, found {len(workers)}"
+    environment = workers[0].environ()
+    # gdaemon sets this one in both modes, so its absence means the environment was not readable.
+    assert "GOBBY_SUPERVISOR_FD" in environment, "the worker's environment is not readable"
+    return WORKER_MARKER_ENV in environment
 
 
 def _credentials(harness: BoundaryHarness) -> dict[str, dict[str, str]]:
@@ -374,6 +409,11 @@ def test_case_replays_equal(boundary: BoundaryHarness) -> None:
             result, actual = http_corpus.replay_case(
                 client, case, waivers=waivers, **_credentials(boundary)
             )
+            if case["name"] == "health_ok" and _runs_rust_runner(boundary):
+                # Compared as JSON text, because Python's == takes 1 and 1.0 for true.
+                added = json.dumps(actual["body"].pop("gdaemon", None), sort_keys=True)
+                assert added == json.dumps(RUST_MODE_HEALTH, sort_keys=True)
+                result = http_corpus.classify_replay(http_corpus.replay_view(case), actual, waivers)
             assert result.outcome in (PASSED, WAIVED), case["name"]
             if result.outcome == WAIVED:
                 assert result.waiver and result.decision, case["name"]

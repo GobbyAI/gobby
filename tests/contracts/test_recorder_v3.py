@@ -34,7 +34,7 @@ from gobby.config.bootstrap import load_bootstrap
 from gobby.runtime_grants.handshake import decode_grant_header, encode_grant_header
 from gobby.runtime_grants.schema import GrantBundle
 from gobby.utils.daemon_url import resolve_daemon_url
-from scripts.parity_waivers import PASSED
+from scripts.parity_waivers import DIFF, PASSED
 from tests.contracts import (
     corpus_v3,
     http_corpus,
@@ -1377,6 +1377,35 @@ def test_the_shutdown_marker_is_captured_only_when_the_request_wrote_it(tmp_path
     assert recorder_admin.marker_captures(tmp_path, before) == [marker]
     written = recorder_admin.marker_digest(tmp_path)
     assert recorder_admin.marker_captures(tmp_path, written) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("written_at", "outcome"), [(2, PASSED), (None, DIFF)])
+def test_a_recorded_shutdown_marker_is_waited_for_and_one_that_never_comes_fails_the_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written_at: int | None, outcome: str
+) -> None:
+    """gdaemon writes the marker just after it answers, so a replay waits for a recorded one."""
+    case = json.loads((corpus_v3.V3_DIR / "admin_shutdown_ok.json").read_text())
+    (marker,) = case["side_effects"][0]["recorded"]
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if len(slept) == written_at:
+            (tmp_path / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text(json.dumps(marker))
+
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=sleep)
+    monkeypatch.setattr(recorder_admin, "time", clock)
+
+    captures = recorder_admin.marker_captures(tmp_path, None, expected=True)
+
+    observed = {"db_delta": [], "side_effects": [captures]}
+    result = http_corpus.classify_replay(case, case["response"], {}, observed=observed)
+    assert result.outcome == outcome
+    waited = recorder_admin.PROTECTED_RUN_WAIT_SECONDS
+    if written_at is not None:
+        waited = written_at * recorder_admin.POLL_SECONDS
+    assert sum(slept) == waited
 
 
 @pytest.mark.unit
