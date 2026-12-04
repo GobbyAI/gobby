@@ -631,19 +631,26 @@ mod detach {
                     let ceiling = cut_at(t0) + MARGIN + setup.allowance;
                     open_late(&probe, ceiling);
                     // A lease attempt connects afresh, and one poll of that connect holds its
-                    // thread for tens of milliseconds. The supervisor runs on this task's
-                    // thread, so the attempts run on a runtime worker instead, where they cannot
-                    // delay the supervisor's T1 timer.
+                    // thread for tens of milliseconds. One blocked worker can keep a runtime's
+                    // timers from firing however many workers it has, so the attempts run on a
+                    // thread and a runtime of their own, where they cannot delay the supervisor's
+                    // T1 timer.
                     let held = Arc::clone(&probe);
-                    let (released_while_held, _standby) = tokio::spawn(async move {
-                        let mut released = false;
-                        while !released && Instant::now() < ceiling {
-                            released = standby.try_acquire().await.unwrap_or(false);
-                            if !released {
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+                    let observer = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("the observer's runtime");
+                    let released_while_held = tokio::task::spawn_blocking(move || {
+                        observer.block_on(async {
+                            let mut released = false;
+                            while !released && Instant::now() < ceiling {
+                                released = standby.try_acquire().await.unwrap_or(false);
+                                if !released {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
                             }
-                        }
-                        (released && !held.gate.is_open(), standby)
+                            released && !held.gate.is_open()
+                        })
                     })
                     .await
                     .expect("the standby lease observer runs to its end");
