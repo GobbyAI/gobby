@@ -466,7 +466,16 @@ async def _fetch_embeddings(
         RateLimitError,
     )
 
-    client = AsyncOpenAI(base_url=provider.api_base, api_key=provider.api_key)
+    # HTTPX loads the TLS trust store synchronously when the SDK creates its transports.
+    setup = asyncio.create_task(
+        asyncio.to_thread(AsyncOpenAI, base_url=provider.api_base, api_key=provider.api_key)
+    )
+    try:
+        client = await asyncio.shield(setup)
+    except asyncio.CancelledError:
+        client = await setup
+        await client.close()
+        raise
 
     try:
         last_error: Exception | None = None

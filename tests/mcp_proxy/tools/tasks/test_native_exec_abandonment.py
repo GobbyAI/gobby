@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -243,6 +243,51 @@ def test_successful_native_post_does_not_read_rollout(
     read.assert_not_called()
     bindings.complete(post)
     assert not bindings.is_abandoned(post)
+
+
+def test_pending_call_decodes_only_appended_rollout_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = tmp_path / "rollout.jsonl"
+    unrelated = json.dumps({"type": "event_msg", "payload": {"message": "unrelated"}}) + "\n"
+    transcript.write_text(unrelated * 20)
+    decode = Mock(wraps=json.loads)
+    monkeypatch.setattr(json, "loads", decode)
+    assert not failed_native_outer_calls(str(transcript), {"pending"})
+    decode.reset_mock()
+    with transcript.open("a") as stream:
+        stream.write(unrelated)
+    assert not failed_native_outer_calls(str(transcript), {"pending"})
+    assert decode.call_count == 1
+
+
+def test_warm_failure_proof_tracks_rewrites_new_candidates_and_duplicate_receipts(
+    tmp_path: Path,
+) -> None:
+    transcript = tmp_path / "rollout.jsonl"
+    output = [
+        {"type": "input_text", "text": "Script failed\nWall time 0.1 seconds\nOutput:\n"},
+        {"type": "input_text", "text": "Script error:\nexec_command failed: CreateProcess"},
+    ]
+
+    def receipt(call_id: str) -> str:
+        payload = {"type": "custom_tool_call_output", "call_id": call_id, "output": output}
+        return json.dumps({"type": "response_item", "payload": payload}) + "\n"
+
+    path = str(transcript)
+    transcript.write_text(receipt("one") + receipt("two"))
+    assert failed_native_outer_calls(path, {"one"}) == {"one"}
+    with patch.object(json, "loads", wraps=json.loads) as decode:
+        assert failed_native_outer_calls(path, {"one", "two"}) == {"one", "two"}
+        decode.assert_not_called()
+    with transcript.open("a") as stream:
+        stream.write(receipt("one").rstrip("\n"))
+    assert not failed_native_outer_calls(path, {"one", "two"})
+    with transcript.open("a") as stream:
+        stream.write("\n")
+    assert failed_native_outer_calls(path, {"one", "two"}) == {"two"}
+    transcript.write_text(receipt("one") + receipt("one") + receipt("one"))
+    assert not failed_native_outer_calls(path, {"one", "two"})
 
 
 def test_nested_rollout_is_not_abandonment_evidence(tmp_path: Path) -> None:

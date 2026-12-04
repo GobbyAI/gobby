@@ -21,6 +21,7 @@ from gobby.deployment import deployment_token
 from gobby.storage import schema_contract
 from gobby.storage.concurrency import BOOTSTRAP_POOL_SIZE, PostgresCapacity
 from gobby.storage.hub import postgres_pool as _postgres_pool
+from gobby.storage.hub import write_fence as _write_fence
 from gobby.storage.hub._ambient import ambient_transaction
 from gobby.storage.hub.protocol import (
     AgentCapAdmission as AgentCapAdmission,
@@ -79,6 +80,11 @@ class PostgresHubDatabase:
         # and tool transactions outlive a backend swap independently of its owner.
         prefix = "gobby-hub" if lifecycle == "runner" else "gobby-client"
         self._application_name = f"{prefix}-{self._deployment_token}-{uuid.uuid4().hex[:8]}"
+        # A runner pool takes the worker's launch epoch now, before any connection opens,
+        # and keeps it for its whole life. Unarmed, it stays None and sends nothing extra.
+        self._write_fence = (
+            _write_fence.runner_fence(self._deployment_token) if lifecycle == "runner" else None
+        )
         runtime_check = None
         if runtime_role is not None:
             runtime_check = partial(
@@ -124,6 +130,11 @@ class PostgresHubDatabase:
     def application_name(self) -> str:
         """Return this lifecycle's unique hub-backend marker."""
         return self._application_name
+
+    @property
+    def write_fence(self) -> _write_fence.WriteFence | None:
+        """The predecessor write fence this pool's transactions run, or None when dormant."""
+        return getattr(self, "_write_fence", None)
 
     async def open_runtime_async_connection(self) -> psycopg.AsyncConnection[Any]:
         """Open a pool-exempt autocommit connection under the daemon runtime role."""
@@ -265,12 +276,35 @@ class PostgresHubDatabase:
         """Open a transaction with server-enforced local operation bounds."""
         if statement_timeout_ms <= 0 or lock_timeout_ms <= 0:
             raise ValueError("Transaction bounds must be positive milliseconds")
-        with self.transaction() as txn:
-            if repeatable_read_read_only:
-                txn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            native = cast(_postgres_pool._PostgresTransaction, txn)
-            with native._deadline.bounds(statement_timeout_ms, lock_timeout_ms):
-                yield txn
+        if repeatable_read_read_only:
+            self._refuse_nested_snapshot()
+        if ambient_transaction(self) is not None:
+            with self.transaction() as txn:
+                native = cast(_postgres_pool._PostgresTransaction, txn)
+                with native._deadline.bounds(statement_timeout_ms, lock_timeout_ms):
+                    yield txn
+            return
+
+        # A new transaction sets its characteristics and bounds before the fence prelude,
+        # so the prelude's lock wait is bounded too.
+        opener = partial(
+            self._native_transaction,
+            read_only_snapshot=repeatable_read_read_only,
+            bounds=(statement_timeout_ms, lock_timeout_ms),
+        )
+        with _postgres_pool.transaction(self, opener, immediate=True) as txn:
+            yield txn
+
+    @contextmanager
+    def read_only_snapshot(self) -> Iterator[Transaction]:
+        self._refuse_nested_snapshot()
+        opener = partial(self._native_transaction, read_only_snapshot=True)
+        with _postgres_pool.transaction(self, opener, immediate=True) as txn:
+            yield txn
+
+    def _refuse_nested_snapshot(self) -> None:
+        if ambient_transaction(self) is not None:
+            raise RuntimeError("a read-only snapshot cannot join an open transaction")
 
     @contextmanager
     def transaction_immediate(self, lock: LockTarget) -> Iterator[Transaction]:
@@ -303,11 +337,14 @@ class PostgresHubDatabase:
         *,
         immediate: bool,
         lock: LockTarget | None,
+        read_only_snapshot: bool = False,
+        bounds: tuple[int, int] | None = None,
     ) -> Iterator[Transaction]:
-        with _postgres_pool.native_transaction(
-            self._transaction_context,
-            immediate=immediate,
-            lock=lock,
+        with self._transaction_context(
+            is_immediate=immediate,
+            initial_lock=lock,
+            read_only_snapshot=read_only_snapshot,
+            bounds=bounds,
         ) as txn:
             yield txn
 
@@ -317,12 +354,17 @@ class PostgresHubDatabase:
         *,
         is_immediate: bool,
         initial_lock: LockTarget | None = None,
+        read_only_snapshot: bool = False,
+        bounds: tuple[int, int] | None = None,
     ) -> Iterator[Transaction]:
         with _postgres_pool.transaction_context(
             self.open,
             self._pool_connection,
             is_immediate=is_immediate,
             initial_lock=initial_lock,
+            fence=self.write_fence,
+            read_only_snapshot=read_only_snapshot,
+            bounds=bounds,
         ) as txn:
             yield txn
 
@@ -384,9 +426,15 @@ class PostgresHubDatabase:
     ) -> Cursor | None:
         """Run a lone read in autocommit, or return None when it needs a transaction.
 
-        Reads inside an ambient transaction must see its uncommitted writes.
+        Reads inside an ambient transaction must see its uncommitted writes. An armed
+        pool has no fast path: a lone SELECT can call a function that writes, so it
+        takes the guarded transaction.
         """
-        if ambient_transaction(self) is not None or not _postgres_pool.is_autocommit_read(sql):
+        if (
+            self.write_fence is not None
+            or ambient_transaction(self) is not None
+            or not _postgres_pool.is_autocommit_read(sql)
+        ):
             return None
         return _postgres_pool.autocommit_read(self.open, self._pool_connection, sql, params)
 

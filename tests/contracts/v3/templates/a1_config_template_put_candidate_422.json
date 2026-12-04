@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_template_put_candidate_422",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/config/template",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "content": "code_index:\n  enabled: synthetic-not-bool\n"
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

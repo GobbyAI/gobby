@@ -914,6 +914,14 @@ class TestGrokCurrentHookContract:
 
         assert result == {"continue": True}
 
+    def test_pre_tool_use_permission_deny_reaches_native_gate(self) -> None:
+        result = GrokAdapter().translate_from_hook_response(
+            HookResponse(decision="allow", permission_decision="deny", reason="Policy refusal"),
+            hook_type="pre_tool_use",
+        )
+        assert result.get("decision") == "deny"
+        assert result["reason"] == "Policy refusal"
+
     def test_pre_tool_use_deny_omits_context_and_updated_input(self) -> None:
         result = GrokAdapter().translate_from_hook_response(
             HookResponse(

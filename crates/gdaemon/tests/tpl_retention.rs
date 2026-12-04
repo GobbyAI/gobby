@@ -1,5 +1,6 @@
 //! TPL retention registration and isolated database behavior.
 
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeEntry};
 use gobby_daemon::periodic::{NativeOutcome, NativeStop, SegmentSpec, steps};
 use tokio::sync::watch;
@@ -10,6 +11,14 @@ use crate::fixture_database;
 const GROUP: &str = "session-expire";
 const PURGE: &str = "soft-deleted-definition-purge";
 const SURVIVORS: &[&str] = &["synth-live", "synth-young"];
+const ALL_ROWS: &[&str] = &[
+    "synth-live",
+    "synth-old",
+    "synth-project-old",
+    "synth-young",
+];
+const DEPLOYMENT: &str = "retention-fixture-deployment";
+const EPOCH: i64 = 2;
 const DOMAINS: [&str; 5] = [
     "rules",
     "agents",
@@ -85,6 +94,14 @@ fn tpl_retention_binds_once_on_native_hub_and_preserves_python_fallback() {
 
 async fn seed(client: &Client) {
     client
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, $2, 'fixture-signing-placeholder')",
+            &[&DEPLOYMENT, &EPOCH],
+        )
+        .await
+        .unwrap();
+    client
         .batch_execute(
             "INSERT INTO projects (id, name)
          VALUES ('039b96c9-9301-4e96-b044-5b1f5ced210f', 'retention fixture project');
@@ -117,7 +134,7 @@ async fn revisions(client: &Client) -> Vec<i64> {
     ).await.unwrap().into_iter().map(|row| row.get(0)).collect()
 }
 
-async fn assert_survivors(client: &Client, rules: &[&str]) {
+async fn assert_remaining(client: &Client, rules: &[&str], other: &[&str]) {
     let row = client.query_one(
         "SELECT ARRAY(SELECT name FROM rule_definitions WHERE name LIKE 'synth-%' ORDER BY name),
                 ARRAY(SELECT name FROM agent_definitions WHERE name LIKE 'synth-%' ORDER BY name),
@@ -129,12 +146,13 @@ async fn assert_survivors(client: &Client, rules: &[&str]) {
     ).await.unwrap();
     assert_eq!(row.get::<_, Vec<String>>(0), rules, "rules");
     for (index, domain) in DOMAINS.iter().enumerate().skip(1) {
-        assert_eq!(row.get::<_, Vec<String>>(index), SURVIVORS, "{domain}");
+        assert_eq!(row.get::<_, Vec<String>>(index), other, "{domain}");
     }
 }
 
-async fn purge(database_url: &str) -> NativeOutcome {
-    let native = (entry().construct)(database_url)
+async fn purge(database_url: &str, epoch: i64) -> NativeOutcome {
+    let fence = WriteFence::new(DEPLOYMENT, epoch);
+    let native = (entry().construct)(database_url, Some(&fence))
         .expect("construct retention against the isolated database");
     let (_stop, receiver) = watch::channel(false);
     native.run(NativeStop(receiver)).await
@@ -157,9 +175,9 @@ async fn tpl_retention_purges_only_expired_rows_and_touches_changed_revisions_on
     ).await.unwrap().get(0);
     assert_eq!(old_children.len(), 2);
 
-    let outcome = purge(database.url()).await;
+    let outcome = purge(database.url(), EPOCH).await;
     assert!(outcome.ok, "{:?}", outcome.error);
-    assert_survivors(&client, SURVIVORS).await;
+    assert_remaining(&client, SURVIVORS, SURVIVORS).await;
     let old_child_exists: bool = client
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM agent_step_workflows WHERE id::text = ANY($1::text[]))",
@@ -172,7 +190,7 @@ async fn tpl_retention_purges_only_expired_rows_and_touches_changed_revisions_on
     let after = revisions(&client).await;
     assert_eq!(after, before.into_iter().map(|n| n + 1).collect::<Vec<_>>());
 
-    assert!(purge(database.url()).await.ok);
+    assert!(purge(database.url(), EPOCH).await.ok);
     assert_eq!(revisions(&client).await, after);
     drop(client);
     task.await.unwrap().unwrap();
@@ -194,21 +212,12 @@ async fn tpl_retention_keeps_processing_definitions_after_one_kind_fails() {
     ).await.unwrap();
     let before = revisions(&client).await;
 
-    let outcome = purge(database.url()).await;
+    let outcome = purge(database.url(), EPOCH).await;
     assert!(
         outcome.ok,
         "a single kind's failure leaves the periodic step successful"
     );
-    assert_survivors(
-        &client,
-        &[
-            "synth-live",
-            "synth-old",
-            "synth-project-old",
-            "synth-young",
-        ],
-    )
-    .await;
+    assert_remaining(&client, ALL_ROWS, SURVIVORS).await;
     let after = revisions(&client).await;
     assert_eq!(after[0], before[0]);
     assert_eq!(
@@ -240,12 +249,35 @@ async fn tpl_retention_leaves_the_step_revision_when_expired_agents_have_no_chil
     assert_eq!(detached, 2);
     let before = revisions(&client).await;
 
-    let outcome = purge(database.url()).await;
+    let outcome = purge(database.url(), EPOCH).await;
     assert!(outcome.ok, "{:?}", outcome.error);
-    assert_survivors(&client, SURVIVORS).await;
+    assert_remaining(&client, SURVIVORS, SURVIVORS).await;
     let after = revisions(&client).await;
     assert_eq!(after[1], before[1] + 1, "the agent revision advanced");
     assert_eq!(after[2], before[2], "no child was purged");
+    drop(client);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tpl_retention_stale_lease_leaves_all_kinds_and_revisions_intact() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        .await
+        .unwrap();
+    let task = tokio::spawn(connection);
+    seed(&client).await;
+    let before = revisions(&client).await;
+
+    let outcome = purge(database.url(), EPOCH - 1).await;
+    assert!(
+        outcome.ok,
+        "a fence refusal leaves the periodic step successful"
+    );
+    assert_remaining(&client, ALL_ROWS, ALL_ROWS).await;
+    assert_eq!(revisions(&client).await, before);
     drop(client);
     task.await.unwrap().unwrap();
 }
