@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use gobby_core::write_fence::WriteFence;
 
+use crate::periodic::agent_monitor;
 use crate::periodic::registry::NativeStep;
+use crate::periodic::runtime_rotation::{self, ROTATION_STEP};
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 
 /// What a lease gives each native step's constructor.
@@ -40,10 +42,19 @@ fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
 }
 
 /// Every native step, in the order they bind.
-pub static NATIVE_STEPS: &[NativeEntry] = &[NativeEntry {
-    step: SWEEP_STEP,
-    group: SWEEP_GROUP,
-    family: None,
-    hub_only: false,
-    construct: sweep_step,
-}];
+pub static NATIVE_STEPS: &[NativeEntry] = &[
+    NativeEntry {
+        step: SWEEP_STEP,
+        group: SWEEP_GROUP,
+        family: None,
+        hub_only: false,
+        construct: sweep_step,
+    },
+    NativeEntry {
+        step: ROTATION_STEP,
+        group: agent_monitor::GROUP,
+        family: Some("runtime"),
+        hub_only: false,
+        construct: runtime_rotation::step,
+    },
+];

@@ -240,7 +240,7 @@ impl BindingState {
 }
 
 /// The hub failure Python lets escape as the driver's error; an outage stays an outage.
-fn hub_failure(failure: impl Into<Failure>) -> RotationError {
+pub(super) fn hub_failure(failure: impl Into<Failure>) -> RotationError {
     RotationError::Credential(failure.into().into_issuance())
 }
 

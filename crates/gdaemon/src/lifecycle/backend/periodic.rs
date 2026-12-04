@@ -148,8 +148,7 @@ fn daemon_lease(
         entries,
         &NativeContext {
             database_url: &database_url,
-            // Not carried yet.
-            home: Path::new(""),
+            home,
             fence,
         },
         native_families,

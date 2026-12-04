@@ -9,6 +9,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use gobby_core::postgres_pool::FenceCapture;
+
 use super::credential::{CredentialError, ManagedCredential, ManagedCredentials};
 use super::rotation::{GrantSigning, NoProbe, ReuseRequest, RotationContext, RotationError};
 
@@ -62,11 +64,12 @@ pub async fn issue_managed_with_retry(
     .await
 }
 
-/// Runs an issuance on its own task, which the returned future only awaits.
+/// Runs an issuance on its own task, which the returned future only awaits. The task keeps the
+/// write fence its request was admitted under.
 pub(super) async fn detached<T: Send + 'static>(
     issuance: impl Future<Output = Result<T, RotationError>> + Send + 'static,
 ) -> Result<T, RotationError> {
-    match tokio::spawn(issuance).await {
+    match tokio::spawn(FenceCapture::carry(issuance)).await {
         Ok(outcome) => outcome,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         // Only a runtime shutting down cancels the task; nothing is left to answer.

@@ -442,7 +442,7 @@ async fn issue_for_agent(
 }
 
 /// `<gobby home>/runtime/managed-executions` (runner_init/storage.py:218-222).
-fn managed_runtime_root(home: &Path) -> PathBuf {
+pub(crate) fn managed_runtime_root(home: &Path) -> PathBuf {
     home.join("runtime").join("managed-executions")
 }
 
@@ -759,7 +759,7 @@ fn interactive_dsn(
 
 /// The hub conninfo the interactive DSN is built from. The handshake parses it before
 /// issuing a principal, so a URL libpq would refuse leaves no principal behind.
-fn hub_conninfo(database_url: &str) -> Result<Conninfo, Box<Response<Body>>> {
+pub(crate) fn hub_conninfo(database_url: &str) -> Result<Conninfo, Box<Response<Body>>> {
     let mut conninfo = Conninfo::from_url(database_url).map_err(internal)?;
     with_utc_session_timezone(&mut conninfo);
     Ok(conninfo.reparsed())
