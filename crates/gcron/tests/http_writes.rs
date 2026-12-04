@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use http::{Case, family, send};
+use http::{Case, family, request, send};
 
 async fn snapshot(db: &TestDb) -> Result<Value> {
     Ok(db
@@ -116,6 +116,161 @@ async fn create_job_matches_python() -> Result<()> {
                 StatusCode::INTERNAL_SERVER_ERROR
             ]
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_create_scalar_inputs() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let personal: Uuid = gobby_core::project::PERSONAL_PROJECT_ID.parse()?;
+    db.client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, '_personal') ON CONFLICT (id) DO NOTHING",
+            &[&personal],
+        )
+        .await?;
+    let native = family(&db)?;
+    for (name, schedule, field, value, expected) in [
+        (
+            "date-only",
+            "once",
+            "run_at",
+            json!("2099-01-01"),
+            json!("2099-01-01T00:00:00+00:00"),
+        ),
+        (
+            "minute-precision",
+            "once",
+            "run_at",
+            json!("2099-01-01T10:00"),
+            json!("2099-01-01T10:00:00+00:00"),
+        ),
+        (
+            "quoted-interval",
+            "interval",
+            "interval_seconds",
+            json!("300"),
+            json!(300),
+        ),
+        (
+            "integral-float",
+            "interval",
+            "interval_seconds",
+            json!(300.0),
+            json!(300),
+        ),
+    ] {
+        let mut input = json!({
+            "name": name, "project_id": "", "schedule_type": schedule,
+            "action_type": "pipeline", "timezone": "UTC",
+        });
+        input[field] = value;
+        let reply = send(
+            &native,
+            request(
+                Method::POST,
+                "/api/cron/jobs",
+                &input,
+                Some(Caller::BreakGlass),
+            )?,
+        )
+        .await?;
+        let body = reply.json()?;
+        assert_eq!(reply.status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(body["job"]["project_id"], personal.to_string());
+        assert_eq!(body["job"][field], expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_create_past_once_and_reviewed_error_differences() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("get_existing")?;
+    case.seed(&db).await?;
+    let native = family(&db)?;
+    let before = snapshot(&db).await?;
+    for (time, detail) in [
+        (
+            "2000-01-01T00:00:00+00:00",
+            "enabled cron job requires a valid future schedule",
+        ),
+        ("not-a-date", "Invalid cron job field"),
+    ] {
+        let input = json!({
+            "name": "rejected", "project_id": case.project.to_string(), "schedule_type": "once",
+            "action_type": "pipeline", "run_at": time,
+        });
+        let reply = send(
+            &native,
+            request(
+                Method::POST,
+                "/api/cron/jobs",
+                &input,
+                Some(Caller::BreakGlass),
+            )?,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.json()?, json!({"detail": detail}));
+    }
+    check_unchanged(&db, &before).await?;
+    let target = case.request()?.uri().path().to_owned();
+    let occupied = Uuid::new_v4();
+    support::seed_job(
+        &db.client,
+        occupied,
+        case.project,
+        "occupied",
+        false,
+        support::fixed_now(),
+    )
+    .await?;
+    let collision_before = snapshot(&db).await?;
+    let reply = send(
+        &native,
+        request(
+            Method::PATCH,
+            &target,
+            &json!({"name": "occupied"}),
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(
+        reply.json()?,
+        json!({"detail": "Cron job name already exists"})
+    );
+    check_unchanged(&db, &collision_before).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_patch_scalar_inputs() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("get_existing")?;
+    case.seed(&db).await?;
+    let native = family(&db)?;
+    let target = case.request()?.uri().path().to_owned();
+    for enabled in [json!("true"), json!(1)] {
+        let body =
+            json!({"enabled": enabled, "schedule_type": "interval", "interval_seconds": "300"});
+        let reply = send(
+            &native,
+            request(Method::PATCH, &target, &body, Some(Caller::BreakGlass))?,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.json()?["job"]["enabled"], true);
+        assert_eq!(reply.json()?["job"]["interval_seconds"], 300);
     }
     Ok(())
 }

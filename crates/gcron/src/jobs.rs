@@ -1,7 +1,7 @@
 mod deletion;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
 use serde::Deserialize;
@@ -19,6 +19,8 @@ use self::deletion::{delete_locked_jobs, delete_selected_jobs};
 const MIN_INTERVAL_SECONDS: i64 = 60;
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
+pub(crate) const FUTURE_SCHEDULE_REQUIRED: &str =
+    "Enabled cron job requires a valid future schedule";
 pub(crate) const REMOVED_NAMES: &[&str] = &[
     "gobby:dispatcher",
     "gobby:pipeline-heartbeat",
@@ -544,11 +546,27 @@ pub(crate) fn parse_patch_time(value: &Value) -> Result<Option<DateTime<Utc>>, D
     if let Ok(time) = DateTime::parse_from_rfc3339(&raw) {
         return Ok(Some(time.to_utc()));
     }
-    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+    if let Some(time) = ["%Y-%m-%dT%H:%M%:z", "%Y-%m-%d %H:%M%:z"]
         .into_iter()
-        .find_map(|format| NaiveDateTime::parse_from_str(&raw, format).ok())
-        .map(|time| Some(time.and_utc()))
-        .ok_or_else(|| invalid_field("Invalid cron job field", "run_at"))
+        .find_map(|format| DateTime::parse_from_str(&raw, format).ok())
+    {
+        return Ok(Some(time.to_utc()));
+    }
+    [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ]
+    .into_iter()
+    .find_map(|format| NaiveDateTime::parse_from_str(&raw, format).ok())
+    .or_else(|| {
+        NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
+            .ok()
+            .map(|date| date.and_time(NaiveTime::MIN))
+    })
+    .map(|time| Some(time.and_utc()))
+    .ok_or_else(|| invalid_field("Invalid cron job field", "run_at"))
 }
 
 fn normalize_interval(job: &mut CronJob) -> bool {
@@ -627,9 +645,7 @@ fn require_future_if_enabled(
     next: Option<DateTime<Utc>>,
 ) -> Result<(), DomainError> {
     if job.enabled && next.is_none() {
-        return Err(validation(
-            "Enabled cron job requires a valid future schedule",
-        ));
+        return Err(validation(FUTURE_SCHEDULE_REQUIRED));
     }
     Ok(())
 }

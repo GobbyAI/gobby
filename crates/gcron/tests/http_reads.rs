@@ -195,6 +195,61 @@ fn sort_jobs(jobs: &mut [Value]) {
 }
 
 #[tokio::test]
+async fn legacy_list_ignores_empty_project_selector() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("get_existing")?;
+    case.seed(&db).await?;
+    let native = family(&db)?;
+    let unfiltered = send(
+        &native,
+        request(
+            Method::GET,
+            "/api/cron/jobs",
+            &Value::Null,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    let empty = send(
+        &native,
+        request(
+            Method::GET,
+            "/api/cron/jobs?project_id=",
+            &Value::Null,
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.json()?, unfiltered.json()?);
+    assert_eq!(empty.json()?["count"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_get_routes_reject_head() -> Result<()> {
+    let native = CronFamily::default();
+    for path in [
+        "/api/cron/jobs",
+        "/api/cron/jobs/job",
+        "/api/cron/jobs/job/runs",
+        "/api/cron/runs/run",
+    ] {
+        let reply = send(
+            &native,
+            request(Method::HEAD, path, &Value::Null, Some(Caller::BreakGlass))?,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(reply.headers["allow"], "GET");
+        assert!(reply.bytes.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_job_matches_python() -> Result<()> {
     let statuses = recorded_responses(&["get_existing", "get_missing", "get_malformed_id"]).await?;
     if !statuses.is_empty() {

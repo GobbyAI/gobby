@@ -46,6 +46,12 @@ pub async fn call_with_runtime(
     runtime: Runtime<'_>,
 ) -> Result<Value, DomainError> {
     let scoped_caller = effective_caller(caller);
+    if matches!(scoped_caller, Caller::BrowserConfined(_)) {
+        return Err(DomainError::new(
+            Class::Forbidden,
+            "Confined browser credentials cannot use Cron tools",
+        ));
+    }
     let agent = matches!(scoped_caller, Caller::Agent(_));
     if let Caller::Agent(claims) = scoped_caller
         && Uuid::parse_str(&claims.project_id).ok() != Some(project)

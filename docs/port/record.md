@@ -6685,6 +6685,15 @@ The exception covers the deletions and the rewrites they required, with no other
 - Native cron sends named actions through short R4 worker exchanges. Long effects use the existing Python owners and action timeout. Pipeline creation, the cron link and the execution's admission to R3 recovery commit in one hub transaction. The worker starts the pipeline after cron commits the dispatched state. On an ambiguous reply, cron reads the exact durable child or feedback UUID. A lost agent reply keeps the claim tracked until the replacement worker generation. The owner-local sweep links or holds the exact durable agent identity, and the overlap policy checks held identities while their children are active. The Python timeout owner and Rust timeout delivery test read the same wire fixture, `tests/fixtures/cron_pipeline_failure.json`, per coordinator ruling `0808e284-6f4d-4b86-8319-57f1dfe229a5`.
 - C7 differences approved in coordinator ruling `653b5efe-c3a2-4471-bd54-25656fc32199`. Native cron names an unregistered handler in the failure and omits Python's live `Available: [...]` registry diagnostic. If an ordinary handler loses its worker while the scheduler lease stays active, the next successful owner-local sweep marks the run as a failed orphan after the tracked task ends. Python's startup reconciliation after worker replacement interrupts and requeues it. Native startup lease recovery still follows C9.
 - The shared front door compares the proxied and native responses for Cron GET and HEAD requests. If the row changes between those reads, `gdaemon compare-report` logs a mismatch and the caller still receives the proxied response. Repeat the read when triaging the report. A mismatch that disappears on the repeated read is treated as a race. The Cron write comparison skips a committed row that advanced before observation. Coordinator ruling `5790708f-ff8b-4a2d-b751-ae179f8b1a03` records this limitation on family plan §3.5.
+
+Cron comparison waivers approved in coordinator ruling `97b380fb-b6a9-471d-8b19-e63d99ab2e77`.
+
+| Waiver | Python HTTP recording | Native HTTP result and effect |
+| --- | --- | --- |
+| `cron.create-job.invalid-run-at` | POST with `run_at` set to `not-a-date` returns 400 `{"detail":"Invalid isoformat string: 'not-a-date'"}`. The date parser raises `ValueError` in `src/gobby/utils/datetime.py:42` and the route relays it at `src/gobby/servers/routes/cron.py:198-199`. | 400 `{"detail":"Invalid cron job field"}`. The job table is unchanged. |
+| `cron.update-job.rename-name-conflict` | PATCH to an occupied name returns 500 `{"detail":"Internal server error"}` when the unique constraint raises during `src/gobby/servers/routes/cron.py:245`. The catch-all raises the HTTP reply at `:253-255`. | 409 `{"detail":"Cron job name already exists"}`. Both jobs are unchanged. |
+
+Both native responses keep the top-level `detail` key. The web create and update handlers parse JSON only for successful responses and return null on either error (`web/src/hooks/useCronJobs.ts:183-229`, excerpt `3279c22a0b4f8e21ce819d508220fb2b88ae86d1fdb1d8c5ccc8102644617a94`).
 <!-- gport:end found:CRON -->
 
 ### AI-1A

@@ -8,7 +8,7 @@ mod http;
 use anyhow::{Context, Result};
 #[cfg(unix)]
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gobby_core::admission::{AgentClaims, Caller};
+use gobby_core::admission::{AgentClaims, Caller, Confinement};
 use gobby_core::domain_error::{DomainErrorClass, cli, mcp as mcp_errors};
 use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
 use gobby_cron::{mcp, service};
@@ -212,6 +212,31 @@ async fn recorded_mcp_successes_and_agent_refusals() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn confined_browser_cannot_use_cron_mcp() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let caller = Caller::BrowserConfined(Confinement {
+        user_id: Uuid::new_v4().to_string(),
+        project_id: db.project.to_string(),
+        session_id: Some(Uuid::new_v4().to_string()),
+        run_id: None,
+        expires_at: i64::MAX,
+    });
+    let error = mcp::call(
+        &mut db.connect().await?,
+        db.project,
+        &caller,
+        "list_cron_jobs",
+        &json!({}),
+    )
+    .await
+    .expect_err("confined browser must be refused even for reads");
+    assert_eq!(error.class(), DomainErrorClass::Forbidden);
     Ok(())
 }
 

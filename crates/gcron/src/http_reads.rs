@@ -12,12 +12,13 @@ use crate::jobs::{JobQuery, Jobs};
 use crate::model::CronJob;
 use crate::service::display_projects;
 
-use super::{Query, Reply, detail, domain, limit, not_found, validation};
+use super::{Query, Reply, detail, domain, legacy_bool_word, limit, not_found, validation};
 
 pub(super) async fn list_jobs(db: &Client, scope: Option<Uuid>, query: &Query<'_>) -> Reply {
     let limit = limit(query, 50, 200)?;
     let requested = query
         .get("project_id")
+        .filter(|raw| !raw.is_empty())
         .map(|raw| Uuid::parse_str(raw).map_err(|_| detail(Status::NOT_FOUND, "Project not found")))
         .transpose()?;
     if let (Some(allowed), Some(target)) = (scope, requested)
@@ -27,16 +28,16 @@ pub(super) async fn list_jobs(db: &Client, scope: Option<Uuid>, query: &Query<'_
     }
     let enabled = query
         .get("enabled")
-        .map(|raw| match raw.to_ascii_lowercase().as_str() {
-            "1" | "true" | "on" | "yes" | "t" | "y" => Ok(true),
-            "0" | "false" | "off" | "no" | "f" | "n" => Ok(false),
-            _ => Err(validation(
-                "bool_parsing",
-                json!(["query", "enabled"]),
-                "Input should be a valid boolean, unable to interpret input",
-                json!(raw),
-                None,
-            )),
+        .map(|raw| {
+            legacy_bool_word(raw).ok_or_else(|| {
+                validation(
+                    "bool_parsing",
+                    json!(["query", "enabled"]),
+                    "Input should be a valid boolean, unable to interpret input",
+                    json!(raw),
+                    None,
+                )
+            })
         })
         .transpose()?;
     let page = Jobs::list(

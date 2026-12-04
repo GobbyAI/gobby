@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{ALLOW, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Response, StatusCode as Status};
 use axum::routing::any;
@@ -123,6 +123,17 @@ async fn serve(family: &CronFamily, request: Request) -> Response<Body> {
         Ok(scope) => scope,
         Err(refusal) => return refusal.into_response(),
     };
+    if parts.method == Method::HEAD && !matches!(route, Route::Output(_)) {
+        let mut response = json_response(
+            Status::METHOD_NOT_ALLOWED,
+            json!({"detail": "Method Not Allowed"}),
+        );
+        response
+            .headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET"));
+        *response.body_mut() = Body::empty();
+        return response;
+    }
     let mut response = match dispatch(family, route, project, &parts, body).await {
         Ok(response) => response,
         Err((status, body)) => {
@@ -279,6 +290,14 @@ async fn job_key(db: &Client, scope: Option<Uuid>, selector: &str) -> Reply<(Uui
 
 fn stored_id(text: &str) -> Reply<Uuid> {
     Uuid::parse_str(text).map_err(|error| domain(DomainError::internal(error)))
+}
+
+fn legacy_bool_word(raw: &str) -> Option<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "t" | "y" => Some(true),
+        "0" | "false" | "off" | "no" | "f" | "n" => Some(false),
+        _ => None,
+    }
 }
 
 fn limit(query: &Query<'_>, default: u32, maximum: u32) -> Reply<u32> {

@@ -11,22 +11,68 @@ use uuid::Uuid;
 
 use crate::admission::ManualAdmission;
 use crate::family::CronFamily;
-use crate::jobs::Jobs;
+use crate::jobs::{FUTURE_SCHEDULE_REQUIRED, Jobs};
 use crate::scheduler::RECONCILIATION_PENDING;
 use crate::service::{CreateJob, project_exists};
 
-use super::{Rejection, Reply, coded, detail, domain, job_reply, not_found, validation};
+use super::{
+    Rejection, Reply, coded, detail, domain, job_reply, legacy_bool_word, not_found, validation,
+};
 
 pub(super) async fn body_object(body: Body) -> Reply<Map<String, Value>> {
     let bytes = Bytes::from_request(Request::new(body), &())
         .await
         .map_err(|error| detail(error.status(), "Invalid cron request body"))?;
     match serde_json::from_slice(&bytes) {
-        Ok(Value::Object(body)) => Ok(body),
+        Ok(Value::Object(mut body)) => {
+            if let Some(value) = body.get_mut("interval_seconds")
+                && let Some(interval) = legacy_interval(value)
+            {
+                *value = json!(interval);
+            }
+            if let Some(value) = body.get_mut("enabled")
+                && let Some(enabled) = legacy_enabled(value)
+            {
+                *value = json!(enabled);
+            }
+            Ok(body)
+        }
         _ => Err(detail(
             Status::UNPROCESSABLE_ENTITY,
             "Invalid cron request body",
         )),
+    }
+}
+
+fn legacy_interval(value: &Value) -> Option<i32> {
+    match value {
+        Value::Bool(value) => Some(i32::from(*value)),
+        Value::Number(value) => {
+            let value = value.as_f64()?;
+            (value.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value))
+                .then_some(value as i32)
+        }
+        Value::String(value) => {
+            let value = value.trim();
+            let integer = match value.split_once('.') {
+                Some((integer, fraction)) if fraction.bytes().all(|digit| digit == b'0') => integer,
+                _ => value,
+            };
+            integer.parse().ok()
+        }
+        _ => None,
+    }
+}
+
+fn legacy_enabled(value: &Value) -> Option<bool> {
+    match value {
+        Value::String(value) => legacy_bool_word(value),
+        Value::Number(value) => match value.as_f64()? {
+            1.0 => Some(true),
+            0.0 => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -60,6 +106,7 @@ pub(super) async fn create(
     let project_ref = body
         .get("project_id")
         .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
         .or_else(|| {
             parts
                 .extensions
@@ -104,6 +151,10 @@ pub(super) async fn create(
             }
             Class::Conflict => detail(Status::INTERNAL_SERVER_ERROR, "Internal server error"),
             Class::Missing => missing(),
+            Class::Validation if error.message() == FUTURE_SCHEDULE_REQUIRED => detail(
+                Status::BAD_REQUEST,
+                "enabled cron job requires a valid future schedule",
+            ),
             _ => domain(error),
         })?;
     job_reply(db, job).await
