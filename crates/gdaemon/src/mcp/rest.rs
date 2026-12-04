@@ -27,7 +27,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::header::CONTENT_LENGTH;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, Request, Response, StatusCode, response};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, response};
 use bytes::Bytes;
 use gobby_core::admission::{self, Admission};
 use gobby_core::config::exact_key_default;
@@ -656,10 +656,14 @@ async fn call(
     // live tombstone for the id answers before any context request, and again once the
     // context is resolved and before the pass; the call entry's admit stays authoritative.
     let scope = Scope::of(parts.extensions.get::<Admission>());
-    let call_id = parts
-        .headers
-        .get(CALL_ID_HEADER)
-        .and_then(|value| value.to_str().ok());
+    // An id that is not readable text is refused: run as a call with no id, it would ignore
+    // a cancel that names it.
+    let call_id = parts.headers.get(CALL_ID_HEADER).map(HeaderValue::to_str);
+    let Ok(call_id) = call_id.transpose() else {
+        rest_shapes::count(&state.context, Counter::Total);
+        let error = "Invalid x-gobby-call-id header";
+        return Outcome::Answer(rest_shapes::refused(StatusCode::BAD_REQUEST, error));
+    };
     if tombstoned(ready.cancel, scope.as_ref(), call_id) {
         return cancelled(state, &rest.server, &rest.tool);
     }
