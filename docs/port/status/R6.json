@@ -1,0 +1,20 @@
+{
+  "chunk": "R6",
+  "rows": [
+    {
+      "row": "HTTP POST /api/admin/lease/handoff",
+      "status": "done",
+      "evidence": "red 7eefd1496b022d8eb11f4e3a30b34308f50d5f9a green c15a84157eaca90bbb52206e55dd09938929471a test cargo nextest run -p gobby-daemon --test suite -E 'test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/)'"
+    },
+    {
+      "row": "HTTP POST /api/admin/restart",
+      "status": "done",
+      "evidence": "red a25ad6abe599fa5bc1208ebe6bfe601c9dcc3403 green c40e7c1915e7c0762e6a8b05d8d281884ab1aeac test cargo nextest run -p gobby-daemon --test suite -E 'test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/)'"
+    },
+    {
+      "row": "HTTP POST /api/admin/shutdown",
+      "status": "done",
+      "evidence": "red 7eefd1496b022d8eb11f4e3a30b34308f50d5f9a green c15a84157eaca90bbb52206e55dd09938929471a test cargo nextest run -p gobby-daemon --test suite -E 'test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/)'"
+    }
+  ]
+}

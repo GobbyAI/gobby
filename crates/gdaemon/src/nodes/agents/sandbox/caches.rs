@@ -122,10 +122,7 @@ fn shared_cargo_home(gobby: &Path) -> PathBuf {
 
 /// `native_bin_dir`: the managed native-tool directory, from the daemon's own environment.
 fn managed_tool_bin(inputs: &PolicyInputs) -> String {
-    match std::env::var_os("GOBBY_NATIVE_BIN_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => dir.to_string_lossy().into_owned(),
-        None => text(&inputs.home.join(".gobby").join("bin")),
-    }
+    text(&gobby_core::installed_set::native_bin_dir_for(&inputs.home))
 }
 
 /// `merge_spawn_path`: keep the preferred entries, drop duplicates, and put the managed

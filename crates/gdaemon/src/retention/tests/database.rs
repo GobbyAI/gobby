@@ -43,7 +43,7 @@ fn database_url_comes_from_the_shared_entry() {
 
 struct Fixture {
     admin: Client,
-    pool: Pool,
+    pool: std::sync::Arc<Pool>,
     schema: String,
     database_url: String,
     admin_pid: i32,
@@ -108,7 +108,7 @@ impl Fixture {
         )?;
         Ok(Some(Self {
             admin,
-            pool,
+            pool: std::sync::Arc::new(pool),
             schema,
             database_url,
             admin_pid,
@@ -208,8 +208,7 @@ async fn serial_db_cutoff_is_strict_and_usage_survives_pruning() -> Result<()> {
             &[&SESSION, &CUTOFF],
         )
         .await?;
-    let session = db.pool.dedicated_session().await?;
-    assert_eq!(prune_batch(&session, CUTOFF).await?, 2);
+    assert_eq!(prune_batch(&db.pool, CUTOFF).await?, 2);
     assert_eq!(db.raw_count().await?, 3);
     assert_eq!(db.totals().await?, (2, 4, 6, 8));
     let expired: i64 = db
@@ -221,7 +220,7 @@ async fn serial_db_cutoff_is_strict_and_usage_survives_pruning() -> Result<()> {
         .await?
         .try_get(0)?;
     assert_eq!(expired, 0);
-    assert_eq!(prune_batch(&session, CUTOFF).await?, 0);
+    assert_eq!(prune_batch(&db.pool, CUTOFF).await?, 0);
     assert_eq!(db.totals().await?, (2, 4, 6, 8));
     Ok(())
 }
@@ -239,7 +238,7 @@ async fn serial_db_batches_are_ordered_and_cycle_is_capped() -> Result<()> {
         )
         .await?;
     let session = db.pool.dedicated_session().await?;
-    assert_eq!(prune_batch(&session, CUTOFF).await?, 10_000);
+    assert_eq!(prune_batch(&db.pool, CUTOFF).await?, 10_000);
     let first_remaining: i32 = db
         .admin
         .query_one("SELECT min(id) FROM token_events", &[])
@@ -261,7 +260,7 @@ async fn serial_db_batches_are_ordered_and_cycle_is_capped() -> Result<()> {
     // Restore a full 200001-row backlog to exercise the production cycle cap.
     db.seed(10_000).await?;
     let (_sender, mut stop) = watch::channel(false);
-    let report = cycle_at(&session, CUTOFF, &mut stop).await?;
+    let report = cycle_at(&db.pool, &session, CUTOFF, &mut stop).await?;
     assert_eq!(
         report,
         CycleReport {
@@ -284,13 +283,13 @@ async fn serial_db_archive_failure_rolls_back_delete_and_retry_accumulates() -> 
     db.admin.batch_execute(
         "ALTER TABLE token_event_retention_totals ADD CONSTRAINT reject_archive CHECK (input_tokens < 2)"
     ).await?;
-    let session = db.pool.dedicated_session().await?;
-    let error = prune_batch(&session, CUTOFF)
+    let error = prune_batch(&db.pool, CUTOFF)
         .await
         .expect_err("archive constraint must fail");
     assert_eq!(
         error
-            .downcast_ref::<tokio_postgres::Error>()
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
             .and_then(|e| e.code()),
         Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)
     );
@@ -304,9 +303,9 @@ async fn serial_db_archive_failure_rolls_back_delete_and_retry_accumulates() -> 
     db.admin
         .batch_execute("ALTER TABLE token_event_retention_totals DROP CONSTRAINT reject_archive")
         .await?;
-    assert_eq!(prune_batch(&session, CUTOFF).await?, 2);
+    assert_eq!(prune_batch(&db.pool, CUTOFF).await?, 2);
     db.seed(1).await?;
-    assert_eq!(prune_batch(&session, CUTOFF).await?, 1);
+    assert_eq!(prune_batch(&db.pool, CUTOFF).await?, 1);
     assert_eq!(db.totals().await?, (3, 6, 9, 12));
     Ok(())
 }
@@ -322,9 +321,15 @@ async fn serial_db_shutdown_finishes_current_transaction_then_stops() -> Result<
         .await?;
     let session = db.pool.dedicated_session().await?;
     let (sender, mut stop) = watch::channel(false);
-    let cycle = tokio::spawn(async move { cycle_at(&session, CUTOFF, &mut stop).await });
+    let pool = std::sync::Arc::clone(&db.pool);
+    let cycle = tokio::spawn(async move { cycle_at(&pool, &session, CUTOFF, &mut stop).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
+            // The admin's open transaction caches pg_stat_activity at its first read; each
+            // poll clears it so it can see the batch arrive at the lock.
+            db.admin
+                .execute("SELECT pg_stat_clear_snapshot()", &[])
+                .await?;
             let blocked: bool = db
                 .admin
                 .query_one(
@@ -371,14 +376,14 @@ async fn serial_db_owner_contention_empty_cycle_and_drop_release() -> Result<()>
     assert!(owner.try_session_lock(OWNER_LOCK).await?);
     let (_sender, mut stop) = watch::channel(false);
     assert_eq!(
-        cycle_at(&other, CUTOFF, &mut stop).await?,
+        cycle_at(&db.pool, &other, CUTOFF, &mut stop).await?,
         CycleReport::default()
     );
     drop(owner);
     // The lock owner closes its backend on drop; wait for that bounded close.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let report = cycle_at(&other, CUTOFF, &mut stop).await?;
+            let report = cycle_at(&db.pool, &other, CUTOFF, &mut stop).await?;
             if report.owner {
                 assert_eq!(report.deleted, 0);
                 assert_eq!(report.batches, 0);
@@ -406,8 +411,7 @@ async fn serial_db_archive_keeps_one_row_per_message_key() -> Result<()> {
             &[&SESSION, &CUTOFF],
         )
         .await?;
-    let session = db.pool.dedicated_session().await?;
-    assert_eq!(prune_batch(&session, CUTOFF).await?, 4);
+    assert_eq!(prune_batch(&db.pool, CUTOFF).await?, 4);
     assert_eq!(db.raw_count().await?, 0);
     assert_eq!(
         db.key_totals().await?,
@@ -435,8 +439,7 @@ async fn serial_db_archive_accumulates_each_key_across_prunes() -> Result<()> {
             &[&SESSION, &CUTOFF],
         )
         .await?;
-    let session = db.pool.dedicated_session().await?;
-    assert_eq!(prune_batch(&session, CUTOFF).await?, 1);
+    assert_eq!(prune_batch(&db.pool, CUTOFF).await?, 1);
     db.admin
         .execute(
             "INSERT INTO token_events \
@@ -445,7 +448,7 @@ async fn serial_db_archive_accumulates_each_key_across_prunes() -> Result<()> {
             &[&SESSION, &CUTOFF],
         )
         .await?;
-    assert_eq!(prune_batch(&session, CUTOFF).await?, 1);
+    assert_eq!(prune_batch(&db.pool, CUTOFF).await?, 1);
     assert_eq!(db.key_totals().await?, vec![("m1".to_owned(), 13, 3, 4, 5)]);
     assert_eq!(db.totals().await?, (13, 3, 4, 5));
     Ok(())

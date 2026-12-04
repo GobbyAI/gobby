@@ -22,8 +22,7 @@ use uuid::Uuid;
 
 const VECTOR: &str = include_str!("fixtures/secret_seal_vector.json");
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
-const DAEMON_ROLE: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0));
+const DAEMON_ROLE: &str = "LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE;
 DO $roles$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_daemon_runtime') THEN

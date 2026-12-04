@@ -304,17 +304,21 @@ impl FrontDoor {
         }
         // A preflight is decided before the claim phases and authentication, as Python's
         // outermost CORS layer decides it. One a native family owns is answered here, also
-        // before the refusal gate. Any other is forwarded to Python unauthenticated, but
-        // still meets the refusal gate's 503 and the upgrade-only listener's 426.
+        // before the refusal gate, and so is every plain preflight in the no-worker form,
+        // which has no Python to answer it. Any other is forwarded to Python
+        // unauthenticated, but still meets the refusal gate's 503 and the upgrade-only
+        // listener's 426.
         let preflight = cors::is_preflight(request.method(), request.headers());
+        let no_worker = !backend_state.client.forwards() && !upgrade && !backend_state.ws_listener;
         if !refused
             && preflight
-            && table.preflight_owned(
-                backend_state,
-                cors::requested_method(request.headers()).as_ref(),
-                &request_path::of(&request),
-                upgrade,
-            )
+            && (no_worker
+                || table.preflight_owned(
+                    backend_state,
+                    cors::requested_method(request.headers()).as_ref(),
+                    &request_path::of(&request),
+                    upgrade,
+                ))
         {
             return backend_state.cors.preflight(request.headers());
         }
@@ -323,7 +327,13 @@ impl FrontDoor {
         } else if preflight && !upgrade {
             claims::forward_preflight(backend_state, request).await
         } else {
-            serve_backend(backend_state, table, peer, request).await
+            // The request keeps the serve pool's write fence as it stands now, so a lease
+            // reacquired while it runs never lends it the new epoch.
+            let served = serve_backend(backend_state, table, peer, request);
+            match backend_state.context.serve_pool() {
+                Some(pool) => pool.capture_fence().scope(served).await,
+                None => served.await,
+            }
         };
         // CORS skips WebSocket upgrades, as Starlette's does.
         if !upgrade && response.extensions().get::<proxy::FromBackend>().is_none() {
@@ -346,8 +356,13 @@ async fn serve_backend(
         claims::Flow::Answer(response) => return response,
         claims::Flow::Continue(request) => request,
     };
+    // An upgrade no claim answered splices to the worker; with no worker it answers 404.
     if ws::is_upgrade(request.headers()) {
-        ws::splice(&state, request).await
+        if state.client.forwards() {
+            ws::splice(&state, request).await
+        } else {
+            health::not_found(&request)
+        }
     } else if state.ws_listener {
         upgrade_required()
     } else if request.method() == axum::http::Method::GET

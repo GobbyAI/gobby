@@ -7,6 +7,8 @@ from typing import Any
 
 import psycopg
 
+from gobby.storage.hub.write_fence import WriteFence
+
 _current: RuntimeLeaseView | None = None
 _lock = threading.Lock()
 
@@ -17,12 +19,24 @@ def current_lease() -> RuntimeLeaseView | None:
 
 
 class RuntimeLeaseView:
-    """The backend selects authority; only gdaemon acquires and rotates it."""
+    """The backend selects authority; only gdaemon acquires and rotates it.
 
-    def __init__(self, database_url: str, *, machine_id: str, deployment_token: str) -> None:
+    A marked worker passes ``expected_epoch``, the epoch gdaemon launched it under: bind
+    then refuses any other epoch and never adopts the one it reads.
+    """
+
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        machine_id: str,
+        deployment_token: str,
+        expected_epoch: int | None = None,
+    ) -> None:
         self.database_url = database_url
         self.machine_id = machine_id
         self.deployment_token = deployment_token
+        self.expected_epoch = expected_epoch
         self.fencing_epoch: int | None = None
         self.grant_signing_secret: str | None = None
         self.acquired = False
@@ -40,7 +54,10 @@ class RuntimeLeaseView:
             ).fetchone()
         if row is None or not row[1]:
             raise RuntimeError("native deployment runtime authority is unavailable")
-        self.fencing_epoch = int(row[0])
+        epoch = int(row[0])
+        if self.expected_epoch is not None:
+            WriteFence(self.expected_epoch, self.deployment_token).verify((epoch,))
+        self.fencing_epoch = epoch
         self.grant_signing_secret = str(row[1])
         with _lock:
             self.acquired = True
