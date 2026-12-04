@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_core::write_fence::WriteFence;
+
 use super::credential::{ManagedCredential, ManagedCredentials};
 use super::retry::OwnedGrantSigning;
 use super::rotation::RotationError;
@@ -32,6 +34,7 @@ pub async fn rotate_due(
 pub async fn rotate_due_on_hub(
     _database_url: &str,
     _home: &Path,
+    _fence: Option<&WriteFence>,
 ) -> Result<RotationOutcome, SweepError> {
     Ok(RotationOutcome::default())
 }
