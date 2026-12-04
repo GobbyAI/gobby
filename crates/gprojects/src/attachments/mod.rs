@@ -9,6 +9,8 @@ mod form;
 mod repository;
 mod upload;
 
+pub(crate) use repository::ChatAttachmentMutation;
+
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -140,7 +142,7 @@ fn max_file_bytes(epoch: &ConfigEpoch) -> u64 {
 
 /// `name` as one path component of at most [`MAX_NAME_BYTES`] ASCII bytes. A name cut to that
 /// length keeps its extension.
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     safe_part(name, DEFAULT_NAME)
 }
 

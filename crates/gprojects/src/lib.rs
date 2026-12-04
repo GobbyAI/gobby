@@ -5,6 +5,8 @@ pub mod attachments;
 pub mod files_owner;
 pub mod inventory;
 pub mod migration;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod migration_publish;
 pub mod node_admission;
 mod scope;
 pub mod services;

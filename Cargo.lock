@@ -2648,6 +2648,7 @@ name = "gobby-projects"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "chrono",
  "futures-util",
  "gobby-core",
  "gobby-test-support",

@@ -6,7 +6,7 @@ use uuid::Uuid;
 use super::{safe_name, safe_part};
 
 /// Serializes attachment mutations with the Python daemon's.
-struct ChatAttachmentMutation;
+pub(crate) struct ChatAttachmentMutation;
 
 impl LockTarget for ChatAttachmentMutation {
     /// Python's `ChatAttachmentMutation.PRIORITY`.
