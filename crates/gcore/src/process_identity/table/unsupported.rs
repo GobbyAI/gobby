@@ -21,3 +21,7 @@ pub(super) fn parents() -> Option<Vec<(u32, u32)>> {
 pub(super) fn is_alive(_pid: u32) -> bool {
     false
 }
+
+pub(super) fn listening_on(_port: u16) -> Option<Vec<u32>> {
+    None
+}

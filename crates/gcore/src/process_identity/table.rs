@@ -41,6 +41,15 @@ pub fn is_alive(pid: u32) -> bool {
     platform::is_alive(pid)
 }
 
+/// The pids with a TCP socket listening on `port`, on any address, in ascending order. A
+/// process whose sockets cannot be read is left out.
+pub fn listening_on(port: u16) -> Vec<u32> {
+    let mut pids = platform::listening_on(port).unwrap_or_default();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 /// The descendants of `root` in `parents`, a list of `(pid, parent pid)`.
 ///
 /// A process that started before `root` got its parent's pid by recycling, so it is

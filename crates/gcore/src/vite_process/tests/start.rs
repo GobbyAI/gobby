@@ -42,6 +42,9 @@ while [ -e "$state/running" ]; do sleep 0.05; done
 /// A fake `npm`, a web source folder whose dependencies are installed, and a Gobby home.
 struct Fixture {
     npm: Running,
+    /// The folder a previous server must run in, which is the one Vite starts in unless a
+    /// test changes it.
+    previous_web: PathBuf,
     root: tempfile::TempDir,
     environment: Environment,
     port: u16,
@@ -74,6 +77,7 @@ impl Fixture {
         let port = free.local_addr().expect("an address").port();
         Self {
             npm,
+            previous_web: root.path().join("web"),
             root,
             environment,
             port,
@@ -147,6 +151,7 @@ impl Fixture {
             host: "127.0.0.1",
             port: self.port,
             web_dir: &self.web(),
+            previous_web_dir: Some(&self.previous_web),
             home: &self.home(),
             log_file: &self.log_file(),
             daemon_port: DAEMON_PORT,
@@ -676,6 +681,28 @@ fn previous_server_is_stopped_first() {
     let record = std::fs::read_to_string(fixture.pid_file()).expect("ui.pid is written");
     let record: serde_json::Value = serde_json::from_str(&record).expect("ui.pid is JSON");
     assert_eq!(record["pid"], serde_json::json!(pid));
+}
+
+/// The stop at `src/gobby/cli/utils_ui.py:267` looks for the web folder without the
+/// configuration (`:378`), so it can compare with another folder than the one Vite starts in.
+#[test]
+fn previous_server_is_compared_with_its_own_web_folder() {
+    let start_with_previous_in = |folder: fn(&Fixture) -> PathBuf| {
+        let mut fixture = Fixture::new();
+        fixture.previous_web = fixture.root.path().join("elsewhere");
+        std::fs::create_dir(&fixture.previous_web).expect("create elsewhere");
+        std::fs::write(fixture.pid_file(), RECORD).expect("write ui.pid");
+        let previous = Arc::new(FakeProcesses::ui(&folder(&fixture)));
+        let started = fixture.start_with(&(), previous.clone());
+        (previous.signals(), fixture.calls(&started))
+    };
+    let run = vec!["run".to_owned()];
+
+    assert_eq!(
+        start_with_previous_in(|fixture| fixture.previous_web.clone()),
+        (vec![(0, Signal::Terminate(UI_PID))], run.clone())
+    );
+    assert_eq!(start_with_previous_in(Fixture::web), (Vec::new(), run));
 }
 
 /// `holder` with the fixture's port bound until it exits.

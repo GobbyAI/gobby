@@ -1,6 +1,6 @@
 //! The process table as `/proc` shows it.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -43,19 +43,69 @@ pub(super) fn cwd(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Every process with its parent.
-pub(super) fn parents() -> Option<Vec<(u32, u32)>> {
+fn all_pids() -> Option<impl Iterator<Item = u32>> {
     let entries = fs::read_dir("/proc").ok()?;
     Some(
         entries
             .flatten()
-            .filter_map(|entry| {
-                let pid = entry.file_name().to_str()?.parse().ok()?;
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok()),
+    )
+}
+
+/// Every process with its parent.
+pub(super) fn parents() -> Option<Vec<(u32, u32)>> {
+    Some(
+        all_pids()?
+            .filter_map(|pid| {
                 let (_, parent) = parse_stat(&stat(pid)?)?;
                 Some((pid, parent))
             })
             .collect(),
     )
+}
+
+pub(super) fn listening_on(port: u16) -> Option<Vec<u32>> {
+    // A system without IPv6 has no second table.
+    let sockets: Vec<OsString> = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|table| fs::read_to_string(table).ok())
+        .flat_map(|table| listeners(&table, port))
+        .collect();
+    if sockets.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        all_pids()?
+            .filter(|pid| {
+                // Another user's descriptors cannot be read.
+                fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|descriptors| {
+                    descriptors
+                        .flatten()
+                        .filter_map(|descriptor| fs::read_link(descriptor.path()).ok())
+                        .any(|target| sockets.iter().any(|socket| target.as_os_str() == socket))
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The sockets that listen on `port` in a `/proc/net/tcp` text, named as a descriptor that
+/// is open on one reads.
+fn listeners(table: &str, port: u16) -> Vec<OsString> {
+    const TCP_LISTEN: &str = "0A";
+
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (_, local_port) = fields.get(1)?.rsplit_once(':')?;
+            let inode = fields.get(9)?;
+            let listens =
+                *fields.get(3)? == TCP_LISTEN && u16::from_str_radix(local_port, 16).ok()? == port;
+            listens.then(|| OsString::from(format!("socket:[{inode}]")))
+        })
+        .collect()
 }
 
 pub(super) fn is_alive(pid: u32) -> bool {

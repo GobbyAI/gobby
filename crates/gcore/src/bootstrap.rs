@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 mod front_door;
-mod run_mode;
+pub(crate) mod run_mode;
 
 pub use front_door::{
     DEFAULT_FRONT_DOOR_CERT, DEFAULT_FRONT_DOOR_KEY, FrontDoorBootstrap, RouteBackend,

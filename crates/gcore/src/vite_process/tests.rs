@@ -973,6 +973,7 @@ fn job_kill_takes_tree() {
         host: "127.0.0.1",
         port,
         web_dir: &web,
+        previous_web_dir: Some(&web),
         home: &home,
         log_file: &home.join("logs").join("ui.log"),
         daemon_port: 61001,

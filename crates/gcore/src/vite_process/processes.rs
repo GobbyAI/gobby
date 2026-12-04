@@ -1,8 +1,10 @@
 //! What a start or a stop asks of processes it did not start itself.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::process_identity::table;
 
 /// Reads, signals and waits on other processes.
 ///
@@ -28,42 +30,178 @@ pub trait Processes: Send + Sync {
     fn sleep(&self, duration: Duration);
 }
 
-/// The operating system's processes.
+/// The operating system's processes. A pid of 0 or 1 is never signalled.
 #[derive(Clone, Copy, Debug)]
 pub struct SystemProcesses;
 
 impl Processes for SystemProcesses {
-    fn is_alive(&self, _pid: u32) -> bool {
-        false
+    fn is_alive(&self, pid: u32) -> bool {
+        table::is_alive(pid)
     }
 
-    fn start_time(&self, _pid: u32) -> Option<f64> {
-        None
+    fn start_time(&self, pid: u32) -> Option<f64> {
+        table::start_time(pid)
     }
 
-    fn cmdline(&self, _pid: u32) -> Option<Vec<String>> {
-        None
+    fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        table::cmdline(pid)
     }
 
-    fn cwd(&self, _pid: u32) -> Option<PathBuf> {
-        None
+    fn cwd(&self, pid: u32) -> Option<PathBuf> {
+        table::cwd(pid)
     }
 
-    fn children_recursive(&self, _pid: u32) -> Option<Vec<u32>> {
-        None
+    fn children_recursive(&self, pid: u32) -> Option<Vec<u32>> {
+        table::children_recursive(pid)
     }
 
-    fn listening_on(&self, _port: u16) -> Vec<u32> {
-        Vec::new()
+    fn listening_on(&self, port: u16) -> Vec<u32> {
+        table::listening_on(port)
     }
 
-    fn terminate(&self, _pid: u32) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+    #[cfg(unix)]
+    fn terminate(&self, pid: u32) -> io::Result<()> {
+        send_signal(signalled_id(pid)?, libc::SIGTERM)
     }
 
-    fn kill(&self, _pid: u32) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
+    #[cfg(unix)]
+    fn kill(&self, pid: u32) -> io::Result<()> {
+        send_signal(signalled_id(pid)?, libc::SIGKILL)
     }
 
-    fn sleep(&self, _duration: Duration) {}
+    /// Windows has no request to exit that reaches every process, so this ends it, as
+    /// Python's `os.kill(pid, signal.SIGTERM)` does there.
+    #[cfg(windows)]
+    fn terminate(&self, pid: u32) -> io::Result<()> {
+        self.kill(pid)
+    }
+
+    #[cfg(windows)]
+    fn kill(&self, pid: u32) -> io::Result<()> {
+        end_process(pid)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// `id` as the id of a process, or of the group it leads, that may be signalled.
+///
+/// `kill` reads 0 and everything below it as groups of processes, this process's own
+/// among them, and 1 is `init`, whose negative reaches every process of the user.
+#[cfg(unix)]
+pub(super) fn signalled_id(id: u32) -> io::Result<libc::pid_t> {
+    libc::pid_t::try_from(id)
+        .ok()
+        .filter(|&id| id > 1)
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+/// `target` is an id that [`signalled_id`] returned, or the negative of one for its group.
+#[cfg(unix)]
+pub(super) fn send_signal(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: kill takes no pointer.
+    if unsafe { libc::kill(target, signal) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Err(error)
+}
+
+#[cfg(windows)]
+fn end_process(pid: u32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    if pid <= 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: OpenProcess takes no pointer.
+    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if process.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        return Err(error);
+    }
+    // SAFETY: the call succeeded, so the handle is open and nothing else owns it.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    // SAFETY: the handle is open and may be used to end the process.
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // An ended process that someone still holds a handle to is refused.
+    if !table::is_alive(pid) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Err(error)
+}
+
+/// Whether two start times are one process's: less than 1.0 s apart
+/// (`src/gobby/cli/utils_ui.py:61`).
+pub(super) fn same_start(one: f64, other: f64) -> bool {
+    (one - other).abs() < 1.0
+}
+
+/// A process as it was when it was found. Its pid may go to another one later.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Found {
+    pub(super) pid: u32,
+    pub(super) started: Option<f64>,
+}
+
+impl Found {
+    pub(super) fn new(processes: &dyn Processes, pid: u32) -> Self {
+        Self {
+            pid,
+            started: processes.start_time(pid),
+        }
+    }
+
+    /// The descendants of `pid`, or `None` when it cannot be read.
+    pub(super) fn descendants(processes: &dyn Processes, pid: u32) -> Option<Vec<Self>> {
+        let pids = processes.children_recursive(pid)?;
+        Some(
+            pids.into_iter()
+                .map(|pid| Self::new(processes, pid))
+                .collect(),
+        )
+    }
+
+    /// Whether it still runs, as psutil 6.1.1 compares it (`Process.is_running`,
+    /// `psutil/__init__.py:622`): a process that got its pid is not it.
+    pub(super) fn is_running(&self, processes: &dyn Processes) -> bool {
+        processes.is_alive(self.pid)
+            && match (self.started, processes.start_time(self.pid)) {
+                (Some(then), Some(now)) => same_start(then, now),
+                (then, now) => then == now,
+            }
+    }
+}
+
+/// `_is_gobby_ui_process` (`src/gobby/cli/utils_ui.py:141-153`): whether `pid` reads as a
+/// web UI server that runs in `web_dir`, or in any folder when that is `None`.
+pub(super) fn is_ui_server(processes: &dyn Processes, pid: u32, web_dir: Option<&Path>) -> bool {
+    let (Some(cmdline), Some(cwd)) = (processes.cmdline(pid), processes.cwd(pid)) else {
+        return false;
+    };
+    if web_dir.is_some_and(|web_dir| resolved(&cwd) != resolved(web_dir)) {
+        return false;
+    }
+    let cmdline = cmdline.join(" ").to_lowercase();
+    let npm_run_dev = ["npm", "run", "dev"]
+        .iter()
+        .all(|word| cmdline.contains(word));
+    npm_run_dev || cmdline.contains("vite")
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }

@@ -4,7 +4,7 @@
 //! are read from its memory, as psutil does.
 
 use std::ffi::{OsString, c_void};
-use std::mem::MaybeUninit;
+use std::mem::{MaybeUninit, offset_of};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
@@ -12,8 +12,11 @@ use std::{io, ptr, slice};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STATUS_SUCCESS,
-    UNICODE_STRING, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree, NO_ERROR, STATUS_SUCCESS, UNICODE_STRING, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -202,4 +205,76 @@ pub(super) fn is_alive(pid: u32) -> bool {
         // Another user's process.
         Err(error) => error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
     }
+}
+
+pub(super) fn listening_on(port: u16) -> Option<Vec<u32>> {
+    // `windows-sys` has these two only with its WinSock feature.
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    // The fields of a row are 32-bit numbers, or bytes in fours.
+    const WORD: usize = size_of::<u32>();
+
+    let mut pids = listeners(
+        AF_INET,
+        port,
+        size_of::<MIB_TCPROW_OWNER_PID>() / WORD,
+        offset_of!(MIB_TCPROW_OWNER_PID, dwLocalPort) / WORD,
+        offset_of!(MIB_TCPROW_OWNER_PID, dwOwningPid) / WORD,
+    )?;
+    // A system without IPv6 has no second table.
+    pids.extend(
+        listeners(
+            AF_INET6,
+            port,
+            size_of::<MIB_TCP6ROW_OWNER_PID>() / WORD,
+            offset_of!(MIB_TCP6ROW_OWNER_PID, dwLocalPort) / WORD,
+            offset_of!(MIB_TCP6ROW_OWNER_PID, dwOwningPid) / WORD,
+        )
+        .unwrap_or_default(),
+    );
+    Some(pids)
+}
+
+/// The owners of the sockets of one `family` that listen on `port`. A row has `row_words`
+/// 32-bit words, and `port_at` and `pid_at` are places in it.
+fn listeners(
+    family: u32,
+    port: u16,
+    row_words: usize,
+    port_at: usize,
+    pid_at: usize,
+) -> Option<Vec<u32>> {
+    // The number of rows, and the rows.
+    let mut table: Vec<u32> = Vec::new();
+    loop {
+        let mut size = u32::try_from(size_of_val(table.as_slice())).ok()?;
+        // SAFETY: `table` is writable for `size` bytes, and `size` is writable.
+        let status = unsafe {
+            GetExtendedTcpTable(
+                table.as_mut_ptr().cast::<c_void>(),
+                &mut size,
+                0,
+                family,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        match status {
+            NO_ERROR => break,
+            // The call says how much it needs, and the table can grow before the next one.
+            ERROR_INSUFFICIENT_BUFFER => {
+                table.resize(usize::try_from(size).ok()?.div_ceil(size_of::<u32>()), 0);
+            }
+            _ => return None,
+        }
+    }
+    let (&count, rows) = table.split_first()?;
+    Some(
+        rows.chunks_exact(row_words)
+            .take(usize::try_from(count).ok()?)
+            // The port is the low 16 bits, in network byte order.
+            .filter(|row| u16::from_be(row[port_at] as u16) == port)
+            .map(|row| row[pid_at])
+            .collect(),
+    )
 }

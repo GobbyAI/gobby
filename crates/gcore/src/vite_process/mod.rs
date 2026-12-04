@@ -10,9 +10,16 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
+mod install;
+#[cfg(windows)]
+mod job;
+mod pid_file;
+mod port;
 mod processes;
 mod spawn;
 mod stop;
+mod tree;
+mod ui_log;
 #[cfg(any(windows, test))]
 mod windows;
 
@@ -20,8 +27,9 @@ mod windows;
 mod tests;
 
 pub use processes::{Processes, SystemProcesses};
-pub use spawn::{ProcessTree, SpawnRequest, StartGate, UiServer, spawn, spawn_with};
+pub use spawn::{SpawnRequest, StartGate, UiServer, spawn, spawn_with};
 pub use stop::{StopRequest, stop, stop_with};
+pub use tree::ProcessTree;
 
 /// Environment variables by name. A caller with no reason to differ passes
 /// `std::env::vars_os().collect()`.
