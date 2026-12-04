@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -10,9 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psutil
 import pytest
 
 from gobby.runtime_grants.handshake import encode_grant_header
+from gobby.worker.channel import WORKER_MARKER_ENV
 from scripts.parity_waivers import (
     DIFF,
     NATIVE_EXTENSION,
@@ -38,6 +41,18 @@ RECORD_ENV = "GOBBY_RECORD_HTTP_CONTRACTS"
 # A deployment token is 16 hex digits; a repeated digit keeps secret scanners quiet.
 SYNTHETIC_DEPLOYMENT_TOKEN = "f" * 16
 PYTHON_CASES = http_corpus.load_cases()
+# The object Rust mode adds to the recorded health body (docs/contracts/worker-protocol.md, the
+# admission report).
+RUST_MODE_HEALTH = {
+    "admission": {
+        "generation": 1,
+        "state": "open",
+        "failing_slot": None,
+        "incomplete_generations": 0,
+        "opened_worker_live": True,
+    },
+    "degraded": [],
+}
 
 
 @pytest.fixture
@@ -66,6 +81,15 @@ def e2e_pre_daemon_setup(postgres_db: Any, postgres_schema: str) -> None:
         (TEST_USER_ID, TEST_USER_EMAIL, TEST_USER_NAME, TEST_USER_PASSWORD_HASH),
     )
     _seed_identity_rows(postgres_db, E2E_MACHINE_ID, TEST_USER_ID)
+
+
+def _runs_rust_runner(harness: BoundaryHarness) -> bool:
+    """Whether gdaemon marked the worker it started, which it does only in Rust mode."""
+    for child in psutil.Process(harness.daemon.process.pid).children():
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            if WORKER_MARKER_ENV in child.environ():
+                return True
+    return False
 
 
 def _credentials(harness: BoundaryHarness) -> dict[str, dict[str, str]]:
@@ -374,6 +398,9 @@ def test_case_replays_equal(boundary: BoundaryHarness) -> None:
             result, actual = http_corpus.replay_case(
                 client, case, waivers=waivers, **_credentials(boundary)
             )
+            if case["name"] == "health_ok" and _runs_rust_runner(boundary):
+                assert actual["body"].pop("gdaemon", None) == RUST_MODE_HEALTH
+                result = http_corpus.classify_replay(http_corpus.replay_view(case), actual, waivers)
             assert result.outcome in (PASSED, WAIVED), case["name"]
             if result.outcome == WAIVED:
                 assert result.waiver and result.decision, case["name"]
