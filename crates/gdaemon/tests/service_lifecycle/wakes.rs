@@ -1,7 +1,7 @@
 //! Wakes and receipts wait for the generation's open: a won receipt marks its message once, an
 //! acknowledgement written while the gate is shut is consumed only after the open, a hook the gate
-//! refused after bind is dispatched once after the open, and a live wake with no channel leaves the
-//! message for the next hook.
+//! refused after bind is dispatched once after the open, a refused tool decision is discarded, and
+//! a live wake with no channel leaves the message for the next hook.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -373,11 +373,9 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     assert!(!report.processes_alive_at_drop);
 }
 
-/// A live hook the gate refuses after bind stays in the inbox, is left alone by the barrier's
-/// drain, and is dispatched exactly once after the open.
-#[test]
-fn a_hook_refused_at_ingress_after_bind_is_dispatched_once_after_the_open() {
-    let Some(_url) = test_hub() else { return };
+/// Starts a daemon whose gate refuses the live hook `envelope` builds while the barrier's drain is
+/// held, then lets the generation open. Returns the daemon and the hook's envelope id.
+fn open_after_refusing(envelope: impl FnOnce(&FullDaemon) -> Value) -> (FullDaemon, String) {
     let daemon = start(Case {
         directives: json!({"hold": {"step": DRAIN}}),
         ..Case::default()
@@ -388,7 +386,7 @@ fn a_hook_refused_at_ingress_after_bind_is_dispatched_once_after_the_open() {
         "the generation reached its held barrier drain"
     );
     let id = envelope_id(now_ms());
-    let envelope = pre_tool_use(&daemon, "service-refused-hook");
+    let envelope = envelope(&daemon);
     enqueue(&home, &id, &envelope);
     let refused = post_hook(&daemon, &id, &envelope);
     release(&home, 1, DRAIN);
@@ -397,6 +395,46 @@ fn a_hook_refused_at_ingress_after_bind_is_dispatched_once_after_the_open() {
         "the live hook got the gate's 503: {refused:?}"
     );
     assert!(wait_open(&daemon), "the generation opened");
+    (daemon, id)
+}
+
+/// A refused tool decision is stale once its host has stopped waiting, so the drain after the open
+/// discards it: it leaves the inbox without being dispatched or quarantined.
+#[test]
+fn a_tool_decision_refused_at_ingress_after_bind_is_discarded_after_the_open() {
+    let Some(_url) = test_hub() else { return };
+    let (daemon, id) =
+        open_after_refusing(|daemon| pre_tool_use(daemon, "service-refused-decision"));
+    let home = home_of(&daemon);
+    let file = format!("{id}.json");
+    assert!(
+        wait_until(WAIT, || !inbox(&home).join(&file).exists()),
+        "the refused tool decision left the inbox after the open"
+    );
+    let gone = u64::try_from(now_ms()).expect("the clock fits u64");
+    assert!(
+        a_drain_pass_after(&home, gone),
+        "a periodic drain pass ran after the discard"
+    );
+    assert!(
+        !inbox(&home).join("quarantine").join(&file).exists(),
+        "the refused tool decision was not quarantined"
+    );
+    assert!(
+        dispatches_of(&home, &id).is_empty(),
+        "the refused tool decision was never dispatched"
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// A live hook the gate refuses after bind stays in the inbox, is left alone by the barrier's
+/// drain, and is dispatched exactly once after the open.
+#[test]
+fn a_hook_refused_at_ingress_after_bind_is_dispatched_once_after_the_open() {
+    let Some(_url) = test_hub() else { return };
+    let (daemon, id) = open_after_refusing(|daemon| notification(&home_of(daemon)));
+    let home = home_of(&daemon);
     let dispatched = wait_until(WAIT, || !dispatches_of(&home, &id).is_empty());
     assert!(dispatched, "the refused hook was dispatched after the open");
     let first = first_dispatch_ms(&home, &id);

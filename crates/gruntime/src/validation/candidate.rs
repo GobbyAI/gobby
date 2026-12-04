@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
+use gobby_core::agent_build::{AGENT_BUILD_ROOT_KEY, validate_build_root};
 use regex::Regex;
 
 use super::interpret::{self, Refusal};
@@ -271,6 +272,12 @@ pub fn validate_candidate(
             ValueError::Unported { .. } => CandidateError::Internal(error.to_string()),
             refused => invalid(key, refused.to_string()),
         })?;
+        if key == AGENT_BUILD_ROOT_KEY
+            && let Json::Str(root) = &value
+        {
+            // Refused here, so a bad root never saves and then refuses the next start.
+            validate_build_root(Some(root)).map_err(|message| invalid(key, message))?;
+        }
         if spec.is_reference(&matched) {
             let (reference, name) = reference_name(key, &value)?;
             if bindings
