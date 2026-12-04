@@ -19,6 +19,8 @@ struct Corpus {
     candidates: Vec<CandidateCase>,
     lax_only: Vec<LaxOnlyCase>,
     mutations: Vec<MutationCase>,
+    #[cfg(unix)]
+    build_roots: Vec<MutationCase>,
     secret_names: Vec<(String, String)>,
 }
 
@@ -228,8 +230,28 @@ fn mutate(case: &MutationCase) -> Result<Result<Accepted, CandidateError>> {
 
 #[test]
 fn mutations_match_python() -> Result<()> {
+    check_mutations(corpus()?.mutations)
+}
+
+/// The corpus names the folder and the home by placeholder; its docstring gives the layout.
+#[cfg(unix)]
+#[test]
+fn build_root_refusals_match_python() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let root = folder.path().canonicalize()?;
+    std::fs::create_dir(root.join("dir"))?;
+    std::fs::write(root.join("file"), "")?;
+    std::os::unix::fs::symlink(root.join("dir"), root.join("link"))?;
+    let home = std::env::home_dir().context("the account has a home")?;
+    let corpus = CORPUS
+        .replace("@root@", root.to_str().context("a UTF-8 folder")?)
+        .replace("@home@", home.to_str().context("a UTF-8 home")?);
+    check_mutations(serde_json::from_str::<Corpus>(&corpus)?.build_roots)
+}
+
+fn check_mutations(cases: Vec<MutationCase>) -> Result<()> {
     let mut differences = Vec::new();
-    for case in corpus()?.mutations {
+    for case in cases {
         let matches = match mutate(&case)? {
             Ok(Accepted { values, references }) => {
                 case.accepted == Some(json::dumps(&Json::Object(values)))
