@@ -14,18 +14,23 @@
 //! Nesting has no depth limit. A value is a flat arena of nodes that refer to their
 //! children by index, and reading, sorting, writing and dropping it are loops over that
 //! arena, so a value nested a million levels deep takes no more stack than a flat one.
+//! Only [`PyJson::to_json`] has a limit, which is Python's own.
 //! Python's detail render converts the response recursively first (`to_json_safe`), so
 //! past its recursion limit, under a thousand levels, Python's detail answers 500 where
 //! this render answers 200.
 
 use std::borrow::Cow;
 
-use gobby_core::json;
+use gobby_core::json::{self, Json};
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// `sys.int_info.default_max_str_digits`: `int()` of a longer decimal raises.
 const MAX_INT_DIGITS: usize = 4300;
+
+/// The levels `pydantic_core.to_json` writes, the outermost value's included: it raises
+/// "Circular reference detected (depth exceeded)" on any value further in.
+const MAX_TO_JSON_LEVELS: usize = 255;
 
 /// An integer literal longer than Python's conversion limit, which `int()` refuses
 /// with a `ValueError`.
@@ -196,6 +201,42 @@ impl PyJson {
             }
         }
         true
+    }
+
+    /// This value as `pydantic_core.to_json` writes it, read back. It fails where Python's
+    /// raises: on a lone surrogate in a string or key, and on a value nested too deep. So
+    /// the result is shallow enough for code that recurses over a [`Json`].
+    pub(crate) fn to_json(&self) -> Result<Json, Failure> {
+        self.to_json_at(self.root, 1)
+    }
+
+    fn to_json_at(&self, at: usize, level: usize) -> Result<Json, Failure> {
+        if level > MAX_TO_JSON_LEVELS {
+            return Err(format!("a value is nested past {MAX_TO_JSON_LEVELS} levels").into());
+        }
+        let encoded = |points: &[u32]| text(points).ok_or("a lone surrogate has no UTF-8 form");
+        Ok(match self.node(at) {
+            Node::Null => Json::Null,
+            Node::Bool(flag) => Json::Bool(*flag),
+            Node::Int(digits) => Json::Int(digits.clone()),
+            Node::Float(number) => Json::Float(*number),
+            Node::Str(points) => Json::Str(encoded(points)?),
+            // Loops, so that a level is one stack frame.
+            Node::Array(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.to_json_at(*item, level + 1)?);
+                }
+                Json::Array(values)
+            }
+            Node::Object(members) => {
+                let mut entries = Vec::with_capacity(members.len());
+                for (key, item) in members {
+                    entries.push((encoded(key)?, self.to_json_at(*item, level + 1)?));
+                }
+                Json::Object(entries)
+            }
+        })
     }
 
     /// The loader's `json.dumps(sort_keys=True)` read back: every object's members in

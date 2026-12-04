@@ -414,6 +414,53 @@ async fn supplied_config_strict_400() -> Result<()> {
     .await
 }
 
+/// Python encodes a supplied configuration 255 levels deep, itself included, and answers
+/// its unhandled error past that, before it looks at any field.
+#[tokio::test]
+async fn deeply_nested_config_is_refused() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    // A supplied configuration reads no row, so no hub is needed.
+    let family = family(
+        "postgresql://gobby_test@127.0.0.1:1/gobby_test",
+        home.path(),
+    )?;
+    let nested = |open: &str, inner: &str, close: &str, containers: usize| {
+        format!(
+            r#"{{"command": "pytest", "config": {{"deep": {}{inner}{}}}}}"#,
+            open.repeat(containers),
+            close.repeat(containers)
+        )
+    };
+    for (open, inner, close, allowed) in [
+        ("[", "1", "]", 253),
+        ("[", "", "]", 254),
+        (r#"{"a": "#, "1", "}", 253),
+    ] {
+        let (status, refused) = preview(&family, nested(open, inner, close, allowed)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{open}{inner}: {refused}");
+        assert_eq!(
+            refused,
+            json!({"detail": "deep: Extra inputs are not permitted"}),
+            "{open}{inner}"
+        );
+        for containers in [allowed + 1, 100_000] {
+            assert_eq!(
+                preview(&family, nested(open, inner, close, containers)).await?,
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "status": "error",
+                        "message": "Internal server error",
+                        "error_logged": true,
+                    })
+                ),
+                "{open}{inner} {containers}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn config_unavailable_503() -> Result<()> {
     database_case(async |db| {

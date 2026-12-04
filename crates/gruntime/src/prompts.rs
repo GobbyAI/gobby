@@ -627,17 +627,22 @@ fn refused(refusal: SaveRefusal) -> Response<Body> {
         SaveRefusal::Invalid => detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid prompt request"),
         SaveRefusal::Unrenderable => {
             log::error!("gdaemon runtime: a refused prompt save body does not render");
-            // Python's global handler body, written in its key order.
-            let mut response = Response::new(Body::from(
-                r#"{"status":"error","message":"Internal server error","error_logged":true}"#,
-            ));
-            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            response
-                .headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            response
+            unhandled()
         }
     }
+}
+
+/// The 500 of Python's global handler, for an error no route catches. Its keys are in
+/// Python's order.
+pub(crate) fn unhandled() -> Response<Body> {
+    let mut response = Response::new(Body::from(
+        r#"{"status":"error","message":"Internal server error","error_logged":true}"#,
+    ));
+    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
 
 /// Saves the override. Python's save reads only the name and `content`, so each refusal

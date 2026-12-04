@@ -8,6 +8,7 @@ pub mod config_write;
 mod grant;
 mod handshake;
 pub mod json;
+pub mod preview;
 mod prompt_variables;
 pub mod prompts;
 pub mod pystr;
@@ -102,10 +103,16 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
         callers: OPERATOR_CALLERS,
         gate: Some(secret_routes::names_one_segment),
     },
+    NativeRoute {
+        method: Method::POST,
+        path: "/api/config/validation-detection/preview",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
 ];
 
-/// The prompt and secret rows serve the operator: an API key or an unconfined browser session.
-/// Every other class, agents included, is forwarded to Python.
+/// The prompt, secret and preview rows serve the operator: an API key or an unconfined
+/// browser session. Every other class, agents included, is forwarded to Python.
 const OPERATOR_CALLERS: &[CallerClass] = &[CallerClass::ApiKey, CallerClass::Browser];
 
 /// State shared by every native handler of the family.
@@ -152,6 +159,7 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         (&Method::GET, "/api/config/secrets") => on(filter, secret_routes::list),
         (&Method::POST, "/api/config/secrets") => on(filter, secret_routes::save),
         (_, "/api/config/secrets/{name}") => on(filter, secret_routes::delete),
+        (_, "/api/config/validation-detection/preview") => on(filter, preview::preview),
         (method, other) => panic!("native route {method} {other} has no handler"),
     }
 }

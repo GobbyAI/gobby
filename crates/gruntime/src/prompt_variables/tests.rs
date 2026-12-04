@@ -191,6 +191,40 @@ fn nesting_has_no_depth_limit() -> std::thread::Result<()> {
         .join()
 }
 
+/// `pydantic_core.to_json` writes a value at level 255, scalar or container, and raises on
+/// one at level 256. The conversion stops there, so a value as deep as the route's body
+/// allows is refused on a thread with a 256 KiB stack.
+#[test]
+fn to_json_stops_at_python_nesting_limit() -> std::thread::Result<()> {
+    let written = |text: &str| {
+        loads(text.as_bytes())
+            .and_then(|value| value.to_json())
+            .map(|value| crate::json::dumps(&value))
+            .map_err(|error| error.to_string())
+    };
+    let scalar = |containers: usize| nested_arrays(containers).replacen("[]", "[1]", 1);
+    let refused = Err("a value is nested past 255 levels".to_owned());
+    for (allowed, past) in [
+        (nested_arrays(255), nested_arrays(256)),
+        (scalar(254), scalar(255)),
+        (nested_objects(254), nested_objects(255)),
+    ] {
+        assert_eq!(written(&allowed), Ok(allowed));
+        assert_eq!(written(&past), refused);
+    }
+    let floats = r#"{"a": [NaN, Infinity, -Infinity, 1.5], "b": 12345678901234567890123}"#;
+    assert_eq!(written(floats), Ok(floats.to_owned()));
+    let lone = Err("a lone surrogate has no UTF-8 form".to_owned());
+    assert_eq!(written(r#"[{"\ud800": 1}]"#), lone);
+    assert_eq!(written(r#"["\ud800"]"#), lone);
+
+    std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || assert_eq!(written(&nested_arrays(1_000_000)), refused))
+        .expect("a test thread starts")
+        .join()
+}
+
 /// The loader then `from_row` on Python 3.14, as `json.dumps` of the result: a
 /// container reads with every object's keys sorted, a string-held value as written, a
 /// falsy scalar as no variables, and a truthy non-string scalar fails.
