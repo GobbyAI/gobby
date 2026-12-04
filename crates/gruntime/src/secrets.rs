@@ -18,6 +18,8 @@ use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+use crate::secret_write::SecretWriteError;
+
 const KEY_MATERIAL_ID: &str = "default";
 const KEK_FILENAME: &str = ".secret_kek";
 const PASSPHRASE_ENV: &str = "GOBBY_SECRET_KEK_PASSPHRASE";
@@ -143,6 +145,19 @@ impl SecretStore {
             return Ok(None);
         };
         self.envelope().await?.decrypt(&encrypted).map(Some)
+    }
+
+    /// Stores `value` as the secret `name` of `project_id`, or as the global one for `None`.
+    /// Not implemented: every call is refused, and nothing is read or written.
+    pub async fn set_in(
+        &self,
+        _name: &str,
+        _value: &str,
+        _category: &str,
+        _description: Option<&str>,
+        _project_id: Option<Uuid>,
+    ) -> Result<(), SecretWriteError> {
+        Err(SecretWriteError::Store(SecretError::Unavailable))
     }
 
     /// The plaintext of a stored `encrypted_value`.

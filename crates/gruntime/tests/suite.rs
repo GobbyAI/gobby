@@ -32,6 +32,9 @@ mod handshake;
 #[path = "prompts.rs"]
 mod prompts;
 
+#[path = "secret_routes.rs"]
+mod secret_routes;
+
 #[path = "secret_write.rs"]
 mod secret_write;
 
