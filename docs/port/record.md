@@ -3428,6 +3428,25 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:AUTH -->
+- Recorded difference (AUTH, dev proxies, accepted by the port coordinator on 2026-12-03; the operator may overrule): the native dev HTTP proxy (`crates/gdaemon/src/ui_serving/dev_proxy.rs`) differs from Python's (`src/gobby/servers/_app_ui.py`) as follows. The tests are in `ui_serving::tests::dev_proxy`.
+  - No proxy from the environment is used (`no_env_proxy`).
+  - A path with an ASCII control character answers 502, `/%0A` included (`control_char_502`). Python answers 500, and 200 for a lone trailing newline.
+  - Body bytes are relayed as Vite sent them, with `content-encoding` kept (`compressed_response_relayed_byte_for_byte`). Python decodes the body and keeps the header, which breaks the response. By a code reading, Vite 6.4.5 compresses only in its `preview` server.
+  - No `Accept`, `Accept-Encoding` or `User-Agent` is added (`no_headers_added`).
+  - No cookie jar (`no_cookie_carried_to_a_later_request`). Python's shared client sends the cookies that Vite set with later requests of other clients, which is a defect.
+  - No `Transfer-Encoding` on a request without a body, and the chunks alone when a request has both `Content-Length` and `Transfer-Encoding: chunked` (`request_framing`).
+  - A request header with non-ASCII bytes is relayed (`non_ascii_request_header_relayed`). Python answers 500.
+  - Each request has its own connection with `Connection: close`. httpx may reuse connections. No test pins it.
+  - Five more that no test pins: a `Location` httpx cannot read is relayed (Python: 502); a folded header line answers 502 (Python unfolds it); with UI port 80 the `Host` header has the port (Python: none); when the browser leaves after a complete request, the connection to Vite is closed (Python reads the answer to its end); an address over 65,536 characters is sent (Python: 500).
+- Parity (AUTH, dev HTTP proxy): the limits are those of the libraries Python calls. 30 s for the wait for a connection, the connect, each write and each read (`_app_ui.py:239`); 100 connections at once (`httpx/_config.py:247`); 100 KiB for the head of an answer (`httpcore/_async/http11.py:45`). The connect's 30 s has no test. Request and answer bodies have no limit (AUTH-12; D124 item 3 is met by this line and `body_streamed_uncapped`).
+- Recorded difference (AUTH-8, dev proxies, same acceptance): the native HMR websocket proxy (`crates/gdaemon/src/ui_serving/hmr.rs`) differs from Python's as follows. The tests are in `ui_serving::tests::hmr`.
+  - A redirect of Vite's handshake is not followed (`handshake_redirect_not_followed`). Python's client follows up to 10.
+  - permessage-deflate is neither offered nor accepted, because tungstenite 0.29.0 has none (`no_permessage_deflate_offered`).
+  - Empty messages from Vite reach the browser (`empty_text_vite_to_client_relayed`, `empty_binary_vite_to_client_relayed`). uvicorn 0.40.0 drops them.
+  - A missing or wrong `Sec-WebSocket-Version` answers 426 (`client_version_other_than_13_426_without_a_dial`). Python answers 400.
+  - A path that decodes to a space, `<`, `>`, a backtick or a control character (tab, CR, LF and DEL aside) answers 403 without a dial when the whole address is ASCII (`unsendable_character_in_path_403_without_a_dial`). Python sends it to Vite.
+  - Five more that no test pins: the browser is closed at once when Vite's side ends (Python waits up to 10 s); a browser that stops reading ends the relay after 20 to 40 s (Python buffers); a malformed `Sec-WebSocket-Extensions` is ignored (Python: 400); a `Connection` header sent twice answers 400 (by a code reading, Python merges it); the 400 has an empty body (Python: text).
+- Parity (AUTH, HMR proxy): the limits are library defaults that Python does not override. Toward Vite (websockets 16.0, `asyncio/client.py:315-320`): 10 s to open, a ping every 20 s, 20 s for its pong, 10 s for Vite to hang up after a close, 1 MiB for one message. Toward the browser (uvicorn 0.40.0, `config.py:189`): 16 MiB for one message.
 <!-- gport:end debt:AUTH -->
 
 ### CP-WAVE1-REVIEW: Checkpoint review: Stage 2 wave 1 (terminals and catalog families)
