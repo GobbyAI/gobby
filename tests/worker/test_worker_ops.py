@@ -291,6 +291,7 @@ def test_op_table_at_this_head() -> None:
         "terminate_terminal",
         "resize_terminal",
         "terminal_inventory_processes",
+        "terminal_operator_write",
     }
 
 

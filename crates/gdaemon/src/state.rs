@@ -225,7 +225,10 @@ impl RuntimeState {
         bootstrap: HubDatabaseBootstrap,
         terminals: gobby_terminals::family::RouteLatch,
         home: std::path::PathBuf,
-        families: crate::family_start::ProcessFamilies,
+        (families, native_routes): (
+            crate::family_start::ProcessFamilies,
+            crate::nodes::NativeRoutes,
+        ),
     ) -> Result<()> {
         // The lifetime the next acquisition ends. A guard dropped any other way is abandoned
         // and keeps every other acquisition refused for the rest of the process.
@@ -270,6 +273,7 @@ impl RuntimeState {
                 &home,
                 self.write_token.clone(),
                 &families,
+                &native_routes,
             )
             .await?;
             *self

@@ -145,7 +145,7 @@ pub(super) async fn attach(request: Request<'_>) -> Result<(), WsHandlerError> {
         .map_err(|_| WsHandlerError)?;
     // No await may come between these two steps. A disconnect cancels this handler,
     // and its cleanup finds only the attachments listed here.
-    hold(request, lease, token, requester, !direct);
+    hold(request, lease, token, requester, &row, !direct);
 
     let transport = match open(effects.as_ref(), &row, direct, encoding).await {
         Ok(transport) => transport,
@@ -259,6 +259,7 @@ fn hold(
     lease: &Arc<TerminalLease>,
     token: Attachment,
     requester: Requester,
+    terminal: &Terminal,
     proxied: bool,
 ) {
     let connection = request.connection;
@@ -282,6 +283,7 @@ fn hold(
         Held {
             token,
             requester,
+            terminal: Arc::new(terminal.clone()),
             proxied,
             pump: None,
             frame: None,

@@ -141,7 +141,10 @@ async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow:
         coordinator.write(request(local.id, "local")).await?,
         Outcome::Delivered
     );
-    assert_eq!(host.writes_to("local").len(), 1);
+    let writes = host.writes_to("local");
+    assert_eq!(writes.len(), 2, "local text then Enter");
+    assert_eq!(writes[0].request["kind"], "text");
+    assert_eq!(writes[1].request["kind"], "key");
     assert_eq!(node.0.lock().expect("node writes").len(), 4);
     Ok(())
 }

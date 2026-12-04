@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::relay::{AbortOnDrop, Relay};
 use super::{FrameStream, TerminalHandle, TerminalLease, attach, control, locked};
 use crate::leases::{Attachment, Finalized, Requester};
+use crate::repository::Terminal;
 use crate::ws_protocol::{TERMINAL_WS_LIFECYCLE_SEND_TIMEOUT, TERMINAL_WS_SAFE_INTEGER_MAX};
 
 fn chain_key(frame: &Value) -> String {
@@ -47,8 +48,10 @@ const fn claim(message_type: &'static str, schedule: fn(&Value) -> WsSchedule) -
     }
 }
 
-static CLAIMS: [WsClaim; 12] = [
+static CLAIMS: [WsClaim; 14] = [
     claim("terminal_attach", off_loop),
+    claim("terminal_input", off_loop),
+    claim("terminal_paste", off_loop),
     claim("terminal_detach", off_loop),
     claim("terminal_focus", off_loop),
     claim("terminal_release_control", off_loop),
@@ -102,6 +105,8 @@ impl WsClaimPort for TerminalWs {
             };
             match message_type {
                 "terminal_attach" => attach::attach(request).await,
+                "terminal_input" => super::input::input(request).await,
+                "terminal_paste" => super::input::paste(request).await,
                 "terminal_detach" => attach::detach(request).await,
                 "terminal_focus" => control::focus(request).await,
                 "terminal_release_control" => control::release(request).await,
@@ -191,6 +196,7 @@ pub(super) struct Connection {
 pub(super) struct Held {
     pub token: Attachment,
     pub requester: Requester,
+    pub terminal: Arc<Terminal>,
     /// Proxied and not yet finalized. Whoever clears it finalizes the attachment.
     pub proxied: bool,
     pub pump: Option<AbortOnDrop>,

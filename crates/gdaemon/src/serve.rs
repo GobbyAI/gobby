@@ -533,7 +533,7 @@ where
                     bootstrap.clone(),
                     terminals,
                     home.to_owned(),
-                    started,
+                    (started, native_routes.clone()),
                 )),
             ),
             Err(_) => (
@@ -666,10 +666,17 @@ async fn owner_run(
     bootstrap: HubDatabaseBootstrap,
     terminals: gobby_terminals::family::RouteLatch,
     home: std::path::PathBuf,
-    families: crate::family_start::ProcessFamilies,
+    (families, native_routes): (crate::family_start::ProcessFamilies, NativeRoutes),
 ) -> Result<()> {
     state
-        .run(supervisor, shutdown, bootstrap, terminals, home, families)
+        .run(
+            supervisor,
+            shutdown,
+            bootstrap,
+            terminals,
+            home,
+            (families, native_routes),
+        )
         .await
 }
 

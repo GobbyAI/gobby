@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from gobby.hub import remote_terminal
+from gobby.storage.terminals import Terminal
 from gobby.terminals import termination, web_spawn
 from gobby.terminals.composer_ledger import LedgerRead
 from gobby.terminals.host_client import HostCommandError
@@ -32,6 +33,12 @@ from tests.terminals.fakes import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+def _terminal_wire_fields(terminal: Terminal) -> dict[str, object]:
+    fields = encode_value(terminal)
+    assert isinstance(fields, dict)
+    return {key: value for key, value in fields.items() if key != "_type"}
 
 
 @pytest.mark.parametrize(
@@ -84,7 +91,7 @@ def test_operator_write_preserves_human_provenance_under_the_worker_lock(
             "action_key": f"ws:{attachment_id}:1",
             "kind": "input",
             "payload": "éx",
-            "terminal": encode_value(terminal),
+            "terminal": _terminal_wire_fields(terminal),
         },
     )
 
@@ -127,7 +134,7 @@ def test_operator_write_proxy_host_dispatches_node_terminals(
             "action_key": f"ws:{attachment_id}:1",
             "kind": "paste",
             "payload": "remote paste",
-            "terminal": encode_value(terminal),
+            "terminal": _terminal_wire_fields(terminal),
         },
     )
 
@@ -170,7 +177,7 @@ def test_operator_write_refuses_mismatched_snapshot_before_dispatch() -> None:
             "action_key": f"ws:{attachment_id}:1",
             "kind": "input",
             "payload": "mismatched write",
-            "terminal": encode_value(other_terminal),
+            "terminal": _terminal_wire_fields(other_terminal),
         },
     )
 

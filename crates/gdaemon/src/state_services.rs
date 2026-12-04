@@ -3,12 +3,13 @@
 #[cfg(test)]
 #[path = "../tests/fixtures/host_process.rs"]
 mod host_process_fixture;
+mod terminal_effects;
 
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::stop::budget::by_end;
-use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
-use crate::lifecycle::worker_ops::{OpError, WorkerOps};
+use crate::lifecycle::worker_ops::WorkerOps;
+use crate::nodes::NativeRoutes;
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend};
 use gobby_core::family::FamilyContext;
@@ -27,7 +28,7 @@ use gobby_terminals::ws::{
     AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream,
     HOST_UPGRADE_BUDGET, HostAttach, Locator, TerminalEffects, TerminalHandle, TerminalLease,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 use uuid::Uuid;
@@ -57,6 +58,7 @@ impl ActiveServices {
         home: &Path,
         token: TokenSlot,
         families: &ProcessFamilies,
+        native_routes: &NativeRoutes,
     ) -> Result<Self> {
         let mode = terminals.select(crate::front_door::routes::terminal_route(
             &bootstrap.front_door.routes,
@@ -81,7 +83,7 @@ impl ActiveServices {
                     terminals,
                     &pools.active,
                     home,
-                    &machine,
+                    (&machine, native_routes),
                     (writes, authority),
                     token,
                     &families.ctx,
@@ -224,6 +226,19 @@ struct TerminalWsEffects {
 }
 
 impl TerminalEffects for TerminalWsEffects {
+    fn operator_write<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        request: &'a gobby_terminals::ws::OperatorWrite,
+    ) -> BoxFuture<
+        'a,
+        Result<gobby_terminals::turn_observer::OperatorWriteOutcome, EffectUnavailable>,
+    > {
+        Box::pin(async move {
+            Ok(terminal_effects::operator(self.ops.as_deref(), terminal, request).await)
+        })
+    }
+
     fn terminal(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
         Box::pin(async move {
             self.pool
@@ -446,42 +461,6 @@ struct Killed {
     error: Option<String>,
 }
 
-impl TerminalWsEffects {
-    /// Invokes a worker op. An error is the reason the client is told.
-    async fn invoke(&self, op: &str, params: Value) -> Result<Value, String> {
-        let ops = self.ops.as_ref().ok_or("the worker is unavailable")?;
-        ops.invoke(op, params, Instant::now() + INVOKE_DEADLINE)
-            .await
-            .map_err(|error| match error {
-                OpError::OpFailed(message) => message,
-                OpError::Deadline => "the worker did not answer in time".to_owned(),
-                OpError::NotServing
-                | OpError::UnknownCommand
-                | OpError::Unwritten
-                | OpError::Channel => "the worker is unavailable".to_owned(),
-            })
-    }
-
-    /// `terminals.attach_history_lines`, read for each attach because it can change.
-    async fn history_lines(&self) -> Result<usize> {
-        let stored: Option<String> = self
-            .pool
-            .transaction(None, async |tx| {
-                let row = tx
-                    .query_opt(
-                        "SELECT value FROM config_store WHERE key = 'terminals.attach_history_lines'",
-                        &[],
-                    )
-                    .await?;
-                anyhow::Ok(row.map(|row| row.try_get(0)).transpose()?)
-            })
-            .await?;
-        stored.map_or(Ok(ATTACH_HISTORY_LINES), |value| {
-            Ok(serde_json::from_str(&value)?)
-        })
-    }
-}
-
 /// Logs a step that T4's end cut; the stop goes on without it.
 fn left(step: &str) -> Result<()> {
     tracing::warn!(target: "gobby.daemon", "{step} exceeded the teardown allocation");
@@ -494,7 +473,7 @@ async fn start_terminal_host(
     terminals: &RouteLatch,
     active: &Pool,
     home: &Path,
-    machine: &str,
+    (machine, native_routes): (&str, &NativeRoutes),
     (writes, authority): (Pool, Pool),
     token: TokenSlot,
     ctx: &FamilyContext,
@@ -504,6 +483,10 @@ async fn start_terminal_host(
     else {
         return Ok(None);
     };
+    let nodes = match native_routes {
+        NativeRoutes::Hub(nodes) => Some(Arc::clone(nodes)),
+        NativeRoutes::Standalone(_) => None,
+    };
     let family = gobby_terminals::family::TerminalFamily::new(
         terminals,
         options.clone(),
@@ -511,7 +494,13 @@ async fn start_terminal_host(
             authority,
         )),
     )
-    .with_write_route(&options, Arc::new(writes), token);
+    .with_write_route(
+        &options,
+        Arc::new(writes),
+        token,
+        machine.parse()?,
+        Arc::new(terminal_effects::NodeRuntime(nodes)),
+    );
     if let Err(error) = family.start().await {
         let line = report_terminal_host_failure(ctx, &error.to_string());
         tracing::warn!(target: "gobby.daemon", "{line}");
@@ -531,6 +520,7 @@ mod tests {
     use super::*;
     use crate::lifecycle::stop::budget::T4_SERVICES;
     use gobby_terminals::host::{EpochAuthority, EpochBinding, HostFailure, HostOptions};
+    use serde_json::Value;
     use std::{future::Future, pin::Pin, time::Duration};
 
     #[test]
@@ -619,8 +609,15 @@ mod tests {
             bootstrap.front_door.routes.insert(name, route);
             let latch = RouteLatch::new(route, WsRoutes::Registered)?;
             let token = TokenSlot::default();
-            let services =
-                ActiveServices::start(&bootstrap, &latch, home.path(), token, &families).await?;
+            let services = ActiveServices::start(
+                &bootstrap,
+                &latch,
+                home.path(),
+                token,
+                &families,
+                &NativeRoutes::default(),
+            )
+            .await?;
             let lease = handle.current();
             assert_eq!(lease.is_some(), bound, "{route:?} {backend:?}");
             let requester = Requester {

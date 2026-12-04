@@ -162,8 +162,11 @@ struct Record {
 
 struct Write {
     fingerprint: [u8; 32],
-    completion: Option<(String, Option<String>)>,
+    completion: Option<WriteCompletion>,
+    joined: Option<watch::Sender<Option<WriteCompletion>>>,
 }
+
+type WriteCompletion = (String, Option<String>);
 
 fn increment(value: u64) -> Result<u64, Error> {
     if value >= MAX_SAFE_INTEGER {
@@ -179,6 +182,24 @@ pub(crate) fn dimensions(rows: i64, cols: i64) -> Result<(u16, u16), Error> {
     Ok((rows as u16, cols as u16))
 }
 impl Terminal {
+    fn check_write_holder(
+        &self,
+        attachment: Attachment,
+        viewer: Viewer,
+        generation: u64,
+    ) -> Result<(), Error> {
+        // A gclient pane holds no lease. Only web writes check control state.
+        if viewer == Viewer::Web {
+            if self.view.holder != Some(attachment.id) {
+                return Err(Error::Held);
+            }
+            if self.view.generation != generation {
+                return Err(Error::StaleGeneration);
+            }
+        }
+        Ok(())
+    }
+
     fn record(&self, token: Attachment, allow_finalized: bool) -> Result<&Record, Error> {
         self.records
             .get(&token.id)
@@ -752,16 +773,7 @@ impl Registry {
         if seq > MAX_SAFE_INTEGER || expected_generation > MAX_SAFE_INTEGER {
             return Err(Error::SafeIntegerOverflow);
         }
-        // A gclient pane holds no lease, so its writes are admitted on any
-        // attachment; only web holders are checked against control state.
-        if viewer == Viewer::Web {
-            if t.view.holder != Some(attachment.id) {
-                return Err(Error::Held);
-            }
-            if t.view.generation != expected_generation {
-                return Err(Error::StaleGeneration);
-            }
-        }
+        t.check_write_holder(attachment, viewer, expected_generation)?;
         let r = t.record_mut(attachment)?;
         let mut hash = Sha256::new();
         hash.update((kind.len() as u64).to_be_bytes());
@@ -798,9 +810,49 @@ impl Registry {
             Write {
                 fingerprint,
                 completion: None,
+                joined: None,
             },
         );
         Ok(WriteAdmit::New)
+    }
+
+    pub(crate) async fn check_write_lease(
+        &self,
+        attachment: Attachment,
+        requester: Requester,
+        generation: u64,
+    ) -> Result<(), Error> {
+        let mut state = self.state.lock().await;
+        state.healthy(self, None)?;
+        let terminal = state.terminal(attachment)?;
+        let viewer = terminal.record_owned(attachment, requester, false)?.viewer;
+        terminal.check_write_holder(attachment, viewer, generation)
+    }
+
+    pub(crate) async fn join_write(
+        &self,
+        attachment: Attachment,
+        requester: Requester,
+        seq: u64,
+    ) -> Option<WriteCompletion> {
+        let mut joined = {
+            let mut state = self.state.lock().await;
+            let record = state
+                .terminal_mut(attachment)
+                .ok()?
+                .record_owned_mut(attachment, requester)
+                .ok()?;
+            let write = record.writes.get_mut(&seq)?;
+            if let Some(completion) = &write.completion {
+                return Some(completion.clone());
+            }
+            write
+                .joined
+                .get_or_insert_with(|| watch::Sender::new(None))
+                .subscribe()
+        };
+        let completion = joined.wait_for(Option::is_some).await.ok()?;
+        completion.clone()
     }
     pub async fn complete_write(
         &self,
@@ -821,7 +873,11 @@ impl Registry {
         if let Some(write) = r.writes.get_mut(&seq)
             && write.completion.is_none()
         {
-            write.completion = Some((outcome.into(), reason.map(str::to_owned)));
+            let completion = (outcome.into(), reason.map(str::to_owned));
+            if let Some(joined) = write.joined.take() {
+                joined.send_replace(Some(completion.clone()));
+            }
+            write.completion = Some(completion);
         }
         Ok(())
     }

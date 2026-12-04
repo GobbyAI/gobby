@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from gobby.storage.terminals import Terminal
+    from gobby.terminals.write_coordinator import WriteCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +42,60 @@ def _runner() -> Any:
     from gobby.worker.gate import current_owner
 
     return current_owner()
+
+
+async def terminal_operator_write(
+    terminal_id: str,
+    attachment_id: str,
+    action_key: str,
+    kind: Literal["input", "paste"],
+    payload: str,
+    terminal: Terminal,
+) -> dict[str, str | None]:
+    """Dispatch one write already admitted by the native terminal family (D103)."""
+    from gobby.terminals.runtime import Delivered, IndeterminateWrite, TerminalWriteError
+    from gobby.terminals.write_coordinator import RuntimeUnavailableError, WriteRequest
+
+    if terminal.id != terminal_id:
+        return {"outcome": "refused", "reason": "terminal_mismatch"}
+    coordinator: WriteCoordinator | None = _runner().write_coordinator
+    if coordinator is None:
+        return {"outcome": "refused", "reason": "runtime_unavailable"}
+
+    request = WriteRequest(
+        terminal_id=terminal_id,
+        attachment_id=attachment_id,
+        action_key=action_key,
+        origin="operator",
+        kind=kind,
+        payload=payload,
+        terminal=terminal,
+    )
+    async with coordinator.lease_registry.lock(terminal_id):
+        # Rust owns attachment admission. The Python write lock and dispatch
+        # still order the backend effect and account for human input.
+        try:
+            result = await coordinator._dispatch(request, terminal)
+        except RuntimeUnavailableError:
+            return {"outcome": "refused", "reason": "runtime_unavailable"}
+        except TerminalWriteError as exc:
+            if exc.stage != "partial":
+                return {"outcome": "refused", "reason": "held"}
+            reason = (
+                f"indeterminate_partial_delivered:{exc.delivered_bytes}"
+                if exc.delivered_bytes is not None
+                else "indeterminate_backend"
+            )
+            return {"outcome": "indeterminate", "reason": reason}
+        except (ConnectionError, OSError):
+            return {"outcome": "indeterminate", "reason": "indeterminate_backend"}
+
+        if isinstance(result, Delivered):
+            await coordinator._release_quarantine_async(terminal)
+            return {"outcome": "delivered", "reason": None}
+        if isinstance(result, IndeterminateWrite):
+            return {"outcome": "indeterminate", "reason": "indeterminate_backend"}
+        return {"outcome": "refused", "reason": "held"}
 
 
 async def resize_terminal(

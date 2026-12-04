@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::Pool;
+use uuid::Uuid;
 
 use crate::host::{EpochAuthority, HostFailure, HostInfo, HostOptions, HostSupervisor};
 use crate::leases::Registry;
@@ -104,6 +105,8 @@ impl TerminalFamily {
         options: &HostOptions,
         pool: Arc<Pool>,
         token: TokenSlot,
+        local_machine: Uuid,
+        node_runtime: Arc<dyn Runtime>,
     ) -> Self {
         if self.supervisor.is_none() {
             return self;
@@ -115,7 +118,8 @@ impl TerminalFamily {
         let runtimes = Runtimes {
             native: Some(native),
         };
-        let coordinator = Coordinator::new(pool, Arc::new(leases), runtimes);
+        let coordinator = Coordinator::new(pool, Arc::new(leases), runtimes)
+            .with_node_runtime(local_machine, node_runtime);
         self.route = Some(Arc::new(Route::new(Arc::new(coordinator), token)));
         self
     }

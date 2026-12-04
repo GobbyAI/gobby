@@ -723,6 +723,8 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Rationale:** D19 keeps the coordinator, its per-terminal lock and the composer ledger in Python until their last in-process caller moves, so the write has to cross into Python, and the crossing must not repeat a lease check that only Rust can now answer. The shim reuses Python's dispatch, so the ledger, the quarantine and the remote branch stay as they are.
 
+**Worker request amendment:** `terminal_operator_write` also takes a sixth parameter, `terminal`, decoded as a Python `Terminal`. Rust passes the verified row it holds for the attachment. The worker refuses a snapshot whose `id` differs from `terminal_id` before dispatch. The machine, backend and native host locator use the same attach-time values as in Python's attachment record. Each delivered write still releases quarantine under the coordinator's lock.
+
 **Resolved by:** none recorded
 
 ### D104: A1-CONFIG's casefold needs two packages the lock lacks. gdaemon-runtime-family plan 5.7 ports str.casefold with icu_casemap 2.1.1's CaseMapper::fold_string on its compiled data icu_casemap_data 2.1.1 (.gobby/plans/gdaemon-runtime-family.md:83, 3590, 3602-3607); neither is in Cargo.lock, and icu_properties 2.1.2 already is. No map decision approves them, and the map treats every new crate as Josh's call (D76).

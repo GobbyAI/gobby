@@ -22,6 +22,7 @@ use crate::write::{BoxFuture, Kind, LeaseClaim};
 mod attach;
 mod control;
 mod host;
+mod input;
 mod inventory;
 mod lifecycle;
 mod relay;
@@ -177,15 +178,6 @@ pub trait TerminalEffects: Send + Sync + 'static {
 
     /// Dispatch an admitted operator write through the configured host owner.
     fn operator_write<'a>(
-        &'a self,
-        _terminal: &'a Terminal,
-        _request: &'a OperatorWrite,
-    ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {
-        Box::pin(async { Err(EffectUnavailable) })
-    }
-
-    /// Dispatch an admitted Owner-mode write to the terminal's remote node.
-    fn node_write<'a>(
         &'a self,
         _terminal: &'a Terminal,
         _request: &'a OperatorWrite,

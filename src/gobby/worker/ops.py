@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from gobby.worker.decode import (
     Anything,
     Bool,
+    DataclassFields,
     Int,
     JsonObject,
     Literal,
@@ -311,6 +312,18 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="terminal_inventory_processes",
         func="gobby.worker.terminal_ops:terminal_inventory_processes",
         params={"pids": JsonObject()},
+    ),
+    DomainOp(
+        name="terminal_operator_write",
+        func="gobby.worker.terminal_ops:terminal_operator_write",
+        params={
+            "terminal_id": Str(),
+            "attachment_id": Str(),
+            "action_key": Str(),
+            "kind": Literal(("input", "paste")),
+            "payload": Str(),
+            "terminal": DataclassFields("gobby.storage.terminals:Terminal"),
+        },
     ),
     DomainOp(
         name="resize_terminal",
