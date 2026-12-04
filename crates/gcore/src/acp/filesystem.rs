@@ -680,22 +680,28 @@ pub(crate) struct Root {
 
 impl Root {
     /// `current` (what the root's path names now), if it is the directory that was admitted.
-    fn verify(&self, current: io::Result<Directory>) -> io::Result<Directory> {
-        let current = current?;
-        if Some(current.identity()?) != self.identity {
+    fn verify<T>(&self, current: io::Result<(Identity, T)>) -> io::Result<T> {
+        let (identity, directory) = current?;
+        if Some(identity) != self.identity {
             return Err(io::Error::other("the ACP root was replaced"));
         }
-        Ok(current)
+        Ok(directory)
     }
 
     fn directory(&self) -> io::Result<Directory> {
-        self.verify(Directory::open(&self.path))
+        self.verify(
+            Directory::open(&self.path).and_then(|current| Ok((current.identity()?, current))),
+        )
     }
 }
 
 /// Resolve and pin one root. `None` for a value that names no local path. This is
 /// filesystem I/O, so only blocking work calls it.
 pub(crate) fn admit_root(value: &str) -> Option<Root> {
+    admit(value, cfg!(windows))
+}
+
+fn admit(value: &str, _revocable: bool) -> Option<Root> {
     let path = root_path_from_value(value)?;
     let directory = Directory::open(&path).ok();
     let identity = directory
@@ -946,17 +952,39 @@ mod tests {
     #[test]
     fn an_admitted_root_accepts_only_the_directory_it_pinned() {
         let admitted = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let open = |directory: &tempfile::TempDir| {
-            Directory::open(&directory.path().canonicalize().unwrap())
-        };
-        let root = admit_root(admitted.path().to_str().unwrap()).unwrap();
+        let root = admit(admitted.path().to_str().unwrap(), false).unwrap();
+        let other = admit_root(tempfile::tempdir().unwrap().path().to_str().unwrap()).unwrap();
 
-        let pinned = root.verify(open(&admitted)).unwrap();
-        assert!(pinned.is_same(&open(&admitted).unwrap()).unwrap());
-        assert_eq!(
-            root.verify(open(&other)).unwrap_err().to_string(),
-            "the ACP root was replaced"
-        );
+        root.directory().unwrap();
+        let error = root.verify(Ok((other.identity.unwrap(), ()))).unwrap_err();
+        assert_eq!(error.to_string(), "the ACP root was replaced");
+        // A root whose directory is held open stays usable after a mismatch.
+        root.directory().unwrap();
+    }
+
+    #[test]
+    fn a_failed_check_revokes_every_clone_until_a_new_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let admit = || admit(directory.path().to_str().unwrap(), true).unwrap();
+        let failures: [fn(&Root) -> io::Result<()>; 3] = [
+            |root| root.verify(Ok((Identity::default(), ()))),
+            |root| root.verify(Err(io::Error::other("no file ID"))),
+            |root| {
+                let aside = root.path.with_extension("aside");
+                fs::rename(&root.path, &aside).unwrap();
+                let opened = root.directory().map(drop);
+                fs::rename(&aside, &root.path).unwrap();
+                opened
+            },
+        ];
+        let refused = failures.map(|fail| {
+            let root = admit();
+            let clone = root.clone();
+            clone.directory().unwrap();
+            fail(&root).unwrap_err();
+            [root, clone].map(|root| root.directory().is_err())
+        });
+        assert_eq!(refused, [[true; 2]; 3]);
+        admit().directory().unwrap();
     }
 }
