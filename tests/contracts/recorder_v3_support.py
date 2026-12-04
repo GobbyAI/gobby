@@ -205,6 +205,30 @@ def _named_daemon_pid(home: Path) -> int | None:
     return pid if pid > 0 else None
 
 
+def _awaited_auth_status(client: httpx.Client, wait_seconds: float) -> int:
+    """200 once the daemon answers it within ``wait_seconds``, else its last other status.
+
+    Each request may take only the time that is left, and a 200 that arrives later does not
+    count. A daemon that answered nothing else in that time is status 0.
+    """
+    from tests.contracts.recorder_admin import POLL_SECONDS
+
+    deadline = time.monotonic() + wait_seconds
+    last = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
+                status = client.get(AUTH_STATUS_PATH, timeout=remaining).status_code
+        except httpx.TransportError:
+            status = last
+        if status != 200:
+            last = status
+        elif time.monotonic() <= deadline:
+            return status
+        time.sleep(POLL_SECONDS)
+    return last
+
+
 def check_after_activation(
     method: str, path: str, client: httpx.Client, daemon: Any, wait_seconds: float = 0.0
 ) -> None:
@@ -216,7 +240,6 @@ def check_after_activation(
     useful between its two workers. An early 200 may still be the old worker's. A case on any
     other route is left alone.
     """
-    from tests.contracts import recorder_admin
     from tests.contracts.pilot_policy import (
         LivenessError,
         check_activation_liveness,
@@ -225,19 +248,11 @@ def check_after_activation(
 
     if not is_activation_pair(method, path):
         return
-    deadline = time.monotonic() + wait_seconds
-    while True:
-        last = time.monotonic() >= deadline
-        status = 0
-        try:
-            with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
-                status = client.get(AUTH_STATUS_PATH).status_code
-        except httpx.TransportError:
-            if last:
-                raise
-        if last or status == 200:
-            break
-        time.sleep(recorder_admin.POLL_SECONDS)
+    if wait_seconds > 0:
+        status = _awaited_auth_status(client, wait_seconds)
+    else:
+        with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
+            status = client.get(AUTH_STATUS_PATH).status_code
     started = int(daemon.pid)
     named = _named_daemon_pid(Path(daemon.home))
     if named is None:

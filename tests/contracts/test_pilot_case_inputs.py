@@ -80,6 +80,7 @@ from tests.contracts import (
     recorder_v3_credentials,
     recorder_v3_isolation,
     recorder_v3_seeds,
+    recorder_v3_support,
 )
 from tests.contracts.recorder_v3_credentials import CredentialError, RecipeContext
 from tests.contracts.recorder_v3_redact import (
@@ -788,8 +789,9 @@ def test_an_accepted_restart_is_probed_until_the_daemon_answers_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returns: bool
 ) -> None:
     """The old worker's listener closes soon after the answer, and its successor's opens later."""
-    monkeypatch.setattr(recorder_admin, "PROTECTED_RUN_WAIT_SECONDS", 5.0 if returns else 0.05)
-    monkeypatch.setattr(recorder_admin, "POLL_SECONDS", 0.001)
+    slept: list[float] = []
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append)
+    monkeypatch.setattr(recorder_v3_support, "time", clock)
     probes: list[str] = []
 
     def restarting(request: httpx.Request, home: Path) -> httpx.Response:
@@ -809,7 +811,40 @@ def test_an_accepted_restart_is_probed_until_the_daemon_answers_again(
     else:
         with pytest.raises(pilot_policy.LivenessError, match="answered 503"):
             _run_admin_case(tmp_path, monkeypatch, case, restarting)
-        assert len(probes) > 1
+        assert sum(slept) == recorder_admin.PROTECTED_RUN_WAIT_SECONDS
+
+
+def test_a_waiting_probe_ends_at_its_deadline_and_refuses_a_late_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The admin client's own request timeout is far longer than the probe may wait."""
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    monkeypatch.setattr(recorder_v3_support, "time", clock)
+    limits: list[float] = []
+    answers = iter([(40.0, 503), (30.0, 200)])
+
+    def stalling(request: httpx.Request) -> httpx.Response:
+        limits.append(request.extensions["timeout"]["read"])
+        took, status = next(answers)
+        now[0] += took
+        return httpx.Response(status, json={})
+
+    (tmp_path / "gobby.pid").write_text(str(os.getpid()))
+    daemon = _RunDaemon(tmp_path, "", pid=os.getpid())
+    with httpx.Client(
+        base_url=ORIGIN,
+        transport=httpx.MockTransport(stalling),
+        timeout=recorder_admin.ADMIN_REQUEST_TIMEOUT_SECONDS,
+    ) as client:
+        with pytest.raises(pilot_policy.LivenessError, match="auth/status"):
+            recorder_v3_support.check_after_activation(*ACTIVATION_ROUTE, client, daemon, 60.0)
+
+    assert limits == [60.0, 20.0 - recorder_admin.POLL_SECONDS]
 
 
 def test_a_supervisor_restart_is_not_probed_because_gdaemon_exits_by_request(
