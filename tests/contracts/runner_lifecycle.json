@@ -435,6 +435,35 @@
       "runtime_attributed": false
     },
     {
+      "id": "supervisor-token",
+      "creator": {
+        "module": "gobby.runner",
+        "qualname": "run_gobby"
+      },
+      "spawned_from": null,
+      "target": {
+        "module": "gobby.runner_backend",
+        "qualname": "read_supervisor_pipe"
+      },
+      "runner_attr": null,
+      "name": "supervisor-token",
+      "stage": "preflight",
+      "hub_only": false,
+      "cancel_owner": {
+        "module": "gobby.runner",
+        "qualname": "run_gobby"
+      },
+      "condition": "spawned only in a marked worker, so the Python-mode census never observes it",
+      "next_owner": "R1",
+      "cadence": null,
+      "one_shot": false,
+      "census": [],
+      "observed": false,
+      "debt": null,
+      "disabled_in_profile": false,
+      "runtime_attributed": false
+    },
+    {
       "id": "http-server",
       "creator": {
         "module": "gobby.runner_lifecycle",
@@ -3026,7 +3055,7 @@
         },
         {
           "module": "gobby.runner_backend",
-          "qualname": "watch_supervisor"
+          "qualname": "read_supervisor_pipe"
         }
       ],
       "current_owner": "rust"

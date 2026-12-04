@@ -15,6 +15,8 @@ use gobby_core::qdrant::{StatusCode, display_url, healthz};
 use gobby_runtime::secrets::SecretStore;
 use tokio::time::Instant;
 
+/// The daemon's log target: the start's stderr prints no record outside the `gobby` namespace.
+const TARGET: &str = "gobby.daemon";
 /// How long readiness keeps retrying before the last attempt's error ends the start.
 pub const DEADLINE: Duration = Duration::from_secs(30);
 /// The pause between two attempts.
@@ -170,7 +172,10 @@ pub fn check_present_values(values: &BTreeMap<String, Option<String>>) -> Result
             _ => continue,
         };
         if !usable(key, value.as_deref()) {
-            tracing::error!("readiness: the configured value of {key} cannot be used");
+            tracing::error!(
+                target: TARGET,
+                "readiness: the configured value of {key} cannot be used"
+            );
             return Err(refusal);
         }
     }
@@ -280,6 +285,7 @@ impl StoredConfigReader {
             .map(|plaintext| plaintext.map(RedactedSecret::new))
             .map_err(|error| {
                 tracing::error!(
+                    target: TARGET,
                     "readiness: FalkorDB password reference could not be opened ({error})"
                 );
                 anyhow!("FalkorDB credentials could not be opened; run `gobby install`")
@@ -291,7 +297,7 @@ impl ReadinessConfigReader for StoredConfigReader {
     async fn read(&self) -> anyhow::Result<ReadinessConfig> {
         let (revision, mut rows) = self.stored_rows().await.map_err(|error| {
             let class = postgres_error_class(&error);
-            tracing::error!("readiness: configuration read failed ({class})");
+            tracing::error!(target: TARGET, "readiness: configuration read failed ({class})");
             let schema = class.starts_with("SQLSTATE 42");
             anyhow!(if schema { SCHEMA_MISSING } else { READ_FAILED })
         })?;

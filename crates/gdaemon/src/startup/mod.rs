@@ -68,14 +68,7 @@ pub mod progress;
 pub mod readiness;
 pub mod sequence;
 
-/// How `gdaemon serve` starts the daemon's runtime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartForm {
-    /// The supervisor starts the worker process and initializes it phase by phase.
-    Worker,
-    /// The daemon runs readiness and the hub step itself and starts no worker.
-    NoWorker,
-}
+pub use gobby_core::family::StartForm;
 
 /// The compiled start form, the worker form. No configuration or environment value changes it.
 pub const START_FORM: StartForm = StartForm::Worker;
