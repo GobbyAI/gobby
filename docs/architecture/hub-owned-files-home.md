@@ -34,7 +34,7 @@ Remote bootstrap has no `files_home`. The owner origin is `hub_daemon_url`;
 `daemon_url` identifies the current process. Remote file access uses the
 owner's HTTP routes rather than a second canonical local copy.
 
-## Current tree and routes
+## Tree and routes after the attachment cut
 
 ```text
 <files_home>/
@@ -43,25 +43,25 @@ owner's HTTP routes rather than a second canonical local copy.
     .gobby/project.json
     notes/
     reminders/
-    attachments/
-      <project-id>/<id[:2]>/<id>/<filename>
+  attachments/
+    <project-id>/<id[:2]>/<id>/<filename>
 ```
 
 `_personal` is not a Git checkout. Its marker uses `PERSONAL_PROJECT_ID`,
 and identity creation does not register it in `project_checkouts`.
 
-`read_user_profile_content()` reads `<files_home>/USER.md` on the owner;
-a remote caller uses `/api/files/user-md`. An absent profile returns empty
-content. Chat attachment upload, download, and deletion use
-`/api/chat/attachments`; attachment bytes reconstruct from the project and
-attachment identifiers rather than treating stored absolute paths as
-canonical. Shared hub forwarding preserves authentication, streaming,
-response handling, and proxy-loop protection.
+`read_user_profile_content()` reads `<files_home>/USER.md` on the owner.
+A remote caller uses `/api/hub/user`. An absent profile returns empty
+content. Chat attachment limits, upload, download, and deletion use
+`/api/hub/chat/attachments`. Attachment storage uses the project and
+attachment identifiers under the configured files home. Shared hub forwarding
+preserves authentication, streaming, response handling, and proxy-loop protection.
 
-`/api/files` remains the machine-local checkout browser. The future
-`/api/hub/user`, `/api/hub/chat/attachments`, and top-level
-`attachments/<project-id>/` destination is tracked in `ROADMAP.md`; current
-clients use the routes and layout above.
+`/api/files` remains the machine-local checkout browser. CP-WAVE3-CUT
+moves attachment bytes from `_personal/attachments` to the top-level
+`attachments` tree and switches producers and consumers together. The former
+`/api/chat/attachments` routes return 404 after that cut. GET and PUT
+`/api/files/user-md` continue to serve through the profile handler until POST-CLEAN.
 
 ## Migration
 
@@ -75,13 +75,15 @@ The campaign discovers `$GOBBY_HOME/personal` and project attachment
 sources under `$GOBBY_HOME/projects`, preflights every source/destination
 pair, and publishes only absent or identical destinations. Divergent
 content refuses migration. The source is retired only after publication
-and verification. Attachment locators are reconciled through the existing
-storage manager.
+and verification.
 
-Only missing baseline children are seeded: `USER.md`, the personal marker,
-and `_personal/{notes,reminders,attachments}`. No wiki home, scope registry,
-or vault is created. Legacy wiki recovery and deletion belong to the
-separate inventory-bound retirement procedure.
+Before the attachment cut, the legacy command can seed `_personal/attachments`
+alongside `USER.md`, the personal marker, notes and reminders. CP-WAVE3-CUT
+reconciles attachment locators after verifying relocated bytes. The legacy command
+refuses a tree with top-level `attachments` before publishing anything. The
+native command takes over at CP-PREDELETE-CUT commit A and migrates into the new
+layout. Legacy wiki recovery and deletion belong to the separate inventory-bound
+retirement procedure.
 
 ## Source boundaries
 

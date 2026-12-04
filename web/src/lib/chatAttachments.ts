@@ -1,6 +1,7 @@
 import type { ChatAttachment } from "../types/chat";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "";
+export const CHAT_ATTACHMENT_API_PATH = "/api/hub/chat/attachments";
 const MIN_ATTACHMENT_TIMEOUT_MS = 1_000;
 const MAX_UPLOAD_TIMEOUT_MS = 30 * 60 * 1_000;
 const MAX_DELETE_TIMEOUT_MS = 5 * 60 * 1_000;
@@ -54,7 +55,7 @@ function requireNumber(record: Record<string, unknown>, field: string): number {
 async function fetchAttachmentMaxFileBytes(
   signal: AbortSignal,
 ): Promise<number> {
-  const response = await fetch(apiUrl("/api/chat/attachments/limits"), {
+  const response = await fetch(apiUrl(`${CHAT_ATTACHMENT_API_PATH}/limits`), {
     credentials: "include",
     signal,
   });
@@ -157,7 +158,7 @@ export function uploadChatAttachment(
       if (options.draftId) form.append("draft_id", options.draftId);
       if (options.projectId) form.append("project_id", options.projectId);
 
-      uploadXhr.open("POST", apiUrl("/api/chat/attachments"));
+      uploadXhr.open("POST", apiUrl(CHAT_ATTACHMENT_API_PATH));
       uploadXhr.withCredentials = true;
       uploadXhr.timeout = ATTACHMENT_UPLOAD_TIMEOUT_MS;
       uploadXhr.upload.onprogress = (event) => {
@@ -219,7 +220,7 @@ export async function deleteChatAttachment(
   );
   try {
     const response = await fetch(
-      apiUrl(`/api/chat/attachments/${encodeURIComponent(attachmentId)}`),
+      apiUrl(`${CHAT_ATTACHMENT_API_PATH}/${encodeURIComponent(attachmentId)}`),
       {
         method: "DELETE",
         credentials: "include",

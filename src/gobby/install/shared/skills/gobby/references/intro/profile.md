@@ -9,7 +9,7 @@ copy a profile into a repository or recreate the legacy personal path.
 
 Resolve this process's bootstrap ownership. On the local owner, read
 `<files_home>/USER.md`; on a remote node, GET
-`{hub_daemon_url}/api/files/user-md` using the hub's existing local CLI credential.
+`{hub_daemon_url}/api/hub/user` using the hub's existing local CLI credential.
 Keep tokens out of prose, examples and command output. An absent profile file
 returns empty content; a missing files-home root is a configuration failure.
 
@@ -34,7 +34,7 @@ verified stale contradictions; preserve unresolved preferences rather than
 inventing replacements. Keep the file concise and free of task-specific status.
 
 On the owner, publish to the existing `<files_home>/USER.md` atomically. The
-owner's HTTP API provides that publication path too: PUT `/api/files/user-md`
+owner's HTTP API provides that publication path too: PUT `/api/hub/user`
 with JSON `{"content": "<complete revised profile>"}`. A remote node sends that
 PUT directly to `hub_daemon_url`, never to a node-local profile directory.
 The write replaces the whole profile; read and reconcile concurrent changes
@@ -59,4 +59,4 @@ remain far below it for concise session context.
 See the [HTTP contract](../../../../../../../../docs/guides/http-endpoints.md#global-working-profile).
 Changing the file does not retroactively replace already-loaded session context.
 
-_Version: 1.0.0_
+_Version: 1.0.1_
