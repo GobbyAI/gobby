@@ -461,6 +461,102 @@ async fn deeply_nested_config_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// The daemon installs no logger for the `log` facade, so the cause of a 500 goes to
+/// stderr, which its launcher keeps. This test runs itself again in a child process, which
+/// answers the requests, and reads the child's stderr.
+#[tokio::test]
+async fn server_errors_reach_stderr() -> Result<()> {
+    const CHILD: &str = "GOBBY_TEST_SERVER_ERRORS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let child = tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "preview::server_errors_reach_stderr",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .await?;
+        let stderr = String::from_utf8(child.stderr)?;
+        assert!(child.status.success(), "{stderr}");
+        for (cause, times) in [
+            (
+                "gdaemon runtime: failed to preview validation detection: \
+                 a lone surrogate has no UTF-8 form",
+                1,
+            ),
+            // The supplied configuration's refusal, then the failed read of the active one.
+            (
+                "gdaemon runtime: failed to preview validation detection: ",
+                2,
+            ),
+            ("gdaemon runtime: config active state read failed: ", 1),
+            (
+                "gdaemon runtime: a refused prompt save body does not render",
+                1,
+            ),
+            (
+                "gdaemon runtime: refused a prompt save: `variables` holds a value \
+                 PostgreSQL cannot store",
+                1,
+            ),
+        ] {
+            assert_eq!(stderr.matches(cause).count(), times, "{cause}\n{stderr}");
+        }
+        return Ok(());
+    }
+
+    let home = tempfile::tempdir()?;
+    // Nothing listens there, so every read of the hub fails.
+    let family = family(
+        "postgresql://gobby_test@127.0.0.1:1/gobby_test",
+        home.path(),
+    )?;
+    let save = "/api/config/prompts/synthetic/prompt";
+    for (method, path, body, status) in [
+        (
+            Method::POST,
+            PREVIEW,
+            r#"{"command": "pytest", "config": {"\ud800": 1}}"#,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            Method::POST,
+            PREVIEW,
+            r#"{"command": "pytest"}"#,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            Method::GET,
+            "/api/config/effective",
+            "",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            Method::PUT,
+            save,
+            r#"{"content": NaN}"#,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            Method::PUT,
+            save,
+            r#"{"content": "Body", "variables": {"v": NaN}}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(CONTENT_TYPE, "application/json")
+            .extension(api_key_admission())
+            .body(Body::from(body))?;
+        let (answered, refused) = answer(&family, request).await;
+        assert_eq!(answered, status, "{path} {body}: {refused}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn config_unavailable_503() -> Result<()> {
     database_case(async |db| {
