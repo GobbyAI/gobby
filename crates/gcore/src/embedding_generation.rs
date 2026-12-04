@@ -226,6 +226,8 @@ pub enum EmbeddingGenerationError {
     UnsupportedSourceKind,
     #[error("embedding projection source ID is required")]
     MissingSourceId,
+    #[error("embedding generation is unavailable")]
+    Unavailable,
     #[error(transparent)]
     Storage(#[from] TransactionError),
 }
