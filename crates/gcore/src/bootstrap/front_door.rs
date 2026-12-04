@@ -281,3 +281,168 @@ fn reject_unknown_keys(
         allowed.join(", ")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{TlsMode, is_loopback_host};
+    use crate::bootstrap::parse_hub_database_bootstrap;
+
+    /// Every answer is Python 3.14.3's `is_loopback_host` (`src/gobby/config/bootstrap.py:298-306`)
+    /// for the same text: either bracket is dropped by itself, then `ipaddress.ip_address` reads
+    /// the rest, with an IPv6 scope that is not empty and holds no `%` and no `/`.
+    #[test]
+    fn is_loopback_host_reads_scopes_brackets_and_mapped_addresses_as_python_does() {
+        let cases = [
+            // A scoped IPv6 loopback.
+            ("::1%x", true),
+            ("::1%25x", true),
+            ("::1%lo0", true),
+            ("::1%1", true),
+            ("::1% x", true),
+            ("::1%\u{e9}", true),
+            ("[::1%x]", true),
+            ("[::1%25x]", true),
+            ("[::1%[]", true),
+            ("::1%x]", true),
+            (" [::1%x] ", true),
+            ("::ffff:127.0.0.1%x", true),
+            // A malformed scope, or one on an address that takes none.
+            ("::1%", false),
+            ("[::1%]", false),
+            ("::1%]", false),
+            ("::1% ", false),
+            ("::1%%", false),
+            ("::1%%x", false),
+            ("::1%x%y", false),
+            ("::1%x/64", false),
+            ("[::1]%x", false),
+            ("%x", false),
+            ("127.0.0.1%x", false),
+            ("[127.0.0.1%x]", false),
+            ("localhost%x", false),
+            // A scope on an address that is not loopback.
+            ("::2%x", false),
+            ("fe80::1%x", false),
+            ("::ffff:10.0.0.5%x", false),
+            // Names, addresses and brackets with no scope.
+            ("localhost", true),
+            ("LocalHost", true),
+            ("127.0.0.1", true),
+            ("127.9.8.7", true),
+            ("::1", true),
+            ("0:0:0:0:0:0:0:1", true),
+            ("[127.0.0.1]", true),
+            ("[::1]", true),
+            ("[::1", true),
+            ("::1]", true),
+            ("::ffff:127.0.0.1", true),
+            ("::ffff:7f00:1", true),
+            ("[::ffff:127.0.0.1]", true),
+            ("[localhost]", false),
+            ("localhost.", false),
+            ("[[::1]]", false),
+            ("[ ::1 ]", false),
+            ("::1/128", false),
+            ("127.0.0.01", false),
+            ("127.1", false),
+            ("127.0.0.1, 127.0.0.1", false),
+            ("::ffff:10.0.0.5", false),
+            ("::127.0.0.1", false),
+            ("::", false),
+            ("0.0.0.0", false),
+            ("10.0.0.5", false),
+            ("128.0.0.1", false),
+            ("gobby.example", false),
+            ("[]", false),
+            (" ", false),
+            ("", false),
+        ];
+        let native = cases.map(|(host, _)| (host, is_loopback_host(host)));
+        assert_eq!(native, cases);
+    }
+
+    /// The characters around an address that `is_loopback_host` (`src/gobby/config/bootstrap.py:300`)
+    /// drops are those `str.strip` drops, as Python 3.14.3 answers for every code point. They are
+    /// Unicode's `White_Space`, which `str::trim` drops, and U+001C to U+001F, which it keeps.
+    #[test]
+    fn is_loopback_host_strips_the_whitespace_python_str_strip_does() {
+        let python: Vec<u32> = (0x09..=0x0d)
+            .chain(0x1c..=0x20)
+            .chain([0x85, 0xa0, 0x1680])
+            .chain(0x2000..=0x200a)
+            .chain([0x2028, 0x2029, 0x202f, 0x205f, 0x3000])
+            .collect();
+        let native: Vec<u32> = ('\0'..=char::MAX)
+            .filter(|space| is_loopback_host(&format!("{space}127.0.0.1{space}")))
+            .map(u32::from)
+            .collect();
+        assert_eq!(native, python);
+    }
+
+    /// What a bootstrap file with this `bind_host`, written as YAML, and `front_door` block
+    /// gives: the parsed `bind_host`, `front_door.enabled` and whether TLS is off, or which of
+    /// the two refusals of a host that is not loopback it meets.
+    fn loaded(bind_host: &str, front_door: &str) -> Result<(String, bool, bool), &'static str> {
+        // Python refuses a local bootstrap that names no `files_home`.
+        let contents = format!("files_home: /srv/gobby\nbind_host: {bind_host}\n{front_door}");
+        match parse_hub_database_bootstrap(&contents) {
+            Ok(parsed) => {
+                let parsed = parsed.expect("a mapping");
+                let front_door = parsed.front_door;
+                let plaintext = front_door.tls.mode == TlsMode::Off;
+                Ok((parsed.bind_host, front_door.enabled, plaintext))
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if error.starts_with("front_door.enabled: false requires a loopback bind_host") {
+                    Err("disabled")
+                } else if error.starts_with("front_door.tls.mode must be self-signed or files") {
+                    Err("plaintext")
+                } else {
+                    panic!("{bind_host} {front_door:?} -> {error}")
+                }
+            }
+        }
+    }
+
+    /// Python's `_parse_front_door` (`src/gobby/config/bootstrap.py:309-325`) takes any block on
+    /// a host that `is_loopback_host` accepts: the front door may serve plaintext, and it may be
+    /// disabled. `bind_host` keeps the text of the file. Every answer is Python 3.14.3's
+    /// `bootstrap_from_mapping` for the same YAML.
+    #[test]
+    fn bind_host_takes_a_plaintext_or_disabled_front_door_where_python_reads_loopback() {
+        let loopback = [
+            (r#""::1%lo0""#, "::1%lo0"),
+            (r#""[::1%lo0]""#, "[::1%lo0]"),
+            (r#""::ffff:127.0.0.1""#, "::ffff:127.0.0.1"),
+            (r#""[::1""#, "[::1"),
+            (r#""::1]""#, "::1]"),
+            (r#""\x1c127.0.0.1\x1f""#, "\u{1c}127.0.0.1\u{1f}"),
+            (r#""\x1dlocalhost\x1e""#, "\u{1d}localhost\u{1e}"),
+        ];
+        let public = [
+            r#""::1%""#,
+            r#""::1%x%y""#,
+            r#""fe80::1%lo0""#,
+            r#""::ffff:10.0.0.5""#,
+            r#""[localhost]""#,
+            r#""127.0.0.1%lo0""#,
+        ];
+        let blocks = ["", "front_door:\n  enabled: false\n"];
+
+        let native: Vec<_> = loopback
+            .iter()
+            .map(|(yaml, _)| *yaml)
+            .chain(public)
+            .map(|yaml| (yaml, blocks.map(|block| loaded(yaml, block))))
+            .collect();
+
+        let accepted = loopback.map(|(yaml, host)| {
+            let answers = [true, false].map(|enabled| Ok((host.to_owned(), enabled, true)));
+            (yaml, answers)
+        });
+        let refused = public.map(|yaml| (yaml, [Err("plaintext"), Err("disabled")]));
+        let python: Vec<_> = accepted.into_iter().chain(refused).collect();
+        assert_eq!(native, python);
+    }
+}
