@@ -12,11 +12,12 @@ description = "Workspace-private gdaemon Cron and scheduler family"
 workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "=0.10.4"
 croner = { version = "=4.0.3", default-features = false, features = ["chrono"] }
-gobby-core = { path = "../gcore" }
+gobby-core = { path = "../gcore", features = ["route-family"] }
 rand = "0.8"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

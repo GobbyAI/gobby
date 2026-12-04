@@ -1,0 +1,247 @@
+#![allow(dead_code)]
+
+mod support;
+use support::{TestDb, fixed_now, seed_job};
+#[path = "support/http.rs"]
+mod http;
+
+use anyhow::{Context, Result};
+use axum::http::{Method, StatusCode};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use gobby_core::admission::Caller;
+use gobby_core::route_family::RouteFamily;
+use gobby_cron::family::CronFamily;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use http::{Case, family, request, send};
+
+async fn recorded_responses(names: &[&str]) -> Result<Vec<StatusCode>> {
+    let mut statuses = Vec::new();
+    for name in names {
+        let Some(db) = TestDb::open().await? else {
+            break;
+        };
+        let case = Case::http(name)?;
+        case.seed(&db).await?;
+        let reply = send(&family(&db)?, case.request()?).await?;
+        case.assert_status(&reply);
+        case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
+        statuses.push(reply.status);
+    }
+    Ok(statuses)
+}
+
+#[tokio::test]
+async fn list_jobs_matches_python() -> Result<()> {
+    for name in [
+        "list_generated_display_name",
+        "list_hides_retired_rows",
+        "list_enabled_filter",
+    ] {
+        let Some(db) = TestDb::open().await? else {
+            return Ok(());
+        };
+        let case = Case::http(name)?;
+        case.seed(&db).await?;
+        let reply = send(&family(&db)?, case.request()?).await?;
+        case.assert_status(&reply);
+        let mut expected = case.fixture["response"]["body"].clone();
+        sort_jobs(expected["jobs"].as_array_mut().context("expected jobs")?);
+        expected["next_cursor"] = Value::Null;
+        case.assert_body(&expected, &reply.json()?);
+    }
+
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("list_fifty_five_jobs_unpaged")?;
+    case.seed(&db).await?;
+    let native = family(&db)?;
+    let mut expected = case.fixture["response"]["body"]["jobs"]
+        .as_array()
+        .context("expected jobs")?
+        .clone();
+    sort_jobs(&mut expected);
+    assert_eq!(expected.len(), 55, "D3 oracle reports the unpaged set");
+    let tied_id: Uuid = expected[50]["id"].as_str().context("tie job ID")?.parse()?;
+    let tied_at = chrono::DateTime::parse_from_rfc3339(
+        expected[49]["created_at"]
+            .as_str()
+            .context("page boundary timestamp")?,
+    )?
+    .to_utc();
+    db.client
+        .execute(
+            "UPDATE cron_jobs SET created_at = $2 WHERE id = $1",
+            &[&tied_id, &tied_at],
+        )
+        .await?;
+    expected[50]["created_at"] = json!(tied_at.to_rfc3339());
+    sort_jobs(&mut expected);
+    seed_job(
+        &db.client,
+        Uuid::new_v4(),
+        case.project,
+        "gobby:codewiki-nightly:retired",
+        false,
+        fixed_now(),
+    )
+    .await?;
+    seed_job(
+        &db.client,
+        Uuid::new_v4(),
+        db.other_project,
+        "foreign-job",
+        false,
+        fixed_now(),
+    )
+    .await?;
+    let root = format!("/api/cron/jobs?project_id={}", case.project);
+    let first = send(&native, case.request()?).await?;
+    case.assert_status(&first);
+    let first = first.json()?;
+    assert_eq!(first["count"], 50);
+    assert_eq!(first["jobs"], Value::Array(expected[..50].to_vec()));
+    let cursor = first["next_cursor"]
+        .as_str()
+        .context("D3 requires a continuation")?;
+    let boundary: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor)?)?;
+    assert_eq!(
+        boundary,
+        json!([expected[49]["created_at"], expected[49]["id"]])
+    );
+    let read = |query: &str| {
+        request(
+            Method::GET,
+            &format!("{root}&{query}"),
+            &Value::Null,
+            Some(Caller::BreakGlass),
+        )
+    };
+    let full = send(&native, read("limit=200")?).await?;
+    assert_eq!(full.status, StatusCode::OK);
+    assert_eq!(full.json()?["jobs"], Value::Array(expected.clone()));
+    seed_job(
+        &db.client,
+        Uuid::new_v4(),
+        case.project,
+        "newer-job",
+        false,
+        fixed_now(),
+    )
+    .await?;
+    let last = send(&native, read(&format!("cursor={cursor}"))?).await?;
+    assert_eq!(last.status, StatusCode::OK);
+    assert_eq!(
+        last.json()?,
+        json!({"status":"success", "jobs":expected[50..], "count":5, "next_cursor":null})
+    );
+    let invalid = send(&native, read("cursor=invalid")?).await?;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.json()?, json!({"detail":"Invalid cursor"}));
+    assert_eq!(
+        send(&native, read("limit=201")?).await?.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    Ok(())
+}
+
+fn sort_jobs(jobs: &mut [Value]) {
+    jobs.sort_by(|left, right| {
+        right["created_at"]
+            .as_str()
+            .cmp(&left["created_at"].as_str())
+            .then_with(|| right["id"].as_str().cmp(&left["id"].as_str()))
+    });
+}
+
+#[tokio::test]
+async fn get_job_matches_python() -> Result<()> {
+    let statuses = recorded_responses(&["get_existing", "get_missing", "get_malformed_id"]).await?;
+    if !statuses.is_empty() {
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::NOT_FOUND]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_runs_matches_python() -> Result<()> {
+    let statuses = recorded_responses(&[
+        "runs_list_hydrates_child",
+        "runs_list",
+        "runs_empty",
+        "runs_limit_max",
+        "runs_limit_zero",
+        "runs_limit_over_max",
+    ])
+    .await?;
+    if !statuses.is_empty() {
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::UNPROCESSABLE_ENTITY
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_run_matches_python() -> Result<()> {
+    let statuses = recorded_responses(&[
+        "run_get_existing",
+        "run_get_missing",
+        "run_get_malformed_id",
+    ])
+    .await?;
+    if !statuses.is_empty() {
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::NOT_FOUND]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn claims_and_auth_are_bounded() -> Result<()> {
+    let bare = CronFamily::default();
+    let route: &dyn RouteFamily<()> = &bare;
+    for (method, path, claimed) in [
+        (Method::GET, "/api/cron/jobs", true),
+        (Method::POST, "/api/cron/jobs", true),
+        (Method::GET, "/api/cron/jobs/invalid/runs", true),
+        (Method::GET, "/api/cron/runs/invalid/output", true),
+        (Method::DELETE, "/api/cron/runs/invalid/output", false),
+        (Method::POST, "/api/cron/jobs/invalid/park", false),
+        (Method::GET, "/api/cronish/jobs", false),
+        (Method::GET, "/api/admin/cron/active-run-count", false),
+        (Method::GET, "/api/cron/jobs/invalid/run", false),
+    ] {
+        let request = request(method.clone(), path, &Value::Null, None)?;
+        assert_eq!(
+            route.claims(&request.into_parts().0),
+            claimed,
+            "{method} {path}"
+        );
+    }
+    let denied = send(
+        &bare,
+        request(Method::GET, "/api/cron/jobs", &Value::Null, None)?,
+    )
+    .await?;
+    assert!(matches!(
+        denied.status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ));
+    Ok(())
+}

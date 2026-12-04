@@ -1,0 +1,283 @@
+#![allow(dead_code)]
+
+mod support;
+use support::TestDb;
+#[path = "support/http.rs"]
+mod http;
+
+use anyhow::{Context, Result};
+use axum::http::{Method, StatusCode};
+use gobby_core::admission::Caller;
+use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use http::{Case, family, send};
+
+async fn snapshot(db: &TestDb) -> Result<Value> {
+    Ok(db
+        .client
+        .query_one(
+            "SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.id), '[]') FROM cron_jobs j",
+            &[],
+        )
+        .await?
+        .get(0))
+}
+
+async fn check_unchanged(db: &TestDb, before: &Value) -> Result<()> {
+    assert_eq!(
+        &snapshot(db).await?,
+        before,
+        "a rejected request changed cron_jobs"
+    );
+    Ok(())
+}
+
+async fn recorded_responses(names: &[&str]) -> Result<Vec<StatusCode>> {
+    let mut statuses = Vec::new();
+    for name in names {
+        let Some(db) = TestDb::open().await? else {
+            break;
+        };
+        let case = Case::http(name)?;
+        case.seed(&db).await?;
+        let before = snapshot(&db).await?;
+        let reply = send(&family(&db)?, case.request()?).await?;
+        case.assert_status(&reply);
+        statuses.push(reply.status);
+        let actual = reply.json()?;
+        case.assert_body(&case.fixture["response"]["body"], &actual);
+        if !reply.status.is_success() {
+            check_unchanged(&db, &before).await?;
+        } else if let Some(job) = actual["job"].as_object() {
+            let id: Uuid = job["id"].as_str().context("job ID")?.parse()?;
+            let stored: Value = db
+                .client
+                .query_one("SELECT to_jsonb(j) FROM cron_jobs j WHERE id = $1", &[&id])
+                .await?
+                .get(0);
+            for key in [
+                "id",
+                "project_id",
+                "name",
+                "description",
+                "enabled",
+                "cron_expr",
+                "schedule_type",
+                "action_config",
+            ] {
+                assert_eq!(stored[key], job[key], "{name}: stored {key}");
+            }
+        } else {
+            assert_eq!(reply.status, StatusCode::OK);
+            assert_eq!(
+                snapshot(&db).await?,
+                json!([]),
+                "{name}: deleted record remains"
+            );
+        }
+    }
+    Ok(statuses)
+}
+
+#[tokio::test]
+async fn create_job_matches_python() -> Result<()> {
+    let statuses = recorded_responses(&[
+        "create_cron_shell",
+        "create_once_pipeline",
+        "create_interval_agent_spawn",
+        "create_unknown_project",
+        "create_missing_cron_expr",
+        "create_missing_run_at",
+        "create_handler_action_refused",
+    ])
+    .await?;
+    if !statuses.is_empty() {
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::NOT_FOUND,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::UNPROCESSABLE_ENTITY
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_job_matches_python() -> Result<()> {
+    recorded_responses(&[
+        "update_name",
+        "update_display_name_empty_resets",
+        "update_no_fields",
+        "update_system_row",
+        "update_missing",
+    ])
+    .await?;
+    for (name, status) in [
+        ("update_invalid_cron_expr", StatusCode::BAD_REQUEST),
+        ("update_only_null_fields", StatusCode::UNPROCESSABLE_ENTITY),
+        ("update_null_field_left_unchanged", StatusCode::OK),
+    ] {
+        let Some(db) = TestDb::open().await? else {
+            return Ok(());
+        };
+        let case = Case::http(name)?;
+        case.seed(&db).await?;
+        let before = snapshot(&db).await?;
+        let reply = send(&family(&db)?, case.request()?).await?;
+        assert_eq!(reply.status, status, "{name}");
+        if status == StatusCode::OK {
+            // D2 permits an explicit nullable clear, leaving omitted values intact.
+            let mut expected = case.fixture["response"]["body"].clone();
+            expected["job"]["description"] = Value::Null;
+            case.assert_body(&expected, &reply.json()?);
+            let after = snapshot(&db).await?;
+            assert_eq!(after[0]["description"], Value::Null);
+            assert_eq!(after[0]["cron_expr"], before[0]["cron_expr"]);
+            assert_eq!(after[0]["next_run_at"], before[0]["next_run_at"]);
+        } else {
+            if status == StatusCode::BAD_REQUEST {
+                // D1 replaces the accidental 500 with the declared safe response.
+                assert_eq!(reply.json()?, json!({"detail": "Invalid cron schedule"}));
+            }
+            check_unchanged(&db, &before).await?;
+        }
+    }
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("update_cron_expr_only")?;
+    case.seed(&db).await?;
+    let path = case.fixture["request"]["path"]
+        .as_str()
+        .context("recorded path")?;
+    let before = snapshot(&db).await?;
+    let native = family(&db)?;
+    let repeat_schedule_type = http::request(
+        Method::PATCH,
+        path,
+        &json!({"schedule_type":"cron"}),
+        Some(Caller::BreakGlass),
+    )?;
+    let reply = send(&native, repeat_schedule_type).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()?["job"]["cron_expr"], before[0]["cron_expr"]);
+    let reply = send(&native, case.request()?).await?;
+    case.assert_status(&reply);
+    case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_job_matches_python() -> Result<()> {
+    let statuses =
+        recorded_responses(&["delete_existing", "delete_missing", "delete_system_row"]).await?;
+    if !statuses.is_empty() {
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::NOT_FOUND, StatusCode::FORBIDDEN]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn toggle_job_matches_python() -> Result<()> {
+    recorded_responses(&[
+        "toggle_disable",
+        "toggle_enable_recomputes_next_run",
+        "toggle_missing",
+        "toggle_system_row",
+        "toggle_retired_disabled_row",
+    ])
+    .await?;
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("toggle_enable_past_one_shot")?;
+    case.seed(&db).await?;
+    let before = snapshot(&db).await?;
+    let reply = send(&family(&db)?, case.request()?).await?;
+    // D4 refuses an expired job before changing enabled or scheduling state.
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()?, json!({"detail": "Invalid cron schedule"}));
+    check_unchanged(&db, &before).await
+}
+
+#[tokio::test]
+async fn run_now_matches_python() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("run_shell")?;
+    case.seed(&db).await?;
+    let reply = send(&family(&db)?, case.request()?).await?;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "manual execution requires a recovered scheduler"
+    );
+    let count: i64 = db
+        .client
+        .query_one("SELECT count(*) FROM cron_runs", &[])
+        .await?
+        .get(0);
+    assert_eq!(count, 0);
+    check_recovered_run_now().await
+}
+
+async fn check_recovered_run_now() -> Result<()> {
+    for name in [
+        "run_shell",
+        "run_missing",
+        "run_already_running",
+        "run_max_concurrent_jobs",
+    ] {
+        let Some(db) = TestDb::open().await? else {
+            return Ok(());
+        };
+        let case = Case::http(name)?;
+        case.seed_identity(&db).await?;
+        let mut writer = db.connect().await?;
+        let mut scheduler = Scheduler::new(http::MACHINE, Uuid::new_v4());
+        let now = chrono::Utc::now();
+        scheduler.reconcile(&mut writer, now).await?;
+        case.seed_rows(&db).await?;
+        let scheduler = Arc::new(Mutex::new((scheduler, writer)));
+        let native = family(&db)?.with_manual(Arc::new(move |project, job| {
+            let scheduler = Arc::clone(&scheduler);
+            Box::pin(async move {
+                let (scheduler, writer) = &mut *scheduler.lock().await;
+                scheduler
+                    .manual(writer, project, job, &SchedulerConfig::default(), now)
+                    .await
+            })
+        }));
+        let count = || async {
+            let row = db
+                .client
+                .query_one("SELECT count(*) FROM cron_runs", &[])
+                .await?;
+            Ok::<i64, tokio_postgres::Error>(row.get(0))
+        };
+        let before = count().await?;
+        let reply = send(&native, case.request()?).await?;
+        case.assert_status(&reply);
+        case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
+        assert_eq!(
+            count().await?,
+            before + i64::from(reply.status.is_success()),
+            "{name} run effect"
+        );
+    }
+    Ok(())
+}
