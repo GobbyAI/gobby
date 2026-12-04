@@ -936,6 +936,15 @@ impl Harness {
         .await
     }
 
+    async fn mcp_door_for(
+        &self,
+        project: &'static str,
+        _tool: &str,
+        _backend: Backend,
+    ) -> TaskDoor {
+        self.mcp_door(project).await
+    }
+
     async fn build(
         &self,
         tasks: Option<RouteBackend>,
@@ -2212,6 +2221,54 @@ async fn relays_whole(
             "{reads} native reads and {dispatches} native dispatches for a relayed call"
         )),
     }
+}
+
+#[test]
+fn tasks_owned_reads_have_backend_selection() {
+    let run = seeded(&[SUGGEST_CASE]);
+    runtime().block_on(async {
+        let harness = Harness::new(&run).await;
+        let (project, _) = case_projects(SUGGEST_CASE);
+        let operator = harness.operator();
+        harness
+            .python
+            .answer(&Method::POST, "/mcp", relayed_mcp_answer());
+        let selected = suggest_call(json!({}));
+        let mut neighbor = selected.clone();
+        neighbor["params"]["arguments"]["tool_name"] = json!("list_tasks");
+
+        let door = harness
+            .mcp_door_for(project, "suggest_next_task", Backend::Native)
+            .await;
+        let mut failures = Vec::new();
+        check(
+            &mut failures,
+            "unselected_list_tasks",
+            relays_whole(&harness, &door, &operator, &neighbor).await,
+        );
+
+        let relays_before = harness.python.count();
+        let dispatches_before = door.dispatches();
+        let answer = door
+            .send(
+                &Method::POST,
+                "/mcp",
+                &in_mcp_session(&operator),
+                Some(&selected),
+            )
+            .await;
+        assert_eq!(harness.python.count(), relays_before);
+        assert_eq!(door.dispatches(), dispatches_before + 1);
+        assert_eq!(
+            native_tool_result(&answer).expect("selected tool returns a native result"),
+            recording(SUGGEST_CASE)["response"]["result"],
+        );
+        report(
+            &failures,
+            "selecting one owned read leaves its neighbor on Proxy",
+        );
+    });
+    run.teardown().expect("drop the run database");
 }
 
 /// Admitted callers on `/mcp`, with native task routing selected on the native mount
