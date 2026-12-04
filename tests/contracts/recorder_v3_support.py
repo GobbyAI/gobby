@@ -205,12 +205,18 @@ def _named_daemon_pid(home: Path) -> int | None:
     return pid if pid > 0 else None
 
 
-def check_after_activation(method: str, path: str, client: httpx.Client, daemon: Any) -> None:
+def check_after_activation(
+    method: str, path: str, client: httpx.Client, daemon: Any, wait_seconds: float = 0.0
+) -> None:
     """After a case on an activation route, refuse a daemon that is not the live one started.
 
     The run home's pid file must still name the pid recorded at start, that process must run,
-    and the daemon must answer its auth status with 200. A case on any other route is left alone.
+    and the daemon must answer its auth status with 200. It is asked once, or with
+    ``wait_seconds`` until it answers 200 or that time is up: a restarting daemon answers nothing
+    useful between its two workers. An early 200 may still be the old worker's. A case on any
+    other route is left alone.
     """
+    from tests.contracts import recorder_admin
     from tests.contracts.pilot_policy import (
         LivenessError,
         check_activation_liveness,
@@ -219,8 +225,19 @@ def check_after_activation(method: str, path: str, client: httpx.Client, daemon:
 
     if not is_activation_pair(method, path):
         return
-    with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
-        status = client.get(AUTH_STATUS_PATH).status_code
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        last = time.monotonic() >= deadline
+        status = 0
+        try:
+            with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
+                status = client.get(AUTH_STATUS_PATH).status_code
+        except httpx.TransportError:
+            if last:
+                raise
+        if last or status == 200:
+            break
+        time.sleep(recorder_admin.POLL_SECONDS)
     started = int(daemon.pid)
     named = _named_daemon_pid(Path(daemon.home))
     if named is None:
