@@ -180,7 +180,7 @@ pub fn run_form_with_runner_and_mount<P, F>(
     runner: RunnerMode,
     mount: GatewayMount,
     probes: F,
-) -> Result<()>
+) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
