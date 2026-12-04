@@ -1567,7 +1567,7 @@ fn worker_form_binds_before_the_supervisor_runs_the_phases() {
     let start = first("startup::sequence::before_bind(");
     let publish = first("publish_start_outcome(&supervisor");
     let listeners = first("let mut listeners = bind(");
-    let spawn = first("owner_run(");
+    let spawn = first("serve_owned(");
 
     assert!(
         start < listeners && listeners < spawn,

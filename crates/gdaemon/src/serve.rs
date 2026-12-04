@@ -4,16 +4,12 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-#[cfg(unix)]
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-#[cfg(unix)]
-use futures_util::FutureExt as _;
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
     HubDatabaseBootstrap, RouteBackend, read_hub_database_bootstrap_file,
@@ -70,6 +66,8 @@ use gobby_runtime::secrets::SecretStore;
 pub use doors::serve_doors;
 #[cfg(unix)]
 use doors::{shutdown_signal, signal_stop};
+#[cfg(unix)]
+use owned::{Doors, Owner, serve_owned};
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
@@ -518,73 +516,44 @@ where
             ));
         }
         stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
-        let (stop, shutdown) = tokio::sync::watch::channel(false);
-        let (context, mut lifecycle) = match started {
-            Ok(started) => (
-                Some(Arc::new(started.ctx.clone())),
-                tokio::spawn(owner_run(
-                    state.clone(),
-                    match form {
-                        StartForm::Worker => supervisor,
-                        StartForm::NoWorker => supervisor.without_child(),
-                    },
-                    shutdown,
-                    bootstrap.clone(),
-                    terminals,
-                    home.to_owned(),
-                    started,
-                )),
-            ),
-            Err(_) => (
-                None,
-                tokio::spawn(crate::state::RuntimeState::hold_refused(supervisor, shutdown)),
-            ),
+        let owner = Owner {
+            state,
+            supervisor: match form {
+                StartForm::Worker => supervisor,
+                StartForm::NoWorker => supervisor.without_child(),
+            },
+            bootstrap: bootstrap.clone(),
+            terminals,
+            home: home.to_owned(),
+            started,
         };
+        let doors = Doors {
+            listeners,
+            routes: &bootstrap.front_door.routes,
+            tls: tls.map(|loaded| loaded.config),
+            auth,
+            shared: ListenerShared {
+                admission,
+                native: native_routes,
+                compare_log: Some(compare_log),
+                families,
+                native_ws: Some(native_ws),
+                start_form: Some(form),
+                agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
+                session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
+                credential_home: Some(Arc::from(home)),
+                browser_testing,
+                ..ListenerShared::default()
+            },
+        };
+        // The applier before the poller: a gate still waiting must not see the poller's signal
+        // dropped.
+        let tasks = [Some(retire), applier, poller];
+        let signal = signal_stop(shutdown_signal(runner), stop_control.clone());
         let served = async {
-            let mut owner_result = None;
-            let mut signalled = false;
-            let mut signal = pin!(signal_stop(shutdown_signal(runner), stop_control.clone()));
-            let result = serve_with_runtime(
-                listeners,
-                &bootstrap.front_door.routes,
-                tls.map(|loaded| loaded.config),
-                auth,
-                ListenerShared {
-                    admission,
-                    runtime: Some(state),
-                    native: native_routes,
-                    compare_log: Some(compare_log),
-                    families,
-                    native_ws: Some(native_ws),
-                    context,
-                    start_form: Some(form),
-                    agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
-                    session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
-                    credential_home: Some(Arc::from(home)),
-                    browser_testing,
-                },
-                async {
-                    tokio::select! {
-                        () = &mut signal => { signalled = true; },
-                        finished = &mut lifecycle => { owner_result = Some(finished); },
-                    }
-                },
-            )
-            .await;
-            retire.abort();
-            // The applier first: a gate still waiting must not see the poller's signal dropped.
-            for task in applier.iter().chain(&poller) {
-                task.abort();
-            }
-            stop.send_replace(true);
-            match owner_result {
-                Some(finished) => finished,
-                None => lifecycle.await,
-            }
-            .context("runtime owner task failed")??;
-            // A signal during the teardown counts too.
-            signalled = signalled || signal.now_or_never().is_some();
-            result.map(|()| ServeExit::of(stop_control.as_ref(), signalled))
+            let tasks = tasks.into_iter().flatten().collect();
+            let signalled = serve_owned(owner, doors, tasks, signal).await?;
+            Ok(ServeExit::of(stop_control.as_ref(), signalled))
         };
         ending::by_teardown(stop_control.as_ref(), served).await
     });
@@ -655,21 +624,6 @@ fn routed_backend_command(form: StartForm, home: &Path) -> Result<Option<String>
     let command = BackendConfig::from_environment(home)?.command;
     let command: Vec<_> = command.iter().map(|part| part.to_string_lossy()).collect();
     Ok(Some(command.join(" ")))
-}
-
-#[cfg(unix)]
-async fn owner_run(
-    state: Arc<crate::state::RuntimeState>,
-    supervisor: crate::lifecycle::backend::BackendSupervisor,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-    bootstrap: HubDatabaseBootstrap,
-    terminals: gobby_terminals::family::RouteLatch,
-    home: std::path::PathBuf,
-    families: crate::family_start::ProcessFamilies,
-) -> Result<()> {
-    state
-        .run(supervisor, shutdown, bootstrap, terminals, home, families)
-        .await
 }
 
 /// Routed logging for a hub or standalone start. It activates only after the first
@@ -939,6 +893,8 @@ mod admin_ports;
 mod doors;
 #[cfg(unix)]
 pub(crate) mod ending;
+#[cfg(unix)]
+mod owned;
 
 #[cfg(test)]
 mod tests;
