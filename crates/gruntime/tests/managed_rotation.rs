@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, ensure};
 use gobby_runtime::managed::{
-    Bootstrap, GrantSigning, IssueRequest, MaintenanceRequest, ManagedCredential,
+    Bootstrap, CredentialError, GrantSigning, IssueRequest, MaintenanceRequest, ManagedCredential,
     ManagedCredentials, NoProbe, OwnerKind, ProbeFuture, ReuseRequest, RotationContext,
     RotationError, RotationPoint, RotationProbe, materialize_bootstrap, scoped_dsn,
     write_grant_file,
@@ -1648,6 +1648,115 @@ async fn failed_reuse_guard_cannot_continue_to_issue_or_rotate() -> Result<()> {
                 audit(db, owner.run).await?,
                 expected_audit,
                 "{row}: no issue or rotate event follows the raise"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A live run whose only binding was revoked is issued again as generation 2 (migration 475), and
+/// `issue` rewrites the launch grant it finds (managed_credentials.py:198-203). Python's own pin:
+/// tests/storage/test_managed_credential_recovery.py:343-351.
+#[tokio::test]
+async fn reissue_over_a_launch_grant_rewrites_it() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        issue_first(&fixture, owner).await?;
+        place_grant(&fixture, owner.run, owner.run, None, 0o600)?;
+        assert_eq!(admin_revoke(db, owner.run, 1).await?, 1, "revoked");
+        let context = RotationContext {
+            signing: Some(signing(None)),
+            probe: &NoProbe,
+        };
+        let expires_at = expiry(50);
+        let mark = log_mark();
+        let result = fixture
+            .manager
+            .issue_or_rotate(&reuse_request(&fixture, owner), expires_at, &context)
+            .await;
+        let shown = shown(&result, &[], "reissue");
+        assert_logs_secret_free(mark, &[], "reissue");
+        let reissued = match result {
+            Ok(credential) => credential,
+            Err(_) => panic!("Python reissues and rewrites the grant, got {shown}"),
+        };
+        let successor_role = role(owner.run, 2);
+        assert_eq!(reissued.credential_generation, 2, "the SQL's generation");
+        assert_eq!(reissued.role_name, successor_role, "the role");
+        assert_eq!(reissued.expires_at, expires_at, "the requested expiry");
+        assert_eq!(
+            audit(db, owner.run).await?,
+            events(&[("issue", 1), ("revoke", 1), ("issue", 2)]),
+            "no rollback revoke"
+        );
+        assert_eq!(login(db, &successor_role).await?, Some(true), "logs in");
+        let bootstrap: Value =
+            serde_json::from_slice(&fs::read(bootstrap_path(&fixture, owner.run))?)?;
+        assert_eq!(bootstrap["credential_generation"], 2, "bootstrap");
+        let path = grant_path(&fixture, owner.run);
+        let grant: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let postgres = &grant["capabilities"]["postgres"];
+        assert_eq!(postgres["credential_generation"], 2, "grant generation");
+        assert_eq!(postgres["role_name"], successor_role.as_str(), "grant role");
+        assert!(
+            postgres["dsn"] == bootstrap["database_url"],
+            "the grant and the bootstrap name one DSN"
+        );
+        assert_eq!(grant["deployment"]["token"], DEPLOYMENT, "grant deployment");
+        assert_eq!(grant["deployment"]["fencing_epoch"], EPOCH, "grant epoch");
+        assert_eq!(mode(&path)?, 0o600, "grant mode");
+        Ok(())
+    })
+    .await
+}
+
+/// A reissue that cannot rewrite the launch grant revokes the generation it minted and raises
+/// `CredentialIssuanceError` (managed_credentials.py:205-222). The grant is unchanged.
+#[tokio::test]
+async fn reissue_that_cannot_rewrite_the_grant_rolls_back() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        for (row, signed, file_mode) in [
+            ("no grant signing context", false, 0o600),
+            ("grant.json not private", true, 0o640),
+        ] {
+            let owner = owner(db, &fixture).await?;
+            issue_first(&fixture, owner).await?;
+            let grant_bytes = place_grant(&fixture, owner.run, owner.run, None, file_mode)?;
+            assert_eq!(admin_revoke(db, owner.run, 1).await?, 1, "{row}: revoked");
+            let context = RotationContext {
+                signing: signed.then(|| signing(None)),
+                probe: &NoProbe,
+            };
+            let mark = log_mark();
+            let result = fixture
+                .manager
+                .issue_or_rotate(&reuse_request(&fixture, owner), expiry(50), &context)
+                .await;
+            let shown = shown(&result, &[], row);
+            assert_logs_secret_free(mark, &[], row);
+            assert!(
+                matches!(
+                    result,
+                    Err(RotationError::Credential(CredentialError::Issuance))
+                ),
+                "{row}: Python raises CredentialIssuanceError, got {shown}"
+            );
+            assert_eq!(
+                audit(db, owner.run).await?,
+                events(&[("issue", 1), ("revoke", 1), ("issue", 2), ("revoke", 2)]),
+                "{row}: the minted generation is revoked"
+            );
+            assert!(
+                fs::read(grant_path(&fixture, owner.run)).is_ok_and(|after| after == grant_bytes),
+                "{row}: grant.json is unchanged"
+            );
+            assert_eq!(
+                entries(&execution_root(&fixture, owner.run))?,
+                ["grant.json"],
+                "{row}: the bootstrap naming the revoked generation is deleted"
             );
         }
         Ok(())
