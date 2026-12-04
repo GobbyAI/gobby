@@ -8,10 +8,13 @@ mod http;
 use anyhow::{Context, Result};
 #[cfg(unix)]
 use base64::{Engine, engine::general_purpose::STANDARD};
-use gobby_core::admission::Caller;
+use gobby_core::admission::{AgentClaims, Caller};
 use gobby_core::domain_error::{DomainErrorClass, cli, mcp as mcp_errors};
+use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
 use gobby_cron::{mcp, service};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -70,6 +73,11 @@ async fn delegated_operations_match_service_vectors() -> Result<()> {
         ("update_system_row", DomainErrorClass::Forbidden),
         ("delete_job_missing", DomainErrorClass::Missing),
         ("toggle_job_missing", DomainErrorClass::Missing),
+        ("update_no_fields", DomainErrorClass::Validation),
+        (
+            "create_pipeline_task_ref_unknown",
+            DomainErrorClass::Missing,
+        ),
     ] {
         let Some(db) = TestDb::open().await? else {
             return Ok(());
@@ -90,6 +98,119 @@ async fn delegated_operations_match_service_vectors() -> Result<()> {
         .await
         .expect_err("recorded operation rejects");
         assert_eq!(error.class(), class, "{tool}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recorded_mcp_successes_and_agent_refusals() -> Result<()> {
+    for (name, agent, allowed) in [
+        ("get_job", false, true),
+        ("list_jobs", false, true),
+        ("list_runs", false, true),
+        ("create_shell", false, true),
+        ("update_name", false, true),
+        ("toggle_job", false, true),
+        ("delete_job", false, true),
+        ("run_job", false, true),
+        ("create_agent_spawn_token_caller", true, true),
+        ("update_non_shell_token_caller", true, true),
+        ("create_shell_token_caller", true, false),
+        ("update_shell_job_token_caller", true, false),
+        ("update_convert_to_shell_token_caller", true, false),
+        ("delete_token_caller", true, false),
+        ("toggle_token_caller", true, false),
+        ("run_job_token_caller", true, false),
+    ] {
+        let Some(db) = TestDb::open().await? else {
+            return Ok(());
+        };
+        let case = http::Case::load(format!("catalog_cron_mcp_{name}"))?;
+        case.seed(&db).await?;
+        let caller = if agent {
+            Caller::Agent(AgentClaims {
+                kind: "session".into(),
+                session_id: Uuid::new_v4().to_string(),
+                project_id: case.project.to_string(),
+                machine_id: http::MACHINE.to_string(),
+                agent_run_id: None,
+                managed_execution_id: None,
+                iat: 0,
+                exp: i64::MAX,
+            })
+        } else {
+            Caller::BreakGlass
+        };
+        let snapshot =
+            "SELECT COALESCE(jsonb_agg(to_jsonb(j) ORDER BY j.id), '[]') FROM cron_jobs j";
+        let before: Value = db.client.query_one(snapshot, &[]).await?.try_get(0)?;
+        let tool = case.fixture["invocation"]["tool"]
+            .as_str()
+            .context("recorded tool")?;
+        let arguments = &case.fixture["invocation"]["arguments"];
+        let manual: Option<Arc<gobby_cron::family::ManualRunner>> = if name == "run_job" {
+            let mut writer = db.connect().await?;
+            let mut scheduler = Scheduler::new(http::MACHINE, Uuid::new_v4());
+            scheduler.reconcile(&mut writer, fixed_now()).await?;
+            let state = Arc::new(Mutex::new((scheduler, writer)));
+            Some(Arc::new(move |project, job| {
+                let state = Arc::clone(&state);
+                Box::pin(async move {
+                    let (scheduler, writer) = &mut *state.lock().await;
+                    scheduler
+                        .manual(
+                            writer,
+                            project,
+                            job,
+                            &SchedulerConfig::default(),
+                            fixed_now(),
+                        )
+                        .await
+                })
+            }))
+        } else {
+            None
+        };
+        let result = mcp::call_with_runtime(
+            &mut db.connect().await?,
+            case.project,
+            &caller,
+            tool,
+            arguments,
+            mcp::Runtime {
+                manual: manual.as_deref(),
+                files: None,
+            },
+        )
+        .await;
+        if allowed {
+            let mut result = result?;
+            assert_eq!(
+                result
+                    .as_object_mut()
+                    .context("MCP success")?
+                    .remove("success"),
+                Some(Value::Bool(true))
+            );
+            let mut expected = case.fixture["response"]["result"].clone();
+            if matches!(tool, "list_cron_runs" | "list_cron_jobs") {
+                expected["next_cursor"] = Value::Null;
+            }
+            case.assert_tool_result(&expected, &result);
+        } else {
+            let error = result.expect_err("Agent mutation must be refused");
+            assert_eq!(error.class(), DomainErrorClass::Forbidden, "{name}");
+            assert_eq!(
+                json!(error.message()),
+                case.fixture["response"]["error"],
+                "{name}"
+            );
+            let after: Value = db.client.query_one(snapshot, &[]).await?.try_get(0)?;
+            assert_eq!(
+                after, before,
+                "{name}: refused mutation must leave rows unchanged"
+            );
+        }
     }
     Ok(())
 }

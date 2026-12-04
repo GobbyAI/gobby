@@ -11,7 +11,7 @@ const SCOPED_HISTORY: &str = "SELECT r.*, p.status AS pipeline_status, a.status 
     LEFT JOIN agent_runs AS a ON a.id = r.agent_run_id AND EXISTS (
         SELECT 1 FROM sessions s WHERE s.id = a.parent_session_id AND s.project_id = j.project_id
     )
-    WHERE j.project_id = $1";
+    WHERE ($1::uuid IS NULL OR j.project_id = $1)";
 
 pub struct Runs;
 
@@ -67,6 +67,14 @@ impl Runs {
     pub async fn get(
         db: &Client,
         project_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<Option<CronRun>, DomainError> {
+        Self::get_scoped(db, Some(project_id), run_id).await
+    }
+
+    pub(crate) async fn get_scoped(
+        db: &Client,
+        project_id: Option<Uuid>,
         run_id: Uuid,
     ) -> Result<Option<CronRun>, DomainError> {
         let query = format!("{SCOPED_HISTORY} AND r.id = $2");

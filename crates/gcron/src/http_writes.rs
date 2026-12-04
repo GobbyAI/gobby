@@ -1,0 +1,275 @@
+use axum::body::{Body, Bytes};
+use axum::extract::{FromRequest, Request};
+use axum::http::StatusCode as Status;
+use axum::http::request::Parts;
+use chrono::Utc;
+use gobby_core::domain_error::{DomainError, DomainErrorClass as Class, http};
+use gobby_core::project::PERSONAL_PROJECT_ID;
+use serde_json::{Map, Value, json};
+use tokio_postgres::Client;
+use uuid::Uuid;
+
+use crate::admission::ManualAdmission;
+use crate::family::CronFamily;
+use crate::jobs::Jobs;
+use crate::scheduler::RECONCILIATION_PENDING;
+use crate::service::{CreateJob, project_exists};
+
+use super::{Rejection, Reply, coded, detail, domain, job_reply, not_found, validation};
+
+pub(super) async fn body_object(body: Body) -> Reply<Map<String, Value>> {
+    let bytes = Bytes::from_request(Request::new(body), &())
+        .await
+        .map_err(|error| detail(error.status(), "Invalid cron request body"))?;
+    match serde_json::from_slice(&bytes) {
+        Ok(Value::Object(body)) => Ok(body),
+        _ => Err(detail(
+            Status::UNPROCESSABLE_ENTITY,
+            "Invalid cron request body",
+        )),
+    }
+}
+
+pub(super) async fn create(
+    db: &mut Client,
+    scope: Option<Uuid>,
+    body: &Map<String, Value>,
+    parts: &Parts,
+) -> Reply {
+    validate_fields(body, true)?;
+    let schedule = body
+        .get("schedule_type")
+        .and_then(Value::as_str)
+        .unwrap_or("cron");
+    let required = match schedule {
+        "interval" => "interval_seconds",
+        "once" => "run_at",
+        _ => "cron_expr",
+    };
+    if body.get(required).is_none_or(|value| {
+        value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty())
+    }) {
+        return Err(validation(
+            "value_error",
+            json!(["body"]),
+            format!("Value error, {required} is required when schedule_type='{schedule}'"),
+            json!(body),
+            Some(json!({"error": {}})),
+        ));
+    }
+    let project_ref = body
+        .get("project_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            parts
+                .extensions
+                .get::<ProjectContext>()
+                .map(|ctx| ctx.0.as_str())
+        })
+        .or_else(|| {
+            parts
+                .headers
+                .get("x-gobby-project-id")
+                .and_then(|value| value.to_str().ok())
+        })
+        .unwrap_or(PERSONAL_PROJECT_ID);
+    let missing = || {
+        detail(
+            Status::NOT_FOUND,
+            format!("Project not found: {project_ref}"),
+        )
+    };
+    let project = Uuid::parse_str(project_ref).map_err(|_| missing())?;
+    if scope.is_some_and(|scope| scope != project)
+        || !project_exists(db, project).await.map_err(domain)?
+    {
+        return Err(missing());
+    }
+    let input: CreateJob = serde_json::from_value(json!(body))
+        .map_err(|_| detail(Status::UNPROCESSABLE_ENTITY, "Invalid cron job definition"))?;
+    let input = input.into_new(project).map_err(domain)?;
+    let job = Jobs::create(db, input, Utc::now())
+        .await
+        .map_err(|error| match error.class() {
+            Class::Validation
+                if error
+                    .detail()
+                    .is_some_and(|detail| detail["field"] == "cron_expr") =>
+            {
+                let expr = body["cron_expr"].as_str().unwrap_or_default();
+                detail(
+                    Status::BAD_REQUEST,
+                    format!("Invalid cron expression: '{expr}'"),
+                )
+            }
+            Class::Conflict => detail(Status::INTERNAL_SERVER_ERROR, "Internal server error"),
+            Class::Missing => missing(),
+            _ => domain(error),
+        })?;
+    job_reply(db, job).await
+}
+
+/// Project chosen by the native caller's project context.
+#[derive(Clone)]
+pub struct ProjectContext(pub String);
+
+pub(super) fn patch_fields(mut fields: Map<String, Value>) -> Reply<Map<String, Value>> {
+    validate_fields(&fields, false)?;
+    fields.retain(|field, _| is_patch_field(field));
+    if fields.is_empty() {
+        return Err(detail(Status::BAD_REQUEST, "No fields to update"));
+    }
+    Ok(fields)
+}
+
+fn is_patch_field(field: &str) -> bool {
+    matches!(
+        field,
+        "name"
+            | "display_name"
+            | "description"
+            | "schedule_type"
+            | "cron_expr"
+            | "interval_seconds"
+            | "run_at"
+            | "timezone"
+            | "action_type"
+            | "action_config"
+            | "enabled"
+    )
+}
+
+fn validate_fields(fields: &Map<String, Value>, create: bool) -> Reply<()> {
+    if create {
+        for field in ["name", "action_type"] {
+            if !fields.contains_key(field) {
+                return Err(validation(
+                    "missing",
+                    json!(["body", field]),
+                    "Field required",
+                    json!(fields),
+                    None,
+                ));
+            }
+        }
+    }
+    for (field, value) in fields {
+        let nullable = matches!(
+            field.as_str(),
+            "display_name" | "description" | "cron_expr" | "interval_seconds" | "run_at"
+        ) || create && matches!(field.as_str(), "project_id" | "timezone");
+        if value.is_null() && nullable {
+            continue;
+        }
+        let loc = || json!(["body", field]);
+        let error = match field.as_str() {
+            "action_type" | "schedule_type" => {
+                let (allowed, expected) = if field == "action_type" {
+                    (
+                        ["agent_spawn", "pipeline", "shell"],
+                        "'agent_spawn', 'pipeline' or 'shell'",
+                    )
+                } else {
+                    (["cron", "interval", "once"], "'cron', 'interval' or 'once'")
+                };
+                if value.as_str().is_some_and(|value| allowed.contains(&value)) {
+                    continue;
+                }
+                return Err(validation(
+                    "literal_error",
+                    loc(),
+                    format!("Input should be {expected}"),
+                    value.clone(),
+                    Some(json!({"expected": expected})),
+                ));
+            }
+            "project_id" if create && !value.is_string() => {
+                ("string_type", "Input should be a valid string")
+            }
+            "name" | "display_name" | "description" | "cron_expr" | "run_at" | "timezone"
+                if !value.is_string() =>
+            {
+                ("string_type", "Input should be a valid string")
+            }
+            "interval_seconds"
+                if !value
+                    .as_i64()
+                    .is_some_and(|value| i32::try_from(value).is_ok()) =>
+            {
+                ("int_type", "Input should be a valid integer")
+            }
+            "action_config" if !value.is_object() => {
+                ("dict_type", "Input should be a valid dictionary")
+            }
+            "enabled" if !create && !value.is_boolean() => {
+                ("bool_type", "Input should be a valid boolean")
+            }
+            _ => continue,
+        };
+        return Err(validation(error.0, loc(), error.1, value.clone(), None));
+    }
+    Ok(())
+}
+
+pub(super) async fn run_job(family: &CronFamily, selector: &str, id: Uuid, project: Uuid) -> Reply {
+    let manual = family.manual().ok_or_else(|| {
+        coded(
+            Status::SERVICE_UNAVAILABLE,
+            "cron_scheduler_unavailable",
+            "Cron scheduler is not available",
+        )
+    })?;
+    let outcome = manual(project, id).await.map_err(|error| {
+        if error.message() == RECONCILIATION_PENDING {
+            (Status::SERVICE_UNAVAILABLE, json!({"detail": {
+                "code": RECONCILIATION_PENDING,
+                "message": "Manual cron runs wait for this worker's cron startup reconciliation",
+                "retryable": true
+            }}))
+        } else if error.class() == Class::Unavailable {
+            coded(Status::SERVICE_UNAVAILABLE, "cron_scheduler_unavailable", error.message())
+        } else {
+            domain(error)
+        }
+    })?;
+    match outcome {
+        ManualAdmission::Admitted(claim) => Ok(json!({"status": "success", "run": claim.run})),
+        ManualAdmission::Missing => Err(not_found("job", selector)),
+        ManualAdmission::Active => Err(coded(
+            Status::CONFLICT,
+            "cron_job_already_running",
+            format!("Cron job already has an active run: {selector}"),
+        )),
+        ManualAdmission::AtCapacity { running, maximum } => Err(coded(
+            Status::TOO_MANY_REQUESTS,
+            "cron_max_concurrent_jobs",
+            format!("Cron scheduler is at max concurrency ({running}/{maximum})"),
+        )),
+        ManualAdmission::Retired { name } => Err(coded(
+            Status::TOO_MANY_REQUESTS,
+            "cron_job_retired",
+            format!("Cron job '{name}' targets retired automation"),
+        )),
+    }
+}
+
+pub(super) fn mutation_error(error: &DomainError, selector: &str, nulls: &[String]) -> Rejection {
+    match error.class() {
+        Class::Missing => not_found("job", selector),
+        Class::Forbidden => detail(Status::FORBIDDEN, "System cron job is protected"),
+        Class::Validation => {
+            let field = error.detail().and_then(|detail| detail["field"].as_str());
+            if let Some(field) = field.filter(|field| nulls.iter().any(|name| name == *field)) {
+                return validation(
+                    "value_error",
+                    json!(["body", field]),
+                    "The active schedule field cannot be null",
+                    Value::Null,
+                    None,
+                );
+            }
+            detail(Status::BAD_REQUEST, "Invalid cron schedule")
+        }
+        _ => http::parts(error),
+    }
+}

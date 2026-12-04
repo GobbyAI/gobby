@@ -257,7 +257,10 @@ async fn manual_active_conflict_precedes_capacity() -> Result<()> {
     ));
     assert!(matches!(
         admit_manual(&mut db, project, idle, local, now).await?,
-        ManualAdmission::AtCapacity { running: 1 }
+        ManualAdmission::AtCapacity {
+            running: 1,
+            maximum: 1
+        }
     ));
     assert_eq!(Runs::count_running(&db, local.machine_id).await?, 1);
     assert!(
@@ -346,12 +349,13 @@ async fn manual_admission_preserves_schedule() -> Result<()> {
     seed_run(&db, foreign, remote, "running").await?;
     assert!(matches!(
         admit_manual(&mut db, project, retired, local, now).await?,
-        ManualAdmission::Retired
+        ManualAdmission::Retired { .. }
     ));
     let decision = admit_manual(&mut db, project, id, local, now).await?;
-    let ManualAdmission::Admitted(run) = decision else {
+    let ManualAdmission::Admitted(claim) = decision else {
         panic!("manual run should admit with only foreign or dispatched work: {decision:?}");
     };
+    let run = claim.run;
     assert_eq!(run.status, RunStatus::Pending);
     assert_eq!(run.started_at, None);
     assert_eq!(run.machine_id, local.machine_id.to_string());

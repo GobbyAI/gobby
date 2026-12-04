@@ -212,6 +212,16 @@ impl Case {
             &self.name,
         );
     }
+
+    pub fn assert_tool_result(&self, expected: &Value, actual: &Value) {
+        assert_value(
+            expected,
+            actual,
+            "/response/result",
+            &self.fixture["mask"],
+            &self.name,
+        );
+    }
 }
 
 fn corpus() -> &'static Path {

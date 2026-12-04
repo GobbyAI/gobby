@@ -76,10 +76,10 @@ impl DispatchFixture {
                 fixed_now(),
             )
             .await?;
-        let ManualAdmission::Admitted(run) = admission else {
+        let ManualAdmission::Admitted(claim) = admission else {
             anyhow::bail!("expected the scheduler to admit the fixture run: {admission:?}");
         };
-        Ok(Uuid::parse_str(&run.id)?)
+        Ok(Uuid::parse_str(&claim.run.id)?)
     }
 
     pub async fn run(&self, id: Uuid) -> Result<CronRun> {

@@ -50,6 +50,10 @@ mod compare;
 #[path = "../../gcron/tests/support/mod.rs"]
 mod cron_fixture;
 
+#[cfg(unix)]
+#[path = "cron_front_door.rs"]
+mod cron_front_door;
+
 #[path = "cron_runtime.rs"]
 mod cron_runtime;
 

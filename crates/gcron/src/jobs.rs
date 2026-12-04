@@ -74,6 +74,22 @@ pub struct SystemBookkeeping {
 pub struct Jobs;
 
 impl Jobs {
+    pub(crate) async fn by_id(
+        db: &Client,
+        project_id: Option<Uuid>,
+        id: Uuid,
+    ) -> Result<Option<CronJob>, DomainError> {
+        db.query_opt(
+            "SELECT * FROM cron_jobs WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2)",
+            &[&id, &project_id],
+        )
+        .await
+        .map_err(storage_error)?
+        .as_ref()
+        .map(CronJob::from_row)
+        .transpose()
+    }
+
     pub async fn create(
         db: &mut Client,
         input: NewJob,
@@ -521,7 +537,7 @@ fn field<T: DeserializeOwned>(value: &Value, key: &str) -> Result<T, DomainError
     T::deserialize(value).map_err(|_| invalid_field("Invalid cron job field", key))
 }
 
-fn parse_patch_time(value: &Value) -> Result<Option<DateTime<Utc>>, DomainError> {
+pub(crate) fn parse_patch_time(value: &Value) -> Result<Option<DateTime<Utc>>, DomainError> {
     let Some(raw): Option<String> = field(value, "run_at")? else {
         return Ok(None);
     };

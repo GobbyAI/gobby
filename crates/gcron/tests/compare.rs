@@ -8,6 +8,8 @@ mod http;
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
+use gobby_cron::admission::ManualAdmission;
+use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -76,5 +78,84 @@ async fn compare_is_side_effect_free_and_race_aware() -> Result<()> {
         "race check changed the newer row"
     );
     assert!(!after.get::<_, bool>(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_run_compare_only_observes_committed_run() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = http::Case::http("run_shell")?;
+    case.seed_identity(&db).await?;
+    let mut writer = db.connect().await?;
+    let mut scheduler = Scheduler::new(http::MACHINE, Uuid::new_v4());
+    let now = support::fixed_now();
+    scheduler.reconcile(&mut writer, now).await?;
+    case.seed_rows(&db).await?;
+    let parts = case.request()?.into_parts().0;
+    let job: Uuid = parts
+        .uri
+        .path()
+        .split('/')
+        .nth(4)
+        .context("job in fixture route")?
+        .parse()?;
+    let result = scheduler
+        .manual(
+            &mut writer,
+            case.project,
+            job,
+            &SchedulerConfig::default(),
+            now,
+        )
+        .await?;
+    let ManualAdmission::Admitted(claim) = result else {
+        anyhow::bail!("fixture run must admit")
+    };
+    let run: Uuid = claim.run.id.parse()?;
+    let response = json!({"status": "success", "run": claim.run});
+    let family = http::family(&db)?;
+    let route: &dyn RouteFamily<()> = &family;
+    let compare = |body| {
+        let parts = &parts;
+        async move {
+            let bytes = serde_json::to_vec(&body)?;
+            Ok::<_, serde_json::Error>(
+                route
+                    .check_proxied(parts, &[], StatusCode::OK, &bytes)
+                    .await,
+            )
+        }
+    };
+    assert_eq!(compare(response.clone()).await?, ProxiedCheck::Verified);
+    let mut tampered = response.clone();
+    tampered["run"]["cron_job_id"] = json!(Uuid::new_v4().to_string());
+    assert_eq!(
+        compare(tampered).await?,
+        ProxiedCheck::Mismatch("/run/cron_job_id".into())
+    );
+
+    assert_eq!(
+        db.client
+            .execute(
+                "UPDATE cron_runs SET status = 'running' WHERE id = $1",
+                &[&run],
+            )
+            .await?,
+        1
+    );
+    let before: String = db
+        .client
+        .query_one("SELECT xmin::text FROM cron_runs WHERE id = $1", &[&run])
+        .await?
+        .try_get(0)?;
+    assert_eq!(compare(response).await?, ProxiedCheck::Skipped);
+    let stored = db
+        .client
+        .query_one("SELECT count(*), min(xmin::text) FROM cron_runs", &[])
+        .await?;
+    assert_eq!(stored.try_get::<_, i64>(0)?, 1);
+    assert_eq!(stored.try_get::<_, String>(1)?, before);
     Ok(())
 }

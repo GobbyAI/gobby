@@ -24,10 +24,20 @@ async fn recorded_responses(names: &[&str]) -> Result<Vec<StatusCode>> {
         };
         let case = Case::http(name)?;
         case.seed(&db).await?;
-        let reply = send(&family(&db)?, case.request()?).await?;
+        let native = family(&db)?;
+        let reply = send(&native, case.request()?).await?;
         case.assert_status(&reply);
         case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
         statuses.push(reply.status);
+        if *name == "get_existing" {
+            let mut encoded = case.request()?;
+            let path = encoded.uri().path().replace('-', "%2D");
+            assert_ne!(path, encoded.uri().path());
+            *encoded.uri_mut() = path.parse()?;
+            let reply = send(&native, encoded).await?;
+            case.assert_status(&reply);
+            case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
+        }
     }
     Ok(statuses)
 }
@@ -63,7 +73,35 @@ async fn list_jobs_matches_python() -> Result<()> {
         .context("expected jobs")?
         .clone();
     sort_jobs(&mut expected);
-    assert_eq!(expected.len(), 55, "D3 oracle reports the unpaged set");
+    assert_eq!(expected.len(), 50, "recorded first page");
+    let first_recorded = send(&native, case.request()?).await?;
+    case.assert_status(&first_recorded);
+    assert_eq!(first_recorded.json()?["jobs"], json!(expected));
+
+    // The recorded response covers 50 jobs. The seed supplies all 55 so the
+    // native continuation is independently checked against the five older rows.
+    let older = db
+        .client
+        .query(
+            "SELECT id, name, created_at FROM cron_jobs WHERE project_id = $1
+         ORDER BY created_at ASC, id ASC LIMIT 5",
+            &[&case.project],
+        )
+        .await?;
+    let template = expected[49].clone();
+    for row in older {
+        let mut job = template.clone();
+        let id: Uuid = row.try_get("id")?;
+        let name: String = row.try_get("name")?;
+        let created: chrono::DateTime<chrono::Utc> = row.try_get("created_at")?;
+        job["id"] = json!(id.to_string());
+        job["name"] = json!(name);
+        job["display_name"] = json!(name);
+        job["created_at"] = json!(created.to_rfc3339());
+        expected.push(job);
+    }
+    sort_jobs(&mut expected);
+    assert_eq!(expected.len(), 55);
     let tied_id: Uuid = expected[50]["id"].as_str().context("tie job ID")?.parse()?;
     let tied_at = chrono::DateTime::parse_from_rfc3339(
         expected[49]["created_at"]

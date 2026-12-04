@@ -140,8 +140,8 @@ async fn recovery_precedes_both_admission_paths() -> Result<()> {
     let scheduled = runtime.tick(&mut db, &config, now).await?;
     assert_eq!(scheduled.len(), 1);
     assert_eq!(scheduled[0].run.cron_job_id, id.to_string());
-    assert_ne!(scheduled[0].run.id, manual.id);
-    let swept = Runs::get(&db, fixture.project, Uuid::parse_str(&manual.id)?)
+    assert_ne!(scheduled[0].run.id, manual.run.id);
+    let swept = Runs::get(&db, fixture.project, Uuid::parse_str(&manual.run.id)?)
         .await?
         .context("manual run must survive the orphan sweep")?;
     assert_eq!(swept.status, RunStatus::Failed);

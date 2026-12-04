@@ -93,6 +93,10 @@ async fn create_job_matches_python() -> Result<()> {
         "create_missing_cron_expr",
         "create_missing_run_at",
         "create_handler_action_refused",
+        "create_missing_interval_seconds",
+        "create_blank_cron_expr",
+        "create_invalid_cron_expr",
+        "create_name_taken_in_other_project",
     ])
     .await?;
     if !statuses.is_empty() {
@@ -105,10 +109,55 @@ async fn create_job_matches_python() -> Result<()> {
                 StatusCode::NOT_FOUND,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 StatusCode::UNPROCESSABLE_ENTITY,
-                StatusCode::UNPROCESSABLE_ENTITY
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::BAD_REQUEST,
+                StatusCode::INTERNAL_SERVER_ERROR
             ]
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_resolves_implicit_project() -> Result<()> {
+    use gobby_core::project::PERSONAL_PROJECT_ID;
+    use gobby_cron::family::ProjectContext;
+
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("create_without_project_context")?;
+    case.seed(&db).await?;
+    let personal: Uuid = PERSONAL_PROJECT_ID.parse()?;
+    db.client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, '_personal') ON CONFLICT (id) DO NOTHING",
+            &[&personal],
+        )
+        .await?;
+    let native = family(&db)?;
+    let reply = send(&native, case.request()?).await?;
+    case.assert_status(&reply);
+    let mut expected = case.fixture["response"]["body"].clone();
+    expected["job"]["project_id"] = json!(PERSONAL_PROJECT_ID);
+    case.assert_body(&expected, &reply.json()?);
+
+    let mut body = case.fixture["request"]["body"].clone();
+    body["name"] = json!("cron-with-injected-project");
+    let mut request = http::request(
+        Method::POST,
+        "/api/cron/jobs",
+        &body,
+        Some(Caller::BreakGlass),
+    )?;
+    request
+        .extensions_mut()
+        .insert(ProjectContext(case.project.to_string()));
+    let reply = send(&native, request).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.json()?["job"]["project_id"], case.project.to_string());
     Ok(())
 }
 
@@ -120,6 +169,7 @@ async fn update_job_matches_python() -> Result<()> {
         "update_no_fields",
         "update_system_row",
         "update_missing",
+        "update_invalid_action_type",
     ])
     .await?;
     for (name, status) in [
@@ -210,6 +260,19 @@ async fn toggle_job_matches_python() -> Result<()> {
     // D4 refuses an expired job before changing enabled or scheduling state.
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.json()?, json!({"detail": "Invalid cron schedule"}));
+    check_unchanged(&db, &before).await?;
+
+    db.client
+        .execute(
+            "UPDATE cron_jobs SET schedule_type = 'cron', cron_expr = '61 * * * *', run_at = NULL
+         WHERE project_id = $1",
+            &[&case.project],
+        )
+        .await?;
+    let before = snapshot(&db).await?;
+    let reply = send(&family(&db)?, case.request()?).await?;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()?, json!({"detail": "Invalid cron schedule"}));
     check_unchanged(&db, &before).await
 }
 
@@ -241,6 +304,7 @@ async fn check_recovered_run_now() -> Result<()> {
         "run_missing",
         "run_already_running",
         "run_max_concurrent_jobs",
+        "run_retired_job",
     ] {
         let Some(db) = TestDb::open().await? else {
             return Ok(());

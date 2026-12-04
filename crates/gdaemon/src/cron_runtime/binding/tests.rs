@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
+use gobby_cron::admission::ManualAdmission;
 use gobby_cron::model::RunStatus;
 use gobby_cron::runs::Runs;
-use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
+use gobby_cron::scheduler::{RECONCILIATION_PENDING, Scheduler, SchedulerConfig};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
@@ -24,6 +25,88 @@ use super::{CronBinding, CronLease, CronRuntime, CronSettings};
 #[allow(dead_code)]
 #[path = "../../../../gcron/tests/support/mod.rs"]
 mod cron_fixture;
+
+#[tokio::test]
+async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
+    let Some(fixture) = cron_fixture::TestDb::open().await? else {
+        return Ok(());
+    };
+    let machine = machine(&fixture).await?;
+    let project = fixture.project;
+    let job = Uuid::new_v4();
+    cron_fixture::seed_job(
+        &fixture.client,
+        job,
+        project,
+        "manual-lease",
+        false,
+        Utc::now(),
+    )
+    .await?;
+    let pool = deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(
+        fixture.url().parse()?,
+        tokio_postgres::NoTls,
+    ))
+    .build()?;
+    let (seen, mut dispatches) = mpsc::unbounded_channel();
+    let binding = CronBinding::new(
+        pool,
+        || {
+            Ok(CronSettings {
+                scheduler: SchedulerConfig::default(),
+                check_interval_seconds: 60,
+                cleanup_after_days: 7,
+            })
+        },
+        move |claim, _, mut stop| {
+            let seen = seen.clone();
+            async move {
+                let _ = seen.send((claim.job.id, claim.run.id));
+                let _ = stop.wait_for(|stopping| *stopping).await;
+                None
+            }
+        },
+        |_| async {},
+    );
+    let owner = Uuid::new_v4();
+    let runtime = CronRuntime {
+        scheduler: Scheduler::new(machine, owner),
+    };
+    let lease = CronLease::new(Arc::new(binding), runtime);
+    let error = lease
+        .manual(project, job)
+        .await
+        .expect_err("startup has not reconciled");
+    assert_eq!(error.message(), RECONCILIATION_PENDING);
+    lease.recover().await?;
+    let ManualAdmission::Admitted(claim) = lease.manual(project, job).await? else {
+        anyhow::bail!("manual run did not admit after recovery");
+    };
+    assert_eq!(
+        claim.run.scheduler_owner.as_deref(),
+        Some(owner.to_string().as_str())
+    );
+    assert_eq!(
+        timeout(LEASE_LOSS_BOUND, dispatches.recv()).await?,
+        Some((job.to_string(), claim.run.id))
+    );
+    assert!(matches!(
+        lease.manual(project, job).await?,
+        ManualAdmission::Active
+    ));
+    lease.stop(LEASE_LOSS_BOUND).await;
+    assert!(dispatches.try_recv().is_err());
+    let count: i64 = fixture
+        .client
+        .query_one(
+            "SELECT count(*) FROM cron_runs WHERE cron_job_id = $1",
+            &[&job],
+        )
+        .await?
+        .try_get(0)?;
+    assert_eq!(count, 1);
+    Ok(())
+}
 
 async fn machine(fixture: &cron_fixture::TestDb) -> Result<Uuid> {
     let db = &fixture.client;

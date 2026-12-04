@@ -1,8 +1,10 @@
 pub mod admission;
+mod compare;
 pub mod display;
 pub mod executor;
 mod expression;
 pub mod family;
+mod http;
 pub mod http_output;
 pub mod jobs;
 pub mod mcp;

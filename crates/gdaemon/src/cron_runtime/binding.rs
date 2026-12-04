@@ -6,11 +6,15 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use deadpool_postgres::Pool;
+use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
+use gobby_cron::admission::ManualAdmission;
 use gobby_cron::executor::{ActionResult, action_timeout};
 use gobby_cron::model::{ActionType, RunStatus};
 use gobby_cron::output_files::OutputFiles;
 use gobby_cron::runs::Runs;
-use gobby_cron::scheduler::{ClaimedRun, RecoveryReport, RunOutcome, SchedulerConfig, StopSignal};
+use gobby_cron::scheduler::{
+    ClaimedRun, RECONCILIATION_PENDING, RecoveryReport, RunOutcome, SchedulerConfig, StopSignal,
+};
 use gobby_cron::system_jobs::{FeedbackOutcome, SystemJobAction, recover_feedback_outcome};
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
@@ -163,14 +167,48 @@ impl CronLease {
             .tick(&mut db, &settings.scheduler, Utc::now())
             .await?;
         for claim in claimed {
-            let run_id = Uuid::parse_str(&claim.run.id).context("read claimed cron run ID")?;
-            let lease = Arc::clone(self);
-            let settings = Arc::clone(&settings);
-            runtime.scheduler.track(run_id, |stop| async move {
-                lease.dispatch(run_id, claim, settings, stop).await;
-            });
+            self.track(&mut runtime, claim, Arc::clone(&settings))?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn manual(
+        self: &Arc<Self>,
+        project: Uuid,
+        job: Uuid,
+    ) -> Result<ManualAdmission, DomainError> {
+        let settings = Arc::new((self.binding.capture)().map_err(|_| {
+            DomainError::new(
+                Class::Unavailable,
+                "Cron scheduler configuration is unavailable",
+            )
+        })?);
+        let mut db = self.binding.pool.get().await.map_err(|_| {
+            DomainError::new(Class::Unavailable, "Cron scheduler storage is unavailable")
+        })?;
+        let mut runtime = self.runtime.lock().await;
+        let admission = runtime
+            .manual(&mut db, project, job, &settings.scheduler, Utc::now())
+            .await?;
+        if let ManualAdmission::Admitted(claim) = &admission
+            && !self.track(&mut runtime, (**claim).clone(), settings)?
+        {
+            return Err(DomainError::new(Class::Conflict, RECONCILIATION_PENDING));
+        }
+        Ok(admission)
+    }
+
+    fn track(
+        self: &Arc<Self>,
+        runtime: &mut CronRuntime,
+        claim: ClaimedRun,
+        settings: Arc<CronSettings>,
+    ) -> Result<bool, DomainError> {
+        let run_id = Uuid::parse_str(&claim.run.id).map_err(DomainError::internal)?;
+        let lease = Arc::clone(self);
+        Ok(runtime.scheduler.track(run_id, |stop| async move {
+            lease.dispatch(run_id, claim, settings, stop).await;
+        }))
     }
 
     async fn dispatch(

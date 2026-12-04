@@ -155,6 +155,7 @@ async fn range_and_capture_states_are_explicit() -> Result<()> {
         ),
         (None, "?offset=1", StatusCode::BAD_REQUEST, "", &b""[..]),
         (None, "?limit=1", StatusCode::BAD_REQUEST, "", &b""[..]),
+        (None, "?%6fffset=1", StatusCode::BAD_REQUEST, "", &b""[..]),
     ] {
         let request = read(run, range, query)?;
         let response = serve_output(&db.client, case.project, run, &request, &files, || {
@@ -254,6 +255,31 @@ async fn raw_output_authority_and_descriptor_are_bounded() -> Result<()> {
         b"admitted bytes"
     );
     let refused = serve_output(&db.client, case.project, run, &request, &files, || {
+        CaptureState::Ready(&captured.facts)
+    })
+    .await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let root = home.path().join("live");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let held = OutputFiles::hold(&root)?;
+    let captured = held.capture(run, b"held ancestor".as_slice())?;
+    let response = serve_output(&db.client, case.project, run, &request, &held, || {
+        CaptureState::Ready(&captured.facts)
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let moved = home.path().join("moved");
+    std::fs::rename(&root, &moved)?;
+    std::os::unix::fs::symlink(&moved, &root)?;
+    assert_eq!(
+        to_bytes(response.into_body(), DEFAULT_BYTES)
+            .await?
+            .as_ref(),
+        b"held ancestor"
+    );
+    let refused = serve_output(&db.client, case.project, run, &request, &held, || {
         CaptureState::Ready(&captured.facts)
     })
     .await;

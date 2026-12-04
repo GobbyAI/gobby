@@ -312,9 +312,11 @@ where
             Arc::clone(&auth),
             form,
         );
+        let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
+            extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
         }
         // The hub answers node admission for the Projects family, which reads the authority
         // when it starts and the hub's machine from the home. Without a readable hub machine id
@@ -454,7 +456,7 @@ where
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
         {
-            supervisor = supervisor.with_recovery(Arc::new(RecoveryDriver::new(
+            let driver = Arc::new(RecoveryDriver::new(
                 RECOVERY_ORDER,
                 native,
                 started.activation.clone(),
@@ -462,7 +464,9 @@ where
                 progress,
                 bootstrap.mode,
                 start_horizon_ms,
-            ).with_admission(writer)));
+            ).with_admission(writer));
+            let _ = cron_owner.set(Arc::downgrade(&driver));
+            supervisor = supervisor.with_recovery(driver);
         }
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let (context, mut lifecycle) = match started {

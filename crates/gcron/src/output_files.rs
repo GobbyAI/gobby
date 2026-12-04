@@ -103,11 +103,39 @@ impl OutputFiles {
         &self,
         capture: &CaptureFacts,
     ) -> Result<gobby_core::files_home::Admitted<std::fs::File>, FilesHomeError> {
-        let file = self.0.open_read(&output_path(capture.run_id)?)?;
-        if file.identity() != capture.identity || file.len() != capture.bytes_seen {
+        self.open_published(
+            capture.run_id,
+            &capture.reference,
+            capture.identity,
+            capture.bytes_seen,
+        )
+    }
+
+    pub(crate) fn open_published(
+        &self,
+        run: Uuid,
+        reference: &str,
+        identity: Identity,
+        bytes_seen: u64,
+    ) -> Result<gobby_core::files_home::Admitted<std::fs::File>, FilesHomeError> {
+        let path = output_path(run)?;
+        if path.as_str() != reference {
+            return Err(io::Error::other("cron output locator does not belong to the run").into());
+        }
+        let file = self.0.open_read(&path)?;
+        if file.identity() != identity || file.len() != bytes_seen {
             return Err(io::Error::other("cron output changed after publication").into());
         }
         Ok(file)
+    }
+
+    pub(crate) fn read_range(
+        &self,
+        file: &gobby_core::files_home::Admitted<std::fs::File>,
+        range: std::ops::Range<u64>,
+        out: &mut impl io::Write,
+    ) -> Result<u64, FilesHomeError> {
+        self.0.read_range(file, range, out)
     }
 
     pub fn unlink_if(&self, run_id: Uuid, expected: Identity) -> Result<Unlinked, FilesHomeError> {

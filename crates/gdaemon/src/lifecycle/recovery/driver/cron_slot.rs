@@ -2,9 +2,11 @@
 //! reconciliation succeeded, then the cron startup reconcile, whose held runs the driver keeps
 //! for the periodic groups' statuses.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
+use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
 use gobby_core::recovery_step::{RecoverySlot, StepOutput};
+use gobby_cron::family::ManualService;
 use serde_json::json;
 
 use super::{OrderState, Ran, RecoveryDriver, WRONG_OUTPUT, undecodable};
@@ -17,6 +19,22 @@ use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
 use crate::lifecycle::worker_phases::WorkerStartError;
 
 impl RecoveryDriver {
+    pub(crate) fn cron_manual_service(owner: Arc<OnceLock<Weak<Self>>>) -> ManualService {
+        ManualService(Arc::new(move |project, job| {
+            let owner = Arc::clone(&owner);
+            Box::pin(async move {
+                let lease = owner
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .and_then(|driver| driver.cron_lease())
+                    .ok_or_else(|| {
+                        DomainError::new(Class::Unavailable, "Cron scheduler is not available")
+                    })?;
+                lease.manual(project, job).await
+            })
+        }))
+    }
+
     pub(crate) fn set_cron_lease(&self, lease: Option<Arc<CronLease>>) {
         *self
             .cron_lease

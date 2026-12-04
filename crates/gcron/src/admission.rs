@@ -7,6 +7,7 @@ use crate::jobs::{lock_job, retired, storage_error};
 use crate::model::{CronJob, CronRun};
 use crate::runs::Runs;
 use crate::schedule::{ScheduleType, compute_next_run};
+use crate::scheduler::ClaimedRun;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AdmissionOwner {
@@ -17,11 +18,11 @@ pub struct AdmissionOwner {
 
 #[derive(Debug)]
 pub enum ManualAdmission {
-    Admitted(Box<CronRun>),
+    Admitted(Box<ClaimedRun>),
     Missing,
     Active,
-    AtCapacity { running: i64 },
-    Retired,
+    AtCapacity { running: i64, maximum: u32 },
+    Retired { name: String },
 }
 
 /// Advance the selected due occurrence only if its run is admitted.
@@ -94,7 +95,7 @@ pub async fn admit_manual(
         return Ok(ManualAdmission::Missing);
     };
     if retired(&job.name) {
-        return Ok(ManualAdmission::Retired);
+        return Ok(ManualAdmission::Retired { name: job.name });
     }
     let active: bool = tx
         .query_one(
@@ -111,13 +112,16 @@ pub async fn admit_manual(
     }
     let running = Runs::count_running(&tx, owner.machine_id).await?;
     if running >= i64::from(owner.max_concurrent_jobs) {
-        return Ok(ManualAdmission::AtCapacity { running });
+        return Ok(ManualAdmission::AtCapacity {
+            running,
+            maximum: owner.max_concurrent_jobs,
+        });
     }
     let Some(run) = insert_run(&tx, job_id, owner, now, None).await? else {
         return Ok(ManualAdmission::Active);
     };
     tx.commit().await.map_err(storage_error)?;
-    Ok(ManualAdmission::Admitted(Box::new(run)))
+    Ok(ManualAdmission::Admitted(Box::new(ClaimedRun { job, run })))
 }
 
 async fn admission_transaction(

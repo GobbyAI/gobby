@@ -41,7 +41,7 @@ impl Default for SchedulerConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ClaimedRun {
     pub job: CronJob,
     pub run: CronRun,
