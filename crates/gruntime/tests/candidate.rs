@@ -1,0 +1,258 @@
+//! Complete-candidate config validation over Python's recorded answers
+//! (`tests/config/test_candidate_validation_corpus.py`).
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail, ensure};
+use gobby_runtime::json::{self, Json};
+use gobby_runtime::validation::candidate::{
+    Accepted, Binding, CandidateError, ConfigPatch, SecretUpdate, StoredConfig, TreeError,
+    desired_config, document_candidate, secret_name, validate_candidate,
+};
+use serde::Deserialize;
+
+const CORPUS: &str = include_str!("fixtures/candidate_validation_corpus.json");
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Corpus {
+    candidates: Vec<CandidateCase>,
+    lax_only: Vec<LaxOnlyCase>,
+    mutations: Vec<MutationCase>,
+    secret_names: Vec<(String, String)>,
+}
+
+type Bindings = BTreeMap<String, (String, Option<String>)>;
+
+#[derive(Deserialize)]
+struct CandidateCase {
+    name: String,
+    values: String,
+    bindings: Bindings,
+    #[serde(default)]
+    scope: Vec<String>,
+    stored: Option<String>,
+    invalid: Option<String>,
+    integrity: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LaxOnlyCase {
+    name: String,
+    values: String,
+    strict: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MutationCase {
+    name: String,
+    overrides: String,
+    bindings: Bindings,
+    stored_secrets: BTreeMap<String, String>,
+    values: String,
+    unset: Vec<String>,
+    secrets: Vec<SecretCase>,
+    allow_internal: bool,
+    accepted: Option<String>,
+    #[serde(default)]
+    references: BTreeMap<String, String>,
+    invalid: Option<String>,
+    key: Option<String>,
+    integrity: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SecretCase {
+    key: String,
+    plaintext: String,
+    name: Option<String>,
+}
+
+fn corpus() -> Result<Corpus> {
+    serde_json::from_str(CORPUS).context("parse candidate_validation_corpus.json")
+}
+
+fn pairs(text: &str) -> Result<Vec<(String, Json)>> {
+    match json::parse(text.as_bytes()) {
+        Ok(Json::Object(entries)) => Ok(entries),
+        other => bail!("not a JSON object: {other:?}"),
+    }
+}
+
+fn bindings(recorded: &Bindings) -> BTreeMap<String, Binding> {
+    recorded
+        .iter()
+        .map(|(key, (reference, plaintext))| {
+            (
+                key.clone(),
+                Binding {
+                    reference: reference.clone(),
+                    plaintext: plaintext.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn project(config: &Json, scope: &[String]) -> Result<String> {
+    let Json::Object(fields) = config else {
+        bail!("the config is not an object");
+    };
+    let projected = scope
+        .iter()
+        .map(|name| {
+            fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .cloned()
+                .with_context(|| format!("{name} is missing"))
+        })
+        .collect::<Result<_>>()?;
+    Ok(json::dumps(&Json::Object(projected)))
+}
+
+/// Why `answer` differs from the recorded case, if it does.
+fn tree_difference(
+    case: &CandidateCase,
+    answer: Result<Json, TreeError>,
+) -> Result<Option<String>> {
+    let (actual, expected) = match answer {
+        Ok(config) => (project(&config, &case.scope)?, &case.stored),
+        Err(TreeError::Invalid(detail)) => (detail, &case.invalid),
+        Err(TreeError::Integrity(message)) => (message, &case.integrity),
+        Err(error) => bail!("{}: {error}", case.name),
+    };
+    Ok((expected.as_ref() != Some(&actual)).then(|| format!("{}: {actual}", case.name)))
+}
+
+#[test]
+fn candidates_match_python() -> Result<()> {
+    let mut differences = Vec::new();
+    for case in corpus()?.candidates {
+        let stored = StoredConfig {
+            overrides: pairs(&case.values)?,
+            bindings: bindings(&case.bindings),
+        };
+        differences.extend(tree_difference(&case, desired_config(&stored))?);
+    }
+    ensure!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn document_candidates_have_no_bindings() -> Result<()> {
+    let mut differences = Vec::new();
+    let mut unbound = 0usize;
+    for case in corpus()?.candidates {
+        let answer = document_candidate(&pairs(&case.values)?);
+        if case.bindings.is_empty() {
+            unbound += 1;
+            differences.extend(tree_difference(&case, answer)?);
+        } else {
+            ensure!(
+                matches!(&answer, Err(TreeError::Integrity(message))
+                    if message.starts_with("Missing resolved secret binding")),
+                "{}: {answer:?}",
+                case.name
+            );
+        }
+    }
+    ensure!(
+        unbound > 0 && differences.is_empty(),
+        "{}",
+        differences.join("\n")
+    );
+    Ok(())
+}
+
+/// The D18 rows: Python converts these values when it checks a whole config.
+#[test]
+fn values_only_python_converts_are_refused() -> Result<()> {
+    let cases = corpus()?.lax_only;
+    ensure!(!cases.is_empty(), "no case recorded");
+    for case in cases {
+        let overrides = pairs(&case.values)?;
+        let document = document_candidate(&overrides);
+        let desired = desired_config(&StoredConfig {
+            overrides,
+            bindings: BTreeMap::new(),
+        });
+        for answer in [document, desired] {
+            ensure!(
+                matches!(&answer, Err(TreeError::Invalid(detail)) if *detail == case.strict),
+                "{}: {answer:?}",
+                case.name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn mutate(case: &MutationCase) -> Result<Result<Accepted, CandidateError>> {
+    let stored = StoredConfig {
+        overrides: pairs(&case.overrides)?,
+        bindings: bindings(&case.bindings),
+    };
+    let patch = ConfigPatch {
+        values: pairs(&case.values)?,
+        unset: case.unset.iter().cloned().collect(),
+        secrets: case
+            .secrets
+            .iter()
+            .map(|secret| {
+                (
+                    secret.key.clone(),
+                    SecretUpdate {
+                        plaintext: secret.plaintext.clone(),
+                        name: secret.name.clone(),
+                        category: "general".to_string(),
+                        description: None,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let secrets = case
+        .stored_secrets
+        .iter()
+        .map(|(name, plaintext)| (name.clone(), Ok(plaintext.clone())))
+        .collect();
+    Ok(validate_candidate(
+        &patch,
+        &stored,
+        secrets,
+        case.allow_internal,
+    ))
+}
+
+#[test]
+fn mutations_match_python() -> Result<()> {
+    let mut differences = Vec::new();
+    for case in corpus()?.mutations {
+        let matches = match mutate(&case)? {
+            Ok(Accepted { values, references }) => {
+                case.accepted == Some(json::dumps(&Json::Object(values)))
+                    && case.references == references
+            }
+            Err(CandidateError::Invalid { message, key }) => {
+                case.invalid == Some(message) && case.key == key
+            }
+            Err(CandidateError::Internal(message)) => case.integrity == Some(message),
+            Err(CandidateError::Secret(_)) => false,
+        };
+        if !matches {
+            differences.push(format!("{}: {:?}", case.name, mutate(&case)?));
+        }
+    }
+    ensure!(differences.is_empty(), "{}", differences.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn secret_names_match_python() -> Result<()> {
+    for (key, name) in corpus()?.secret_names {
+        assert_eq!(secret_name(&key), name, "{key}");
+    }
+    Ok(())
+}
