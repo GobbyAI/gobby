@@ -150,7 +150,7 @@ async fn prepare_from(
             ),
         );
     }
-    let ctx = FamilyContext::new(ContextParts {
+    let parts = ContextParts {
         publisher: inputs.publisher,
         backend: inputs.backend,
         lease: inputs.lease,
@@ -162,7 +162,10 @@ async fn prepare_from(
         config_publisher,
         startup: inputs.startup,
         extensions: inputs.extensions,
-    });
+    };
+    #[cfg(unix)]
+    let parts = crate::serve::install_mcp_runtime(parts).await;
+    let ctx = FamilyContext::new(parts);
     let activation = activation_plan(&inputs.families, &inputs.routes);
     let report = start_families(&activation, &ctx, FAMILY_STOP_BUDGET).await?;
     for failure in report.ordinary {

@@ -48,7 +48,9 @@ pub mod startup_step;
 pub mod tailscale;
 pub mod telemetry;
 pub mod token_budget;
+pub mod tool_error_text;
 pub mod tool_outcomes;
+pub mod tool_results;
 pub mod write_fence;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
