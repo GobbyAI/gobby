@@ -697,7 +697,7 @@ pub fn load_enabled_bootstrap(path: &Path) -> Result<HubDatabaseBootstrap> {
 
 /// Bind `host:port`, plus a same-port loopback companion when `host` is a
 /// concrete non-loopback address, so a local client dialing loopback always
-/// reaches the front door.
+/// reaches the front door. With TLS off, only a loopback address is bound.
 pub async fn bind(
     host: &str,
     port: u16,
@@ -717,8 +717,17 @@ pub async fn bind(
         .collect())
 }
 
-async fn bind_listeners(host: &str, port: u16, _tls_mode: TlsMode) -> Result<Vec<TcpListener>> {
-    let listener = TcpListener::bind(bind_addr(host, port).await?)
+async fn bind_listeners(host: &str, port: u16, tls_mode: TlsMode) -> Result<Vec<TcpListener>> {
+    let addr = bind_addr(host, port).await?;
+    // The bootstrap reader accepts a plaintext `localhost` by name; the resolver can answer it
+    // with any address.
+    if tls_mode == TlsMode::Off && !plaintext_allowed(addr.ip()) {
+        anyhow::bail!(
+            "refusing to bind {host}:{port} at {addr}: with front_door.tls.mode off, the front \
+             door binds only a loopback address"
+        );
+    }
+    let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {host}:{port}"))?;
     let bound = listener
