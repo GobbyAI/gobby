@@ -1,0 +1,336 @@
+"""Fake Codex program and HTTP endpoint for the generation-endpoint probe corpus.
+
+Python's probe chains (``tests/ai/test_endpoint_probe_corpus.py``) and the native client
+(``crates/gruntime/tests/endpoint_probe.rs``) run against this one program, so equal logs
+mean equal requests. It uses the standard library only and listens on 127.0.0.1 only.
+
+``probe_fakes.py codex <case dir> <argv...>`` is one ``codex`` process. Both suites write a
+shim named ``codex`` that execs this with an absolute interpreter path, so the process the
+client starts is this one and ``PATH`` can be reduced to the shim's directory.
+
+``probe_fakes.py serve <case dir>`` is the HTTP endpoint. It writes its port to
+``<case dir>/port``.
+
+``<case dir>/scenario.json`` scripts both. The n-th ``codex`` process takes entry n of
+``codex`` and the n-th HTTP request takes entry n of ``http``:
+
+- ``{"mode": "exec"}`` with optional ``delay`` (seconds), ``stdout``, ``stderr``, ``exit``,
+  ``last_message`` and ``descendant`` (start a second process in the group that sleeps too);
+- ``{"mode": "app-server", "steps": [...]}``. A step names the ``method`` it expects next,
+  with optional ``stderr``, ``delay``, ``before`` (lines to send first), ``requests``
+  (server requests to send first, each answered before the step goes on), ``exit`` (exit
+  without answering), ``result`` or ``error``, ``after`` (lines to send after the answer)
+  and ``exit_after``. A line is a JSON object, or a string that is written as it stands;
+- an HTTP entry with optional ``delay``, ``drop`` (close without an answer), ``status``,
+  ``headers`` and a ``json`` or ``text`` body.
+
+In scripted text ``{color}`` becomes the colour of the probe image in the request being
+answered, or ``none`` without a valid one, and ``{other_color}`` another probe colour.
+
+``<case dir>/log.jsonl`` gets one line per ``codex`` process, JSON-RPC line and HTTP
+request. It holds no path, port or pid: ``--output-last-message`` is reduced to its file
+name, ``CODEX_HOME`` is relative to ``<case dir>/home``, and a probe image becomes
+``<probe image>``, or ``<invalid image>`` when it is not a 64x64 8-bit RGB PNG of one probe
+colour whose rows use filter 0. Pids go to ``<case dir>/pids`` and colours to
+``<case dir>/colors``.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import struct
+import sys
+import time
+import zlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+COLORS = {b"\xff\x00\x00": "red", b"\x00\xff\x00": "green", b"\x00\x00\xff": "blue"}
+OTHER_COLOR = {"red": "green", "green": "blue", "blue": "red"}
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_DATA_URL = "data:image/png;base64,"
+_SIZE = 64
+
+
+def _append(path: Path, line: str) -> None:
+    # One write to an append-only descriptor, so a kill leaves whole lines.
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(descriptor, f"{line}\n".encode())
+    finally:
+        os.close(descriptor)
+
+
+def _log(case: Path, entry: dict[str, Any]) -> None:
+    _append(case / "log.jsonl", json.dumps(entry))
+
+
+def _claim(case: Path, kind: str) -> dict[str, Any] | None:
+    """Return this process's or request's scenario entry, or None past the last one."""
+    entries = json.loads((case / "scenario.json").read_text(encoding="utf-8"))[kind]
+    index = 0
+    while True:
+        try:
+            (case / f"{kind}-{index}").touch(exist_ok=False)
+            break
+        except FileExistsError:
+            index += 1
+    entry: dict[str, Any] | None = entries[index] if index < len(entries) else None
+    return entry
+
+
+def _png_color(data: bytes) -> str | None:
+    """Return the probe colour of a 64x64 8-bit RGB PNG of one colour, else None."""
+    if not data.startswith(_PNG_SIGNATURE):
+        return None
+    chunks: list[tuple[bytes, bytes]] = []
+    offset = len(_PNG_SIGNATURE)
+    while offset < len(data):
+        if offset + 12 > len(data):
+            return None
+        (length,) = struct.unpack_from(">I", data, offset)
+        kind = data[offset + 4 : offset + 8]
+        payload = data[offset + 8 : offset + 8 + length]
+        checksum = data[offset + 8 + length : offset + 12 + length]
+        if checksum != struct.pack(">I", zlib.crc32(kind + payload)):
+            return None
+        chunks.append((kind, payload))
+        offset += 12 + length
+    header = struct.pack(">IIBBBBB", _SIZE, _SIZE, 8, 2, 0, 0, 0)
+    if not chunks or chunks[0] != (b"IHDR", header) or chunks[-1] != (b"IEND", b""):
+        return None
+    try:
+        rows = zlib.decompress(b"".join(payload for kind, payload in chunks if kind == b"IDAT"))
+    except zlib.error:
+        return None
+    for rgb, name in COLORS.items():
+        if rows == (b"\x00" + rgb * _SIZE) * _SIZE:
+            return name
+    return None
+
+
+def _image_bytes(text: str) -> bytes | None:
+    """Return the bytes of a string that carries a PNG, or None for any other string."""
+    try:
+        if text.startswith(_DATA_URL):
+            return base64.b64decode(text[len(_DATA_URL) :], validate=True)
+        if text.startswith("iVBORw0KGgo"):
+            return base64.b64decode(text, validate=True)
+        if text.startswith("/") and text.endswith(".png"):
+            return Path(text).read_bytes()
+    except (OSError, ValueError):
+        return b""
+    return None
+
+
+def _shown(value: Any, colors: list[str]) -> Any:
+    """Return ``value`` with its images named, adding each valid image's colour to ``colors``."""
+    if isinstance(value, dict):
+        return {key: _shown(item, colors) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_shown(item, colors) for item in value]
+    data = _image_bytes(value) if isinstance(value, str) else None
+    if data is None:
+        return value
+    color = _png_color(data)
+    if color is None:
+        return "<invalid image>"
+    colors.append(color)
+    return "<probe image>"
+
+
+def _filled(value: Any, color: str) -> Any:
+    if isinstance(value, dict):
+        return {key: _filled(item, color) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_filled(item, color) for item in value]
+    if isinstance(value, str):
+        other = OTHER_COLOR.get(color, "none")
+        return value.replace("{color}", color).replace("{other_color}", other)
+    return value
+
+
+def _seen_color(case: Path, colors: list[str]) -> str:
+    for color in colors:
+        _append(case / "colors", color)
+    return colors[-1] if colors else "none"
+
+
+def _codex_home(case: Path) -> str | None:
+    value = os.environ.get("CODEX_HOME")
+    if value is None:
+        return None
+    if not os.path.isdir(value):
+        return "<missing directory>"
+    return os.path.relpath(os.path.realpath(value), os.path.realpath(case / "home"))
+
+
+def _codex(case: Path, argv: list[str]) -> int:
+    _append(case / "pids", str(os.getpid()))
+    entry = _claim(case, "codex")
+    mode = "app-server" if "app-server" in argv else "exec"
+    started: dict[str, Any] = {
+        "codex": list(argv),
+        "env": {
+            "CODEX_HOME": _codex_home(case),
+            "GOBBY_AGENT_API_TOKEN set": "GOBBY_AGENT_API_TOKEN" in os.environ,
+            "GOBBY_CODEX_ENDPOINT_API_KEY": os.environ.get("GOBBY_CODEX_ENDPOINT_API_KEY"),
+            "GOBBY_HOOKS_DISABLED": os.environ.get("GOBBY_HOOKS_DISABLED"),
+            # From the case's base environment, which a child inherits.
+            "GOBBY_PROBE_INHERITED": os.environ.get("GOBBY_PROBE_INHERITED"),
+            # Set by cargo in the native test's own process and absent from the case's
+            # base environment, so a child that inherits the process environment shows it.
+            "CARGO_MANIFEST_DIR set": "CARGO_MANIFEST_DIR" in os.environ,
+        },
+    }
+    if entry is None or entry["mode"] != mode:
+        _log(case, {**started, "unscripted": mode})
+        return 97
+    if mode == "app-server":
+        _log(case, started)
+        return _app_server(case, entry["steps"])
+    return _exec(case, started, entry)
+
+
+def _exec(case: Path, started: dict[str, Any], entry: dict[str, Any]) -> int:
+    argv = started["codex"]
+    output: Path | None = None
+    if "--output-last-message" in argv[:-1]:
+        index = argv.index("--output-last-message") + 1
+        output = Path(argv[index])
+        argv[index] = output.name
+    started["stdin"] = sys.stdin.buffer.read().decode()
+    started["leads its process group"] = os.getpgrp() == os.getpid()
+    started["last message in empty working directory"] = (
+        output is not None
+        and os.path.realpath(output.parent) == os.path.realpath(os.getcwd())
+        and not os.listdir()
+    )
+    _log(case, started)
+    if entry.get("descendant") and os.fork() == 0:
+        _append(case / "pids", str(os.getpid()))
+        time.sleep(entry["delay"])
+        os._exit(0)
+    time.sleep(entry.get("delay", 0))
+    if "last_message" in entry and output is not None:
+        output.write_text(entry["last_message"], encoding="utf-8")
+    sys.stdout.write(entry.get("stdout", ""))
+    sys.stderr.write(entry.get("stderr", ""))
+    return int(entry.get("exit", 0))
+
+
+def _write_lines(lines: list[Any], color: str) -> None:
+    for line in lines:
+        filled = _filled(line, color)
+        text = filled if isinstance(filled, str) else json.dumps(filled)
+        sys.stdout.write(f"{text}\n")
+    sys.stdout.flush()
+
+
+def _app_server(case: Path, steps: list[dict[str, Any]]) -> int:
+    remaining = list(steps)
+    while line := sys.stdin.readline():
+        colors: list[str] = []
+        message = _shown(json.loads(line), colors)
+        step = remaining.pop(0) if remaining else None
+        if step is None or message.get("method") != step["method"]:
+            _log(case, {"rpc": message, "unscripted": step["method"] if step else "nothing"})
+            return 96
+        _log(case, {"rpc": message})
+        color = _seen_color(case, colors)
+        sys.stderr.write(step.get("stderr", ""))
+        sys.stderr.flush()
+        time.sleep(step.get("delay", 0))
+        _write_lines(step.get("before", []), color)
+        for request in step.get("requests", []):
+            _write_lines([{"jsonrpc": "2.0", **request}], color)
+            # The client has no other message to send before this reply.
+            _log(case, {"rpc": json.loads(sys.stdin.readline())})
+        if "exit" in step:
+            return int(step["exit"])
+        for member in ("result", "error"):
+            if member in step:
+                answer = {"jsonrpc": "2.0", "id": message["id"], member: step[member]}
+                _write_lines([answer], color)
+        _write_lines(step.get("after", []), color)
+        if "exit_after" in step:
+            return int(step["exit_after"])
+    return 0
+
+
+class _Server(HTTPServer):
+    case: Path
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Ignore a client that went away, as it does when the chain times out."""
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server: _Server
+
+    def _answer(self) -> None:
+        case = self.server.case
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        colors: list[str] = []
+        entry = _claim(case, "http")
+        logged: dict[str, Any] = {
+            "http": {
+                "method": self.command,
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+                "body": _shown(json.loads(body), colors) if body else None,
+            }
+        }
+        if entry is None:
+            _log(case, {**logged, "unscripted": "http"})
+            self.send_error(500)
+            return
+        _log(case, logged)
+        color = _seen_color(case, colors)
+        time.sleep(entry.get("delay", 0))
+        if entry.get("drop"):
+            return
+        if "json" in entry:
+            payload = json.dumps(_filled(entry["json"], color)).encode()
+            content_type = "application/json"
+        else:
+            payload = _filled(entry.get("text", ""), color).encode()
+            content_type = "text/plain; charset=utf-8"
+        self.send_response(entry.get("status", 200))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        for name, value in entry.get("headers", {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = _answer
+    do_POST = _answer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Keep request lines out of the test output."""
+
+
+def _serve(case: Path) -> None:
+    _append(case / "pids", str(os.getpid()))
+    server = _Server(("127.0.0.1", 0), _Handler)
+    server.case = case
+    written = case / "port.part"
+    written.write_text(str(server.server_address[1]), encoding="utf-8")
+    written.rename(case / "port")
+    server.serve_forever()
+
+
+def main(argv: list[str]) -> int:
+    command, case = argv[0], Path(argv[1])
+    if command == "codex":
+        return _codex(case, argv[2:])
+    _serve(case)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -23,6 +23,9 @@ mod config;
 #[path = "config_write.rs"]
 mod config_write;
 
+#[path = "endpoint_probe.rs"]
+mod endpoint_probe;
+
 #[path = "grant.rs"]
 mod grant;
 

@@ -31,6 +31,11 @@ pub fn strip(value: &str) -> &str {
     value.trim_matches(isspace)
 }
 
+/// Python's `format(value, "g")`. It returns nothing until the probe chains need it.
+pub fn format_g(_value: f64) -> String {
+    String::new()
+}
+
 /// Python's `repr` of a string.
 pub fn repr(value: &str) -> String {
     let quote = if value.contains('\'') && !value.contains('"') {

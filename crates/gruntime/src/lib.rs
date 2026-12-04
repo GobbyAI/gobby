@@ -9,6 +9,7 @@ mod grant;
 mod handshake;
 pub mod json;
 pub mod preview;
+pub mod probe;
 mod prompt_variables;
 pub mod prompts;
 pub mod pystr;
