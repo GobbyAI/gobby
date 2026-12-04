@@ -339,9 +339,10 @@ fn interval(text: &str) -> Result<String, QueryError> {
             continue;
         }
         // An infinite interval has no fields, so psycopg reads it as zero.
-        let Ok(count) = word.parse::<i128>() else {
+        if matches!(word, "infinity" | "-infinity") {
             break;
-        };
+        }
+        let count = word.parse::<i128>().map_err(|_| failed())?;
         let days = match words.next().map(|unit| unit.trim_end_matches('s')) {
             Some("year") => 365,
             Some("mon") => 30,

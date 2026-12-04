@@ -230,6 +230,63 @@ fn readonly_role_and_timeout_fail_closed() -> Result<()> {
 }
 
 #[test]
+fn inherited_timeouts_only_tighten_the_tool_bounds() -> Result<()> {
+    const PROBE: &str = "SELECT current_setting('statement_timeout') AS statement,
+                                current_setting('lock_timeout') AS lock";
+    with_fixture(async |pool| {
+        // The pool hands the same connection back with its session settings.
+        for (inherited, statement, lock) in [
+            (
+                "SET statement_timeout = 1500; SET lock_timeout = 700",
+                "1500ms",
+                "700ms",
+            ),
+            (
+                "SET statement_timeout = 1500; SET lock_timeout = 0",
+                "1500ms",
+                "5s",
+            ),
+            (
+                "SET statement_timeout = 60000; SET lock_timeout = 700",
+                "5s",
+                "700ms",
+            ),
+        ] {
+            pool.get().await?.batch_execute(inherited).await?;
+            let answer = query_readonly(pool, PROBE, &[], None).await?;
+            assert_eq!(
+                answer["rows"],
+                json!([{"statement": statement, "lock": lock}]),
+                "{inherited}: {answer}"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn an_interval_in_another_style_is_an_error() -> Result<()> {
+    const DAY: &str = "SELECT '1 day'::interval AS v";
+    const CLOCK: &str = "SELECT '12:00:00'::interval AS v";
+    const ABSENT: &str = "SELECT NULL::interval AS v";
+    with_fixture(async |pool| {
+        let answer = query_readonly(pool, DAY, &[], None).await?;
+        assert_eq!(answer["rows"], json!([{"v": "1 day, 0:00:00"}]), "{answer}");
+        for style in ["iso_8601", "sql_standard", "postgres_verbose"] {
+            let set = format!("SET IntervalStyle = {style}");
+            pool.get().await?.batch_execute(&set).await?;
+            for sql in [DAY, CLOCK] {
+                let answer = query_readonly(pool, sql, &[], None).await;
+                assert!(answer.is_err(), "{style}, {sql}: {answer:?}");
+            }
+            let answer = query_readonly(pool, ABSENT, &[], None).await?;
+            assert_eq!(answer["rows"], json!([{"v": null}]), "{answer}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn a_placeholder_cannot_hide_a_call_from_the_guard() -> Result<()> {
     // Bound, `$%s$` becomes `$$1$`, which opens a dollar quote.
     const HIDDEN: &str =

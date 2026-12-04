@@ -24,7 +24,11 @@ use crate::readonly_values::column_value;
 pub(crate) const DEFAULT_ROW_LIMIT: i64 = 200;
 const MAX_ROW_LIMIT: i64 = 2000;
 
-const BOUNDS: &str = "SET LOCAL statement_timeout = 5000; SET LOCAL lock_timeout = 5000";
+/// Five seconds for statements and lock waits, or the session's own bound if it is tighter.
+/// Zero means no bound, and `pg_settings` gives both in milliseconds.
+const BOUNDS: &str = "
+    SELECT set_config(name, LEAST(5000, NULLIF(setting::bigint, 0))::text, true)
+    FROM pg_settings WHERE name IN ('statement_timeout', 'lock_timeout')";
 /// The guard reads plain strings with `standard_conforming_strings` on, so it is pinned.
 const QUERY_ROLE: &str =
     "SET LOCAL ROLE gobby_query_readonly; SET LOCAL standard_conforming_strings = on";
@@ -187,11 +191,26 @@ async fn read(
     let as_text = client.prepare_typed(&as_text, &types).await?;
     let values: Vec<&(dyn ToSql + Sync)> = params.iter().map(|param| param as _).collect();
     let rows = client.query(&as_text, &values).await?;
+    // psycopg loads intervals only in the default style. The text alone cannot tell: `12:00:00`
+    // is the same in two of them.
+    let intervals_load = !columns
+        .iter()
+        .any(|column| *column.type_() == Type::INTERVAL)
+        || client
+            .query_one("SELECT current_setting('IntervalStyle') = 'postgres'", &[])
+            .await?
+            .try_get(0)?;
     rows.iter()
         .map(|row| {
             let mut object = Map::new();
             for (index, column) in columns.iter().enumerate() {
                 let value = match row.try_get::<_, Option<&str>>(index)? {
+                    Some(_) if *column.type_() == Type::INTERVAL && !intervals_load => {
+                        // A NotImplementedError in Python, which its handler does not catch.
+                        return Err(QueryError::Escaped(
+                            "an interval is not in the postgres IntervalStyle",
+                        ));
+                    }
                     Some(text) => column_value(column.type_(), text)?,
                     None => Value::Null,
                 };
