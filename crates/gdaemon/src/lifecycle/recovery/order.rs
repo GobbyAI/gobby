@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::lifecycle::{
-    HookError, SpawnKind, StartFailure, run_before_spawn, run_recovery_complete,
+    SpawnKind, StartFailure, run_before_spawn, run_recovery_complete,
 };
 use gobby_core::recovery_step::{
     BarrierOutcome, BarrierProvenance, DrainFields, RecoverySlot, StepInput, StepOutput,
@@ -292,21 +292,16 @@ impl RecoveryDriver {
                     self.progress.succeed(round.n, slot);
                 }
                 Ok(_) => self.fail_slot(round.n, slot, WRONG_OUTPUT),
-                Err(HookError::Ordinary { message }) => {
-                    self.ctx.degraded().mark(registration.family);
-                    self.fail_slot(round.n, slot, &message);
-                }
-                Err(HookError::Fatal {
-                    message,
-                    relaunch_could_clear,
-                }) => {
-                    self.fail_slot(round.n, slot, &message);
-                    return Err(StartFailure {
-                        family: registration.family,
-                        message,
-                        relaunch_could_clear,
-                    });
-                }
+                Err(error) => match error.into_ordinary(registration.family) {
+                    Ok(message) => {
+                        self.ctx.degraded().mark(registration.family);
+                        self.fail_slot(round.n, slot, &message);
+                    }
+                    Err(failure) => {
+                        self.fail_slot(round.n, slot, &failure.message);
+                        return Err(failure);
+                    }
+                },
             }
         }
         run_before_spawn(&self.entries, &self.ctx, round.kind)
@@ -568,21 +563,16 @@ impl RecoveryDriver {
             }
             return match outcome {
                 Ok(output) => Ok(Ran::Native(output)),
-                Err(HookError::Ordinary { message }) => {
-                    self.ctx.degraded().mark(registration.family);
-                    Ok(Ran::Failed(message))
-                }
-                Err(HookError::Fatal {
-                    message,
-                    relaunch_could_clear,
-                }) => Err(WorkerStartError::Recovery {
-                    step: slot.name(),
-                    cause: RecoveryFailure::Fatal(StartFailure {
-                        family: registration.family,
-                        message,
-                        relaunch_could_clear,
+                Err(error) => match error.into_ordinary(registration.family) {
+                    Ok(message) => {
+                        self.ctx.degraded().mark(registration.family);
+                        Ok(Ran::Failed(message))
+                    }
+                    Err(failure) => Err(WorkerStartError::Recovery {
+                        step: slot.name(),
+                        cause: RecoveryFailure::Fatal(failure),
                     }),
-                }),
+                },
             };
         }
         let Some(op) = entry.python_op else {

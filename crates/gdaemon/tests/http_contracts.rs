@@ -448,9 +448,21 @@ async fn cases_replay_in_declared_backend_state() {
             "the corpus has no {state} case"
         );
     }
-    for case in &cases {
-        replay_in_declared_backend_state(&manifest, case, &waivers).await;
+    // Each case runs in its own task, so one run names every failing case. A failing case prints
+    // its own assertion.
+    let (manifest, waivers) = (Arc::new(manifest), Arc::new(waivers));
+    let mut failed = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().expect("case name").to_owned();
+        let (manifest, waivers) = (manifest.clone(), waivers.clone());
+        let replay = tokio::spawn(async move {
+            replay_in_declared_backend_state(&manifest, &case, &waivers).await;
+        });
+        if replay.await.is_err() {
+            failed.push(name);
+        }
     }
+    assert_eq!(failed, Vec::<String>::new(), "the failing cases");
 }
 
 #[tokio::test]

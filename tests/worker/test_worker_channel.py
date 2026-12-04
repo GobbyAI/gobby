@@ -17,15 +17,22 @@ import subprocess
 import sys
 from collections.abc import Callable, Coroutine
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
+from fastapi import FastAPI
 
 import gobby
 from gobby.agents.constants import GOBBY_AGENT_API_TOKEN, IDENTITY_ENV_VARS
+from gobby.providers.version_gate import AGY_UNPUBLISHED_REASON, peek_agy_support
 from gobby.runner import main, run_gobby
+from gobby.runner_backend import supervisor_write_token
 from gobby.runner_init import StartRefusal
 from gobby.runtime_grants.lease_view import RuntimeLeaseView
+from gobby.servers._app_lifecycle import create_lifespan
+from gobby.servers.http import HTTPServer
 from gobby.storage.hub import write_fence
 from gobby.storage.hub.write_fence import EPOCH_ENV
 from gobby.storage.schema_contract import expected_schema_identity
@@ -434,6 +441,63 @@ async def test_run_gobby_passes_config_path_and_verbose(
     assert leases[0].expected_epoch == LAUNCH_EPOCH
 
 
+async def _token_once_it_is(expected: str | None) -> str | None:
+    """The token when it becomes ``expected``, or whatever it still is at the bound."""
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(REPLY_TIMEOUT_SECONDS):
+            while supervisor_write_token() != expected:
+                await asyncio.sleep(0.01)
+    return supervisor_write_token()
+
+
+@UNIX_MARKED_START
+@pytest.mark.parametrize("gdaemon_dies", [False, True], ids=["worker-ends", "pipe-eof"])
+async def test_a_marked_start_holds_the_pipe_token_and_never_writes_a_stop_marker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, gdaemon_dies: bool
+) -> None:
+    """The native WS bind needs gdaemon's token; the channel's end, not the pipe's, stops a worker."""
+    monkeypatch.setattr("gobby.utils.local_token._daemon_bootstrap", None)
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
+    config_path = tmp_path / "bootstrap.yaml"
+    config_path.write_text(
+        f"database_url: postgresql://localhost/gobby\nfiles_home: {tmp_path / 'files'}\n",
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr("gobby.runner_backend._supervisor_fd", read_fd)
+    tokens: list[str | None] = []
+
+    async def serve(_boot: WorkerBoot, **_kwargs: object) -> None:
+        nonlocal write_fd
+        os.write(write_fd, b"start-token\n")
+        tokens.append(await _token_once_it_is("start-token"))
+        if gdaemon_dies:
+            os.close(write_fd)
+            write_fd = -1
+            tokens.append(await _token_once_it_is(None))
+
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", serve)
+    try:
+        with patch("gobby.runner_backend.write_shutdown_intent") as marker:
+            await run_gobby(
+                config_path=config_path,
+                worker=WorkerBoot(
+                    channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+                ),
+            )
+    finally:
+        if write_fd != -1:
+            os.close(write_fd)
+
+    assert tokens == (["start-token", None] if gdaemon_dies else ["start-token"])
+    marker.assert_not_called()
+    # The reader ends with the worker: no token is held and the pipe is closed.
+    assert supervisor_write_token() is None
+    with pytest.raises(OSError):
+        os.fstat(read_fd)
+
+
 async def test_a_marked_start_provisions_break_glass_before_serving(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -469,6 +533,57 @@ async def test_a_marked_start_provisions_break_glass_before_serving(
 
     assert present_at_serve == [True]
     assert credential.stat().st_mode & 0o077 == 0
+
+
+async def test_a_marked_start_passes_the_http_version_gate_outside_test_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The worker's HTTP startup refuses to run until the version probe has published."""
+
+    class PastTheGate(Exception):
+        """Raised by the first lifespan step after the gate, which ends the startup there."""
+
+    def past_the_gate() -> None:
+        raise PastTheGate
+
+    server = SimpleNamespace(port=0, test_mode=False, resolve_runtime_config=past_the_gate)
+    lifespan = create_lifespan(
+        cast(HTTPServer, server),
+        None,
+        hook_manager_factory_getter=lambda: SimpleNamespace,
+        codex_adapter_cls_getter=lambda: SimpleNamespace,
+    )
+    outcomes: list[str] = []
+
+    async def serve_http(_boot: WorkerBoot, **_kwargs: object) -> None:
+        try:
+            async with lifespan(FastAPI()):
+                outcomes.append("started")
+        except (PastTheGate, RuntimeError) as exc:
+            outcomes.append(str(exc) or type(exc).__name__)
+
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", serve_http)
+    config_path = tmp_path / "bootstrap.yaml"
+    config_path.write_text(
+        f"database_url: postgresql://localhost/gobby\nfiles_home: {tmp_path / 'files'}\n",
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+
+    await run_gobby(
+        config_path=config_path,
+        worker=WorkerBoot(
+            channel_fd=UNUSED_DESCRIPTOR, fencing_epoch=LAUNCH_EPOCH, credential=CREDENTIAL
+        ),
+    )
+
+    assert outcomes == ["PastTheGate"]
+    # No agy is installed in these tests, and an absent one still publishes a record.
+    record = peek_agy_support()
+    assert record.supported is False
+    assert record.installed_version is None
+    assert record.reason != AGY_UNPUBLISHED_REASON
 
 
 def _recording_integers(values: list[int]) -> Callable[[str], int]:

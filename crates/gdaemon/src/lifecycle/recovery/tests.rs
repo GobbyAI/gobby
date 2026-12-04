@@ -14,7 +14,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
-use gobby_core::family::lifecycle::{HookError, SpawnKind, StartFailure};
+use gobby_core::family::lifecycle::{HookError, PublicRefusal, SpawnKind, StartFailure};
 use gobby_core::recovery_step::{
     BarrierOutcome, BarrierProvenance, DrainFields, NativeRecoveryStep, Reached, RecoveryProgress,
     RecoveryRegistry, RecoverySlot, StepInput, StepOutput, StepTiming,
@@ -39,7 +39,7 @@ use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{
-    ChannelError, ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession,
+    ChannelError, ProtocolViolation, RunnerMode, WorkerCallError, WorkerChannel, WorkerSession,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
 use crate::startup::progress::UNNAMED_STEP;
@@ -273,6 +273,7 @@ enum Gives {
     Outcome,
     Ordinary,
     Fatal,
+    Refused,
 }
 
 impl Gives {
@@ -296,6 +297,10 @@ impl Gives {
             Self::Fatal => Err(HookError::Fatal {
                 message: "probe".into(),
                 relaunch_could_clear: true,
+            }),
+            Self::Refused => Err(HookError::Refused {
+                message: "probe".into(),
+                public_reason: PublicRefusal("the public reason".into()),
             }),
         }
     }
@@ -416,6 +421,8 @@ impl Fixture {
             mode,
             BIND_MS,
         );
+        // These orders run with no periodic registry, which a Rust-mode readiness slot refuses.
+        driver.monitor_readiness.set_runner_mode(RunnerMode::Python);
         Self {
             driver,
             progress,
@@ -1298,40 +1305,51 @@ async fn a_lost_reply_is_a_recovery_crash() {
 
 #[tokio::test]
 async fn a_native_fatal_error_ends_the_spawn_with_its_failure() {
-    let fx = Fixture::new(
-        RECOVERY_ORDER,
-        &[
-            (RecoverySlot::WorktreeDeleteRecovery, Gives::Fatal),
-            (RecoverySlot::SandboxReaping, Gives::Done),
-        ],
-        RunMode::Standalone,
-    );
-    let row = FakeRow::default();
-    let before = [FEEDBACK, DREAM];
-    let mut channel = fx.channel(replies(&before, []));
-    let result = fx.run(&mut channel, first_round(), &row).await;
-    let failure = match &result {
-        Err(WorkerStartError::Recovery {
-            cause: RecoveryFailure::Fatal(failure),
-            ..
-        }) => Some(failure.clone()),
-        _ => None,
-    };
-    assert_eq!(
-        failure,
-        Some(StartFailure {
-            family: FAMILY,
-            message: "probe".to_owned(),
-            relaunch_could_clear: true,
-        }),
-        "a fatal native error ends the spawn: {result:?}"
-    );
-    assert_eq!(
-        ops(&channel),
-        before,
-        "only the slots before the fatal one ran; no later slot runs"
-    );
-    assert_eq!(fx.probe(RecoverySlot::SandboxReaping).calls(), 0);
+    let cases = [
+        (Gives::Fatal, true, None),
+        (
+            Gives::Refused,
+            false,
+            Some(PublicRefusal("the public reason".to_owned())),
+        ),
+    ];
+    for (gives, relaunch_could_clear, public_reason) in cases {
+        let fx = Fixture::new(
+            RECOVERY_ORDER,
+            &[
+                (RecoverySlot::WorktreeDeleteRecovery, gives),
+                (RecoverySlot::SandboxReaping, Gives::Done),
+            ],
+            RunMode::Standalone,
+        );
+        let row = FakeRow::default();
+        let before = [FEEDBACK, DREAM];
+        let mut channel = fx.channel(replies(&before, []));
+        let result = fx.run(&mut channel, first_round(), &row).await;
+        let failure = match &result {
+            Err(WorkerStartError::Recovery {
+                cause: RecoveryFailure::Fatal(failure),
+                ..
+            }) => Some(failure.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            failure,
+            Some(StartFailure {
+                family: FAMILY,
+                message: "probe".to_owned(),
+                relaunch_could_clear,
+                public_reason,
+            }),
+            "a fatal native error ends the spawn: {result:?}"
+        );
+        assert_eq!(
+            ops(&channel),
+            before,
+            "only the slots before the fatal one ran; no later slot runs"
+        );
+        assert_eq!(fx.probe(RecoverySlot::SandboxReaping).calls(), 0);
+    }
 }
 
 #[tokio::test]
@@ -2844,6 +2862,8 @@ impl Lifetimes {
             RunMode::Standalone,
             BIND_MS,
         );
+        // As in `Fixture::new`: no periodic registry here either.
+        driver.monitor_readiness.set_runner_mode(RunnerMode::Python);
         Self {
             driver,
             progress,

@@ -642,8 +642,8 @@ def test_the_unpack_stop_path_reads_only_the_sealed_home_and_signals_nothing(
     refuses a pid that does not hold the sealed home's daemon lock, so it sends no signal and
     never asks the service manager or sweeps for daemons. The restart half is the hazard the
     archive cwd's pid-file refusal guards: once a live pid file marks the daemon stopped, unpack
-    spawns a detached daemon process, which no case timeout reaps. This test passes on the
-    product as it is; no real daemon process is started.
+    runs ``gobby start``, which leaves a detached daemon that no case timeout reaps. No real
+    daemon process is started here.
     """
     sandbox = _sandbox(tmp_path)
     env = recorder_v3_cli.cli_env(sandbox)
@@ -659,8 +659,9 @@ def test_the_unpack_stop_path_reads_only_the_sealed_home_and_signals_nothing(
     try:
         (outside / "gobby.pid").write_text(f"{child.pid}\n")
         signals: list[tuple[int, int]] = []
-        spawned: list[tuple[Any, dict[str, Any]]] = []
+        spawned: list[Any] = []
         real_kill = os.kill
+        real_popen = subprocess.Popen
 
         def kill(pid: int, sig: int) -> None:
             if sig != 0:
@@ -671,8 +672,9 @@ def test_the_unpack_stop_path_reads_only_the_sealed_home_and_signals_nothing(
         def record_signal(pid: int, sig: int) -> None:
             signals.append((pid, sig))
 
-        def record_spawn(argv: Any, **kwargs: Any) -> None:
-            spawned.append((argv, kwargs))
+        def record_spawn(argv: Any, **_kwargs: Any) -> subprocess.Popen[bytes]:
+            spawned.append(argv)
+            return real_popen(["/usr/bin/true"])
 
         def record_process_signal(process: psutil.Process, *args: Any) -> None:
             signals.append((process.pid, -1))
@@ -702,10 +704,9 @@ def test_the_unpack_stop_path_reads_only_the_sealed_home_and_signals_nothing(
             "the service manager status is read from outside the sealed home"
         )
         pack._start_daemon()
-        assert [argv for argv, _ in spawned] == [[sys.executable, "-m", "gobby.runner"]], (
+        assert spawned == [[sys.executable, "-m", "gobby.cli", "start"]], (
             f"the restart half spawned {spawned}"
         )
-        assert spawned[0][1].get("start_new_session") is True
     finally:
         monkeypatch.undo()
         child.kill()

@@ -188,17 +188,17 @@ fn stop_supervisor(home: &Path, script: &Value) -> BackendSupervisor {
         .with_periodic(probe.builder(), HUB)
 }
 
-/// One supervised lifetime: its shutdown watch, as a signal flips it, and whether it has ended.
+/// One supervised lifetime: its shutdown watch, as a signal flips it, and when it ended.
 struct Lifetime {
     shutdown: watch::Sender<bool>,
-    exited: AtomicBool,
+    exited: std::sync::OnceLock<std::time::Instant>,
 }
 
 impl Lifetime {
     fn new() -> Self {
         Self {
             shutdown: watch::channel(false).0,
-            exited: AtomicBool::new(false),
+            exited: std::sync::OnceLock::new(),
         }
     }
 
@@ -209,7 +209,12 @@ impl Lifetime {
 
     /// Whether the supervisor's lifetime has returned.
     fn exited(&self) -> bool {
-        self.exited.load(Ordering::SeqCst)
+        self.exited_at().is_some()
+    }
+
+    /// When the supervisor's lifetime returned, however late the test looks.
+    fn exited_at(&self) -> Option<std::time::Instant> {
+        self.exited.get().copied()
     }
 
     /// Polls `probe` until it holds, `ceiling` passes or the lifetime ends; returns whether it
@@ -228,7 +233,7 @@ impl Lifetime {
         let shutdown = self.shutdown.subscribe();
         let lifetime = async {
             let exit = supervisor.run(shutdown).await;
-            self.exited.store(true, Ordering::SeqCst);
+            self.exited.get_or_init(std::time::Instant::now);
             exit
         };
         let observed = async {

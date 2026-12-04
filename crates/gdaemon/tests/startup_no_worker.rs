@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use crate::fixture_database::{empty_database as run_database, ready_database};
 use anyhow::Result;
 use gobby_core::bootstrap::read_hub_database_bootstrap_file;
+use gobby_core::capability_signing_key::{
+    capability_signing_key_path, read_capability_signing_key,
+};
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{
@@ -37,6 +40,7 @@ const NO_USER: &str =
     "Expected exactly one installed user, found 0; run gobby install to repair identity";
 const VERIFY_REFUSED: &str = "database schema does not match this binary; see the daemon log";
 const QDRANT_MISSING: &str = "Qdrant configuration is missing; run `gobby install`";
+const SECRET_VECTOR: &str = include_str!("../../gruntime/tests/fixtures/secret_seal_vector.json");
 /// A run database URL that is never dialed, for the tests that start no hub.
 const UNDIALED_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test_undialed";
 /// How long a boot may take to bind or to exit.
@@ -184,13 +188,25 @@ impl Drop for Boot {
 
 /// Boots the fixture in `root`, its isolation checked first; `name` names its output files.
 fn boot(root: &FixtureRoot, name: &str) -> Boot {
-    let fixture = fixture_path();
+    boot_with(root, name, &fixture_path(), |_| {})
+}
+
+/// [`boot`] of the example at `fixture`, with `adjust` applied to the command once its isolation
+/// is checked.
+fn boot_with(
+    root: &FixtureRoot,
+    name: &str,
+    fixture: &Path,
+    adjust: impl FnOnce(&mut Command),
+) -> Boot {
     assert!(
         fixture.is_file(),
-        "build the no_worker_serve_fixture example first"
+        "build the {} example first",
+        fixture.display()
     );
-    let mut command = fixture_command(&fixture, root.path());
+    let mut command = fixture_command(fixture, root.path());
     assert_fixture_isolation(root, &command);
+    adjust(&mut command);
     let stderr = root.path().join(format!("{name}.stderr"));
     let stdout = File::create(root.path().join(format!("{name}.stdout"))).expect("stdout file");
     command
@@ -532,6 +548,46 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
+/// Python resolves a relative home before it creates the key there. A home that contains `..`
+/// is served without a key, because the sandbox policy could deny another directory. Only a
+/// Rust-mode start creates a key, so this boots the Rust-mode example.
+#[test]
+fn a_relative_home_gets_a_signing_key_unless_it_names_a_parent() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    seed(&mut client(run.url())?, true)?;
+    let root = FixtureRoot::new(run.url());
+    let parent = root.path().parent().expect("the root has a parent");
+    let name = Path::new(root.path().file_name().expect("the root has a name"));
+    let key = capability_signing_key_path(root.path());
+    let fixture = fixture_path().with_file_name("rust_runner_serve_fixture");
+
+    for (label, home, creates) in [
+        ("parent", name.join("..").join(name), false),
+        ("plain", name.to_owned(), true),
+    ] {
+        let mut served = boot_with(&root, label, &fixture, |command| {
+            command.current_dir(parent).env("GOBBY_HOME", &home);
+        });
+        let seen = wait_accept(&mut served, root.ports.http);
+        assert!(
+            seen.accepted,
+            "{label}: the port accepts connections ({seen:?})\nfixture stderr:\n{}",
+            served.stderr()
+        );
+        assert_eq!(
+            key.exists(),
+            creates,
+            "{label}: GOBBY_HOME={}\nfixture stderr:\n{}",
+            home.display(),
+            served.stderr()
+        );
+    }
+    assert!(read_capability_signing_key(root.path()).is_ok());
+    Ok(())
+}
+
 #[test]
 fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
     let Some(run) = run_database() else {
@@ -774,6 +830,95 @@ fn readiness_failure_prints_fatal_error_and_the_message_on_stderr_and_exits_1() 
     );
     assert_exit_1(&seen);
     assert!(!seen.accepted, "the port never accepted");
+    Ok(())
+}
+
+/// Stores the seal vector's `fixture` secret and names it as the FalkorDB password.
+fn seed_password_reference(client: &mut postgres::Client, vector: &Value) -> Result<()> {
+    client.execute(
+        "INSERT INTO secrets (id, name, encrypted_value, project_id) VALUES \
+         (gen_random_uuid(), 'fixture', $1, '00000000-0000-0000-0000-000000000002'::uuid)",
+        &[&vector["encrypted_secret"].as_str()],
+    )?;
+    client.execute(
+        "INSERT INTO config_store (key, value) \
+         VALUES ('databases.falkordb.password', '\"$secret:fixture\"')",
+        &[],
+    )?;
+    Ok(())
+}
+
+/// The real start opens the stored password before any lease lifetime: it gets past the password
+/// to the next refusal, the Qdrant URL no row holds.
+#[test]
+fn readiness_opens_the_stored_password_before_the_lease() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let vector: Value = serde_json::from_str(SECRET_VECTOR)?;
+    let mut seeded = client(run.url())?;
+    seed(&mut seeded, false)?;
+    seed_password_reference(&mut seeded, &vector)?;
+    seeded.execute(
+        "INSERT INTO secret_key_material (id, wrapped_dek, kek_posture) \
+         VALUES ('default', $1, 'key_file')",
+        &[&vector["wrapped_dek"].as_str()],
+    )?;
+    let root = FixtureRoot::new(run.url());
+    let kek = vector["kek"].as_str().expect("the vector's kek");
+    std::fs::write(root.path().join(".secret_kek"), kek)?;
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, BOOT_WAIT, false);
+
+    let stderr = boot.stderr();
+    assert!(
+        stderr.contains(&format!("Fatal error: {QDRANT_MISSING}")),
+        "the start opened the password and went on to the Qdrant check ({seen:?}):\n{stderr}"
+    );
+    assert_exit_1(&seen);
+    Ok(())
+}
+
+/// A password that cannot be opened ends the start with the fixed text, and one stderr line before
+/// it names the error's class. No key material is created for it.
+#[test]
+fn unopened_password_prints_its_class_and_the_fixed_text() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let vector: Value = serde_json::from_str(SECRET_VECTOR)?;
+    let mut seeded = client(run.url())?;
+    seed(&mut seeded, false)?;
+    seed_password_reference(&mut seeded, &vector)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, BOOT_WAIT, false);
+
+    let stderr = boot.stderr();
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("FalkorDB"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "readiness: FalkorDB password reference could not be opened (secret key unavailable)",
+            "Fatal error: FalkorDB credentials could not be opened; run `gobby install`",
+        ],
+        "the reason's class precedes the fixed text ({seen:?}):\n{stderr}"
+    );
+    assert_exit_1(&seen);
+    assert_eq!(
+        count(&run, "SELECT count(*) FROM secret_key_material")?,
+        0,
+        "the refused start created no key material"
+    );
+    assert!(
+        !root.path().join(".secret_kek").exists(),
+        "the refused start created no key file"
+    );
     Ok(())
 }
 

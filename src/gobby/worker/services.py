@@ -114,6 +114,12 @@ async def start_owner_loop_bindings() -> dict[str, Any]:
     runner = _runner()
     loop = asyncio.get_running_loop()
     runner.main_loop = loop
+    database = getattr(runner, "database", None)
+    workspace_ops = getattr(getattr(runner, "websocket_server", None), "workspace_ops", None)
+    if workspace_ops is not None and database is not None:
+        from gobby.runner_broadcasting import setup_pane_label_broadcasting
+
+        setup_pane_label_broadcasting(database, workspace_ops, loop=loop)
     http_services = _http_services(runner)
     if http_services is not None:
         http_services.main_loop = loop

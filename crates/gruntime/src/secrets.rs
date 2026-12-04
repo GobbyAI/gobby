@@ -16,9 +16,12 @@ use openssl::pkey::Id;
 use openssl::pkey_ctx::PkeyCtx;
 use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use tokio::sync::OnceCell;
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 const KEY_MATERIAL_ID: &str = "default";
+const KEY_MATERIAL_QUERY: &str = "SELECT wrapped_dek, kek_posture, kek_salt, kek_kdf_n, \
+     kek_kdf_r, kek_kdf_p FROM secret_key_material WHERE id = $1";
 const KEK_FILENAME: &str = ".secret_kek";
 const PASSPHRASE_ENV: &str = "GOBBY_SECRET_KEK_PASSPHRASE";
 const POSTURE_KEY_FILE: &str = "key_file";
@@ -102,6 +105,20 @@ struct KeyMaterial {
     p: Option<i32>,
 }
 
+impl KeyMaterial {
+    /// Reads one row of [`KEY_MATERIAL_QUERY`].
+    fn from_row(row: Row) -> Result<Self, SecretError> {
+        Ok(Self {
+            wrapped_dek: row.try_get(0).map_err(database)?,
+            posture: row.try_get(1).map_err(database)?,
+            salt: row.try_get(2).map_err(database)?,
+            n: row.try_get(3).map_err(database)?,
+            r: row.try_get(4).map_err(database)?,
+            p: row.try_get(5).map_err(database)?,
+        })
+    }
+}
+
 impl SecretStore {
     pub fn new(pool: Arc<Pool>, home: PathBuf) -> Self {
         Self {
@@ -142,7 +159,7 @@ impl SecretStore {
         let Some(encrypted) = self.encrypted_value(&name.trim().to_lowercase()).await? else {
             return Ok(None);
         };
-        self.envelope().await?.decrypt(&encrypted).map(Some)
+        self.stored_envelope().await?.decrypt(&encrypted).map(Some)
     }
 
     /// The plaintext of a stored `encrypted_value`.
@@ -180,6 +197,30 @@ impl SecretStore {
         tokio::task::spawn_blocking(move || open_with_key(&key, &token, &aad))
             .await
             .map_err(unavailable)?
+    }
+
+    /// The envelope of the key material the hub already holds, for a secret it already stores.
+    /// It writes nothing to the hub, so it reads outside the write fence: readiness opens a
+    /// stored password before the first lease lifetime. Missing key material is refused, as in
+    /// [`Self::load_envelope`].
+    async fn stored_envelope(&self) -> Result<&Arc<Envelope>, SecretError> {
+        let load = || async {
+            let material = self
+                .stored_key_material()
+                .await?
+                .ok_or(SecretError::Unavailable)?;
+            self.unwrap_envelope(&material).await.map(Arc::new)
+        };
+        self.envelope.get_or_try_init(load).await
+    }
+
+    async fn stored_key_material(&self) -> Result<Option<KeyMaterial>, SecretError> {
+        let client = self.pool.get().await.map_err(database)?;
+        let row = client
+            .query_opt(KEY_MATERIAL_QUERY, &[&KEY_MATERIAL_ID])
+            .await
+            .map_err(database)?;
+        row.map(KeyMaterial::from_row).transpose()
     }
 
     async fn envelope(&self) -> Result<&Arc<Envelope>, SecretError> {
@@ -306,23 +347,9 @@ async fn secrets_exist(tx: &Transaction<'_>) -> Result<bool, SecretError> {
 
 async fn key_material(tx: &Transaction<'_>) -> Result<Option<KeyMaterial>, SecretError> {
     let row = tx
-        .query_opt(
-            "SELECT wrapped_dek, kek_posture, kek_salt, kek_kdf_n, kek_kdf_r, kek_kdf_p \
-             FROM secret_key_material WHERE id = $1",
-            &[&KEY_MATERIAL_ID],
-        )
+        .query_opt(KEY_MATERIAL_QUERY, &[&KEY_MATERIAL_ID])
         .await?;
-    row.map(|row| -> Result<KeyMaterial, SecretError> {
-        Ok(KeyMaterial {
-            wrapped_dek: row.try_get(0).map_err(database)?,
-            posture: row.try_get(1).map_err(database)?,
-            salt: row.try_get(2).map_err(database)?,
-            n: row.try_get(3).map_err(database)?,
-            r: row.try_get(4).map_err(database)?,
-            p: row.try_get(5).map_err(database)?,
-        })
-    })
-    .transpose()
+    row.map(KeyMaterial::from_row).transpose()
 }
 
 fn kdf_param(value: Option<i32>, default: u64) -> Result<u64, SecretError> {

@@ -939,7 +939,13 @@ restart-protected shell cron job whose run the recording daemon's scheduler hold
 case's signed restart sent once, so the case replays its nonce).
 
 The shutdown marker. The `shutdown_marker` side effect captures the `shutdown_source.json`
-marker the route writes before it answers, read as soon as the answer arrives; it is never
+marker of the request. Python's route writes it before it answers, so the recorder reads it as
+soon as the answer arrives. gdaemon's stop driver writes it on its own, so it can land before or
+after the answer. When the recording holds a marker, a replay therefore waits for it, for at most
+`PROTECTED_RUN_WAIT_SECONDS` in `tests/contracts/recorder_admin.py`. After a `prime_restart` seed
+the first new marker belongs to the seed's restart, and only a later one counts as the case's. The
+replay waits the same time for the seed's marker, and one that never arrives is a recorder error.
+The marker is never
 consumed, unlike `shutdown_intent_active.json`. An admitted lease handoff writes one too, with
 source `lease_handoff`. A refusal records an empty capture. The marker's `sender_pid`,
 `timestamp` and `sender_*` details are masked. Restart answers mask `backend_pid`

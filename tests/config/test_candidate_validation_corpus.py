@@ -7,19 +7,23 @@
 - ``laxOnly``: values only Python accepts here, with what strict validation answers in
   ``strict``;
 - ``mutations``: ``ConfigMutations._validate_candidate`` over a stored snapshot;
+- ``buildRoots``: the same for the agent build root, where ``@root@`` is a folder that
+  holds ``dir``, ``file`` and ``link`` (a symlink to ``dir``), and ``@home@`` is the
+  account's home;
 - ``secretNames``: ``config_key_to_secret_name``.
 
 Running this file regenerates it from the product code with no edit. The context-limit
-floor, ``build_root``, the repair timezone and the cron expression have their own
-commits, so no case here sets those keys.
+floor, the repair timezone and the cron expression have their own commits, so no case
+here sets those keys.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import cast
 from unittest.mock import patch as mock_patch
@@ -27,6 +31,7 @@ from unittest.mock import patch as mock_patch
 import pytest
 from pydantic import ValidationError
 
+from gobby.config.agent_build import AGENT_BUILD_ROOT_KEY
 from gobby.config.app import DaemonConfig
 from gobby.storage.config_mutations import (
     ConfigMutations,
@@ -43,6 +48,7 @@ from gobby.storage.config_repository import (
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.secret_names import normalize_secret_name
 from gobby.storage.secrets import SecretStore
+from gobby.utils.local_token import account_home
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CORPUS_PATH = (
@@ -333,6 +339,26 @@ MUTATIONS: tuple[MutationCase, ...] = (
     ),
 )
 
+BUILD_ROOTS: tuple[MutationCase, ...] = (
+    MutationCase("empty", values={AGENT_BUILD_ROOT_KEY: ""}),
+    MutationCase("directory", values={AGENT_BUILD_ROOT_KEY: "@root@/dir"}),
+    MutationCase("stored-as-written", values={AGENT_BUILD_ROOT_KEY: "@root@/dir/"}),
+    MutationCase("relative", values={AGENT_BUILD_ROOT_KEY: "relative/builds"}),
+    MutationCase("symlink", values={AGENT_BUILD_ROOT_KEY: "@root@/link"}),
+    MutationCase("missing", values={AGENT_BUILD_ROOT_KEY: "@root@/missing"}),
+    MutationCase("file", values={AGENT_BUILD_ROOT_KEY: "@root@/file"}),
+    MutationCase("filesystem-root", values={AGENT_BUILD_ROOT_KEY: "/"}),
+    MutationCase("home", values={AGENT_BUILD_ROOT_KEY: "@home@"}),
+    MutationCase("wrong-type", values={AGENT_BUILD_ROOT_KEY: 1}),
+    MutationCase("refused-before-a-later-value", values={AGENT_BUILD_ROOT_KEY: "/", HEALTH: "y"}),
+    MutationCase("refused-after-an-earlier-value", values={HEALTH: "y", AGENT_BUILD_ROOT_KEY: "/"}),
+    MutationCase(
+        "stored-root-is-not-checked-again",
+        values={HEALTH: 20},
+        overrides={AGENT_BUILD_ROOT_KEY: "relative/builds"},
+    ),
+)
+
 SECRET_NAME_KEYS = (
     PASSWORD,
     "ai.embeddings.api_key",
@@ -430,6 +456,39 @@ def _mutation_answer(case: MutationCase) -> dict[str, object]:
     return {**answer, "accepted": json.dumps(values), "references": references}
 
 
+def _swapped(value: object, swaps: Mapping[str, str]) -> object:
+    if isinstance(value, str):
+        for old, new in swaps.items():
+            value = value.replace(old, new)
+    return value
+
+
+def _build_root_answers() -> list[object]:
+    """The answers over a real folder, with its path and the home named by placeholder."""
+    with TemporaryDirectory() as folder:
+        # JSON escapes every special character in this name, so a swap in JSON text misses it.
+        root = Path(folder).resolve() / 'a"\\é'
+        (root / "dir").mkdir(parents=True)
+        (root / "file").touch()
+        (root / "link").symlink_to(root / "dir")
+        paths = {"@root@": str(root), "@home@": str(account_home())}
+        placeholders = {path: placeholder for placeholder, path in paths.items()}
+        answers: list[object] = []
+        for case in BUILD_ROOTS:
+            values = {key: _swapped(value, paths) for key, value in case.values.items()}
+            answer = _mutation_answer(replace(case, values=values))
+            answer["values"] = json.dumps(case.values)
+            if "accepted" in answer:
+                accepted = json.loads(cast(str, answer["accepted"]))
+                answer["accepted"] = json.dumps(
+                    {key: _swapped(value, placeholders) for key, value in accepted.items()}
+                )
+            else:
+                answer["invalid"] = _swapped(answer["invalid"], placeholders)
+            answers.append(answer)
+        return answers
+
+
 def build_corpus() -> dict[str, list[object]]:
     return {
         "candidates": [_candidate_answer(case) for case in CANDIDATES],
@@ -438,6 +497,7 @@ def build_corpus() -> dict[str, list[object]]:
             for case in LAX_ONLY
         ],
         "mutations": [_mutation_answer(case) for case in MUTATIONS],
+        "buildRoots": _build_root_answers(),
         "secretNames": [[key, config_key_to_secret_name(key)] for key in SECRET_NAME_KEYS],
     }
 
@@ -494,6 +554,16 @@ def test_corpus_covers_every_outcome() -> None:
         CANDIDATE_PREFIX,
     ):
         assert any(text in message for message in messages), text
+    root_messages = {str(case.get("invalid")) for case in corpus["buildRoots"]}
+    for text in (
+        "must be absolute: relative/builds",
+        "with no symlink components: @root@/link",
+        "does not exist or is not a directory: @root@/missing",
+        "does not exist or is not a directory: @root@/file",
+        "is too broad: /",
+        "is too broad: @home@",
+    ):
+        assert any(message.endswith(text) for message in root_messages), text
 
 
 def test_refused_secrets_stay_out_of_every_message() -> None:

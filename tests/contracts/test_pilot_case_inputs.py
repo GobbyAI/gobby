@@ -73,12 +73,14 @@ from tests.contracts import (
     pilot_replay,
     pilot_send,
     pilot_writer,
+    recorder_admin,
     recorder_daemon_v3,
     recorder_v3,
     recorder_v3_captures,
     recorder_v3_credentials,
     recorder_v3_isolation,
     recorder_v3_seeds,
+    recorder_v3_support,
 )
 from tests.contracts.recorder_v3_credentials import CredentialError, RecipeContext
 from tests.contracts.recorder_v3_redact import (
@@ -569,7 +571,9 @@ def _session_case(name: str, method: str, path: str) -> dict[str, Any]:
     }
 
 
-def _activation_daemon(seen: list[tuple[str, str]], auth_status: int) -> Any:
+def _activation_daemon(
+    seen: list[tuple[str, str]], auth_status: int
+) -> Callable[[httpx.Request], httpx.Response]:
     def handler(request: httpx.Request) -> httpx.Response:
         route = (request.method, request.url.path)
         seen.append(route)
@@ -663,6 +667,269 @@ def test_activation_case_refuses_a_daemon_that_is_not_the_same_live_process(
     assert refusal is None, f"the activation case is refused before its liveness: {refusal}"
     assert liveness is not None, f"an {failure} daemon passes the activation liveness check"
     assert reason in liveness, f"an {failure} daemon is refused for another reason: {liveness}"
+
+
+def test_activation_case_probes_the_daemon_before_it_waits_for_a_recorded_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gdaemon stops answering soon after it accepts a restart, so a wait must not delay the probe."""
+    _seeded_live_session(monkeypatch)
+    monkeypatch.setattr(recorder_admin, "PROTECTED_RUN_WAIT_SECONDS", 0.0)
+    home, operator = _run_home(tmp_path)
+    (home / "gobby.pid").write_text(str(os.getpid()))
+    marker = {"source": "http_restart", "intent": "restart", "details": {}}
+    answer = _activation_daemon([], 200)
+
+    def marker_lands_after_the_probe(request: httpx.Request) -> httpx.Response:
+        if (request.method, request.url.path) == AUTH_STATUS_ROUTE:
+            (home / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text(json.dumps(marker))
+        return answer(request)
+
+    _scripted_pool(monkeypatch, marker_lands_after_the_probe)
+    effect = {
+        "channel": "shutdown_marker",
+        "match": {"file": recorder_admin.SHUTDOWN_SOURCE_FILE},
+        "recorded": [marker],
+    }
+    case = {**_session_case("pilot_input_late_marker", *ACTIVATION_ROUTE), "side_effects": [effect]}
+
+    observation, _window = recorder_v3._run_case(
+        PROBE_RUN,
+        _RunDaemon(home, operator, pid=os.getpid()),
+        case,
+        operator={"Authorization": f"Bearer {operator}"},
+        scratch=tmp_path / "scratch",
+        registry=SecretRegistry(),
+    )
+
+    ((capture,),) = observation.side_effects
+    assert capture["source"] == "http_restart"
+
+
+PRIMED_CASE = "admin_restart_already_restarting"
+ACCEPTED_RESTARTS = {
+    "admin_admission_api_key_restart",
+    "admin_admission_break_glass_restart",
+    "admin_admission_cookie_live_restart",
+    "admin_restart_handoff_pending_forced",
+    "admin_restart_holder_bearer",
+    "admin_restart_ok",
+    "admin_restart_protected_forced",
+    "admin_restart_signed_holder",
+    "admin_restart_terminals",
+}
+SUPERVISOR_SHUTDOWNS = {
+    "admin_shutdown_restart_supervisor",
+    "admin_shutdown_restart_supervisor_holder_bearer",
+}
+
+
+def _v3_case(name: str) -> dict[str, Any]:
+    case: dict[str, Any] = json.loads((corpus_v3.V3_DIR / f"{name}.json").read_text())
+    return case
+
+
+def _run_admin_case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: Mapping[str, Any],
+    handler: Callable[[httpx.Request, Path], httpx.Response],
+    *,
+    pid: int | None = None,
+) -> list[Any]:
+    """Run an admin lifecycle case on a scripted daemon and return its side effects."""
+    home, operator = _run_home(tmp_path)
+    started = os.getpid() if pid is None else pid
+    (home / "gobby.pid").write_text(str(started))
+    transport = httpx.MockTransport(lambda request: handler(request, home))
+    _scripted_pool(monkeypatch, lambda request: handler(request, home))
+    # The admin client is the recorder's own, so its transport is scripted too.
+    monkeypatch.setattr(
+        httpx.HTTPTransport,
+        "handle_request",
+        lambda _self, request: transport.handle_request(request),
+    )
+    monkeypatch.setattr(recorder_v3, "assert_sandbox_flags_off", lambda _url: None)
+    daemon = _RunDaemon(home, operator, pid=started)
+    observation, _window = recorder_v3._run_case(
+        PROBE_RUN,
+        daemon,
+        case,
+        operator=daemon.operator_headers(),
+        scratch=tmp_path / "scratch",
+        registry=SecretRegistry(),
+    )
+    return list(observation.side_effects)
+
+
+def _write_marker(home: Path, source: str, intent: str) -> None:
+    marker = {"source": source, "intent": intent, "details": {}}
+    (home / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text(json.dumps(marker))
+
+
+def test_the_recorded_data_names_the_cases_whose_probe_waits_or_is_exempt() -> None:
+    """Every other case keeps the single probe, the plain shutdowns included."""
+    waits, exempt = set(), set()
+    for path in corpus_v3.V3_DIR.glob("*.json"):
+        case = json.loads(path.read_text())
+        if not isinstance(case, dict) or case.get("kind") != "http":
+            continue
+        wait = recorder_admin.activation_probe_wait(case)
+        if wait is None:
+            exempt.add(case["name"])
+        elif wait:
+            assert wait == recorder_admin.PROTECTED_RUN_WAIT_SECONDS
+            waits.add(case["name"])
+    assert waits == ACCEPTED_RESTARTS | {PRIMED_CASE}
+    assert exempt == SUPERVISOR_SHUTDOWNS
+
+
+@pytest.mark.parametrize("returns", [True, False])
+def test_an_accepted_restart_is_probed_until_the_daemon_answers_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, returns: bool
+) -> None:
+    """The old worker's listener closes soon after the answer, and its successor's opens later."""
+    slept: list[float] = []
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append)
+    monkeypatch.setattr(recorder_v3_support, "time", clock)
+    probes: list[str] = []
+
+    def restarting(request: httpx.Request, home: Path) -> httpx.Response:
+        if request.url.path != AUTH_STATUS_ROUTE[1]:
+            _write_marker(home, "http_restart", "restart")
+            return httpx.Response(200, json={"status": "restarting"})
+        probes.append(request.url.path)
+        if len(probes) == 1:
+            raise httpx.ReadError("the old worker closed the connection", request=request)
+        return httpx.Response(200 if returns and len(probes) == 3 else 503, json={})
+
+    case = _v3_case("admin_restart_ok")
+    if returns:
+        ((capture,),) = _run_admin_case(tmp_path, monkeypatch, case, restarting)
+        assert capture["intent"] == "restart"
+        assert len(probes) == 3
+    else:
+        with pytest.raises(pilot_policy.LivenessError, match="answered 503"):
+            _run_admin_case(tmp_path, monkeypatch, case, restarting)
+        assert sum(slept) == recorder_admin.PROTECTED_RUN_WAIT_SECONDS
+
+
+def test_a_waiting_probe_ends_at_its_deadline_and_refuses_a_late_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The admin client's own request timeout is far longer than the probe may wait."""
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    monkeypatch.setattr(recorder_v3_support, "time", clock)
+    limits: list[float] = []
+    answers = iter([(40.0, 503), (30.0, 200)])
+
+    def stalling(request: httpx.Request) -> httpx.Response:
+        limits.append(request.extensions["timeout"]["read"])
+        took, status = next(answers)
+        now[0] += took
+        return httpx.Response(status, json={})
+
+    (tmp_path / "gobby.pid").write_text(str(os.getpid()))
+    daemon = _RunDaemon(tmp_path, "", pid=os.getpid())
+    with httpx.Client(
+        base_url=ORIGIN,
+        transport=httpx.MockTransport(stalling),
+        timeout=recorder_admin.ADMIN_REQUEST_TIMEOUT_SECONDS,
+    ) as client:
+        with pytest.raises(pilot_policy.LivenessError, match="auth/status"):
+            recorder_v3_support.check_after_activation(*ACTIVATION_ROUTE, client, daemon, 60.0)
+
+    assert limits == [60.0, 20.0 - recorder_admin.POLL_SECONDS]
+
+
+def test_a_supervisor_restart_is_not_probed_because_gdaemon_exits_by_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probes: list[str] = []
+
+    def exiting(request: httpx.Request, home: Path) -> httpx.Response:
+        if request.url.path == AUTH_STATUS_ROUTE[1]:
+            probes.append(request.url.path)
+            raise httpx.ConnectError("gdaemon exited", request=request)
+        _write_marker(home, "http_shutdown", "restart")
+        return httpx.Response(200, json={"status": "shutting_down"})
+
+    case = _v3_case("admin_shutdown_restart_supervisor")
+    effects = _run_admin_case(tmp_path, monkeypatch, case, exiting, pid=_ended_pid())
+
+    ((capture,),) = effects
+    assert capture["source"] == "http_shutdown"
+    assert probes == []
+
+
+def test_a_plain_shutdown_is_probed_once_and_refused_when_the_daemon_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probes: list[str] = []
+
+    def stopping(request: httpx.Request, home: Path) -> httpx.Response:
+        if request.url.path == AUTH_STATUS_ROUTE[1]:
+            probes.append(request.url.path)
+            return httpx.Response(503, json={})
+        _write_marker(home, "http_shutdown", "stop")
+        return httpx.Response(200, json={"status": "shutting_down"})
+
+    with pytest.raises(pilot_policy.LivenessError, match="answered 503"):
+        _run_admin_case(tmp_path, monkeypatch, _v3_case("admin_shutdown_ok"), stopping)
+    assert len(probes) == 1
+
+
+@pytest.mark.parametrize(
+    ("seed_lands_at", "own_lands_at"),
+    [
+        ("priming", None),
+        ("request", None),
+        ("probe", None),
+        ("priming", "request"),
+        ("request", "probe"),
+    ],
+)
+def test_the_first_marker_after_the_priming_restart_belongs_to_the_seed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    seed_lands_at: str,
+    own_lands_at: str | None,
+) -> None:
+    """gdaemon writes it just after the answer, so it may land at any later step of the case."""
+    monkeypatch.setattr(recorder_admin, "PROTECTED_RUN_WAIT_SECONDS", 0.0)
+    steps = iter(["priming", "request", "probe"])
+
+    def primed(_request: httpx.Request, home: Path) -> httpx.Response:
+        step = next(steps)
+        if step == seed_lands_at:
+            _write_marker(home, "seed", "restart")
+        if step == own_lands_at:
+            _write_marker(home, "own", "restart")
+        return httpx.Response(200, json={"status": "restarting"})
+
+    (captures,) = _run_admin_case(tmp_path, monkeypatch, _v3_case(PRIMED_CASE), primed)
+
+    assert [capture["source"] for capture in captures] == ([] if own_lands_at is None else ["own"])
+
+
+def test_a_priming_restart_whose_marker_never_arrives_fails_the_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(recorder_admin, "PROTECTED_RUN_WAIT_SECONDS", 0.0)
+    sent: list[str] = []
+
+    def markerless(request: httpx.Request, _home: Path) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(200, json={"status": "restarting"})
+
+    with pytest.raises(RecorderError, match="priming restart wrote no shutdown marker"):
+        _run_admin_case(tmp_path, monkeypatch, _v3_case(PRIMED_CASE), markerless)
+    assert sent == [ACTIVATION_ROUTE[1], ACTIVATION_ROUTE[1], AUTH_STATUS_ROUTE[1]]
 
 
 # The grant file a case's daemon writes.

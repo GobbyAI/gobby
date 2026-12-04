@@ -1,6 +1,6 @@
 //! Rust side of the private worker protocol (frozen contract, protocol v1).
 //!
-//! Under the Python default the supervisor performs no exchange. In Rust mode the
+//! In Python mode the supervisor performs no exchange. In Rust mode, the default, the
 //! supervisor runs the handshake for each worker it spawns, while that child's start
 //! is supervised (`lifecycle/backend/handshake.rs`): a sticky failure refuses the
 //! supervisor, and a crash ends the child so that the next spawn takes a new
@@ -115,16 +115,16 @@ const INVOKE_ERROR_CODES: [&str; 8] = [
     OP_FAILED,
 ];
 
-/// Which runner the worker serves. The compiled default, [`RUNNER_DEFAULT`], is Python.
+/// Which runner the worker serves. The compiled default, [`RUNNER_DEFAULT`], is Rust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunnerMode {
     Python,
     Rust,
 }
 
-/// The compiled runner default, `Python`. It is the mode of a supervisor built without one and
-/// picks the startup-progress row's default backend.
-pub const RUNNER_DEFAULT: RunnerMode = RunnerMode::Python;
+/// The compiled runner default, `Rust`. It is the mode `gdaemon serve` runs in and picks the
+/// default backend of the startup-progress and admin lifecycle rows.
+pub const RUNNER_DEFAULT: RunnerMode = RunnerMode::Rust;
 
 /// Which steps the `startup_content` phase runs. A false member is sent on that phase's request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,7 +347,7 @@ pub struct PhaseReply {
 /// The outcome of the supervisor's handshake for a runner mode.
 #[derive(Debug)]
 pub enum WorkerHandshake {
-    /// The mode performs no exchange (the Python default).
+    /// The mode performs no exchange (Python mode).
     Dormant,
     Ready(HandshakeResult),
 }

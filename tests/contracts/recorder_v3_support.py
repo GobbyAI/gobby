@@ -205,11 +205,42 @@ def _named_daemon_pid(home: Path) -> int | None:
     return pid if pid > 0 else None
 
 
-def check_after_activation(method: str, path: str, client: httpx.Client, daemon: Any) -> None:
+def _awaited_auth_status(client: httpx.Client, wait_seconds: float) -> int:
+    """200 once the daemon answers it within ``wait_seconds``, else its last other status.
+
+    The time that is left is the httpx timeout of each phase of a request (connect, read), so one
+    request can end later than the deadline, but a 200 that arrives late is not accepted. The last
+    sleep can pass the deadline by one poll interval, and no GET follows it. A daemon that
+    answered nothing else in that time is status 0.
+    """
+    from tests.contracts.recorder_admin import POLL_SECONDS
+
+    deadline = time.monotonic() + wait_seconds
+    last = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
+                status = client.get(AUTH_STATUS_PATH, timeout=remaining).status_code
+        except httpx.TransportError:
+            status = last
+        if status != 200:
+            last = status
+        elif time.monotonic() <= deadline:
+            return status
+        time.sleep(POLL_SECONDS)
+    return last
+
+
+def check_after_activation(
+    method: str, path: str, client: httpx.Client, daemon: Any, wait_seconds: float = 0.0
+) -> None:
     """After a case on an activation route, refuse a daemon that is not the live one started.
 
     The run home's pid file must still name the pid recorded at start, that process must run,
-    and the daemon must answer its auth status with 200. A case on any other route is left alone.
+    and the daemon must answer its auth status with 200. It is asked once, or with
+    ``wait_seconds`` until it answers 200 or that time is up: a restarting daemon answers nothing
+    useful between its two workers. An early 200 may still be the old worker's. A case on any
+    other route is left alone.
     """
     from tests.contracts.pilot_policy import (
         LivenessError,
@@ -219,8 +250,11 @@ def check_after_activation(method: str, path: str, client: httpx.Client, daemon:
 
     if not is_activation_pair(method, path):
         return
-    with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
-        status = client.get(AUTH_STATUS_PATH).status_code
+    if wait_seconds > 0:
+        status = _awaited_auth_status(client, wait_seconds)
+    else:
+        with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
+            status = client.get(AUTH_STATUS_PATH).status_code
     started = int(daemon.pid)
     named = _named_daemon_pid(Path(daemon.home))
     if named is None:

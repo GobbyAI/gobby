@@ -40,6 +40,7 @@ gterm-pty = { max-threads = 1 }
 gdaemon-lease = { max-threads = 1 }
 gdaemon-native-ws = { max-threads = 1 }
 harness-full-daemon = { max-threads = 1 }
+recovery-crash-points = { max-threads = 4 }
 falkor-store = { max-threads = 1 }
 
 [[profile.default.overrides]]
@@ -145,6 +146,16 @@ test-group = 'gterm-pty'
 slow-timeout = { period = "120s", terminate-after = 3 }
 
 [[profile.default.overrides]]
+# Each case of the crash-point replay starts a daemon on its own database and ports. This
+# precedes the full-daemon override, because a test takes the group of the first override that
+# names one. Four slots, because every daemon's Python worker imports under the fixed 60 s
+# handshake bound and each database takes room on the test hub's 3 GB tmpfs. All 112 tests of the
+# module passed at four in 2,381 s, with the tmpfs at 958 MB at most; the three tests these cases
+# replace took 7,945 s in one slot. No higher count has been measured.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^recovery_crash_points::(python|rust)_leg_/)'
+test-group = 'recovery-crash-points'
+
+[[profile.default.overrides]]
 # Full-daemon and loopback tests each start gdaemon and a Python worker on their
 # own database. One at a time keeps the shared test hub's tmpfs and ports bounded.
 filter = 'binary(suite) & (test(/^full_daemon::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/) | test(/^service_lifecycle::/) | test(/^service_drain::/))'
@@ -191,7 +202,7 @@ test-group = 'serial-db'
 command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", "--bin", "gterm"]
 
 [scripts.setup.gdaemon-test-prereqs]
-command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "rust_runner_serve_fixture"]
+command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "python_runner_serve_fixture", "--example", "rust_runner_serve_fixture"]
 
 [[profile.default.scripts]]
 filter = '''package(gobby-daemon) & binary(suite) & (

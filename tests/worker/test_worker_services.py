@@ -29,6 +29,7 @@ from gobby.runner_lifecycle_shutdown import _cancel_periodic_tasks
 from gobby.runner_lifecycle_startup import StartupTracker
 from gobby.runtime_grants.lease_view import RuntimeLeaseView
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.workspace_pane_labels import clear_pane_label
 from gobby.worker import services
 from gobby.worker.channel import WorkerBoot
 from gobby.worker.decode import Bool, StrArray
@@ -300,6 +301,35 @@ async def test_owner_loop_bindings_without_services_still_bind(
     reopen.assert_called_once_with()
     assert offload.call_args.kwargs["owner_loop"] is loop
     runner.wake_dispatcher.bind_owner_loop.assert_called_once_with(loop)
+
+
+@pytest.mark.asyncio
+async def test_a_pane_label_cleared_after_the_bindings_is_published_on_the_worker_loop(
+    delivery_spies: tuple[MagicMock, MagicMock],
+) -> None:
+    """Storage clears a label from an executor thread; its pane.renamed goes out on the loop."""
+    _ = delivery_spies
+    published: list[tuple[str, asyncio.AbstractEventLoop]] = []
+    done = asyncio.Event()
+
+    async def publish(pane_id: str) -> None:
+        published.append((pane_id, asyncio.get_running_loop()))
+        done.set()
+
+    database = MagicMock()
+    database.fetchone.return_value = {"id": "pane-a"}
+    database.after_commit.side_effect = lambda notify: notify()
+    runner = _loop_runner(None)
+    runner.database = database
+    runner.websocket_server = MagicMock()
+    runner.websocket_server.workspace_ops._publish_pane_label = publish
+
+    await _invoke(runner, "owner_loop_bindings")
+    await asyncio.to_thread(clear_pane_label, database, "terminal-a")
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(done.wait(), SETTLE_SECONDS)
+
+    assert published == [("pane-a", asyncio.get_running_loop())]
 
 
 @pytest.mark.asyncio
