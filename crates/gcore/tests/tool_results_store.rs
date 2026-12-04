@@ -16,9 +16,11 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use gobby_core::config::ConfigSource;
 use gobby_core::json::{Json, PYTHON, dumps};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_core::tool_results::config::OffloadConfig;
 use gobby_core::tool_results::envelope::{
@@ -147,10 +149,11 @@ fn debug(error: &impl Debug) -> String {
 }
 
 /// A fresh harness database with the embedded schema and one project row, then `body` on an
-/// async client to it. The database is dropped afterwards, or best-effort on a panic.
+/// async client and a pool to it. The database is dropped afterwards, or best-effort on a
+/// panic.
 fn on_hub<F, Fut>(body: F)
 where
-    F: FnOnce(Client, String) -> Fut,
+    F: FnOnce(Client, Pool, String) -> Fut,
     Fut: Future<Output = ()>,
 {
     let url = database_url_for_tests().unwrap_or_else(|error| {
@@ -180,7 +183,16 @@ where
             .await
             .unwrap_or_else(|error| panic!("cannot connect to the harness database: {error}"));
         let driver = tokio::spawn(connection);
-        body(client, project_id).await;
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-tool-results-store-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap_or_else(|error| panic!("cannot build a pool to the harness database: {error}"));
+        body(client, pool, project_id).await;
         let _ = driver.await;
     });
     run.teardown()
@@ -259,11 +271,15 @@ fn expected_saved(case: &Value, project_id: &str) -> SavedView {
 }
 
 /// What one `save` wrote: the row and chunks under the returned id.
-async fn saved_view(client: &mut Client, req: &SaveRequest<'_>) -> Result<SavedView, String> {
+async fn saved_view(
+    client: &Client,
+    pool: &Pool,
+    req: &SaveRequest<'_>,
+) -> Result<SavedView, String> {
     let StoredResult {
         result_id,
         stored_chars,
-    } = save(client, req).await.map_err(|error| debug(&error))?;
+    } = save(pool, req).await.map_err(|error| debug(&error))?;
     let row = client
         .query_opt(
             "SELECT project_id::text, session_id::text, server_name, tool_name, content, \
@@ -307,10 +323,10 @@ async fn saved_view(client: &mut Client, req: &SaveRequest<'_>) -> Result<SavedV
 
 #[test]
 fn save_writes_the_row_and_chunks_python_writes() {
-    on_hub(|mut client, project_id| async move {
+    on_hub(|client, pool, project_id| async move {
         let mut mismatches = Vec::new();
         for case in saves() {
-            let actual = saved_view(&mut client, &request(case, &project_id)).await;
+            let actual = saved_view(&client, &pool, &request(case, &project_id)).await;
             let expected = Ok(expected_saved(case, &project_id));
             mismatches.extend(mismatch(text(case, "name"), expected, actual));
         }
@@ -452,7 +468,7 @@ fn chunks_at(case: &Value, ordinals: &[usize]) -> Vec<ChunkRow> {
 
 #[test]
 fn intent_matches_rank_real_bm25_hits_like_python() {
-    on_hub(|client, project_id| async move {
+    on_hub(|client, _pool, project_id| async move {
         let search = &fixture()["intent_search"];
         let corpus = save_named(text(search, "result"));
         let corpus_id = seed(&client, &project_id, corpus).await;
@@ -528,7 +544,7 @@ const CONFIG_ROWS: [(&str, &str, bool); 8] = [
 
 #[test]
 fn read_config_reads_the_prefixed_rows_bound_as_data() {
-    on_hub(|client, _project_id| async move {
+    on_hub(|client, _pool, _project_id| async move {
         for (key, value, _) in CONFIG_ROWS {
             client
                 .execute(
@@ -617,16 +633,16 @@ fn failure_envelope(case: &Value) -> Result<String, String> {
 
 #[test]
 fn store_failures_give_the_python_failure_envelope() {
-    on_hub(|mut client, project_id| async move {
+    on_hub(|client, pool, project_id| async move {
         let case = save_named(FAILURE_CASE);
-        let control = outcome(&save(&mut client, &request(case, &project_id)).await);
-        let empty_project = outcome(&save(&mut client, &request(case, "")).await);
+        let control = outcome(&save(&pool, &request(case, &project_id)).await);
+        let empty_project = outcome(&save(&pool, &request(case, "")).await);
         let rows_after_empty_project = count(&client, "tool_results").await;
         client
             .batch_execute("ALTER TABLE tool_result_chunks RENAME TO tool_result_chunks_moved")
             .await
             .unwrap_or_else(|error| panic!("cannot move the chunk table: {error}"));
-        let forced = outcome(&save(&mut client, &request(case, &project_id)).await);
+        let forced = outcome(&save(&pool, &request(case, &project_id)).await);
         let rows_after_forced = count(&client, "tool_results").await;
         assert_eq!(
             (
