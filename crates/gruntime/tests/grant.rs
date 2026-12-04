@@ -32,8 +32,7 @@ const MIGRATION: &str =
     include_str!("../../gcore/assets/schema/migrations/469_config_active_state.sql");
 // The pool checks out as `gobby_daemon_runtime`, and Postgres drops schemas that role
 // cannot use from the search path. Mirrors the role setup in `tests/config.rs`.
-const DAEMON_ROLE: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0));
+const DAEMON_ROLE: &str = "LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE;
 DO $roles$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_daemon_runtime') THEN
@@ -460,94 +459,80 @@ async fn runtime_config_presents_interactive_grants() -> Result<()> {
     .await
 }
 
+/// Whatever the grant header holds, the route is native: Python's 401 and 400 are answered here.
 #[tokio::test]
-async fn malformed_and_missing_grant_headers_are_forwarded() -> Result<()> {
+async fn every_grant_header_is_claimed() -> Result<()> {
     let home = tempfile::tempdir()?;
     let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
     let token = deployment_token(home.path());
     let grant = interactive(&token, Uuid::new_v4(), Uuid::new_v4());
-
-    let mut envelope = serde_json::to_value(&grant)?;
-    envelope["managed_api_token"] = json!("capability-token");
-    let mut numeric_envelope = envelope.clone();
-    numeric_envelope["managed_api_token"] = json!(5);
     let mut managed = grant.clone();
     managed.principal.kind = PrincipalKind::AgentRun;
-    let managed_header = encode_grant_header(&managed)?;
 
-    assert!(
-        !claims(&family, &config_parts(None)),
-        "a missing header is forwarded"
-    );
-    assert!(
-        !claims(&family, &config_parts(Some("%%%not-base64url%%%".into()))),
-        "an undecodable header is forwarded"
-    );
-    assert!(
-        !claims(&family, &config_parts(Some(b64url(b"not json")))),
-        "a header that is not JSON is forwarded"
-    );
-    assert!(
-        !claims(&family, &config_parts(Some(b64url(br#"{"version":2}"#)))),
-        "a partial bundle is forwarded"
-    );
-    assert!(
-        !claims(
-            &family,
-            &config_parts(Some(b64url(numeric_envelope.to_string().as_bytes())))
-        ),
-        "a non-string managed_api_token is malformed and forwarded"
-    );
-    assert!(
-        !claims(&family, &config_parts(Some(managed_header))),
-        "managed principals stay with Python until 4.7"
-    );
-    assert!(
-        claims(
-            &family,
-            &config_parts(Some(b64url(envelope.to_string().as_bytes())))
-        ),
-        "a string managed_api_token does not make an interactive grant malformed"
-    );
+    for (label, header) in [
+        ("missing", None),
+        ("undecodable", Some("%%%not-base64url%%%".to_owned())),
+        ("not JSON", Some(b64url(b"not json"))),
+        ("a partial bundle", Some(b64url(br#"{"version":2}"#))),
+        ("interactive", Some(encode_grant_header(&grant)?)),
+        ("managed", Some(encode_grant_header(&managed)?)),
+    ] {
+        assert!(claims(&family, &config_parts(header)), "{label}");
+    }
     Ok(())
 }
 
+/// `managed_api_token` is a client-only envelope field: a string is dropped, any other type makes
+/// the header malformed. A capability the bundle does not name makes it malformed too.
 #[tokio::test]
-async fn grant_carrying_image_extraction_capability_is_malformed() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let family = RuntimeFamily::new(unreachable_pool()?, home.path().to_owned());
-    let token = deployment_token(home.path());
-    let mut wire = serde_json::to_value(interactive(&token, Uuid::new_v4(), Uuid::new_v4()))?;
-    assert!(
-        claims(
-            &family,
-            &config_parts(Some(b64url(wire.to_string().as_bytes())))
-        ),
-        "the raw header encoding is claimed for an interactive grant"
-    );
-    wire["capabilities"]
-        .as_object_mut()
-        .expect("capabilities")
-        .insert("vision_extract".into(), json!({"mode": "daemon"}));
-    let header = b64url(wire.to_string().as_bytes());
+async fn grant_envelope_and_unknown_capability_decode_as_python() -> Result<()> {
+    database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let machine = Uuid::new_v4();
+        std::fs::write(home.path().join("machine_id"), machine.to_string())?;
+        let token = deployment_token(home.path());
+        let project = Uuid::new_v4();
+        db.seed(&token, EPOCH, SECRET).await?;
+        db.publish(&token, CONFIG_REVISION, &json!({})).await?;
+        db.bind(&token, machine, project).await?;
+        let family = RuntimeFamily::new(pool(&db.url)?, home.path().to_owned());
 
-    assert!(
-        !claims(&family, &config_parts(Some(header.clone()))),
-        "a grant carrying vision_extract is malformed and forwarded"
-    );
-    let request = Request::builder()
-        .method(Method::GET)
-        .uri("/api/runtime/config")
-        .extension(api_key_admission())
-        .header(GRANT_HEADER, header)
-        .body(Body::empty())?;
-    let response = call(&family, request).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(response).await,
-        json!({"detail": "malformed grant"})
-    );
-    Ok(())
+        let wire = serde_json::to_value(interactive(&token, machine, project))?;
+        let mut enveloped = wire.clone();
+        enveloped["managed_api_token"] = json!("capability-token");
+        let mut numeric_envelope = wire.clone();
+        numeric_envelope["managed_api_token"] = json!(5);
+        let mut image_extraction = wire;
+        image_extraction["capabilities"]["vision_extract"] = json!({"mode": "daemon"});
+
+        for (label, wire, status) in [
+            ("string envelope", enveloped, StatusCode::OK),
+            (
+                "numeric envelope",
+                numeric_envelope,
+                StatusCode::BAD_REQUEST,
+            ),
+            ("vision_extract", image_extraction, StatusCode::BAD_REQUEST),
+        ] {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("/api/runtime/config")
+                .extension(api_key_admission())
+                .header(GRANT_HEADER, b64url(wire.to_string().as_bytes()))
+                .body(Body::empty())?;
+            let response = call(&family, request).await;
+            assert_eq!(response.status(), status, "{label}");
+            if status == StatusCode::BAD_REQUEST {
+                assert_eq!(
+                    json_body(response).await,
+                    json!({"detail": "malformed grant"}),
+                    "{label}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

@@ -13,11 +13,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use gobby_core::write_fence::{EPOCH_ENV, TOKEN_ENV, WriteFence};
 use tokio::time::{Instant, sleep};
 
 use super::*;
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::periodic::natives::NATIVE_STEPS;
+use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::{AdmissionDeps, DriverHandle, Registry, start};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -34,6 +35,7 @@ fn stand_in(pids: &Path, tail: &str) -> SweepLauncher {
             OsString::from(format!("echo $$ >> '{}'; {tail}", pids.display())),
         ],
         database_url: DAEMON_DATABASE_URL.to_owned(),
+        fence: None,
     }
 }
 
@@ -127,7 +129,7 @@ fn sweep_program_is_current_exe_with_the_sweep_argv() {
         "the sweep CLI with Python's 24 h retention"
     );
 
-    let launcher = SweepLauncher::production(DAEMON_DATABASE_URL).ok();
+    let launcher = SweepLauncher::production(DAEMON_DATABASE_URL, None).ok();
     let command = launcher.as_ref().map(SweepLauncher::command);
     let std_command = command.as_ref().map(tokio::process::Command::as_std);
     assert_eq!(
@@ -144,7 +146,7 @@ fn sweep_program_is_current_exe_with_the_sweep_argv() {
 
 #[test]
 fn sweep_child_is_pinned_to_the_daemon_database_url_and_drops_the_identity_override() {
-    let launcher = SweepLauncher::production(DAEMON_DATABASE_URL).ok();
+    let launcher = SweepLauncher::production(DAEMON_DATABASE_URL, None).ok();
     let command = launcher.as_ref().map(SweepLauncher::command);
     let envs: Vec<(OsString, Option<OsString>)> = command
         .as_ref()
@@ -170,20 +172,67 @@ fn sweep_child_is_pinned_to_the_daemon_database_url_and_drops_the_identity_overr
     );
 }
 
+/// The child's drops run under the lease lifetime's write fence: the launcher hands its
+/// epoch and token down, and a launcher with no fence leaves neither to inherit.
+#[test]
+fn sweep_child_carries_the_lease_fence() {
+    let envs = |fence: Option<WriteFence>| -> Vec<(OsString, Option<OsString>)> {
+        SweepLauncher::production(DAEMON_DATABASE_URL, fence)
+            .map(|launcher| {
+                launcher
+                    .command()
+                    .as_std()
+                    .get_envs()
+                    .map(|(key, value)| (key.to_owned(), value.map(OsString::from)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let fenced = envs(Some(WriteFence::new("fedcba9876543210", 42)));
+    assert!(
+        fenced.contains(&(OsString::from(EPOCH_ENV), Some(OsString::from("42")))),
+        "the child is handed the lifetime's epoch: {fenced:?}"
+    );
+    assert!(
+        fenced.contains(&(
+            OsString::from(TOKEN_ENV),
+            Some(OsString::from("fedcba9876543210"))
+        )),
+        "the child is handed the deployment token"
+    );
+    let unfenced = envs(None);
+    assert!(
+        unfenced.contains(&(OsString::from(EPOCH_ENV), None))
+            && unfenced.contains(&(OsString::from(TOKEN_ENV), None)),
+        "a launcher with no fence removes both, so none is inherited"
+    );
+}
+
 #[test]
 fn native_steps_list_the_sweep_once_with_no_family_gate() {
     let entries: Vec<(&str, &str, Option<&str>)> = NATIVE_STEPS
         .iter()
+        .filter(|entry| entry.group == SWEEP_GROUP)
         .map(|entry| (entry.step, entry.group, entry.family))
         .collect();
     assert_eq!(
         entries,
         [(SWEEP_STEP, SWEEP_GROUP, None)],
-        "the one native step is the test-schema sweep, ungated by family"
+        "the sweep group's one native step is the test-schema sweep, ungated by family"
     );
+}
+
+#[test]
+fn sweep_entry_builds_from_native_context() {
+    let context = NativeContext {
+        database_url: DAEMON_DATABASE_URL,
+        home: Path::new("/unused"),
+        fence: None,
+    };
     let built = NATIVE_STEPS
-        .first()
-        .map(|entry| (entry.construct)(DAEMON_DATABASE_URL).is_ok());
+        .iter()
+        .find(|entry| entry.step == SWEEP_STEP)
+        .map(|entry| (entry.construct)(&context).is_ok());
     assert_eq!(built, Some(true), "the production sweep step builds");
 }
 

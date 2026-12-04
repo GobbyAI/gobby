@@ -94,7 +94,7 @@ impl VerifiedCredential {
                 .map(|ResolvedKey(identity)| Self::ApiKey(identity.clone())),
             Caller::Browser { .. } => class_a_candidate(headers).map(Self::BrowserCookie),
             Caller::BrowserConfined(_) => session_cookie(headers).map(Self::BrowserConfinedCookie),
-            Caller::Agent(_) => Self::bearer(headers),
+            Caller::Agent(_) | Caller::AgentRenewal(_) => Self::bearer(headers),
             // A runtime-grant caller forwards the credential that presented its grant: an
             // agent bearer as a bearer and a front-door identity as its key. Break-glass and
             // a cookie operator carry none.
@@ -335,5 +335,27 @@ mod tests {
                 "x-gobby-session-id",
             ]
         );
+    }
+
+    #[test]
+    fn renewal_caller_forwards_bearer() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("authorization", "Bearer gobby-agent-v1.e30.c2ln"),
+            ("x-gobby-session-id", "sess-1"),
+            ("x-gobby-project-id", "proj-a"),
+        ] {
+            headers.append(header_name(name), HeaderValue::from_static(value));
+        }
+        let Caller::Agent(claims) = session_caller() else {
+            panic!("the session caller is an agent");
+        };
+
+        let credential =
+            |caller: &Caller| VerifiedCredential::of(caller, &headers, &Extensions::new());
+
+        let forwarded = credential(&Caller::AgentRenewal(claims));
+        assert!(forwarded.is_some(), "a renewal carries its bearer");
+        assert_eq!(forwarded, credential(&session_caller()));
     }
 }

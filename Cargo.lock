@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.150"
+version = "0.1.151"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.127"
+version = "1.9.128"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.179"
+version = "0.4.180"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2569,6 +2569,7 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fancy-regex",
+ "form_urlencoded",
  "futures-util",
  "gobby-codeindex",
  "gobby-core",
@@ -2609,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.89"
+version = "0.9.91"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2629,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "anyhow",
  "clap",
@@ -2684,10 +2685,17 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "http-body-util",
+ "icu_casemap",
+ "icu_locale_core",
+ "icu_normalizer",
+ "icu_properties",
  "log",
+ "num-bigint",
  "openssl",
  "postgres",
  "rand 0.8.6",
+ "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2697,6 +2705,7 @@ dependencies = [
  "tower-service",
  "url",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -3005,6 +3014,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_casemap"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4ca9983e8bf51223c2f89014fa4eaa9e9b336c47f3af0d000538f86f841fba1"
+dependencies = [
+ "icu_casemap_data",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_provider",
+ "potential_utf",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_casemap_data"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98d4663d0f99b301033a19e0acf94e9d2fa4b107638580165e5a6ccc49ad1450"
+
+[[package]]
 name = "icu_collections"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3012,6 +3043,7 @@ checksum = "4c6b649701667bbe825c3b7e6388cb521c23d88644678e83c0c4d0a621a34b43"
 dependencies = [
  "displaydoc",
  "potential_utf",
+ "serde",
  "yoke",
  "zerofrom",
  "zerovec",
@@ -3025,6 +3057,7 @@ checksum = "edba7861004dd3714265b4db54a3c390e880ab658fec5f7db895fae2046b5bb6"
 dependencies = [
  "displaydoc",
  "litemap",
+ "serde",
  "tinystr",
  "writeable",
  "zerovec",
@@ -3078,6 +3111,8 @@ checksum = "85962cf0ce02e1e0a629cc34e7ca3e373ce20dda4c4d7294bbd0bf1fdb59e614"
 dependencies = [
  "displaydoc",
  "icu_locale_core",
+ "serde",
+ "stable_deref_trait",
  "writeable",
  "yoke",
  "zerofrom",
@@ -4253,6 +4288,8 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b73949432f5e2a09657003c25bca5e19a0e9c84f8058ca374f49e0ebe605af77"
 dependencies = [
+ "serde_core",
+ "writeable",
  "zerovec",
 ]
 
@@ -5641,6 +5678,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42d3e9c45c09de15d06dd8acf5f4e0e399e85927b7f00711024eb7ae10fa4869"
 dependencies = [
  "displaydoc",
+ "serde_core",
  "zerovec",
 ]
 
@@ -7284,6 +7322,7 @@ version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c28719294829477f525be0186d13efa9a3c602f7ec202ca9e353d310fb9a002"
 dependencies = [
+ "serde",
  "yoke",
  "zerofrom",
  "zerovec-derive",

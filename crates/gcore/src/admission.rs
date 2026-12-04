@@ -90,6 +90,9 @@ pub enum Caller {
     BrowserConfined(Confinement),
     /// A `gobby-agent-v1` bearer of any kind, session tokens included.
     Agent(AgentClaims),
+    /// An expired `gobby-agent-v1` bearer of a live run, presented from its own seat to
+    /// renew itself; produced only on the runtime handshake.
+    AgentRenewal(AgentClaims),
     /// A runtime grant presented on a route its family binds, with the credential that
     /// presented it.
     RuntimeGrant(Box<grant::RuntimeGrantCaller>),
@@ -136,6 +139,8 @@ pub enum CallerClass {
     BrowserConfined,
     /// [`Caller::Agent`].
     Agent,
+    /// [`Caller::AgentRenewal`].
+    AgentRenewal,
     /// [`Caller::RuntimeGrant`].
     RuntimeGrant,
     /// [`Caller::Internal`].
@@ -445,6 +450,7 @@ impl Caller {
             Self::Browser { .. } => CallerClass::Browser,
             Self::BrowserConfined(_) => CallerClass::BrowserConfined,
             Self::Agent(_) => CallerClass::Agent,
+            Self::AgentRenewal(_) => CallerClass::AgentRenewal,
             Self::RuntimeGrant(_) => CallerClass::RuntimeGrant,
             Self::Internal { .. } => CallerClass::Internal,
             Self::DaemonOwned { .. } => CallerClass::DaemonOwned,
@@ -472,7 +478,7 @@ impl Caller {
             Some(Self::BrowserConfined(confinement)) => LauncherScope::Bound {
                 user_id: Some(confinement.user_id.clone()),
             },
-            Some(Self::Agent(_)) => LauncherScope::Bound {
+            Some(Self::Agent(_) | Self::AgentRenewal(_)) => LauncherScope::Bound {
                 user_id: machine_owner_user_id,
             },
             // A runtime-grant caller launches as the credential that presented its grant.

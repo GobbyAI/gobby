@@ -13,6 +13,8 @@
 //! recording (the full-daemon leg owns those observers, a found line).
 
 mod adapters;
+#[cfg(unix)]
+mod admin_lifecycle;
 mod b64_json;
 mod backend;
 pub(crate) mod body_placeholders;
@@ -30,10 +32,10 @@ mod cli_observe;
 mod cli_replay_tests;
 mod cli_sandbox;
 mod cli_send_policy;
-mod compare;
+pub(crate) mod compare;
 pub(crate) mod corpus;
 mod corpus_pilot;
-mod db_delta;
+pub(crate) mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
@@ -54,10 +56,10 @@ mod platform_http;
 mod post_answer_wait;
 #[cfg(test)]
 mod post_answer_wait_tests;
-mod secret_places;
+pub(crate) mod secret_places;
 #[cfg(test)]
 mod secret_places_tests;
-mod side_effects;
+pub(crate) mod side_effects;
 mod signed_headers;
 #[cfg(test)]
 mod skill_reference_tests;
@@ -816,7 +818,7 @@ fn v3_case(file: &str) -> (Value, Case) {
 async fn v2_down_cases_in_process() {
     let cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
-    assert_eq!(down.len(), 4, "the v2 corpus has four backend-down cases");
+    assert_eq!(down.len(), 8, "the v2 corpus has eight backend-down cases");
     let home = tempfile::tempdir().expect("home");
     for case in down {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded())
@@ -831,7 +833,7 @@ async fn v2_down_cases_in_process() {
 async fn v2_proxy_driver_replay() {
     let cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
-    assert_eq!(cases.len(), 17, "the v2 corpus has seventeen cases");
+    assert_eq!(cases.len(), 21, "the v2 corpus has twenty-one cases");
     let home = tempfile::tempdir().expect("home");
     for case in &cases {
         let observed = observe(case, home.path(), &open_window(), &Transports::recorded())

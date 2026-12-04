@@ -19,7 +19,9 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use deadpool_postgres::tokio_postgres::Client;
 use gobby_core::admission::{Admission, AgentClaims, Caller, Refusal};
 use gobby_core::capability_signing_key::read_capability_signing_key;
-use gobby_core::capability_token::{SESSION_TOKEN_KIND, TokenClaims, classify_agent_token};
+use gobby_core::capability_token::{
+    SESSION_TOKEN_KIND, TokenClaims, TokenRefusal, classify_agent_token, verify_expired_agent_token,
+};
 use gobby_core::postgres_pool::{Pool, quote_identifier};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::auth_schema_for;
@@ -139,7 +141,15 @@ pub async fn classify(
     let key = read_capability_signing_key(gobby_home).ok();
     let verified = match classify_agent_token(token, key.as_ref(), now) {
         Ok(verified) => verified,
-        Err(refusal) => return refused(refusal.code()),
+        Err(refusal) => {
+            if matches!(refusal, TokenRefusal::CapabilityExpired)
+                && let Some(expired) = verify_expired_agent_token(token, key.as_ref(), now)
+                && let Some(claims) = renewal(expired, authority, request).await
+            {
+                return Admission::Admitted(Caller::AgentRenewal(claims));
+            }
+            return refused(refusal.code());
+        }
     };
     let Some(entry) = capability_allows(request.method, request.path) else {
         return refused("route_not_permitted");
@@ -155,6 +165,28 @@ pub async fn classify(
         Ok(false) => refused("identity_mismatch"),
         Ok(true) => Admission::Admitted(Caller::Agent(claims)),
     }
+}
+
+/// The handshake, the one route an expired token may still reach.
+const HANDSHAKE_PATH: &str = "/api/runtime/handshake";
+
+/// The claims of an expired token that may renew its own grant (`expired_renewal_claims`,
+/// auth_service.py): on the handshake alone, for a live agent run, from the seat the claims
+/// name. A lookup that fails reads as not live or not matching, a hub outage included, so every
+/// other request keeps the refusal of an expired token.
+async fn renewal(
+    expired: TokenClaims,
+    authority: &dyn AgentAuthority,
+    request: &AgentRequest<'_>,
+) -> Option<AgentClaims> {
+    if *request.method != Method::POST || request.path != HANDSHAKE_PATH {
+        return None;
+    }
+    let claims = agent_claims(expired);
+    claims.agent_run_id.as_ref()?;
+    let live = authority.liveness(&claims).await == Ok(true);
+    (live && identity_matches_checked(authority, &claims, request.headers, true).await == Ok(true))
+        .then_some(claims)
 }
 
 /// The admitted claims of a verified token. A token with no kind carries the empty kind:
@@ -386,6 +418,15 @@ impl AgentAuthority for HubAgentAuthority {
                 None
             }))
         })
+    }
+}
+
+/// Class B liveness is the agent bearer's: Python's `_managed_capability_is_live` decides
+/// both (auth_service.py:302, 676). A hub that cannot be reached reads as not live, so the
+/// cookie is refused and never admitted.
+impl super::browser::CapabilityLiveness for HubAgentAuthority {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async move { AgentAuthority::is_live(self, claims).await.unwrap_or(false) })
     }
 }
 

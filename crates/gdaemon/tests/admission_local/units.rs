@@ -331,6 +331,16 @@ fn runtime_grant() -> Caller {
 
 /// One admission of every caller class, an unauthenticated one and a refused one.
 fn admissions() -> Vec<Admission> {
+    let agent = AgentClaims {
+        kind: "session".into(),
+        session_id: "sess-1".into(),
+        project_id: "proj-a".into(),
+        machine_id: "machine-1".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 1_700_000_000,
+        exp: 1_700_003_600,
+    };
     let callers = [
         Caller::ApiKey {
             user_id: "user-1".into(),
@@ -348,16 +358,8 @@ fn admissions() -> Vec<Admission> {
             run_id: None,
             expires_at: 1_700_003_600,
         }),
-        Caller::Agent(AgentClaims {
-            kind: "session".into(),
-            session_id: "sess-1".into(),
-            project_id: "proj-a".into(),
-            machine_id: "machine-1".into(),
-            agent_run_id: None,
-            managed_execution_id: None,
-            iat: 1_700_000_000,
-            exp: 1_700_003_600,
-        }),
+        Caller::Agent(agent.clone()),
+        Caller::AgentRenewal(agent),
         runtime_grant(),
         Caller::Internal {
             family: "grant_claimer",

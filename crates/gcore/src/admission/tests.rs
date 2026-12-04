@@ -84,6 +84,10 @@ fn every_caller() -> Vec<(Caller, CallerClass)> {
         ),
         (Caller::Agent(agent_claims()), CallerClass::Agent),
         (
+            Caller::AgentRenewal(agent_claims()),
+            CallerClass::AgentRenewal,
+        ),
+        (
             runtime_grant(grant::GrantBearer::BreakGlass),
             CallerClass::RuntimeGrant,
         ),
@@ -237,7 +241,7 @@ fn every_caller_variant_reads_as_its_own_distinct_class() {
     let expected: Vec<CallerClass> = callers.iter().map(|(_, class)| *class).collect();
 
     assert_eq!(classes, expected);
-    assert_eq!(classes.iter().collect::<HashSet<_>>().len(), 8);
+    assert_eq!(classes.iter().collect::<HashSet<_>>().len(), 9);
 }
 
 #[test]

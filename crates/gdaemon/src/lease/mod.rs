@@ -12,7 +12,8 @@ pub mod standby;
 pub use named_lock::{NamedGuard, NamedLock};
 
 use anyhow::{Result, bail};
-use deadpool_postgres::ClientWrapper;
+use deadpool_postgres::{ClientWrapper, Transaction};
+use futures_util::future::BoxFuture;
 use gobby_core::postgres_pool::Pool;
 use rand::RngCore;
 use std::sync::Arc;
@@ -46,6 +47,15 @@ struct Authority {
     fence: Fence,
 }
 
+/// Why [`ActiveDaemonLease::run_fenced`] did not return `f`'s value.
+#[derive(Debug)]
+pub enum FencedError<E> {
+    /// The lease is not held, was published lost, or its session failed; the loss is published.
+    Lost(anyhow::Error),
+    /// `f` failed on a live session; its transaction was rolled back and the lease is still held.
+    Inner(E),
+}
+
 /// Publishes the lease as lost without taking its lock, so a monitor that cannot reach the lease
 /// still fails closed. Authority published as lost is never reused: the next acquisition
 /// discards it and acquires afresh.
@@ -62,6 +72,11 @@ impl LeaseLoss {
             }
             held
         });
+    }
+
+    /// A receiver of the lease watch with its current value marked seen.
+    pub fn watch(&self) -> watch::Receiver<LeaseState> {
+        self.0.subscribe()
     }
 }
 
@@ -172,6 +187,16 @@ impl ActiveDaemonLease {
             .filter(|owner| !owner.client.is_closed())
             .filter(|_| *self.state.borrow() == LeaseState::Active)
             .map(|owner| &owner.fence)
+    }
+
+    /// The write fence a lifetime admitted on this lease binds its guarded transactions to:
+    /// the deployment's token and the epoch its installed authority holds. None only without an
+    /// authority. A loss published since the last heartbeat leaves it: the epoch is the one the
+    /// heartbeat verified, and a successor's rotation refuses every write bound to it.
+    pub fn write_fence(&self) -> Option<gobby_core::write_fence::WriteFence> {
+        self.authority.as_ref().map(|owner| {
+            gobby_core::write_fence::WriteFence::new(&self.deployment_token, owner.fence.epoch)
+        })
     }
 
     /// Uses gcore's bounded connection/TLS contract, then detaches the session.
@@ -306,6 +331,59 @@ impl ActiveDaemonLease {
         Ok(())
     }
 
+    /// Runs `f` in one transaction on the session that holds the lease's advisory lock, with
+    /// `statement_timeout` and `lock_timeout` set for that transaction only, so the session's own
+    /// timeouts hold again after its COMMIT or ROLLBACK.
+    ///
+    /// The authority is taken out while the transaction runs, as [`Self::heartbeat`] does, so a
+    /// dropped future or a connection error publishes the loss and closes the session. No
+    /// authority, a published loss, or a failed session is [`FencedError::Lost`]; an error `f`
+    /// returns on a live session is [`FencedError::Inner`], after a ROLLBACK.
+    pub async fn run_fenced<T, E>(
+        &mut self,
+        statement_timeout: Duration,
+        lock_timeout: Duration,
+        f: impl for<'t> FnOnce(&'t Transaction<'t>, &'t Fence) -> BoxFuture<'t, Result<T, E>>,
+    ) -> Result<T, FencedError<E>> {
+        if self.authority.is_some() && *self.state.borrow() == LeaseState::Lost {
+            return Err(FencedError::Lost(anyhow::anyhow!(
+                "active-daemon lease was published as lost"
+            )));
+        }
+        let Some(mut owner) = self.authority.take() else {
+            return Err(FencedError::Lost(anyhow::anyhow!(
+                "active-daemon lease is not held"
+            )));
+        };
+        // Dropped with the owner on any loss, so the session and its lock end together.
+        let mut loss = LossOnDrop(Some(self.loss()));
+        let outcome = fenced(&mut owner, statement_timeout, lock_timeout, f).await;
+        if !matches!(outcome, Err(FencedError::Lost(_))) && !owner.client.is_closed() {
+            self.authority = Some(owner);
+            loss.0 = None;
+            return outcome;
+        }
+        match outcome {
+            Err(FencedError::Lost(error)) => Err(FencedError::Lost(error)),
+            _ => Err(FencedError::Lost(anyhow::anyhow!(
+                "the lease session closed during a fenced transaction"
+            ))),
+        }
+    }
+
+    /// The lease session's current value of the setting `name`, read outside any transaction.
+    #[cfg(test)]
+    pub(crate) async fn session_setting(&mut self, name: &str) -> Result<String> {
+        let Some(owner) = &self.authority else {
+            bail!("active-daemon lease is not held");
+        };
+        Ok(owner
+            .client
+            .query_one("SELECT current_setting($1)", &[&name])
+            .await?
+            .try_get(0)?)
+    }
+
     pub async fn release(&mut self) -> Result<()> {
         let owner = self.authority.take();
         self.state.send_replace(LeaseState::Standby);
@@ -329,6 +407,51 @@ impl Drop for ActiveDaemonLease {
     fn drop(&mut self) {
         self.authority = None;
         self.state.send_replace(LeaseState::Standby);
+    }
+}
+
+/// One fenced transaction on `owner`'s session: the transaction-local timeouts, `f`, then COMMIT,
+/// or ROLLBACK after `f`'s error. A statement of the fence's own that fails is a lost session; a
+/// ROLLBACK that fails turns `f`'s error into one too.
+async fn fenced<T, E>(
+    owner: &mut Authority,
+    statement_timeout: Duration,
+    lock_timeout: Duration,
+    f: impl for<'t> FnOnce(&'t Transaction<'t>, &'t Fence) -> BoxFuture<'t, Result<T, E>>,
+) -> Result<T, FencedError<E>> {
+    let lost = |error: anyhow::Error| FencedError::Lost(error);
+    let transaction = timeout(OPERATION_TIMEOUT, owner.client.transaction())
+        .await
+        .map_err(|elapsed| lost(elapsed.into()))?
+        .map_err(|error| lost(error.into()))?;
+    let local = format!(
+        "SET LOCAL statement_timeout = '{}ms'; SET LOCAL lock_timeout = '{}ms'",
+        statement_timeout.as_millis(),
+        lock_timeout.as_millis()
+    );
+    timeout(OPERATION_TIMEOUT, transaction.batch_execute(&local))
+        .await
+        .map_err(|elapsed| lost(elapsed.into()))?
+        .map_err(|error| lost(error.into()))?;
+    match f(&transaction, &owner.fence).await {
+        Ok(value) => {
+            timeout(OPERATION_TIMEOUT, transaction.commit())
+                .await
+                .map_err(|elapsed| lost(elapsed.into()))?
+                .map_err(|error| lost(error.into()))?;
+            Ok(value)
+        }
+        Err(inner) => match timeout(OPERATION_TIMEOUT, transaction.rollback()).await {
+            Ok(Ok(())) => Err(FencedError::Inner(inner)),
+            Ok(Err(error)) => Err(lost(
+                anyhow::Error::from(error)
+                    .context("the lease session failed during a fenced transaction"),
+            )),
+            Err(elapsed) => Err(lost(
+                anyhow::Error::from(elapsed)
+                    .context("the lease session did not roll back a fenced transaction"),
+            )),
+        },
     }
 }
 

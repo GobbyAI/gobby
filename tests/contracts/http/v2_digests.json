@@ -1,4 +1,7 @@
 {
+  "admin_lease_handoff_backend_down.json": "a9cfa150432458d0d7d69ae51f59e49e9e47ad4836a19b38bce8b6355283d0be",
+  "admin_restart_backend_down.json": "113f5e69e77ad3af910e45eda53e07a068963a758678a1c7550dd85bcab0affe",
+  "admin_shutdown_backend_down.json": "827c976256e1d9ac7a1e90ad1e66361e8f33fb8f90c19f4e8822134127a48e9f",
   "auth_forged_identity.json": "b6e6fa879f9efbee4535ccbf9958eef25177eb9f6af8b92fb5f7ecad5f2192aa",
   "auth_missing_auth.json": "100009b3cd8a63c28911311ab7cb1ebe70390cc6dcde3f572ac64309029794c5",
   "auth_missing_grant.json": "e84c73c65cd657dd486b9a0cb8a0016c21cbdf929df18e7e10f757ead21619c7",
@@ -11,10 +14,11 @@
   "hooks_execute_below_floor.json": "2c39ebef897a741b3943f82db4d20fa5d78337e17b6bc0d0f7691060ee3e6d88",
   "hooks_execute_ok.json": "692bb422035e010c23e1615c8ffc23924ac473db0bb1188dd786b697a763f836",
   "hooks_execute_replay.json": "09de130c5b3221927b4ea3f7f13cdc3f7083e018189d58306b6feb87432618b6",
-  "manifest.json": "6845b56a7b0947213316af68f9477c52a71e02b18fcc3767d77fffa05c66fcb7",
+  "manifest.json": "8ee5117e78f7f3f5a0eff75b5a62762d61222bc7efdcd0885a355d84d5769133",
   "mask_vector.json": "c7e89b8a8b83a1f3fe2fd37a3833317bd873bcaa69e14e1f31d2d8bce955afc1",
   "runtime_handshake.json": "3ae82fe82da2789d6b456e1fd2232ce22622ea5b5c8be985f16e5bc5a7336e01",
   "runtime_handshake_challenge.json": "983733d35dcb6a1ee1add9b557bd7951674d678bb05db67e30fddfd2d05d3b8f",
+  "runtime_signed_backend_down.json": "eed3a96383ad8df1244825352459d92954396039f2d82ca749d8be6000529e7c",
   "startup_progress_backend_down.json": "e10730e00ba916f323bbc01cac0b9878a3c883408360319669e81b4ae486f2c4",
   "tasks_list.json": "3f9e21467f13355fcf4ee9b58b4d09294614853d0120b2a9339864ffd24285e9",
   "terminal_backend_down.json": "8a1ec0d0326686bedc74560ff6cb6d7e133b8d4ca79ca68d736ff36dc083aed3"

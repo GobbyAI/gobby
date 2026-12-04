@@ -1,6 +1,7 @@
-//! Native `GET /api/runtime/config`: an interactive principal's runtime grant is
-//! presented here, and the machine's effective settings are served on success.
+//! Native `GET /api/runtime/config`: a runtime grant of any principal kind is presented
+//! here, and the machine's effective settings are served on success.
 
+use std::error::Error;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,49 +9,43 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::CACHE_CONTROL;
-use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use gobby_core::domain_error::http::python::hub_unavailable;
 use gobby_core::grant::presentation::{
     PresentationContext, Rejection, decode_grant_header, verify_static,
 };
-use gobby_core::grant::{GRANT_HEADER, GrantBundle, PrincipalKind, deployment_token};
-use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::grant::{GRANT_HEADER, deployment_token};
 use gobby_core::postgres_pool::Pool;
-use gobby_core::schema::auth_schema_for;
 use serde_json::json;
 
 use crate::RuntimeState;
 use crate::config::{active_state, json_response, machine_values};
-
-/// Claims a request only when its grant header decodes to an interactive principal's
-/// grant. Missing, undecodable, and other-principal requests are forwarded to Python.
-pub(crate) fn interactive_gate(parts: &Parts) -> bool {
-    parts
-        .headers
-        .get(GRANT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| decode_grant_header(value).ok())
-        .is_some_and(|grant| grant.principal.kind == PrincipalKind::Interactive)
-}
+use crate::managed::is_pool_unavailable;
+use crate::presentation::principal_revoked;
 
 pub(crate) async fn runtime_config(
     State(state): State<Arc<RuntimeState>>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let grant = match presented_grant(&headers) {
-        Ok(grant) => grant,
-        Err(response) => return *response,
+    // Python's order (runtime_config.py:26-38): the header, the grant service, then the decode.
+    let Some(header) = headers.get(GRANT_HEADER).filter(|value| !value.is_empty()) else {
+        return grant_required();
+    };
+    let Some(pool) = &state.pool else {
+        return grant_unavailable();
     };
     let token = deployment_token(&state.home);
-    let fence = match read_fence(&state.pool, &token).await {
+    let fence = match read_fence(pool, &token).await {
         Ok(Some(fence)) => fence,
-        Ok(None) => {
-            return json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"detail": "grant service unavailable"}),
-            );
-        }
-        Err(error) => return internal(error),
+        Ok(None) => return grant_unavailable(),
+        Err(error) => return hub_failed(error),
+    };
+    let Some(grant) = header
+        .to_str()
+        .ok()
+        .and_then(|value| decode_grant_header(value).ok())
+    else {
+        return malformed_grant();
     };
     let context = PresentationContext {
         token: &token,
@@ -60,12 +55,12 @@ pub(crate) async fn runtime_config(
     if let Err(rejection) = verify_static(&grant, &context, unix_now()) {
         return rejection_response(rejection);
     }
-    match interactive_revoked(&state, &grant, &token).await {
+    match principal_revoked(&state, pool, &grant).await {
         Ok(false) => {}
         Ok(true) => return rejection_response(Rejection::Revoked),
         Err(response) => return *response,
     }
-    match active_state(&state.pool, &token).await {
+    match active_state(pool, &token).await {
         Ok(Some(active)) => {
             let body = json!({
                 "config_revision": active.revision,
@@ -81,23 +76,15 @@ pub(crate) async fn runtime_config(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"detail": "runtime configuration unavailable"}),
         ),
-        Err(error) => internal(error),
+        Err(error) => hub_failed(error),
     }
 }
 
-/// The grant a request presented. The gate has already claimed decodable headers, so a
-/// refusal here is defensive and mirrors the Python route's responses.
-fn presented_grant(headers: &HeaderMap) -> Result<GrantBundle, Box<Response<Body>>> {
-    let Some(value) = headers
-        .get(GRANT_HEADER)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return Err(Box::new(json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({"detail": "Runtime grant required"}),
-        )));
-    };
-    decode_grant_header(value).map_err(|_| Box::new(malformed_grant()))
+fn grant_required() -> Response<Body> {
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({"detail": "Runtime grant required"}),
+    )
 }
 
 /// The deployment's fencing epoch and grant-signing secret, read per request so a
@@ -126,70 +113,6 @@ pub(crate) async fn read_fence(
     Ok(Some(Fence { epoch, secret }))
 }
 
-/// Python's `interactive_generation_revoked` over the auth schema. A missing binding
-/// row counts as revoked; non-interactive grants and grants without a credential
-/// generation skip this check. Invalid project ids are malformed grants. Unreadable
-/// or invalid machine ids make the grant service unavailable. Lookup failures and
-/// out-of-range credential generations are internal errors.
-async fn interactive_revoked(
-    state: &RuntimeState,
-    grant: &GrantBundle,
-    token: &str,
-) -> Result<bool, Box<Response<Body>>> {
-    if grant.principal.kind != PrincipalKind::Interactive {
-        return Ok(false);
-    }
-    let Some(generation) = grant.credential_generation() else {
-        return Ok(false);
-    };
-    let machine = match read_machine_id_from_home(&state.home) {
-        Ok(machine) => machine,
-        Err(error) => {
-            eprintln!("gdaemon runtime: machine id unreadable: {error}");
-            return Err(Box::new(grant_unavailable()));
-        }
-    };
-    let Ok(machine) = uuid::Uuid::parse_str(machine.trim()) else {
-        return Err(Box::new(grant_unavailable()));
-    };
-    let Ok(project) = uuid::Uuid::parse_str(&grant.principal.project_id) else {
-        return Err(Box::new(malformed_grant()));
-    };
-    let Ok(generation) = i32::try_from(generation) else {
-        return Err(Box::new(internal(format!(
-            "credential generation {generation} is outside i32"
-        ))));
-    };
-    let client = state.pool.get().await.map_err(internal)?;
-    let schema_row = client
-        .query_one("SELECT current_schema()::text", &[])
-        .await
-        .map_err(internal)?;
-    let schema: String = schema_row.try_get(0).map_err(internal)?;
-    let auth = auth_schema_for(&schema).replace('"', "\"\"");
-    let sql = format!(
-        "SELECT revoked_at IS NOT NULL AS revoked FROM \"{auth}\".lookup_interactive_principal($1::text, $2::text::uuid, $3::text::uuid, $4::text::integer)"
-    );
-    let row = client
-        .query_opt(
-            sql.as_str(),
-            &[
-                &token,
-                &machine.to_string(),
-                &project.to_string(),
-                &generation.to_string(),
-            ],
-        )
-        .await
-        .map_err(internal)?;
-    match row {
-        None => Ok(true),
-        Some(row) => row
-            .try_get::<_, bool>(0)
-            .map_err(|error| Box::new(internal(error))),
-    }
-}
-
 fn rejection_response(rejection: Rejection) -> Response<Body> {
     let status =
         StatusCode::from_u16(rejection.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -203,11 +126,23 @@ pub(crate) fn grant_unavailable() -> Response<Body> {
     )
 }
 
-fn malformed_grant() -> Response<Body> {
+pub(crate) fn malformed_grant() -> Response<Body> {
     json_response(
         StatusCode::BAD_REQUEST,
         json!({"detail": "malformed grant"}),
     )
+}
+
+/// A failed hub read as Python's app handler answers it (exception_handlers.py:74-134): a pool
+/// outage is 503 "Hub temporarily unavailable", anything else 500.
+pub(crate) fn hub_failed(error: impl Into<Box<dyn Error + Send + Sync>>) -> Response<Body> {
+    let error = error.into();
+    if is_pool_unavailable(&*error) {
+        eprintln!("gdaemon runtime: hub temporarily unavailable");
+        let (status, body) = hub_unavailable();
+        return json_response(status, body);
+    }
+    internal(error)
 }
 
 pub(crate) fn internal(error: impl Debug) -> Response<Body> {

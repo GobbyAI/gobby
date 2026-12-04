@@ -12,19 +12,37 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::Result;
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
 use gobby_core::family::lifecycle::ActivationEntry;
+use gobby_core::write_fence::WriteFence;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, Instant, timeout_at};
 
 use super::{BackendSupervisor, SupervisorExit};
+use crate::lifecycle::stop::budget::{StopBudget, T1_JOBS, T2_LEASE, T3_GUARD, T4_SERVICES};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::periodic::natives::{NATIVE_STEPS, NativeEntry};
+use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
+use crate::periodic::driver::NATIVE_STOP_BOUND;
+use crate::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
 use crate::periodic::{
     self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor, steps,
 };
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
+
+/// J13d's margin: the cut comes this long after a native step's stop bound, and this long
+/// before the reap's latest end.
+const CUT_MARGIN: Duration = Duration::from_millis(250);
+
+/// T1's end for a stop's periodic cut whose cancellation deadline is `deadline`, read at `now`
+/// (J18): 250 ms past the deadline, or past `now` when the cut came later, and no later than the
+/// stop's teardown less T2, T3 and T4, so a late cut leaves the later phases their time. A join
+/// the cap ends takes T1's fallback: the warn line, and the aborted tasks are left behind.
+fn t1_join_end(budget: &StopBudget, deadline: Instant, now: Instant) -> Instant {
+    (deadline.max(now) + T1_JOBS).min(budget.teardown - (T2_LEASE + T3_GUARD + T4_SERVICES))
+}
 
 type BuildRegistry = Arc<dyn Fn() -> Arc<Registry> + Send + Sync>;
 
@@ -50,12 +68,21 @@ pub(super) struct LeaseWork {
     source: LeaseSource,
     /// The current generation's exchange client.
     exchange: watch::Sender<Option<ExchangeClient>>,
+    /// The current generation's lifecycle op client, published beside `exchange`.
+    ops: watch::Sender<Option<WorkerOpClient>>,
     /// Every exchange's Retire goes here, as does any other holder's, for the supervise loop.
     retire: mpsc::UnboundedSender<Retire>,
     /// The supervise loop's end of `retire`.
     pub(super) retires: tokio::sync::Mutex<mpsc::UnboundedReceiver<Retire>>,
     /// This lease's periodic driver, in Rust mode between the lease work's start and end.
     driver: Mutex<Option<DriverHandle>>,
+    /// A stop's periodic cut: the driver's drain task, and T1's end for its join
+    /// ([`t1_join_end`]).
+    cut: Mutex<Option<(JoinHandle<()>, Instant)>>,
+    /// The last cut's T1 join end, kept after the join takes `cut`, so a test asserts the
+    /// deadline the cut chose.
+    #[cfg(test)]
+    cut_join_end: Mutex<Option<Instant>>,
     /// The attached generation's exchange driver.
     attached: Mutex<Option<ExchangeDriver>>,
     /// The families this process runs Native; only their family-gated natives bind.
@@ -68,23 +95,29 @@ impl LeaseWork {
         Self {
             source: LeaseSource::Daemon,
             exchange: watch::channel(None).0,
+            ops: watch::channel(None).0,
             retire,
             retires: tokio::sync::Mutex::new(retires),
             driver: Mutex::new(None),
+            cut: Mutex::new(None),
+            #[cfg(test)]
+            cut_join_end: Mutex::new(None),
             attached: Mutex::new(None),
             native_families: BTreeSet::new(),
         }
     }
 }
 
-/// The daemon's lease: the loop-list table with each native step built over the database URL
-/// in `home`'s bootstrap file, and whether the bootstrap mode is a hub (anything but a node).
-/// A missing bootstrap is the default mode, a hub, with the native steps unbound. A bootstrap
-/// that does not read or parse fails closed: no native step is bound and the lease is not a
-/// hub, so no hub-only group is admitted.
+/// The daemon's lease: the loop-list table with each of `entries` built over the database URL
+/// in `home`'s bootstrap file, over `home` and over the lease lifetime's write fence, and
+/// whether the bootstrap mode is a hub (anything but a node). A missing bootstrap is the default mode, a hub, with the native steps unbound. A
+/// bootstrap that does not read or parse fails closed: no native step is bound and the lease is
+/// not a hub, so no hub-only group is admitted.
 fn daemon_lease(
     home: &Path,
+    entries: &[NativeEntry],
     native_families: &BTreeSet<&'static str>,
+    fence: Option<&WriteFence>,
 ) -> (Arc<Registry>, AdmissionDeps) {
     let registry = Arc::new(Registry::new(steps::groups()));
     let bootstrap = match read_hub_database_bootstrap_file(&home.join(BOOTSTRAP_FILE)) {
@@ -112,22 +145,27 @@ fn daemon_lease(
     };
     bind_natives(
         &registry,
-        NATIVE_STEPS,
-        &database_url,
+        entries,
+        &NativeContext {
+            database_url: &database_url,
+            // Not carried yet.
+            home: Path::new(""),
+            fence,
+        },
         native_families,
         deps.hub,
     );
     (registry, deps)
 }
 
-/// Binds each entry's step over `database_url`. An entry gated on a family binds only when
+/// Binds each entry's step, built from `context`. An entry gated on a family binds only when
 /// that family is in `native_families`, the families this process runs Native; under Proxy or
 /// Compare it stays unbound, so admission leaves its step in the Python segment. A hub-only
 /// entry binds only when `hub` is set; on a node it stays with the worker the same way.
 fn bind_natives(
     registry: &Registry,
     entries: &[NativeEntry],
-    database_url: &str,
+    context: &NativeContext<'_>,
     native_families: &BTreeSet<&'static str>,
     hub: bool,
 ) {
@@ -151,7 +189,7 @@ fn bind_natives(
             );
             continue;
         }
-        let bound = (entry.construct)(database_url)
+        let bound = (entry.construct)(context)
             .map_err(anyhow::Error::from)
             .and_then(|step| {
                 registry
@@ -214,9 +252,12 @@ impl BackendSupervisor {
             return Ok(());
         }
         let (registry, deps) = match &self.lease_work.source {
-            LeaseSource::Daemon => {
-                daemon_lease(&self.config.home, &self.lease_work.native_families)
-            }
+            LeaseSource::Daemon => daemon_lease(
+                &self.config.home,
+                NATIVE_STEPS,
+                &self.lease_work.native_families,
+                self.fence.as_ref(),
+            ),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
         if let Some(recovery) = &self.recovery {
@@ -234,17 +275,27 @@ impl BackendSupervisor {
 
     /// The `Ready` arm: moves the generation's link and session into a new exchange driver,
     /// publishes its client, and attaches the generation to the periodic driver with this
-    /// spawn's succeeded recovery slots and the runs they held. A child that serves no worker attaches nothing.
-    pub(super) fn attach_generation(&self, worker: Option<WorkerAttachment>) {
-        let Some(WorkerAttachment { link, session, .. }) = worker else {
-            return;
-        };
+    /// spawn's succeeded recovery slots and the runs they held. A child that serves no worker
+    /// attaches nothing.
+    pub(super) fn attach_generation(&self, worker: WorkerAttachment, flag: StopFlag) {
+        let WorkerAttachment { link, session, .. } = worker;
         let generation = session.generation();
-        let (exchange, client) =
-            ExchangeDriver::spawn(link, session, self.lease_work.retire.clone());
+        // The driver and op client inherit the fence registered before the handshake.
+        let (exchange, client) = ExchangeDriver::spawn_fenced(
+            link,
+            session,
+            self.lease_work.retire.clone(),
+            flag.clone(),
+        );
         // A replaced generation's driver retires as it drops.
         drop(lock(&self.lease_work.attached).replace(exchange));
         self.lease_work.exchange.send_replace(Some(client.clone()));
+        self.lease_work.ops.send_replace(Some(WorkerOpClient::new(
+            client.clone(),
+            generation,
+            flag,
+            self.lease_work.retire.clone(),
+        )));
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
             let recovery = self.recovery_driver();
             let (succeeded, held) = recovery
@@ -286,28 +337,107 @@ impl BackendSupervisor {
     /// Ends the attached generation once its worker is gone or being replaced: the watch reads
     /// `None`, the periodic driver detaches it, and its exchange driver retires as it drops.
     pub(super) fn end_generation(&self) {
-        let Some(exchange) = lock(&self.lease_work.attached).take() else {
+        let Some(exchange) = self.take_for_stop() else {
             return;
         };
-        self.lease_work.exchange.send_replace(None);
-        if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
-            driver.detach(exchange.generation());
-        }
+        self.end_taken_generation(exchange.generation());
         drop(exchange);
+    }
+
+    /// A stop's W0: takes the attached generation's exchange driver for the stop to drain,
+    /// and leaves both client watches published, so a call during the stop meets the fence.
+    /// A Retire for the taken generation is stale from here on, and so is a lifecycle claim
+    /// admitted under it.
+    pub(super) fn take_for_stop(&self) -> Option<ExchangeDriver> {
+        self.stop.retire_admission();
+        lock(&self.lease_work.attached).take()
+    }
+
+    /// Ends a generation taken by [`Self::take_for_stop`] once its worker is reaped: both
+    /// watches read `None` and the periodic driver detaches it.
+    pub(super) fn end_taken_generation(&self, generation: u64) {
+        self.lease_work.exchange.send_replace(None);
+        self.lease_work.ops.send_replace(None);
+        if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
+            driver.detach(generation);
+        }
+    }
+
+    /// A Stop's W0 (J7, J13d): fences the lease's periodic work and starts its drain, cut at
+    /// `min(t0 + NATIVE_STOP_BOUND + 250 ms, reap_end(sigterm_cap) - 250 ms)`. The lifetime's
+    /// end awaits it until [`t1_join_end`]: T1 counted from the cut, or from this call when it came
+    /// later, capped so T2 to T4 keep their time. A restart keeps the work, which serves the
+    /// next generation. Once cut, a further call does nothing.
+    pub(super) fn begin_periodic_cut(&self, budget: &StopBudget) {
+        let Some(driver) = lock(&self.lease_work.driver).take() else {
+            return;
+        };
+        let deadline = (budget.t0 + NATIVE_STOP_BOUND + CUT_MARGIN)
+            .min(budget.reap_end(budget.sigterm_cap) - CUT_MARGIN);
+        let handle = tokio::spawn(driver.drain_by(deadline));
+        let join_end = t1_join_end(budget, deadline, Instant::now());
+        #[cfg(test)]
+        {
+            *lock(&self.lease_work.cut_join_end) = Some(join_end);
+        }
+        *lock(&self.lease_work.cut) = Some((handle, join_end));
+    }
+
+    /// The last periodic cut's T1 join end, if a cut ran.
+    #[cfg(test)]
+    pub(super) fn cut_join_end(&self) -> Option<Instant> {
+        *lock(&self.lease_work.cut_join_end)
+    }
+
+    /// The lifetime's exit while a committed stop's generation is unfinished (a Restart that
+    /// ended the lifetime, a stop phase's error, an exit before the stop was received): cuts
+    /// the periodic work under that stop's budget, read from `exit_intent`, before any
+    /// lease work's end is awaited. A restart's `finish_generation` clears it, and a lost
+    /// lease aborts the work in `end_lease_work` instead.
+    pub(super) fn cut_on_exit(&self, exit: Option<SupervisorExit>) {
+        let committed = *self.stop.exit_intent().borrow();
+        if let Some(budget) = committed
+            && exit != Some(SupervisorExit::LeaseLost)
+        {
+            self.begin_periodic_cut(&budget);
+        }
     }
 
     /// Ends this lease's work while the lease is still held (`exit` is None for an error). On
     /// a lost lease it retires the link and aborts both drivers, joined within 5 s; on any
     /// other end it drains and joins them within 35 s. The current-client watch reads `None`
-    /// afterwards.
+    /// afterwards. After a stop's cut it returns that cut's T1 end, which the heartbeat settle
+    /// shares, so a late cut's settle leaves T2 to T4 their time too (J18).
     ///
     /// It takes `&self`, not `&mut self`: it runs as `pulse.through(exit,
     /// self.end_lease_work(exit))`, so the lease keeps its heartbeat through the end, and the
     /// heartbeat pulse holds a shared borrow of the supervisor for that whole call.
-    pub async fn end_lease_work(&self, exit: Option<SupervisorExit>) {
+    pub async fn end_lease_work(&self, exit: Option<SupervisorExit>) -> Option<Instant> {
         let exchange = lock(&self.lease_work.attached).take();
         let driver = lock(&self.lease_work.driver).take();
+        let cut = lock(&self.lease_work.cut).take();
         self.lease_work.exchange.send_replace(None);
+        self.lease_work.ops.send_replace(None);
+        // A stop already cut the periodic work: wait for it until T1, then go on. A task whose
+        // abort blocks its thread is left behind.
+        if let Some((handle, join_end)) = cut {
+            tokio::join!(
+                async {
+                    if let Some(exchange) = exchange {
+                        exchange.drain().await;
+                    }
+                },
+                async {
+                    if timeout_at(join_end, handle).await.is_err() {
+                        tracing::warn!(
+                            target: "gobby.lifecycle",
+                            "periodic tasks did not finish aborting inside T1; exiting without them"
+                        );
+                    }
+                },
+            );
+            return Some(join_end);
+        }
         // The two ends run together, so the whole end keeps the one bound.
         if exit == Some(SupervisorExit::LeaseLost) {
             tokio::join!(
@@ -336,12 +466,19 @@ impl BackendSupervisor {
                 },
             );
         }
+        None
     }
 
     /// The current generation's exchange client: `Some` from that generation's `Ready` arm,
     /// `None` after its Retire, after a lost lease and after the lease work ends.
     pub fn exchange_watch(&self) -> watch::Receiver<Option<ExchangeClient>> {
         self.lease_work.exchange.subscribe()
+    }
+
+    /// The handle lifecycle callers invoke worker ops through: the current generation's op
+    /// client, with that generation's own stop flag, or none while no generation is attached.
+    pub fn worker_ops(&self) -> WorkerOps {
+        WorkerOps::new(self.lease_work.ops.subscribe())
     }
 
     /// A sender into the supervise loop's Retire arm. A `Retire` sent here for the attached

@@ -1,7 +1,6 @@
 //! The `runtime` family's route table and native `GET /api/config/effective`.
 
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +12,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
 use futures_util::FutureExt;
 use gobby_core::admission::{self, Admission, CallerClass};
-use gobby_core::grant::{GRANT_HEADER, GrantBundle, deployment_token, encode_grant_header};
+use gobby_core::grant::deployment_token;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_runtime::{NATIVE_ROUTES, RuntimeFamily};
@@ -28,11 +27,12 @@ const MIGRATION: &str =
     include_str!("../../gcore/assets/schema/migrations/469_config_active_state.sql");
 
 /// The daemon role as `crates/gcore/assets/schema/baseline.sql` creates it: the
-/// same advisory lock, idempotent create and attributes. A fresh hub gets this
-/// role from the baseline; the isolated test hub needs it before migration 469's
-/// grant and the schema grant in `database_case` can run.
-const DAEMON_ROLE: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0));
+/// same idempotent create and attributes, under the `pg_authid` lock the schema
+/// runner takes before the baseline. Roles are cluster-wide, so that lock keeps
+/// this setup and a concurrent baseline in turn. A fresh hub gets this role from
+/// the baseline; the isolated test hub needs it before migration 469's grant and
+/// the schema grant in `database_case` can run.
+const DAEMON_ROLE: &str = "LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE;
 DO $roles$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_daemon_runtime') THEN
@@ -153,8 +153,7 @@ fn document(active_values: Value) -> Value {
     })
 }
 
-/// A request as the front door hands it to the family, with `caller` admitted. A gated
-/// row is claimed only with a grant; see `granted_parts`.
+/// A request as the front door hands it to the family, with `caller` admitted.
 fn request(method: Method, path: &str, caller: Option<admission::Caller>) -> Request<Body> {
     let builder = Request::builder().method(method).uri(path);
     let builder = match caller {
@@ -174,25 +173,6 @@ fn caller_of(class: CallerClass) -> admission::Caller {
         .into_iter()
         .find(|caller| caller.class() == class)
         .expect("an admitted caller of every class")
-}
-
-/// The golden grant, an interactive principal: the shape the route gate decodes.
-fn interactive_grant_header() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/runtime_grants/golden/direct_datastores.json");
-    let raw = std::fs::read(path).expect("golden grant");
-    let grant: GrantBundle = serde_json::from_slice(raw.trim_ascii()).expect("parse golden grant");
-    encode_grant_header(&grant).expect("encode")
-}
-
-/// `parts` for `caller`, carrying the interactive grant a gated row requires.
-fn granted_parts(method: Method, path: &str, caller: admission::Caller) -> Parts {
-    let mut presented = parts(method, path, Some(caller));
-    presented.headers.insert(
-        GRANT_HEADER,
-        interactive_grant_header().parse().expect("header"),
-    );
-    presented
 }
 
 fn claims(family: &RuntimeFamily, parts: &Parts) -> bool {
@@ -403,26 +383,13 @@ async fn claims_follow_the_route_table() -> Result<()> {
             !claims(&family, &parts(method.clone(), &path, None)),
             "{method} {path} without a caller"
         );
-        let gated = row.gate.is_some();
         for caller in admitted_callers() {
             let class = caller.class();
-            let presented = if gated {
-                granted_parts(method.clone(), &path, caller.clone())
-            } else {
-                parts(method.clone(), &path, Some(caller.clone()))
-            };
             assert_eq!(
-                claims(&family, &presented),
+                claims(&family, &parts(method.clone(), &path, Some(caller))),
                 row.callers.contains(&class),
                 "{method} {path} for {class:?}"
             );
-            if gated {
-                // Without a grant the same request is forwarded to Python.
-                assert!(
-                    !claims(&family, &parts(method.clone(), &path, Some(caller))),
-                    "{method} {path} for {class:?} without a grant"
-                );
-            }
         }
         // The router registers every row.
         let served = call(
@@ -476,6 +443,16 @@ fn admitted_callers() -> Vec<admission::Caller> {
         machine_id: "machine-1".into(),
         key_id: "key-1".into(),
     };
+    let claims = admission::AgentClaims {
+        kind: "session".into(),
+        session_id: "session-1".into(),
+        project_id: "project-a".into(),
+        machine_id: "machine-1".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 1_700_000_000,
+        exp: 1_700_003_600,
+    };
     vec![
         api_key.clone(),
         admission::Caller::BreakGlass,
@@ -489,16 +466,8 @@ fn admitted_callers() -> Vec<admission::Caller> {
             run_id: None,
             expires_at: 1_800_000_000,
         }),
-        admission::Caller::Agent(admission::AgentClaims {
-            kind: "session".into(),
-            session_id: "session-1".into(),
-            project_id: "project-a".into(),
-            machine_id: "machine-1".into(),
-            agent_run_id: None,
-            managed_execution_id: None,
-            iat: 1_700_000_000,
-            exp: 1_700_003_600,
-        }),
+        admission::Caller::Agent(claims.clone()),
+        admission::Caller::AgentRenewal(claims),
         admission::Caller::Internal {
             family: "probe",
             on_behalf: Some(Box::new(api_key)),
@@ -515,12 +484,6 @@ fn admitted_parts(
     admitted: Option<Admission>,
 ) -> Parts {
     let mut presented = parts(row.method.clone(), &concrete(row.path), None);
-    if row.gate.is_some() {
-        presented.headers.insert(
-            GRANT_HEADER,
-            interactive_grant_header().parse().expect("header"),
-        );
-    }
     if key_header {
         presented
             .headers
@@ -545,14 +508,32 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
     let mut expected = Vec::new();
     for row in NATIVE_ROUTES {
         let route = format!("{} {}", row.method, row.path);
+        // Written out here, so a widened manifest row fails this test.
+        let callers: &[CallerClass] = match row.path {
+            "/api/config/effective" => &[CallerClass::ApiKey],
+            "/api/runtime/config" => &[CallerClass::ApiKey, CallerClass::Agent],
+            "/api/runtime/handshake" => &[
+                CallerClass::ApiKey,
+                CallerClass::Agent,
+                CallerClass::AgentRenewal,
+            ],
+            path => panic!("no caller classes pinned for {path}"),
+        };
         for caller in admitted_callers() {
             let class = caller.class();
             let presented = admitted_parts(row, false, Some(Admission::Admitted(caller)));
             actual.push((format!("{route} {class:?}"), claims(&family, &presented)));
-            expected.push((format!("{route} {class:?}"), class == CallerClass::ApiKey));
+            expected.push((format!("{route} {class:?}"), callers.contains(&class)));
         }
+        // The grant routes claim a refused admission, so the door answers it (R25).
+        let refusals = row.path != "/api/config/effective";
         let unadmitted = [
-            ("unauthenticated", false, Some(Admission::Unauthenticated)),
+            (
+                "unauthenticated",
+                false,
+                Some(Admission::Unauthenticated),
+                false,
+            ),
             (
                 "rejected",
                 false,
@@ -560,18 +541,29 @@ async fn claims_read_the_admitted_caller_class_not_the_key_header() -> Result<()
                     StatusCode::UNAUTHORIZED,
                     Some("missing_auth"),
                 ))),
+                refusals,
             ),
-            ("key header, no admission", true, None),
+            (
+                "expired capability",
+                false,
+                Some(Admission::Rejected(admission::Refusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    Some("capability_expired"),
+                ))),
+                refusals,
+            ),
+            ("key header, no admission", true, None, false),
             (
                 "key header, an agent admitted",
                 true,
                 Some(Admission::Admitted(agent.clone())),
+                callers.contains(&CallerClass::Agent),
             ),
         ];
-        for (label, key_header, admitted) in unadmitted {
+        for (label, key_header, admitted, claimed) in unadmitted {
             let presented = admitted_parts(row, key_header, admitted);
             actual.push((format!("{route} {label}"), claims(&family, &presented)));
-            expected.push((format!("{route} {label}"), false));
+            expected.push((format!("{route} {label}"), claimed));
         }
     }
 
@@ -629,13 +621,17 @@ async fn proxied_handshake_check_reads_the_admitted_caller_class_not_the_key_hea
         actual.push((label, checked));
     }
 
-    // Only an admitted API key is checked; the unreachable hub then fails the check at
-    // the first published-state read.
+    // Only an admitted caller is checked. The API key's check fails at the first
+    // published-state read of the unreachable hub; the agent's body is one the handshake
+    // refuses, so a 200 is wrong before any read.
     assert_eq!(
         actual,
         vec![
             ("key header, no admission", ProxiedCheck::Skipped),
-            ("key header, an agent admitted", ProxiedCheck::Skipped),
+            (
+                "key header, an agent admitted",
+                ProxiedCheck::Mismatch("/status".into())
+            ),
             ("key header, unauthenticated", ProxiedCheck::Skipped),
             (
                 "an api key admitted, no key header",
@@ -644,4 +640,238 @@ async fn proxied_handshake_check_reads_the_admitted_caller_class_not_the_key_hea
         ]
     );
     Ok(())
+}
+
+/// `GET /api/runtime/config` in Python's order (runtime_config.py:22-49, R14), for managed grants.
+#[cfg(unix)]
+mod runtime_config {
+    use anyhow::{Result, ensure};
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use gobby_core::admission::{Admission, Caller};
+    use gobby_core::grant::presentation::sign_grant;
+    use gobby_core::grant::{
+        GRANT_HEADER, GrantBundle, PrincipalKind, deployment_token, encode_grant_header,
+    };
+    use gobby_runtime::RuntimeFamily;
+    use serde_json::{Value, json};
+
+    use super::super::common::{
+        CONFIG_REVISION, SECRET, TestDb, api_key_admission, claims, database_case,
+    };
+    use super::super::handshake_managed::{
+        Seat, agent_request, answered, claimed_body, granted, manager, run_claims, seat,
+    };
+
+    const MANAGED: [PrincipalKind; 3] = [
+        PrincipalKind::AgentRun,
+        PrincipalKind::ToolChat,
+        PrincipalKind::Maintenance,
+    ];
+
+    /// The grant a live agent run is issued by its own handshake.
+    async fn managed_grant(seat: &Seat) -> Result<GrantBundle> {
+        let claims = run_claims(seat, 3_600);
+        let answer = answered(&seat.family, agent_request(&claims, &claimed_body(&claims))).await;
+        granted(seat, &answer)
+    }
+
+    /// `grant` changed by `change` and signed again, as the daemon would have issued it.
+    fn reissued(grant: &GrantBundle, change: impl FnOnce(&mut GrantBundle)) -> Result<GrantBundle> {
+        let mut grant = grant.clone();
+        change(&mut grant);
+        Ok(sign_grant(&grant, SECRET.as_bytes())?)
+    }
+
+    fn config_request(admission: Admission, header: Option<&[u8]>) -> Result<Request<Body>> {
+        let builder = Request::builder()
+            .method(Method::GET)
+            .uri("/api/runtime/config")
+            .extension(admission);
+        let builder = match header {
+            Some(value) => builder.header(GRANT_HEADER, value),
+            None => builder,
+        };
+        Ok(builder.body(Body::empty())?)
+    }
+
+    async fn answer(
+        family: &RuntimeFamily,
+        admission: Admission,
+        header: Option<&[u8]>,
+    ) -> Result<(StatusCode, Option<String>, Value)> {
+        Ok(answered(family, config_request(admission, header)?).await)
+    }
+
+    fn agent(seat: &Seat) -> Admission {
+        Admission::Admitted(Caller::Agent(run_claims(seat, 3_600)))
+    }
+
+    async fn presented(seat: &Seat, grant: &GrantBundle) -> Result<(StatusCode, Value)> {
+        let header = encode_grant_header(grant)?;
+        let (status, _, body) = answer(&seat.family, agent(seat), Some(header.as_bytes())).await?;
+        Ok((status, body))
+    }
+
+    async fn revoke(db: &TestDb, seat: &Seat) -> Result<()> {
+        let outcome = manager(db, seat)?
+            .revoke(seat.run, Some(1), "run_finished")
+            .await?;
+        ensure!(outcome.completed, "the fixture revocation completed");
+        Ok(())
+    }
+
+    fn revoked_body() -> Value {
+        json!({"code": "revoked", "error": "revoked", "message": "grant has been revoked"})
+    }
+
+    /// The route compares no bearer with the grant, so the run and an operator present it alike.
+    #[tokio::test]
+    async fn managed_grant_presents() -> Result<()> {
+        database_case(async |db| {
+            let seat = seat(db).await?;
+            let grant = managed_grant(&seat).await?;
+            let header = encode_grant_header(&grant)?;
+            for admission in [agent(&seat), api_key_admission()] {
+                let (parts, _) =
+                    config_request(admission.clone(), Some(header.as_bytes()))?.into_parts();
+                assert!(claims(&seat.family, &parts), "{admission:?} is forwarded");
+                let (status, cache, body) =
+                    answer(&seat.family, admission, Some(header.as_bytes())).await?;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(cache.as_deref(), Some("no-store"));
+                assert_eq!(body["config_revision"], CONFIG_REVISION);
+                assert!(body["settings"].is_object(), "{body}");
+            }
+            for kind in MANAGED {
+                let grant = reissued(&grant, |grant| grant.principal.kind = kind)?;
+                let (status, body) = presented(&seat, &grant).await?;
+                assert_eq!(status, StatusCode::OK, "{kind:?}: {body}");
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// `_grant_principal_revoked` (runner_init/servers.py:577-595) for the managed kinds.
+    #[tokio::test]
+    async fn managed_revoked_rejected() -> Result<()> {
+        database_case(async |db| {
+            let seat = seat(db).await?;
+            let grant = managed_grant(&seat).await?;
+            revoke(db, &seat).await?;
+            for kind in MANAGED {
+                let named = reissued(&grant, |grant| grant.principal.kind = kind)?;
+                assert_eq!(
+                    presented(&seat, &named).await?,
+                    (StatusCode::FORBIDDEN, revoked_body()),
+                    "{kind:?}"
+                );
+                // Python skips the lookup for a principal with no execution.
+                for execution in [None, Some(String::new())] {
+                    let unnamed = reissued(&named, |grant| {
+                        grant.principal.execution_id.clone_from(&execution);
+                    })?;
+                    let (status, body) = presented(&seat, &unnamed).await?;
+                    assert_eq!(status, StatusCode::OK, "{kind:?} {execution:?}: {body}");
+                }
+                // `UUID(execution_id)` raises ValueError.
+                let unparsable = reissued(&named, |grant| {
+                    grant.principal.execution_id = Some("not-a-uuid".into());
+                })?;
+                assert_eq!(
+                    presented(&seat, &unparsable).await?,
+                    (
+                        StatusCode::BAD_REQUEST,
+                        json!({"detail": "malformed grant"})
+                    ),
+                    "{kind:?}"
+                );
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The header is required first, the grant service next, and only then is it decoded.
+    #[tokio::test]
+    async fn malformed_with_missing_service_503() -> Result<()> {
+        database_case(async |db| {
+            let seat = seat(db).await?;
+            let required = (
+                StatusCode::UNAUTHORIZED,
+                json!({"detail": "Runtime grant required"}),
+            );
+            let malformed = (
+                StatusCode::BAD_REQUEST,
+                json!({"detail": "malformed grant"}),
+            );
+            let unavailable = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"detail": "grant service unavailable"}),
+            );
+            // Not base64url, and a byte that is not ASCII.
+            let undecodable: [&[u8]; 2] = [b"%%%not-base64url%%%", b"\xff"];
+            let without_service = RuntimeFamily::without_service(seat.home.path().to_owned());
+
+            for header in [None, Some(&b""[..])] {
+                for family in [&seat.family, &without_service] {
+                    let (status, _, body) = answer(family, agent(&seat), header).await?;
+                    assert_eq!((status, body), required, "{header:?}");
+                }
+            }
+            for header in undecodable {
+                let (status, _, body) = answer(&seat.family, agent(&seat), Some(header)).await?;
+                assert_eq!((status, body), malformed, "{header:?}");
+            }
+            db.unseed_deployment(&deployment_token(seat.home.path()))
+                .await?;
+            for header in undecodable {
+                for family in [&seat.family, &without_service] {
+                    let (status, _, body) = answer(family, agent(&seat), Some(header)).await?;
+                    assert_eq!((status, body), unavailable, "{header:?}");
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The config runtime is read last: a revoked grant is refused without one.
+    #[tokio::test]
+    async fn missing_runtime_503() -> Result<()> {
+        database_case(async |db| {
+            let seat = seat(db).await?;
+            let grant = managed_grant(&seat).await?;
+            db.unpublish(&deployment_token(seat.home.path())).await?;
+            assert_eq!(
+                presented(&seat, &grant).await?,
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"detail": "runtime configuration unavailable"}),
+                )
+            );
+            revoke(db, &seat).await?;
+            assert_eq!(
+                presented(&seat, &grant).await?,
+                (StatusCode::FORBIDDEN, revoked_body())
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// A pool outage reaches Python's app handler, which answers 503 (exception_handlers.py:74-134).
+    #[tokio::test]
+    async fn hub_outage_answers_hub_503() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let family = RuntimeFamily::new(super::unreachable_pool()?, home.path().to_owned());
+        let (status, _, body) = answer(&family, api_key_admission(), Some(b"e30")).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            json!({"status": "error", "message": "Hub temporarily unavailable"})
+        );
+        Ok(())
+    }
 }

@@ -17,9 +17,17 @@
     "hooks_execute_replay.json",
     "hooks_execute_below_floor.json",
     "hooks_execute_bad_schema.json",
-    "startup_progress_backend_down.json"
+    "startup_progress_backend_down.json",
+    "admin_restart_backend_down.json",
+    "admin_shutdown_backend_down.json",
+    "admin_lease_handoff_backend_down.json",
+    "runtime_signed_backend_down.json"
   ],
   "families": {
+    "admin_lifecycle": {
+      "parity": "native",
+      "origin": "python"
+    },
     "hooks": {
       "parity": "proxy",
       "origin": "python"
@@ -47,6 +55,10 @@
     "runtime_challenge": {
       "parity": "native",
       "origin": "gdaemon"
+    },
+    "runtime_signed": {
+      "parity": "native",
+      "origin": "python"
     },
     "auth": {
       "parity": "proxy",

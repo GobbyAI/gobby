@@ -8,6 +8,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(unix)]
+mod admin_lifecycle;
 mod fixture_database;
 
 #[path = "fixtures/host_process.rs"]
@@ -15,6 +17,10 @@ mod host_process_fixture;
 
 #[path = "node_support/mod.rs"]
 mod node_support;
+
+#[path = "a1_native_replay.rs"]
+#[cfg(unix)]
+mod a1_native_replay;
 
 #[path = "admission_agent.rs"]
 #[cfg(unix)]
@@ -39,6 +45,18 @@ mod admission_isolation;
 #[path = "admission_local.rs"]
 #[cfg(unix)]
 mod admission_local;
+
+#[path = "admission_renewal.rs"]
+#[cfg(unix)]
+mod admission_renewal;
+
+#[path = "admission_runtime_public.rs"]
+#[cfg(unix)]
+mod admission_runtime_public;
+
+#[path = "admission_signed.rs"]
+#[cfg(unix)]
+mod admission_signed;
 
 #[path = "admission_wiring.rs"]
 mod admission_wiring;
@@ -227,3 +245,6 @@ mod ws_envelope_golden;
 
 #[path = "ws_golden_proxy.rs"]
 mod ws_golden_proxy;
+
+#[path = "write_fence_scan.rs"]
+mod write_fence_scan;

@@ -55,8 +55,24 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
     "mask",
 ];
 
-const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 11] = [
+/// Python's `http_corpus.CREDENTIALS`: the three plain recipes and the admin lifecycle recipes
+/// that only the v3 recorder materializes, from the run's home and database, never persisted.
+const CREDENTIALS: [&str; 13] = [
+    "none",
+    "operator",
+    "grant",
+    "api_key",
+    "break_glass",
+    "break_glass_wrong",
+    "cookie_live",
+    "cookie_expired",
+    "browser_cookie_live",
+    "agent_bearer",
+    "signed_restart",
+    "signed_restart_bad_mac",
+    "holder_bearer",
+];
+const CHANNELS: [&str; 12] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
@@ -68,7 +84,9 @@ const CHANNELS: [&str; 11] = [
     "llm_edge",
     "qdrant_state",
     "stub_calls",
+    "shutdown_marker",
 ];
+const SEED_STEP_SHAPE: &str = "each seed step is one http, sql, fixture or pilot seed object";
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 /// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
 /// strings the self-replay writes a pattern rule's sample back into.
@@ -184,9 +202,12 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         ));
     }
     let credential = required_str(value, &name, "credential")?;
+    // Python `corpus_v3.py:292-296`: schema 2 takes the recipe names only; schema 3 takes a
+    // recipe name or a pilot credential form.
+    let recipe = CREDENTIALS.contains(&credential.as_str());
     let known = match schema_version {
-        2 => CREDENTIALS.contains(&credential.as_str()),
-        _ => is_known_credential(&credential),
+        2 => recipe,
+        _ => recipe || is_known_credential(&credential),
     };
     if !known {
         return Err(shape(
@@ -335,9 +356,9 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
     if let Some(seed) = value.get("seed") {
         let steps = seed
             .as_array()
-            .ok_or_else(|| shape(case, "each seed step is one http or sql object"))?;
-        if !steps.iter().all(is_seed_step) {
-            return Err(shape(case, "each seed step is one http or sql object"));
+            .ok_or_else(|| shape(case, SEED_STEP_SHAPE))?;
+        if !steps.iter().all(is_case_seed_step) {
+            return Err(shape(case, SEED_STEP_SHAPE));
         }
         let mut bound = std::collections::BTreeSet::new();
         for step in steps {
@@ -399,6 +420,18 @@ fn check_external_argv(case: &str, kind: Option<&str>, effect: &Value) -> Result
         ));
     }
     Ok(())
+}
+
+/// One key of a known kind, or a git step's keys (Python `_is_seed_step`); a fixture step names
+/// its recorder fixture as a non-empty string.
+fn is_case_seed_step(step: &Value) -> bool {
+    match step
+        .as_object()
+        .and_then(|map| map.get("fixture").map(|v| (map.len(), v)))
+    {
+        Some((len, fixture)) => len == 1 && fixture.as_str().is_some_and(|name| !name.is_empty()),
+        None => is_seed_step(step),
+    }
 }
 
 /// The schema 3 order rules of one `db_delta` entry (Python `_check_db_delta`): the table, the
@@ -1375,7 +1408,7 @@ mod manifest_tests {
     fn a_schema_2_manifest_loads_every_case_as_http() {
         let path = contracts("http/manifest.json");
         let cases = load_manifest(&path).expect("the v2 manifest loads");
-        assert_eq!(cases.len(), 17);
+        assert_eq!(cases.len(), 21);
         assert!(
             cases
                 .iter()
@@ -2114,6 +2147,81 @@ mod loader_rule_tests {
         assert!(
             refusal.is_none(),
             "the loader refused a rest case: {refusal:?}"
+        );
+    }
+
+    /// The admin lifecycle credential recipes (R6). The recorder alone materializes them; a case
+    /// names only the recipe, so the loader must know every name.
+    const ADMIN_LIFECYCLE_RECIPES: [&str; 10] = [
+        "api_key",
+        "break_glass",
+        "break_glass_wrong",
+        "cookie_live",
+        "cookie_expired",
+        "browser_cookie_live",
+        "agent_bearer",
+        "signed_restart",
+        "signed_restart_bad_mac",
+        "holder_bearer",
+    ];
+
+    #[test]
+    fn each_admin_lifecycle_credential_recipe_is_accepted() {
+        let refused: Vec<String> = ADMIN_LIFECYCLE_RECIPES
+            .iter()
+            .filter_map(|recipe| {
+                let mut value = http_case();
+                value["credential"] = json!(recipe);
+                parse_case(&value)
+                    .err()
+                    .map(|error| format!("{recipe}: {error}"))
+            })
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "the loader refused recipes: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_credential_recipe_is_still_refused() {
+        let mut value = http_case();
+        value["credential"] = json!("bogus_recipe");
+        let error = refused(&value);
+        assert!(error.to_string().contains("bogus_recipe"), "{error}");
+    }
+
+    #[test]
+    fn a_seed_step_may_name_a_recorder_fixture() {
+        let value = json!({
+            "schema_version": 3, "name": "rule_probe", "kind": "http", "family": "health",
+            "backend": "up", "credential": "none", "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "seed": [{"fixture": "probe_fixture"}],
+            "response": {"status": 200, "headers": {}, "body": null},
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused a fixture seed step: {refusal:?}"
+        );
+    }
+
+    #[test]
+    fn a_side_effect_may_name_the_shutdown_marker_channel() {
+        let value = json!({
+            "schema_version": 3, "name": "rule_probe", "kind": "http", "family": "health",
+            "backend": "up", "credential": "none", "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "response": {"status": 200, "headers": {}, "body": null},
+            "side_effects": [{"channel": "shutdown_marker", "match": {"file": "shutdown_source.json"}}],
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused a shutdown_marker side effect: {refusal:?}"
         );
     }
 }

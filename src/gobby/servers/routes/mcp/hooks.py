@@ -8,7 +8,9 @@ Extracted from base.py as part of Strangler Fig decomposition.
 import asyncio
 import logging
 import time
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
 from starlette.requests import ClientDisconnect
@@ -17,11 +19,13 @@ from gobby.adapters.agy_contract import (
     agy_execution_num,
     strip_unbudgeted_force_continue,
 )
+from gobby.adapters.capabilities import is_tool_decision
 from gobby.config.hooks import HookTimeoutConfig
 from gobby.hooks.adapter_execution import HOOK_ADAPTER_MAX_WORKERS as _HOOK_ADAPTER_MAX_WORKERS
 from gobby.hooks.adapter_execution import (
     AdapterHookCancelled,
     AdapterHookTimeout,
+    ToolDecisionDelivery,
     register_adapter_timeout_finalization,
     start_envelope_lease_renewal,
 )
@@ -41,7 +45,7 @@ from gobby.hooks.envelope_dedupe import (
 )
 from gobby.hooks.events import PROVIDER_SESSION_KEYS
 from gobby.hooks.health_gate import DaemonNotReadyError
-from gobby.hooks.inbox import consume_pending_delivery_receipts
+from gobby.hooks.inbox import consume_pending_delivery_receipts, consume_session_delivery_receipts
 from gobby.hooks.receipt_effects import STAGED_EFFECTS_FIELD
 from gobby.hooks.receipt_redelivery import (
     attach_delivery_receipt,
@@ -71,6 +75,7 @@ from gobby.servers.routes.mcp.hook_responses import (
     _is_fail_safe_hook,
     _normalize_hold_open_hook_type,
     _result_encodes_denial,
+    live_interaction_response,
 )
 from gobby.servers.routes.mcp.session_claim import attach_session_credential, claim_hook
 from gobby.sessions.clear_run_lineage import current_run_session_id
@@ -254,8 +259,12 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
             "enqueued_at": None,
         }
         envelope_id = request.headers.get(ENVELOPE_ID_HEADER, "").strip()
+        live_id = request.headers.get("X-Gobby-Live-Decision-Id")
+        delivery_id = f"live-{live_id}" if live_id else envelope_id
         payload: dict[str, Any] = {}
         platform_session_id = ""
+        decision: ToolDecisionDelivery | None = None
+        is_decision = False
 
         def _mark_processed_and_return(response: dict[str, Any]) -> Any:
             staged_payload = response.get(STAGED_EFFECTS_FIELD)
@@ -269,23 +278,25 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
                     "session_id": claim_lease.session_id,
                 }
                 staged_payload = staged
-            if envelope_id:
+            if delivery_id:
                 execution_num = None
                 if response.get("terminationBehavior") == "force_continue":
                     execution_num = agy_execution_num(payload)
                 response = attach_delivery_receipt(
                     response,
                     db=receipt_db,
-                    envelope_id=envelope_id,
-                    session_id=receipt_session_id(
+                    envelope_id=delivery_id,
+                    session_id=decision.session_id
+                    if decision is not None
+                    else receipt_session_id(
                         claim_lease=claim_lease,
                         payload=payload,
                         platform_session_id=platform_session_id,
-                        envelope_id=envelope_id,
+                        envelope_id=delivery_id,
                     ),
                     staged_payload=(staged_payload if isinstance(staged_payload, dict) else None),
                     force_continue_execution_num=execution_num,
-                    skip_empty_receipt=hook_type in ("PreToolUse", "pre-tool-use", "BeforeTool"),
+                    skip_empty_receipt=is_decision,
                 )
             else:
                 response = strip_unbudgeted_force_continue(response)
@@ -335,10 +346,17 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
             )
             return receipt_guarded_response(response, db=receipt_db)
 
-        async def mark_processed_and_return(response: dict[str, Any]) -> Any:
+        async def mark_processed_and_return(
+            response: dict[str, Any], *, evaluated: bool = False
+        ) -> Any:
             # Receipt and envelope persistence block on the database and inbox
             # files, so they stay off the HTTP loop (#22708).
-            return await asyncio.to_thread(_mark_processed_and_return, response)
+            result = await asyncio.to_thread(_mark_processed_and_return, response)
+            if live_id and evaluated:
+                if isinstance(result, dict):
+                    result = JSONResponse(result)
+                result.headers["X-Gobby-Hook-Verdict"] = "evaluated"
+            return result
 
         try:
             # Parse request
@@ -366,13 +384,21 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
             enqueued_at = request_metadata.get("enqueued_at")
             if isinstance(enqueued_at, str) and enqueued_at:
                 payload["_enqueued_at"] = enqueued_at
-            if envelope_id:
+            if delivery_id:
                 input_data = payload.get("input_data")
                 if isinstance(input_data, dict):
-                    input_data.setdefault("source_event_id", envelope_id)
+                    input_data["source_event_id"] = delivery_id
 
             hook_type = payload.get("hook_type")
             source = payload.get("source")
+            is_decision = is_tool_decision(source, hook_type)
+            if live_id is not None:
+                try:
+                    valid_id = str(UUID(live_id)) == live_id
+                except ValueError:
+                    valid_id = False
+                if envelope_id or not valid_id or not is_decision:
+                    raise HTTPException(status_code=400, detail="Invalid live decision request")
 
             if not hook_type:
                 raise HTTPException(status_code=400, detail="hook_type required")
@@ -388,17 +414,6 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
                 raise HTTPException(status_code=503, detail="HookManager not initialized")
 
             hook_manager = request.app.state.hook_manager
-
-            # Land in-flight delivery-receipt acks before this response's
-            # carry-forward can presume the previous delivery lost and bump
-            # the generation those acks would CAS against.
-            try:
-                await asyncio.to_thread(consume_pending_delivery_receipts, request.app)
-            except Exception:
-                logger.warning(
-                    "Pending delivery-receipt sweep failed; the periodic drain remains",
-                    exc_info=True,
-                )
 
             if source not in SUPPORTED_HOOK_SOURCES:
                 raise HTTPException(
@@ -435,6 +450,16 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
             session_claim = await asyncio.to_thread(claim_hook, server, request, payload)
             if session_claim.refusal is not None:
                 return JSONResponse(status_code=403, content={"code": session_claim.refusal})
+
+            if is_decision:
+                decision = ToolDecisionDelivery(
+                    delivery_id or None, partial(consume_session_delivery_receipts, request.app)
+                )
+            else:
+                try:
+                    await asyncio.to_thread(consume_pending_delivery_receipts, request.app)
+                except Exception:
+                    logger.warning("Pending delivery-receipt sweep failed", exc_info=True)
 
             if envelope_id:
                 owner_token = await asyncio.to_thread(claim_envelope_processing, envelope_id)
@@ -557,14 +582,28 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
 
             # Execute hook via adapter
             try:
-                result = await _run_adapter_hook(
+                run_hook = (
+                    partial(_run_adapter_hook, decision=decision) if decision else _run_adapter_hook
+                )
+                result = await run_hook(
                     adapter,
                     payload,
                     hook_manager,
                     timeout_seconds=hook_timeout,
                 )
 
+                if (
+                    live_id
+                    and decision
+                    and not decision.evaluated
+                    and not _result_encodes_denial(result)
+                ):
+                    return JSONResponse(
+                        status_code=503, content={"status": "retry", "retry_kind": "no_verdict"}
+                    )
                 session_header = request.headers.get("X-Gobby-Session-Id", "")
+                if live_id and decision:
+                    session_header = decision.session_id or ""
                 normalized_hold_open_type = _normalize_hold_open_hook_type(hook_type)
                 # A completed terminal answer settles even if an after-tool rule blocks.
                 if session_header and normalized_hold_open_type == "PostToolUse":
@@ -578,7 +617,7 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
                 # Rule and adapter denials are final. Never let web-chat approval,
                 # auto-approval, or browser interaction overwrite them.
                 if _result_encodes_denial(result):
-                    return await mark_processed_and_return(result)
+                    return await mark_processed_and_return(result, evaluated=True)
 
                 # Web-chat approvals and attached terminal questions share pending
                 # interactions. PermissionRequest runs alongside the terminal UI;
@@ -597,7 +636,15 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
                         server=server,
                     )
                     if hold_open_result is not None:
-                        return await mark_processed_and_return(hold_open_result)
+                        if live_id:
+                            hold_open_result = await asyncio.to_thread(
+                                live_interaction_response,
+                                adapter.translate_from_hook_response,
+                                hook_type,
+                                result,
+                                hold_open_result,
+                            )
+                        return await mark_processed_and_return(hold_open_result, evaluated=True)
 
                 response_time_ms = (time.perf_counter() - start_time) * 1000
                 inc_counter("hooks_succeeded_total")
@@ -613,7 +660,7 @@ def create_hooks_router(server: "HTTPServer") -> APIRouter:
                     ),
                 )
 
-                return await mark_processed_and_return(result)
+                return await mark_processed_and_return(result, evaluated=True)
 
             except AgentRunIngressRetryableError as exc:
                 inc_counter("hooks_failed_total")
