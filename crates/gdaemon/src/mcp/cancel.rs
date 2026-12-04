@@ -25,8 +25,9 @@
 //!
 //! [`CallEntry`] is the call entry a scoped route binds: it resolves the caller context,
 //! runs the policy pass of a Native call, admits the call, and only then invokes the Native
-//! handler or sends the call upstream. An admitted Native call runs in its own task, so a
-//! request that goes away stops neither its handler nor the steps after it.
+//! handler or sends the call upstream. An admitted Native call, and a REST call sent through
+//! the Proxy backend, runs in its own task, so a request that goes away stops neither its
+//! dispatch nor the steps after it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -552,7 +553,8 @@ impl CallEntry {
     /// admitted, a decision under a replaced generation authorizes nothing, and the call is
     /// dispatched natively or through the Proxy backend. A Proxy call with no pass is sent
     /// undecided, and its scope is the pair the endpoint dispatched in. Under the pass, an
-    /// `INVALID_ARGUMENTS` result carrying a schema records the tool's schema lease.
+    /// `INVALID_ARGUMENTS` result carrying a schema records the tool's schema lease. From the
+    /// dispatch to the lease the call runs in its own task, which holds its registration.
     pub async fn call_rest(&self, call: RestEntryCall<'_>) -> RestAnswer {
         let RestEntryCall {
             inbound,
@@ -622,31 +624,55 @@ impl CallEntry {
         if !intercept::admits_effect(&*policy, &context) {
             return RestAnswer::plain(super::call_tool::failure("policy evaluation unavailable"));
         }
-        let answer = match (target, proxy) {
+        match (target, proxy) {
             (Target::Proxy, Some(proxy)) => {
-                let leg = proxy_backend::RestLeg {
-                    proxy: ProxyCall {
-                        inbound,
-                        context: &context,
-                        call: &canonical,
-                        session_ref: "",
-                        project_ref: None,
-                        timeout,
-                        surface: Surface::Rest { body, cli_internal },
-                    },
-                    caller: &caller,
-                    served,
-                    enforce: pass_runs,
-                    offload,
-                    intent,
+                let (tools, proxy) = (Arc::clone(&self.tools), Arc::clone(proxy));
+                let (inbound, body) = (inbound.clone(), body.clone());
+                let intent = intent.map(str::to_owned);
+                let (server, tool) = (canonical.server.clone(), canonical.tool.clone());
+                let work = async move {
+                    let _running = running;
+                    let leg = proxy_backend::RestLeg {
+                        proxy: ProxyCall {
+                            inbound: &inbound,
+                            context: &context,
+                            call: &canonical,
+                            session_ref: "",
+                            project_ref: None,
+                            timeout,
+                            surface: Surface::Rest {
+                                body: &body,
+                                cli_internal,
+                            },
+                        },
+                        caller: &caller,
+                        served,
+                        enforce: pass_runs,
+                        offload,
+                        intent: intent.as_deref(),
+                    };
+                    let compared = tools.table().backend(&canonical.server, &canonical.tool)
+                        == Backend::Compare;
+                    let answer = match tools.compare.as_ref().filter(|_| compared) {
+                        Some(compare) => compare.rest(&tools, &proxy, leg).await,
+                        None => {
+                            proxy_backend::dispatch_rest(&proxy, &**tools.post_dispatch(), leg)
+                                .await
+                        }
+                    };
+                    if pass_runs
+                        && let Some(leases) = tools.leases()
+                        && intercept::latches_schema_lease(&answer.result)
+                    {
+                        leases
+                            .record(&context.session_id, &canonical.server, &canonical.tool)
+                            .await;
+                    }
+                    answer
                 };
-                if let Some(compare) = &self.tools.compare
-                    && table.backend(&canonical.server, &canonical.tool) == Backend::Compare
-                {
-                    compare.rest(&self.tools, proxy, leg).await
-                } else {
-                    proxy_backend::dispatch_rest(proxy, &**self.tools.post_dispatch(), leg).await
-                }
+                intercept::detached(&server, &tool, work)
+                    .await
+                    .unwrap_or_else(RestAnswer::plain)
             }
             (Target::Proxy, None) => RestAnswer::plain(proxy_backend::error_answer(
                 &canonical,
@@ -662,18 +688,9 @@ impl CallEntry {
                     cli_internal,
                     intent: intent.map(str::to_owned),
                 };
-                return RestAnswer::plain(self.native(context, leg, running).await);
+                RestAnswer::plain(self.native(context, leg, running).await)
             }
-        };
-        if pass_runs
-            && let Some(leases) = self.tools.leases()
-            && intercept::latches_schema_lease(&answer.result)
-        {
-            leases
-                .record(&context.session_id, &canonical.server, &canonical.tool)
-                .await;
         }
-        answer
     }
 
     /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
@@ -736,7 +753,9 @@ impl CallEntry {
             }
             result
         };
-        intercept::detached(&server, &tool, work).await
+        intercept::detached(&server, &tool, work)
+            .await
+            .unwrap_or_else(|failure| failure)
     }
 }
 
