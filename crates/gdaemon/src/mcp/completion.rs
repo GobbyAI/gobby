@@ -215,7 +215,7 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
 fn scope_mismatch(call: &CanonicalCall) -> Value {
     json!({
         "success": false,
-        "error": "dispatch scope mismatch",
+        "error": "the call ran; dispatch scope mismatch",
         "error_code": DISPATCH_SCOPE_MISMATCH,
         "server_name": call.server,
         "tool_name": call.tool,
