@@ -391,12 +391,7 @@ mod tests {
     /// Unicode's `White_Space`, which `str::trim` drops, and U+001C to U+001F, which it keeps.
     #[test]
     fn is_loopback_host_strips_the_whitespace_python_str_strip_does() {
-        let python: Vec<u32> = (0x09..=0x0d)
-            .chain(0x1c..=0x20)
-            .chain([0x85, 0xa0, 0x1680])
-            .chain(0x2000..=0x200a)
-            .chain([0x2028, 0x2029, 0x202f, 0x205f, 0x3000])
-            .collect();
+        let python: Vec<u32> = python_strips().collect();
         let native: Vec<u32> = ('\0'..=char::MAX)
             .filter(|space| is_loopback_host(&format!("{space}127.0.0.1{space}")))
             .map(u32::from)
@@ -489,23 +484,70 @@ mod tests {
         };
         let refused = ["yes", "no"].map(|_| Err("front_door.enabled must be a boolean".to_owned()));
 
-        let native: Vec<_> = ('\0'..=char::MAX)
-            .filter(|space| {
-                let near_miss = matches!(space, '\u{180e}' | '\u{200b}' | '\u{2060}' | '\u{feff}');
-                space.is_whitespace() || space.is_control() || near_miss
-            })
+        let native: Vec<_> = strip_candidates()
             .map(u32::from)
             .map(|space| (space, ["yes", "no"].map(|word| enabled(space, word))))
             .filter(|(_, answers)| *answers != refused)
             .collect();
 
-        let python: Vec<_> = (0x09..=0x0d)
+        let python: Vec<_> = python_strips()
+            .map(|space| (space, [Ok(true), Ok(false)]))
+            .collect();
+        assert_eq!(native, python);
+    }
+
+    /// Python's `_parse_tls_sans` (`src/gobby/config/bootstrap.py:392-411`) drops the characters
+    /// `str.strip` drops around a name, U+001C to U+001F with them, and keeps any other. It
+    /// strips first, so it refuses an entry made only of them as empty, and an unspecified
+    /// address between them as unspecified. Every answer is Python 3.14.3's
+    /// `bootstrap_from_mapping` for the same YAML.
+    #[test]
+    fn tls_name_strips_the_whitespace_python_str_strip_does() {
+        let names = ["box.lan", "", "0.0.0.0"];
+        let sans = |space: char, name: &str| {
+            let space = u32::from(space);
+            let contents = format!(
+                "files_home: /srv/gobby\nbind_host: 127.0.0.1\n\
+                 front_door:\n  tls:\n    sans: [\"\\u{space:04x}{name}\\u{space:04x}\"]\n"
+            );
+            parse_hub_database_bootstrap(&contents)
+                .map(|parsed| parsed.expect("a mapping").front_door.tls.sans)
+                .map_err(|error| error.to_string())
+        };
+        let kept = |space: char| names.map(|name| Ok(vec![format!("{space}{name}{space}")]));
+
+        let native: Vec<_> = strip_candidates()
+            .map(|space| (space, names.map(|name| sans(space, name))))
+            .filter(|(space, answers)| *answers != kept(*space))
+            .map(|(space, answers)| (u32::from(space), answers))
+            .collect();
+
+        let stripped = [
+            Ok(vec!["box.lan".to_owned()]),
+            Err("front_door.tls.sans entries must be non-empty strings".to_owned()),
+            Err("front_door.tls.sans cannot name the unspecified address 0.0.0.0".to_owned()),
+        ];
+        let python: Vec<_> = python_strips()
+            .map(|space| (space, stripped.clone()))
+            .collect();
+        assert_eq!(native, python);
+    }
+
+    /// All characters `str::trim` drops, all control characters, and four invisible ones that
+    /// neither `str::trim` nor Python's `str.strip` drops.
+    fn strip_candidates() -> impl Iterator<Item = char> {
+        ('\0'..=char::MAX).filter(|space| {
+            let near_miss = matches!(space, '\u{180e}' | '\u{200b}' | '\u{2060}' | '\u{feff}');
+            space.is_whitespace() || space.is_control() || near_miss
+        })
+    }
+
+    /// The code points Python 3.14.3's `str.strip` drops.
+    fn python_strips() -> impl Iterator<Item = u32> {
+        (0x09..=0x0d)
             .chain(0x1c..=0x20)
             .chain([0x85, 0xa0, 0x1680])
             .chain(0x2000..=0x200a)
             .chain([0x2028, 0x2029, 0x202f, 0x205f, 0x3000])
-            .map(|space| (space, [Ok(true), Ok(false)]))
-            .collect();
-        assert_eq!(native, python);
     }
 }
