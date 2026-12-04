@@ -61,12 +61,16 @@ pub(super) async fn serve_owned(
     } = owner;
     let (stop, shutdown) = watch::channel(false);
     let runtime = Some(Arc::clone(&state));
+    let native_ws = doors.shared.native_ws.clone();
+    let owned_ws = native_ws.clone();
     let (context, mut lifecycle) = match started {
         Ok(families) => (
             Some(Arc::new(families.ctx.clone())),
             tokio::spawn(async move {
                 state
-                    .run(supervisor, shutdown, bootstrap, terminals, home, families)
+                    .run(
+                        supervisor, shutdown, bootstrap, terminals, home, families, owned_ws,
+                    )
                     .await
             }),
         ),
@@ -96,15 +100,23 @@ pub(super) async fn serve_owned(
         },
     )
     .await;
+    // Sockets stay open until the owner has deactivated the families.
+    if let Some(native_ws) = &native_ws {
+        native_ws.begin_shutdown();
+    }
     for task in &tasks {
         task.abort();
     }
     stop.send_replace(true);
-    match owner_result {
+    let finished = match owner_result {
         Some(finished) => finished,
         None => lifecycle.await,
+    };
+    // An owner that held no services, failed or ran out of time leaves the sockets to this call.
+    if let Some(native_ws) = &native_ws {
+        native_ws.shutdown().await;
     }
-    .context("runtime owner task failed")??;
+    finished.context("runtime owner task failed")??;
     // A signal during the teardown counts too.
     signalled = signalled || signal.now_or_never().is_some();
     result.map(|()| signalled)

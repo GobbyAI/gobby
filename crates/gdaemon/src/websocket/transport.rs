@@ -441,25 +441,40 @@ impl NativeWs {
 
     /// Retires the binding whose proving token stops authorizing. Each status
     /// change is re-evaluated under the binding lock, so a delayed change never
-    /// retires a replacement that proved its own token.
+    /// retires a replacement that proved its own token. The connections close with
+    /// 1012, or with 1001 once shutdown has begun.
     pub async fn retire_on_backend_change(&self, mut status: watch::Receiver<BackendStatus>) {
         while status.changed().await.is_ok() {
             {
                 let mut state = self.lock_state();
+                let (code, reason) = if state.shutting_down {
+                    (CloseCode::Away, SHUTDOWN)
+                } else {
+                    (CloseCode::Restart, RESTART)
+                };
                 if let Some(binding) = state
                     .binding
                     .take_if(|binding| !self.authorizes(&binding.token))
                 {
-                    self.retire(binding.legs, CloseCode::Restart, RESTART);
+                    self.retire(binding.legs, code, reason);
                 }
             }
             self.pass(Site::BackendChecked).await;
         }
     }
 
-    /// Stops admission and closes every public connection with 1001.
-    pub async fn shutdown(&self) {
+    /// Stops admission. The open connections stay until [`Self::shutdown`], which the runtime
+    /// owner calls once the families have deactivated.
+    pub fn begin_shutdown(&self) {
         self.lock_state().shutting_down = true;
+        self.inner.connections.begin_shutdown();
+    }
+
+    /// Stops admission, closes every public connection with 1001, and waits for the disconnect
+    /// hooks and then the durable work. The next call finishes one that was cut, but a cut
+    /// during the durable drain aborts the work left.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
         self.inner
             .connections
             .shutdown(async {
@@ -612,7 +627,8 @@ impl NativeWs {
 
     fn captured(&self) -> Option<Captured> {
         let state = self.lock_state();
-        state.binding.as_ref().map(|binding| Captured {
+        let open = state.binding.as_ref().filter(|_| !state.shutting_down);
+        open.map(|binding| Captured {
             generation: binding.generation.clone(),
             settings: binding.settings,
         })

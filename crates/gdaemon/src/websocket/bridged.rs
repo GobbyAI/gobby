@@ -103,6 +103,15 @@ impl NativeWs {
         })
     }
 
+    /// The public close for a leg that dropped with no close frame of its own.
+    fn bridge_gone(&self) -> CloseFrame {
+        if self.lock_state().shutting_down {
+            close_frame(CloseCode::Away, SHUTDOWN)
+        } else {
+            close_frame(CloseCode::Error, BRIDGE_GONE)
+        }
+    }
+
     /// Reads the leg's first application frame. Any earlier end of either side is
     /// handled as the relay handles it and yields none.
     async fn welcome(&self, relay: &mut Relay) -> Option<(WsFrame, Vec<Message>)> {
@@ -148,7 +157,7 @@ impl NativeWs {
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => {
-                        broker.close(&relay.registration, close_frame(CloseCode::Error, BRIDGE_GONE));
+                        broker.close(&relay.registration, self.bridge_gone());
                         return None;
                     }
                 },
@@ -191,7 +200,7 @@ impl NativeWs {
                             && !claims.take(broker, registration, text.as_bytes()).await
                             && !send_leg(leg_tx, Message::Text(text)).await
                         {
-                            let frame = close_frame(CloseCode::Error, BRIDGE_GONE);
+                            let frame = self.bridge_gone();
                             broker.close(registration, frame);
                             break;
                         }
@@ -206,7 +215,7 @@ impl NativeWs {
                             None => false,
                         };
                         if !claimed && !send_leg(leg_tx, Message::Binary(bytes)).await {
-                            broker.close(registration, close_frame(CloseCode::Error, BRIDGE_GONE));
+                            broker.close(registration, self.bridge_gone());
                             break;
                         }
                     }
@@ -253,7 +262,7 @@ impl NativeWs {
                     }
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => {
-                        broker.close(registration, close_frame(CloseCode::Error, BRIDGE_GONE));
+                        broker.close(registration, self.bridge_gone());
                         break;
                     }
                 },

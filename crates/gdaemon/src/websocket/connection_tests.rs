@@ -653,6 +653,21 @@ async fn shutdown_reason_follows_active_shutdown_during_peer_close() {
 mod leg_free {
     use super::*;
     use crate::lifecycle::backend::BackendStatus;
+    #[cfg(unix)]
+    use crate::lifecycle::{
+        backend::{BackendConfig, BackendSupervisor},
+        pid_file::{Role as PidRole, claim_pid_file},
+        stop::{
+            budget::{T4_SERVICES, TEARDOWN_END},
+            control::{StopIntent, StopRequest},
+        },
+        worker_handshake::RunnerMode,
+    };
+    #[cfg(unix)]
+    use crate::state_services::{
+        end_services,
+        tests::{assert_at_t4, hanging_retention, host_binary, running_host, services},
+    };
     use crate::websocket::broker::Batch;
     use crate::websocket::registry::WsRegistry;
     use crate::websocket::transport::{NativeWs, Op, SHUTDOWN, Settings, Site};
@@ -661,8 +676,10 @@ mod leg_free {
     use gobby_terminals::write_api::TokenSlot;
     use tokio::io::{AsyncReadExt, DuplexStream, duplex};
     use tokio::net::TcpListener;
-    use tokio::sync::watch;
+    use tokio::sync::{Notify, watch};
     use tokio::task::JoinHandle;
+    #[cfg(unix)]
+    use tokio::time::Instant;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::protocol::{Role, frame::coding::CloseCode};
 
@@ -1007,6 +1024,184 @@ mod leg_free {
             Some("owned_message")
         );
         send(&mut client, Message::Close(None)).await;
+        step(socket, "socket finished")
+            .await
+            .expect("socket driver");
+    }
+
+    /// Durable work that reports its start, then its end once `release` fires.
+    struct Held {
+        events: mpsc::UnboundedSender<&'static str>,
+        release: Notify,
+    }
+
+    impl WsClaimPort for Held {
+        fn claims(&self) -> &'static [WsClaim] {
+            &[WsClaim {
+                message_type: "held",
+                schedule: |_| durable("held"),
+            }]
+        }
+
+        fn handle<'a>(
+            &'a self,
+            _: &'a WsConnection,
+            _: &'static str,
+            _: Value,
+        ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+            Box::pin(async {
+                self.events.send("started").expect("record start");
+                self.release.notified().await;
+                self.events.send("finished").expect("record finish");
+                Ok(())
+            })
+        }
+    }
+
+    /// An open socket whose durable work runs until `work.release`.
+    async fn holding(
+        native: &NativeWs,
+    ) -> (
+        Client,
+        JoinHandle<()>,
+        Arc<Held>,
+        mpsc::UnboundedReceiver<&'static str>,
+    ) {
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let work = Arc::new(Held {
+            events,
+            release: Notify::new(),
+        });
+        let ports = WsFamilyPorts {
+            claims: Some(work.clone()),
+            ..WsFamilyPorts::default()
+        };
+        let (mut client, io) = pair().await;
+        let socket = drive(native, io, ports);
+        welcome(&mut client).await;
+        send(&mut client, Message::text(r#"{"type":"held"}"#)).await;
+        assert_eq!(
+            step(seen.recv(), "durable work starts").await,
+            Some("started")
+        );
+        (client, socket, work, seen)
+    }
+
+    /// A supervisor whose stop was committed at `t0`.
+    #[cfg(unix)]
+    fn stopping_since(home: &std::path::Path, t0: Instant) -> BackendSupervisor {
+        let claim = claim_pid_file(&home.join("gobby.pid"), PidRole::Daemon)
+            .expect("PID file")
+            .expect("free PID claim");
+        let config = BackendConfig::from_command_json(home, None).expect("backend config");
+        let supervisor =
+            BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust).without_child();
+        let request = StopRequest {
+            intent: StopIntent::Stop,
+            drain_terminals: true,
+            source: "http_shutdown",
+            marker: None,
+        };
+        let reservation = supervisor.stop_control().begin(t0);
+        assert!(
+            reservation.is_ok_and(|reservation| reservation.hand_off(request).is_ok()),
+            "the stop commits"
+        );
+        supervisor
+    }
+
+    /// The usual stop: the durable drain gets its whole bound, though that is past T4's own
+    /// allocation, and retention then gets that allocation from where the drain ended.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_with_time_left_gives_durable_work_its_whole_bound() {
+        let native = unbound();
+        let (mut client, socket, work, mut seen) = holding(&native).await;
+        let home = tempfile::tempdir().expect("home");
+        let start = Instant::now();
+        let supervisor = stopping_since(home.path(), start);
+        let (task, _abort) = hanging_retention();
+        let worked = DURABLE_STOP_TIMEOUT - Duration::from_millis(1);
+        let (stopped, ()) = tokio::join!(
+            end_services(
+                Some(services(None, Some(task))),
+                &supervisor,
+                true,
+                Some(&native)
+            ),
+            async {
+                let early = timeout(worked, seen.recv()).await;
+                assert!(
+                    early.is_err(),
+                    "the work ended before its release: {early:?}"
+                );
+                work.release.notify_one();
+            }
+        );
+        stopped.expect("the services stop");
+        assert_eq!(seen.try_recv(), Ok("finished"));
+        assert_at_t4(start.elapsed() - worked);
+        close(&mut client, CloseCode::Away, SHUTDOWN).await;
+        step(socket, "socket finished")
+            .await
+            .expect("socket driver");
+    }
+
+    /// A shutdown cut while a socket is still closing leaves its durable work to the next call.
+    #[tokio::test]
+    async fn a_shutdown_cut_before_the_drain_is_finished_by_the_next_call() {
+        let native = unbound();
+        let (mut client, socket, work, mut seen) = holding(&native).await;
+        {
+            // One poll: the socket's own task has had no turn to close it.
+            let cut = pin!(native.shutdown());
+            assert!(poll!(cut).is_pending());
+        }
+        work.release.notify_one();
+        step(native.shutdown(), "the next call finishes the shutdown").await;
+        assert_eq!(seen.try_recv(), Ok("finished"));
+        close(&mut client, CloseCode::Away, SHUTDOWN).await;
+        step(socket, "socket finished")
+            .await
+            .expect("socket driver");
+    }
+
+    /// The worst stop: the worker left the sockets less than the durable bound. The drain is cut
+    /// and its work aborted, the terminal host and retention still get T4's allocation, and the
+    /// stop ends by its overall end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_out_of_time_cuts_the_sockets_and_keeps_the_hosts_allocation() {
+        /// Time left for the sockets: enough to close them, too little for the drain's bound.
+        const LEFT: Duration = Duration::from_millis(500);
+        let native = unbound();
+        let (mut client, socket, work, mut seen) = holding(&native).await;
+        let home = tempfile::tempdir().expect("home");
+        let binary = host_binary(home.path()).expect("host binary");
+        let (mut host, family) =
+            running_host(home.path(), &binary, Duration::from_millis(100)).expect("host");
+        let (task, _abort) = hanging_retention();
+        let start = Instant::now();
+        let supervisor = stopping_since(home.path(), start + LEFT - (TEARDOWN_END - T4_SERVICES));
+        let stop = end_services(
+            Some(services(Some(family), Some(task))),
+            &supervisor,
+            true,
+            Some(&native),
+        );
+        timeout(LEFT + T4_SERVICES + Duration::from_secs(4), stop)
+            .await
+            .expect("the stop passed its overall end")
+            .expect("the host drained inside its allocation");
+        assert_at_t4(start.elapsed() - LEFT);
+        step(host.wait(), "the drained host exits")
+            .await
+            .expect("host status");
+
+        work.release.notify_one();
+        step(native.shutdown(), "the next call has nothing to wait for").await;
+        assert!(seen.try_recv().is_err(), "the cut drain aborted its work");
+        close(&mut client, CloseCode::Away, SHUTDOWN).await;
         step(socket, "socket finished")
             .await
             .expect("socket driver");

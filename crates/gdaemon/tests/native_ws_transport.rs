@@ -1388,6 +1388,33 @@ async fn failures_are_bounded_and_leave_no_residue() {
     assert_eq!(status(&head), 503, "after shutdown: {head}");
 }
 
+/// Once shutdown has begun, a socket stays open and relays until its worker connection ends. It
+/// then closes as a shutdown closes it, however that connection ended.
+#[tokio::test]
+async fn a_leg_lost_during_shutdown_closes_the_socket_as_shutdown() {
+    let shutdown = (1001, "Server shutting down".to_owned());
+
+    let mut socket = OpenSocket::start().await;
+    socket.native().begin_shutdown();
+    socket.relays().await;
+    let (_stream, head, _rest) = socket.h.refused(upgrade_request(DIRECT, &[])).await;
+    assert_eq!(status(&head), 503, "a new socket during shutdown: {head}");
+    drop(socket.leg);
+    assert_eq!(socket.public.close("the leg dropped").await, shutdown);
+
+    // The worker's exit retires its token.
+    let mut socket = OpenSocket::start().await;
+    let (status, watched) = watch::channel(BackendStatus::Starting { pid: 1 });
+    let native = socket.native();
+    let watcher = tokio::spawn(async move { native.retire_on_backend_change(watched).await });
+    socket.native().begin_shutdown();
+    socket.h.leases.clear();
+    status.send_replace(BackendStatus::Stopped);
+    assert_eq!(socket.closed().await, shutdown);
+    drop(status);
+    within("the watcher ends", watcher).await.expect("watcher");
+}
+
 #[tokio::test]
 async fn server_subscriptions_reach_only_the_named_leg() {
     let mut h = Harness::start().await;
@@ -1976,6 +2003,42 @@ async fn bind_answers_within_the_publisher_deadline_during_a_max_publish() {
         StatusCode::NO_CONTENT,
         "publish at max batch"
     );
+}
+
+/// One open public socket and its scripted private leg.
+pub(super) struct OpenSocket {
+    h: Harness,
+    public: Public,
+    leg: Leg,
+}
+
+impl OpenSocket {
+    pub(super) async fn start() -> Self {
+        let mut h = Harness::start().await;
+        h.bind().await;
+        let (public, leg) = h.admit(DIRECT, &[]).await;
+        wait_connections(&h.broker, 1).await;
+        Self { h, public, leg }
+    }
+
+    pub(super) fn native(&self) -> NativeWs {
+        self.h.native.clone()
+    }
+
+    /// Passes one application frame each way.
+    pub(super) async fn relays(&mut self) {
+        let asked = Message::text(r#"{"type": "fixture_request"}"#);
+        self.public.send(asked.clone()).await;
+        assert_eq!(self.leg.next("the relayed request").await, asked);
+        let answered = Message::text(r#"{"type": "fixture_reply"}"#);
+        self.leg.send(answered.clone()).await;
+        assert_eq!(self.public.next("the relayed reply").await, answered);
+    }
+
+    /// The public close, with the private leg still open.
+    pub(super) async fn closed(&mut self) -> (u16, String) {
+        self.public.close("the socket closes").await
+    }
 }
 
 /// Reuse the scripted Python leg while allowing a test-specific front-door table.

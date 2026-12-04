@@ -819,7 +819,8 @@ struct ListenerShared {
     native: NativeRoutes,
     compare_log: Option<Arc<CompareLog>>,
     families: &'static [&'static dyn RouteFamily<FrontDoorState>],
-    /// One transport shared by every listener; drained after the doors stop.
+    /// One transport shared by every listener. Its sockets outlive the doors: `serve_owned` ends
+    /// them.
     native_ws: Option<NativeWs>,
     /// The process's family context; without one each door keeps the unconfigured one.
     context: Option<Arc<FamilyContext>>,
@@ -881,11 +882,7 @@ async fn serve_with_runtime(
         let table = RouteTable::new(shared.families, routes, &state);
         doors.push((listener, FrontDoor::new(state, table)));
     }
-    let result = serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await;
-    if let Some(native_ws) = &shared.native_ws {
-        native_ws.shutdown().await;
-    }
-    result
+    serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await
 }
 
 #[cfg(unix)]

@@ -33,6 +33,8 @@ struct State {
 pub(super) struct ConnectionRuntime {
     state: watch::Sender<State>,
     durable: Arc<DurableWork>,
+    /// Held by the one [`Self::shutdown`] call that advances the phases.
+    stopping: tokio::sync::Mutex<()>,
 }
 
 impl ConnectionRuntime {
@@ -50,21 +52,33 @@ impl ConnectionRuntime {
         Scheduler::new(self.durable.clone())
     }
 
-    pub(super) async fn shutdown(&self, deactivate: impl Future<Output = ()>) {
-        let mut state = self.state.subscribe();
-        let started = self.state.send_if_modified(|state| {
-            if state.phase != Phase::Running {
-                return false;
+    /// Refuses new connections. One that ends from here on runs its disconnect hooks only once
+    /// [`Self::shutdown`] has deactivated, with the shutdown reason.
+    pub(super) fn begin_shutdown(&self) {
+        self.state.send_if_modified(|state| {
+            let running = state.phase == Phase::Running;
+            if running {
+                state.phase = Phase::Deactivating;
             }
-            state.phase = Phase::Deactivating;
-            true
+            running
         });
-        if !started {
-            let _ = state.wait_for(|state| state.phase == Phase::Finished).await;
+    }
+
+    /// Runs `deactivate`, ends every connection and drains the durable work. A call dropped
+    /// part way leaves the phase it reached, and the next call goes on from there. Dropping it
+    /// during the drain aborts the work left, as the drain's own bound does.
+    pub(super) async fn shutdown(&self, deactivate: impl Future<Output = ()>) {
+        self.begin_shutdown();
+        let _turn = self.stopping.lock().await;
+        let mut state = self.state.subscribe();
+        let phase = state.borrow().phase;
+        if phase == Phase::Finished {
             return;
         }
-        deactivate.await;
-        self.state.send_modify(|state| state.phase = Phase::Closing);
+        if phase == Phase::Deactivating {
+            deactivate.await;
+            self.state.send_modify(|state| state.phase = Phase::Closing);
+        }
         let _ = state.wait_for(|state| state.connections == 0).await;
         self.durable.drain().await;
         self.state

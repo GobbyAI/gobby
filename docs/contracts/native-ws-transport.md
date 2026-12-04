@@ -99,8 +99,10 @@ runs disconnect hooks once, including after a failed welcome write. A refused
 upgrade never enters that lifecycle. On-loop handlers finish before the next
 application read. Off-loop handlers retain ordering for the same key, with
 different keys able to run concurrently. Retirement cancels non-durable work
-before attachment and then session cleanup. Daemon shutdown closes both forms
-with 1001 and gives durable work the existing bounded drain.
+before attachment and then session cleanup. Daemon shutdown deactivates the
+families, closes both forms with 1001, runs the disconnect hooks and then gives
+durable work the existing bounded drain. The terminal host and retention stop
+after that.
 
 ## In-process publisher
 
@@ -233,10 +235,10 @@ else, a missing frame, or a late frame fails closed as unavailable.
 
 | Code | Reason | When |
 | --- | --- | --- |
-| 1001 | `Server shutting down` | `NativeWs::shutdown` closes both public forms and bridged legs |
+| 1001 | `Server shutting down` | `NativeWs::shutdown` closes both public forms and bridged legs. Once shutdown has begun, also a private leg that ends without a close frame or whose token stops authorizing |
 | 1009 | `Message too big` | A public frame exceeds the bound |
 | 1011 | `keepalive ping timeout` | Pong missed |
-| 1011 | `Bridge unavailable` | The private leg ends |
+| 1011 | `Bridge unavailable` | The private leg ends without a close frame before shutdown has begun |
 | 1011 | `Broadcast queue overflow`, `Broadcast send timed out` | Broker limits |
 | 1012 | `Service restart` | A new generation replaces the binding, or the backend status stops authorizing the token |
 | 1013 | `WebSocket server unavailable` | Browser entry without a ready bridged leg or with the worker-independent form disabled |
@@ -252,11 +254,23 @@ leg wait at most 2 s (`PRIVATE_SEND_TIMEOUT`).
   the new binding starts with no legs.
 - `retire_on_backend_change` re-checks the binding's token each time the backend
   status changes. A binding whose token no longer authorizes is removed, and its
-  legs close with 1012. Each check runs under the binding lock, so a delayed change
-  never retires a replacement that proved its own token.
-- Shutdown sets `shutting_down`, which refuses later binds with 503, and closes
-  both public forms with 1001. `serve_with_runtime` (`crates/gdaemon/src/serve.rs`)
-  awaits `NativeWs::shutdown` after `serve_doors` returns.
+  legs close with 1012, or with 1001 once shutdown has begun. Each check runs under
+  the binding lock, so a delayed change never retires a replacement that proved its
+  own token.
+- `NativeWs::begin_shutdown` refuses later binds with 503 and admits no new socket.
+  Open sockets keep relaying until `NativeWs::shutdown` closes both public forms
+  with 1001.
+- The runtime owner calls `NativeWs::shutdown` once the families have deactivated,
+  before the terminal host and retention stop and the write fence is revoked
+  (`end_services`, `crates/gdaemon/src/state_services.rs`). It does so only when the
+  process is ending. A standby, a lost lease and a restart of the terminals keep the
+  sockets open.
+- Under a committed stop, that step is cut `T4_SERVICES` before the stop's end, so the
+  terminal host and retention keep their allocation. A cut during the durable drain
+  aborts the work left, as the drain's own 2 s bound does. `serve_owned`
+  (`crates/gdaemon/src/serve/owned.rs`) calls `NativeWs::shutdown` again after the owner
+  ends. That call finishes a step cut before the drain, and it is the only one when the
+  owner never started a lifetime.
 - A publish whose generation is no longer current is refused with 409, and nothing
   in it applies.
 
