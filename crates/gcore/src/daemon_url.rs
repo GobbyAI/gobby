@@ -16,7 +16,7 @@
 //! wildcard addresses cannot be dialed, and the front door serves plaintext
 //! only to loopback peers (a concrete non-loopback bind gets a same-port
 //! loopback companion listener). This module applies that normalization
-//! uniformly; [`crate::bootstrap`] returns the raw endpoint.
+//! uniformly; [`crate::bootstrap`] returns the listen host the daemon binds.
 
 use std::path::Path;
 
@@ -106,6 +106,7 @@ fn dial_host(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bootstrap::read_hub_database_bootstrap_file;
     use std::fs;
     use tempfile::tempdir;
 
@@ -218,14 +219,18 @@ bind_host: "::0"
     /// bracket stripped, because that is the address the daemon binds. Python's
     /// `bootstrap_from_mapping` stores that text (`src/gobby/config/bootstrap.py:244`, `:299-308`)
     /// and `endpoint_to_url` dials it (`src/gobby/utils/daemon_url.py:73-96`). Every answer is
-    /// Python 3.14.3's `resolve_daemon_url` for the same bind host and port.
+    /// Python 3.14.3's for the same bind host and port: `resolve_daemon_url`, then the
+    /// `bind_host` that `load_bootstrap` stores, which is the host the daemon binds.
     #[test]
     fn loopback_bind_host_is_dialed_as_it_was_classified() {
-        let python = [r#""[127.0.0.2]""#, r#""\x1c127.0.0.2\x1f""#]
-            .map(|yaml| (yaml, "http://127.0.0.2:61234".to_owned()));
-        let native = python.clone().map(|(yaml, _)| {
+        let python = [r#""[127.0.0.2]""#, r#""\x1c127.0.0.2\x1f""#].map(|yaml| {
+            let (dialed, stored) = ("http://127.0.0.2:61234", "127.0.0.2");
+            (yaml, dialed.to_owned(), stored.to_owned())
+        });
+        let native = python.clone().map(|(yaml, ..)| {
             let (_dir, path) = write_bootstrap(&format!("daemon_port: 61234\nbind_host: {yaml}\n"));
-            (yaml, daemon_url_at(&path).unwrap())
+            let bootstrap = read_hub_database_bootstrap_file(&path).unwrap().unwrap();
+            (yaml, daemon_url_at(&path).unwrap(), bootstrap.bind_host)
         });
         assert_eq!(native, python);
     }

@@ -109,17 +109,29 @@ impl Default for FrontDoorBootstrap {
     }
 }
 
-/// Python's `is_loopback_host` (`src/gobby/config/bootstrap.py:298-306`): `localhost`, or a
+/// Python's `is_loopback_host` (`src/gobby/config/bootstrap.py:311-313`): `localhost`, or a
 /// loopback IP literal, with either bracket dropped by itself. An IPv4-mapped loopback
 /// address counts, as it does in Python 3.13 and later.
 pub fn is_loopback_host(host: &str) -> bool {
+    loopback_host(host).is_some()
+}
+
+/// The `localhost` or loopback IP literal that `host` spells, as Python's `_loopback_host`
+/// (`src/gobby/config/bootstrap.py:299-308`) returns it.
+fn loopback_host(host: &str) -> Option<&str> {
     let stripped = python_strip(host);
     if stripped.eq_ignore_ascii_case("localhost") {
-        return true;
+        return Some(stripped);
     }
     let bare = stripped.strip_prefix('[').unwrap_or(stripped);
     let bare = bare.strip_suffix(']').unwrap_or(bare);
-    is_loopback_address(bare)
+    is_loopback_address(bare).then_some(bare)
+}
+
+/// The text a `bind_host` is stored as: a loopback host as it was classified, because a
+/// resolver could answer the raw spelling with another address, and any other host as written.
+pub(super) fn stored_bind_host(host: &str) -> String {
+    loopback_host(host).unwrap_or(host).to_owned()
 }
 
 /// Python's `ipaddress.ip_address(text).is_loopback`, where text that is no address is not.
@@ -312,7 +324,7 @@ mod tests {
     use super::{TlsMode, is_loopback_host};
     use crate::bootstrap::parse_hub_database_bootstrap;
 
-    /// Every answer is Python 3.14.3's `is_loopback_host` (`src/gobby/config/bootstrap.py:298-306`)
+    /// Every answer is Python 3.14.3's `is_loopback_host` (`src/gobby/config/bootstrap.py:299-313`)
     /// for the same text: either bracket is dropped by itself, then `ipaddress.ip_address` reads
     /// the rest, with an IPv6 scope that is not empty and holds no `%` and no `/`.
     #[test]
@@ -386,7 +398,7 @@ mod tests {
         assert_eq!(native, cases);
     }
 
-    /// The characters around an address that `is_loopback_host` (`src/gobby/config/bootstrap.py:300`)
+    /// The characters around an address that `_loopback_host` (`src/gobby/config/bootstrap.py:301`)
     /// drops are those `str.strip` drops, as Python 3.14.3 answers for every code point. They are
     /// Unicode's `White_Space`, which `str::trim` drops, and U+001C to U+001F, which it keeps.
     #[test]

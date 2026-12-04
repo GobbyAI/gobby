@@ -10,8 +10,9 @@
 //! `::` are valid listen addresses but invalid dial addresses — a user who
 //! sets `bind_host: 0.0.0.0` to expose the daemon on their LAN must still
 //! connect to `127.0.0.1` locally. Normalization lives in [`daemon_url`]
-//! (the caller concerned with dialing), not here; this module returns the
-//! raw endpoint as written.
+//! (the caller concerned with dialing), not here. This module returns a
+//! loopback host as it was classified, with whitespace and either bracket
+//! stripped, and any other host as written.
 //!
 //! [`daemon_url`]: crate::daemon_url
 
@@ -20,11 +21,11 @@ use std::path::{Path, PathBuf};
 mod front_door;
 mod run_mode;
 
-use front_door::parse_front_door;
 pub use front_door::{
     DEFAULT_FRONT_DOOR_CERT, DEFAULT_FRONT_DOOR_KEY, FrontDoorBootstrap, RouteBackend,
     TlsBootstrap, TlsMode, is_loopback_address, is_loopback_host,
 };
+use front_door::{parse_front_door, stored_bind_host};
 use run_mode::parse_hub_origin;
 
 /// Default daemon port when bootstrap.yaml is missing or malformed.
@@ -122,7 +123,8 @@ pub enum FilesHomeError {
 
 /// A daemon endpoint as advertised by bootstrap.yaml.
 ///
-/// `host` is returned verbatim from the config (or [`DEFAULT_BIND_HOST`]);
+/// `host` is the config's `bind_host` (or [`DEFAULT_BIND_HOST`]) as
+/// [`HubDatabaseBootstrap`] stores it, a loopback host as it was classified;
 /// callers that dial should apply [`crate::daemon_url`] to normalize
 /// unroutable listen addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +186,7 @@ pub fn read_daemon_endpoint_at(path: &Path) -> anyhow::Result<DaemonEndpoint> {
     let host = yaml
         .get("bind_host")
         .and_then(|v| v.as_str())
-        .map(str::to_owned)
+        .map(stored_bind_host)
         .unwrap_or_else(|| DEFAULT_BIND_HOST.to_string());
 
     let daemon_url = match yaml.get("daemon_url") {
@@ -258,7 +260,7 @@ pub fn parse_hub_database_bootstrap(
         database_url: optional_string_field(map, "database_url")?,
         api_key: optional_string_field(map, "api_key")?,
         daemon_url,
-        bind_host,
+        bind_host: stored_bind_host(&bind_host),
         daemon_port,
         websocket_port: port_field(&yaml, "websocket_port", DEFAULT_WEBSOCKET_PORT),
         ui_port: port_field(&yaml, "ui_port", DEFAULT_UI_PORT),
