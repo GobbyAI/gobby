@@ -18,8 +18,8 @@ const WIRE_CASES: &str = include_str!("../contracts/wire_cases.v1.json");
 const SHAPING_CASES: &str = include_str!("../contracts/shaping_cases.v1.json");
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The wire cases capture the Python wrapper against this port, so it stays fixed.
-const FIXTURE_DAEMON_PORT: u16 = 61040;
+/// The daemon address the wire cases captured from the Python wrapper.
+const FIXTURE_DAEMON: &str = "localhost:61040";
 
 fn fixture(text: &str) -> Result<Value> {
     serde_json::from_str(text).context("fixture is valid JSON")
@@ -361,18 +361,16 @@ fn wire_results_match_fixture() -> Result<()> {
         canonical(calls["list_tools_success"].clone())
     );
 
-    TcpListener::bind(("127.0.0.1", FIXTURE_DAEMON_PORT))
-        .context("the fixture port must be free for the unavailable case")?;
+    // Another process can hold the captured port, so dial a free one and expect its address.
+    let address = closed_url()?.replace("http://127.0.0.1", "localhost");
+    let expected = fixture(&WIRE_CASES.replace(FIXTURE_DAEMON, &address))?;
     let down_home = tempfile::tempdir()?;
-    let mut down = Gmcp::spawn(
-        &format!("http://localhost:{FIXTURE_DAEMON_PORT}"),
-        down_home.path(),
-    )?;
+    let mut down = Gmcp::spawn(&format!("http://{address}"), down_home.path())?;
     down.initialize()?;
     let unavailable = down.call_tool("list_mcp_servers", json!({}))?;
     assert_eq!(
         canonical(unavailable),
-        canonical(calls["daemon_unavailable"].clone())
+        canonical(expected["calls"]["daemon_unavailable"].clone())
     );
     let init_project = down.call_tool("init_project", json!({"name": "demo"}))?;
     assert_eq!(
