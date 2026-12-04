@@ -2645,6 +2645,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "tower-service",
  "tracing",
  "uuid",
 ]

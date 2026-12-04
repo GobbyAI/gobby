@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -8,11 +7,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use gobby_core::admission::Caller;
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CronFamily;
 use serde_json::Value;
+use tower_service::Service;
 use uuid::{Uuid, uuid};
 
 use super::TestDb;
@@ -66,18 +66,22 @@ pub fn request(
     };
     let mut request = request.body(body)?;
     if let Some(caller) = caller {
-        request.extensions_mut().insert(caller);
+        request.extensions_mut().insert(Admission::Admitted(caller));
     }
     Ok(request)
 }
 
 pub async fn send(family: &CronFamily, request: Request<Body>) -> Result<Reply> {
-    let peer = SocketAddr::from(([127, 0, 0, 1], 1));
-    let response =
-        match <CronFamily as RouteFamily<()>>::serve_claim(family, &(), peer, request).await {
-            Ok(_) => anyhow::bail!("Cron passed a native request through"),
-            Err(response) => response,
-        };
+    let route: &dyn RouteFamily<()> = family;
+    let (parts, body) = request.into_parts();
+    assert!(
+        route.claims(&parts),
+        "Cron did not claim {} {}",
+        parts.method,
+        parts.uri.path()
+    );
+    let request = Request::from_parts(parts, body);
+    let response = route.router().as_service().call(request).await?;
     let (parts, body) = response.into_parts();
     Ok(Reply {
         status: parts.status,

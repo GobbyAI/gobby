@@ -140,8 +140,76 @@ async fn mcp_pages_and_raw_bytes_keep_continuation_contract() -> Result<()> {
         );
     }
     assert_eq!(seen.len(), 55);
+    check_mcp_run_pages().await?;
     #[cfg(unix)]
     check_mcp_output().await?;
+    Ok(())
+}
+
+async fn check_mcp_run_pages() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = http::Case::load("catalog_cron_mcp_list_runs_empty".into())?;
+    case.seed(&db).await?;
+    let job = case.fixture["invocation"]["arguments"]["job_id"]
+        .as_str()
+        .context("recorded job ID")?;
+    let job_id: Uuid = job.parse()?;
+    let mut ids: Vec<_> = (0..55).map(|_| Uuid::new_v4()).collect();
+    db.client.execute(
+        "INSERT INTO cron_runs (id, cron_job_id, machine_id, triggered_at, completed_at, status, created_at)
+         SELECT id, $1, $2, $3, $3, 'completed', $3 FROM unnest($4::uuid[]) AS ids(id)",
+        &[&job_id, &http::MACHINE, &fixed_now(), &ids],
+    ).await?;
+    ids.sort_unstable_by(|left, right| right.cmp(left));
+    let ids: Vec<_> = ids.iter().map(Uuid::to_string).collect();
+    let mut writer = db.connect().await?;
+    let first = mcp::call(
+        &mut writer,
+        case.project,
+        &Caller::BreakGlass,
+        "list_cron_runs",
+        &json!({"job_id":job}),
+    )
+    .await?;
+    assert_eq!(first["count"], 50);
+    assert_run_ids(&first, &ids[..50])?;
+    let cursor = first["next_cursor"]
+        .as_str()
+        .context("first history page cursor")?;
+    let last = mcp::call(
+        &mut writer,
+        case.project,
+        &Caller::BreakGlass,
+        "list_cron_runs",
+        &json!({"job_id":job,"cursor":cursor}),
+    )
+    .await?;
+    assert_eq!(last["count"], 5);
+    assert_run_ids(&last, &ids[50..])?;
+    assert_eq!(last["next_cursor"], Value::Null);
+    let invalid = mcp::call(
+        &mut writer,
+        case.project,
+        &Caller::BreakGlass,
+        "list_cron_runs",
+        &json!({"job_id":job,"limit":201}),
+    )
+    .await
+    .expect_err("history page maximum");
+    assert_eq!(invalid.class(), DomainErrorClass::Validation);
+    Ok(())
+}
+
+fn assert_run_ids(reply: &Value, expected: &[String]) -> Result<()> {
+    let ids: Vec<_> = reply["runs"]
+        .as_array()
+        .context("MCP run history")?
+        .iter()
+        .map(|run| run["id"].as_str().context("MCP run ID"))
+        .collect::<Result<_>>()?;
+    assert_eq!(ids, expected);
     Ok(())
 }
 
@@ -160,15 +228,27 @@ async fn check_mcp_output() -> Result<()> {
         .parse()?;
     let home = http::trusted_files_home()?;
     let files = OutputFiles::hold(home.path())?;
-    let source = [0, 0xff, b'\n', 0xfe, b'a'];
+    const DEFAULT_BYTES: usize = 65_536;
+    const MAX_BYTES: usize = 1_048_576;
+    let source = [0, 0xff, b'\n', 0xfe].repeat(MAX_BYTES / 4 + 1);
     let captured = files.capture(run, source.as_slice())?;
-    for (offset, end) in [(0, 2), (2, 4), (4, 5)] {
+    for (requested_offset, requested_length, offset, end) in [
+        (None, None, 0, DEFAULT_BYTES),
+        (None, Some(MAX_BYTES as u64), 0, MAX_BYTES),
+        (Some(MAX_BYTES as u64), Some(2), MAX_BYTES, MAX_BYTES + 2),
+        (
+            Some(MAX_BYTES as u64 + 2),
+            Some(2),
+            MAX_BYTES + 2,
+            MAX_BYTES + 4,
+        ),
+    ] {
         let reply = mcp::read_output(
             &db.client,
             case.project,
             run,
-            Some(offset as u64),
-            Some(2),
+            requested_offset,
+            requested_length,
             &files,
             || CaptureState::Ready(&captured.facts),
         )
@@ -185,5 +265,17 @@ async fn check_mcp_output() -> Result<()> {
             })
         );
     }
+    let oversized = mcp::read_output(
+        &db.client,
+        case.project,
+        run,
+        None,
+        Some(MAX_BYTES as u64 + 1),
+        &files,
+        || CaptureState::Ready(&captured.facts),
+    )
+    .await
+    .expect_err("raw byte maximum");
+    assert_eq!(oversized.class(), DomainErrorClass::Validation);
     Ok(())
 }

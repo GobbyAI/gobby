@@ -8,7 +8,7 @@ mod http;
 use anyhow::{Context, Result};
 use axum::http::{Method, StatusCode};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use gobby_core::admission::Caller;
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::CronFamily;
 use serde_json::{Value, json};
@@ -219,7 +219,13 @@ async fn claims_and_auth_are_bounded() -> Result<()> {
     for (method, path, claimed) in [
         (Method::GET, "/api/cron/jobs", true),
         (Method::POST, "/api/cron/jobs", true),
+        (Method::GET, "/api/cron/jobs/invalid", true),
+        (Method::PATCH, "/api/cron/jobs/invalid", true),
+        (Method::DELETE, "/api/cron/jobs/invalid", true),
+        (Method::POST, "/api/cron/jobs/invalid/toggle", true),
+        (Method::POST, "/api/cron/jobs/invalid/run", true),
         (Method::GET, "/api/cron/jobs/invalid/runs", true),
+        (Method::GET, "/api/cron/runs/invalid", true),
         (Method::GET, "/api/cron/runs/invalid/output", true),
         (Method::DELETE, "/api/cron/runs/invalid/output", false),
         (Method::POST, "/api/cron/jobs/invalid/park", false),
@@ -234,14 +240,25 @@ async fn claims_and_auth_are_bounded() -> Result<()> {
             "{method} {path}"
         );
     }
-    let denied = send(
-        &bare,
-        request(Method::GET, "/api/cron/jobs", &Value::Null, None)?,
-    )
-    .await?;
-    assert!(matches!(
-        denied.status,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ));
+    for (admission, status, code) in [
+        (
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admission_unavailable",
+        ),
+        (
+            Some(Admission::Unauthenticated),
+            StatusCode::UNAUTHORIZED,
+            "missing_auth",
+        ),
+    ] {
+        let mut request = request(Method::GET, "/api/cron/jobs", &Value::Null, None)?;
+        if let Some(admission) = admission {
+            request.extensions_mut().insert(admission);
+        }
+        let denied = send(&bare, request).await?;
+        assert_eq!(denied.status, status);
+        assert_eq!(denied.json()?["code"], code);
+    }
     Ok(())
 }
