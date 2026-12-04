@@ -1,8 +1,9 @@
 //! The break-glass decision, the selector-header predicate and the grant-route table on
 //! their own, against Python's `break_glass_admits` and `break_glass_matches`
 //! (auth_service.py, utils/break_glass.py), `presents_session_selector`, and
-//! `_GRANT_ROUTES` with `match_grant_route` (grant_auth.py). No registered family or
-//! surface claims a grant route until a family declares grant handling.
+//! `_GRANT_ROUTES` with `match_grant_route` (grant_auth.py). The code-index family claims its
+//! three grant routes for every admission, and no other registered family or surface claims a
+//! grant route.
 
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use gobby_core::admission::grant::{GrantBearer, RuntimeGrantCaller};
 use gobby_core::admission::{self, Admission, AgentClaims, Caller, Confinement, Refusal};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{PathMatch, RouteFamily};
@@ -24,6 +26,7 @@ use gobby_daemon::front_door::admission::local::{
 use gobby_daemon::front_door::registry::{selectable, surfaces};
 
 use super::{BREAK_GLASS, CredentialHome, REMOTE, request, summary};
+use crate::front_door::code_index::{self, Presenter};
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -313,6 +316,19 @@ fn prefix_covers(prefix: &str, path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// A break-glass caller admitted with a runtime grant. Every call returns an equal one.
+fn runtime_grant() -> Caller {
+    let route = code_index::GRANT_ROUTES[0];
+    let mut grant = Presenter::nobody().grant(route.store, route.operation());
+    grant.issued_at = 1_700_000_000;
+    grant.expires_at = 1_700_003_600;
+    Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+        principal: grant.principal.clone(),
+        grant,
+        bearer: GrantBearer::BreakGlass,
+    }))
+}
+
 /// One admission of every caller class, an unauthenticated one and a refused one.
 fn admissions() -> Vec<Admission> {
     let callers = [
@@ -342,6 +358,7 @@ fn admissions() -> Vec<Admission> {
             iat: 1_700_000_000,
             exp: 1_700_003_600,
         }),
+        runtime_grant(),
         Caller::Internal {
             family: "grant_claimer",
             on_behalf: None,
@@ -442,8 +459,10 @@ fn a_grant_route_claimed_for_any_one_admission_is_reported() {
     }
 }
 
+/// The front door answers a refusal only on a claimed request, so the family claims its routes
+/// whatever the admission.
 #[test]
-fn no_registered_family_or_surface_claims_a_grant_route() {
+fn only_code_index_claims_a_grant_route_and_for_every_admission() {
     let home = Path::new("/nonexistent/gobby-home");
     let pool = Arc::new(
         Pool::build(
@@ -460,5 +479,13 @@ fn no_registered_family_or_surface_claims_a_grant_route() {
     let names: Vec<&str> = families.iter().map(|family| family.name()).collect();
     assert!(names.contains(&"runtime"), "the pool selects every family");
 
-    assert_eq!(grant_claims(&families, &surfaces()), Vec::new());
+    let expected: Vec<_> = code_index::GRANT_ROUTES
+        .iter()
+        .flat_map(|route| {
+            admissions()
+                .into_iter()
+                .map(move |admission| ("code_index", "POST", route.path, summary(&admission)))
+        })
+        .collect();
+    assert_eq!(grant_claims(&families, &surfaces()), expected);
 }

@@ -173,8 +173,8 @@ fn admitted_parts(method: &Method, route: &str) -> Parts {
 /// The front-door recordings whose method and path name a signed or runtime-grant route.
 const SIGNED_OR_GRANT_CASES: usize = 82;
 
-/// Whether `method` and `path` name a signed route or one of the runtime-grant routes, which no
-/// native family may claim.
+/// Whether `method` and `path` name a signed route or one of the runtime-grant routes, which
+/// [`CallersProbe`] does not claim.
 fn is_signed_or_grant(method: &Method, path: &str) -> bool {
     match_grant_route(method, path).is_some()
         || signed_routes().iter().any(|(signed_method, route)| {
@@ -1179,9 +1179,9 @@ fn recorded_callers_corpus_loads_through_the_pilot_loader() {
     assert_eq!(backend, 43, "callers cases with target backend");
 }
 
-/// `admission_local/units.rs` asserts the same for the runtime-grant routes, in
-/// `no_registered_family_or_surface_claims_a_grant_route`, so this test covers the signed routes
-/// only.
+/// The claims on the runtime-grant routes are tested in `admission_local/units.rs`, by
+/// `only_code_index_claims_a_grant_route_and_for_every_admission`, so this test covers the signed
+/// routes only.
 #[test]
 fn recorded_callers_signed_routes_are_claimed_by_no_family() {
     let home = Path::new("/nonexistent/gobby-home");
@@ -1327,8 +1327,8 @@ impl RouteFamily<FrontDoorState> for GrantBinder {
 }
 
 /// R7: no family claims a grant route unless it binds the runtime-grant class for that route.
-/// No production family or surface binds it, so none claims one; a family claims a grant route
-/// only on the rows it binds.
+/// In production only the code-index family binds it. A family claims a grant route only on the
+/// rows it binds.
 #[test]
 fn grant_routes_unclaimed_unless_runtime_grant_bound() {
     let home = Path::new("/nonexistent/gobby-home");

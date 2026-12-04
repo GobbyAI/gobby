@@ -6807,6 +6807,9 @@ The exception covers the deletions and the rewrites they required, with no other
 
 <!-- gport:kept found:CIX-1 -->
 - Change to another chunk's file (CIX-1, CIX-1.15): `crates/gdaemon/tests/admission_grant.rs` belongs to A1-RUNTIME. Its test that no production family binds the runtime-grant class now expects the code-index family's three rows, and none from any other family or surface (`only_the_code_index_family_binds_the_grant_class`).
+- Divergence (CIX-1, encoded slash, CIX-1.12): `GET /api/code-index/graph/file/{path}` with a slash spelled `%2F` answers 400 `{"detail": "Invalid request path"}` under Native, because the front door refuses a path that does not round-trip (crates/gdaemon/src/front_door/request_path.rs:139-146). Python decodes the path and serves the file (src/gobby/servers/routes/code_index.py:138). The web client sends plain slashes (web/src/hooks/useCodeGraph.ts:109). Pinned by `code_index_file_read_takes_plain_slashes_only`.
+- Divergence (CIX-1, unreachable hub, CIX-1.14): `POST /api/code-index/invalidate` with an empty `project_id` while the hub is unreachable answers 503 `{"status": "error", "message": "Hub temporarily unavailable"}` natively, because the handler reads the published configuration first. Python answers 400 `{"detail": "project_id is required"}` before it reads the hub (src/gobby/servers/routes/code_index.py:453). Neither writes anything.
+- Divergence (CIX-1, V1, CIX-1.10): on the three runtime-grant routes, the break-glass credential beside a verified agent bearer is admitted as break-glass, so the request must name its project, and any project it names is used. Python reads the agent bearer again (src/gobby/servers/routes/code_index.py:51-63): it uses the bearer's project when none is named, and answers 403 `Project does not match agent capability` for another. Pinned by `code_index_grant_without_bearer_project_requires_project_id`.
 <!-- gport:end found:CIX-1 -->
 
 ### CIX-2

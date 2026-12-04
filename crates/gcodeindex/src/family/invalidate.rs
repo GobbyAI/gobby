@@ -4,15 +4,15 @@ use axum::extract::{FromRequest, Request};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use gobby_code::node::hub::family_invalidate;
-use gobby_core::admission::{json_media_type, json_text};
+use gobby_core::admission::{self, json_media_type, json_text};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
 use gobby_core::family::FamilyContext;
 use gobby_core::grant::deployment_token;
 use gobby_core::postgres_pool::PoolError;
 use serde_json::{Value, json};
 
-use super::detail;
 use super::search::{active_flag, read_hub_identity};
+use super::{detail, grant_project};
 
 pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response {
     match run(context, request).await {
@@ -22,7 +22,9 @@ pub(super) async fn serve(context: &FamilyContext, request: Request) -> Response
 }
 
 async fn run(context: &FamilyContext, request: Request) -> Result<Value, Response> {
-    let project_id = invalidation_project(request_body(request).await?)?;
+    let (parts, body) = request.into_parts();
+    let request = Request::from_parts(parts.clone(), body);
+    let named = invalidation_project(request_body(request).await?)?;
 
     let pool = context.serve_pool().ok_or_else(indexer_unavailable)?;
     let active = gobby_runtime::config::active_state(&pool, &deployment_token(context.home()))
@@ -38,9 +40,9 @@ async fn run(context: &FamilyContext, request: Request) -> Result<Value, Respons
     if !active_flag(&active.document.active_values, "code_index.enabled").map_err(internal)? {
         return Err(indexer_unavailable());
     }
-    if project_id.is_empty() {
-        return Err(detail(StatusCode::BAD_REQUEST, "project_id is required"));
-    }
+    let project_id = grant_project(admission::of(&parts), Some(named))?
+        .filter(|project| !project.is_empty())
+        .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "project_id is required"))?;
 
     let home = context.home().to_path_buf();
     let (project_id, deleted) = tokio::task::spawn_blocking(move || {

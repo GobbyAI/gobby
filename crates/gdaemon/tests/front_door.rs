@@ -2563,16 +2563,34 @@ impl gobby_core::route_family::RouteFamily<FrontDoorState> for CodeIndexMutation
 
 #[tokio::test]
 async fn code_index_mutations_fail_closed_before_grant_binding() {
+    use gobby_core::family::{
+        ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel,
+    };
+    use gobby_daemon::front_door::admission::grant::GrantTable;
+
     let (target, forwarded) =
         common::recording_listener("127.0.0.1:0".parse().expect("loopback")).await;
-    let state = forwarding_state(
-        target,
-        proxy::client(),
-        gobby_core::family::FamilyContext::unconfigured(),
-    );
+    // The production table binds these routes, so an empty one takes its place.
+    let mut extensions = Extensions::new();
+    extensions.insert(GrantTable::default());
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let context = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: None,
+        config,
+        home: Default::default(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    let state = forwarding_state(target, proxy::client(), context);
     let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // Exercise the real refusal with an otherwise callable native handler before
-    // the production family claims grant routes.
+    // Exercise the real refusal with an otherwise callable native handler on routes
+    // no family binds.
     let probe = Box::leak(Box::new(CodeIndexMutationProbe(Arc::clone(&writes))));
     let routes = BTreeMap::from([("code_index_mutation_probe".to_owned(), RouteBackend::Native)]);
     let table = RouteTable::new(&[probe], &routes, &state);

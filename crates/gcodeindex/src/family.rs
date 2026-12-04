@@ -4,7 +4,10 @@ use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{Method, StatusCode, request::Parts};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use gobby_core::admission::{self, Admission, BrowserScope, CallerClass, ObjectScope};
+use gobby_core::admission::grant::{
+    BrokerOperation, GrantRequirement, RequiredCapability, claims_row,
+};
+use gobby_core::admission::{self, Admission, BrowserScope, Caller, CallerClass, ObjectScope};
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::{
     Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -25,6 +28,37 @@ const SYMBOL_PATH: &str = "/api/code-index/graph/symbol";
 const BLAST_PATH: &str = "/api/code-index/graph/blast-radius";
 const SYMBOL_PAIR_PATH: &str = "/api/code-index/graph/path";
 const PRUNE_PATH: &str = "/api/code-index/prune";
+const CLEAR_PATH: &str = "/api/code-index/graph/clear";
+const REBUILD_PATH: &str = "/api/code-index/graph/rebuild";
+const INVALIDATE_PATH: &str = "/api/code-index/invalidate";
+
+/// The runtime-grant routes the family serves, each with the brokered operation it needs.
+static GRANT_ROWS: [GrantRequirement; 3] = [
+    grant_row(CLEAR_PATH, "falkordb", "clear_projection"),
+    grant_row(REBUILD_PATH, "falkordb", "rebuild_projection"),
+    grant_row(INVALIDATE_PATH, "qdrant", "invalidate_projection"),
+];
+
+const fn grant_row(
+    path: &'static str,
+    capability: &'static str,
+    kind: &'static str,
+) -> GrantRequirement {
+    GrantRequirement {
+        method: Method::POST,
+        path,
+        effectful: true,
+        required: RequiredCapability {
+            name: capability,
+            mode: None,
+            operation: Some(BrokerOperation {
+                kind,
+                method: "POST",
+                path,
+            }),
+        },
+    }
+}
 
 /// The caller classes served the reads the web UI makes.
 const READ_CALLERS: &[CallerClass] = &[
@@ -164,33 +198,19 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
                 ),
             )
             .route(
-                "/api/code-index/graph/clear",
-                post(
-                    move |State(state): State<S>, RawQuery(query): RawQuery| async move {
-                        lifecycle::serve(
-                            context(&state),
-                            query.as_deref(),
-                            lifecycle::Action::Clear,
-                        )
-                        .await
-                    },
-                ),
+                CLEAR_PATH,
+                post(move |State(state): State<S>, parts: Parts| async move {
+                    lifecycle::serve(context(&state), &parts, lifecycle::Action::Clear).await
+                }),
             )
             .route(
-                "/api/code-index/graph/rebuild",
-                post(
-                    move |State(state): State<S>, RawQuery(query): RawQuery| async move {
-                        lifecycle::serve(
-                            context(&state),
-                            query.as_deref(),
-                            lifecycle::Action::Rebuild,
-                        )
-                        .await
-                    },
-                ),
+                REBUILD_PATH,
+                post(move |State(state): State<S>, parts: Parts| async move {
+                    lifecycle::serve(context(&state), &parts, lifecycle::Action::Rebuild).await
+                }),
             )
             .route(
-                "/api/code-index/invalidate",
+                INVALIDATE_PATH,
                 post(move |State(state): State<S>, request: Request| async move {
                     invalidate::serve(context(&state), request).await
                 }),
@@ -203,7 +223,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
             )
     }
 
+    fn grant_requirements(&self) -> &'static [GrantRequirement] {
+        &GRANT_ROWS
+    }
+
     fn claims(&self, parts: &Parts) -> bool {
+        if claims_row(parts, &GRANT_ROWS) {
+            return true;
+        }
         let (method, path) = (&parts.method, parts.uri.path());
         let admission = admission::of(parts);
         let served = if is_ui_read(method, path) {
@@ -225,6 +252,24 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for CodeIndexFamily<S> {
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
         Some(&ReadScope)
     }
+}
+
+/// The project a grant route acts on, Python's `_scoped_project_id`: an agent bearer's own,
+/// refusing any other `named` one, and `named` for every other caller.
+fn grant_project(admission: &Admission, named: Option<String>) -> Result<Option<String>, Response> {
+    let Admission::Admitted(Caller::RuntimeGrant(caller)) = admission else {
+        return Ok(named);
+    };
+    let Some(bearer) = caller.bearer_project() else {
+        return Ok(named);
+    };
+    if named.is_some_and(|named| named != bearer) {
+        return Err(detail(
+            StatusCode::FORBIDDEN,
+            "Project does not match agent capability",
+        ));
+    }
+    Ok(Some(bearer.to_owned()))
 }
 
 fn detail(status: StatusCode, message: &str) -> Response {
