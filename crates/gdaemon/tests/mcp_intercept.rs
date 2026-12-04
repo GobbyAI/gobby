@@ -1202,8 +1202,9 @@ async fn only_a_request_meeting_every_interception_condition_is_served_natively(
 async fn mcp_calls_without_native_authority_relay_the_entire_sessions_call() {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use gobby_core::admission::{Admission, AgentClaims, Caller};
+    use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
     use gobby_daemon::front_door::admission::browser::BrowserTestingRegistry;
+    use gobby_daemon::front_door::internal_call::VerifiedCredential;
     use gobby_daemon::mcp::intercept::{Interception, intercept};
 
     let gateway = Gateway::new().await;
@@ -1214,8 +1215,8 @@ async fn mcp_calls_without_native_authority_relay_the_entire_sessions_call() {
             id,
             json!({
                 "server_name": SESSIONS_SERVER,
-                "tool_name": STATUS_LINE_TOOL,
-                "arguments": {"status_line": "synthetic status"},
+                "tool_name": "get_handoff",
+                "arguments": {"failed_attempt_id": "fixture", "reconcile_late_compact": true},
                 "session_id": CALLER_REF,
             }),
         ))
@@ -1254,8 +1255,62 @@ async fn mcp_calls_without_native_authority_relay_the_entire_sessions_call() {
         let (body, effects) = expected(&probe, id, Expect::Relay);
         assert_eq!(answer.status, 200, "request {id}");
         assert_eq!(answer.body, body, "request {id}");
+        assert_eq!(
+            gateway.relayed.lock().unwrap().as_slice(),
+            &[Relayed {
+                method: probe.method.clone(),
+                target: probe.target.clone(),
+                body: Bytes::copy_from_slice(&probe.body),
+            }],
+            "request {id} reaches Python with the original method, target and body"
+        );
         assert_eq!(gateway.effects(), effects, "request {id}");
     }
+
+    // The public POST relays under Python's browser owner. Check the native gateway
+    // boundary independently with the confined admission and credential attached.
+    let confined = call(6).without("authorization").set("cookie", &class_b);
+    let mut request = confined.build();
+    request
+        .extensions_mut()
+        .insert(Admission::Admitted(Caller::BrowserConfined(Confinement {
+            user_id: "fixture-user".into(),
+            project_id: CALLER_PROJECT.into(),
+            session_id: Some(CALLER_SESSION.into()),
+            run_id: Some("4b000000-0000-4000-8000-0000000000cc".into()),
+            expires_at: now + 3600,
+        })));
+    request
+        .extensions_mut()
+        .insert(VerifiedCredential::BrowserConfinedCookie(cookie));
+    let runtime = gateway.context.extension::<NativeRuntime>().unwrap();
+    let headers = request.headers().clone();
+    let Interception::Relay(relayed) = intercept(&runtime, request).await else {
+        panic!("confined authority was intercepted");
+    };
+    assert!(
+        relayed.headers() == &headers,
+        "confined relay headers changed"
+    );
+    assert_eq!(
+        relayed
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        confined.body.as_slice()
+    );
+    assert_eq!(
+        gateway.effects(),
+        Effects {
+            probes: 0,
+            passes: 0,
+            dispatched: 0,
+            relayed: 0
+        }
+    );
 
     // At the interception boundary a caller extension alone cannot authorize
     // native dispatch. The public admission layer rejects a headerless request.
@@ -1269,7 +1324,6 @@ async fn mcp_calls_without_native_authority_relay_the_entire_sessions_call() {
             key_id: "key-1".into(),
         }));
     let headers = request.headers().clone();
-    let runtime = gateway.context.extension::<NativeRuntime>().unwrap();
     let Interception::Relay(relayed) = intercept(&runtime, request).await else {
         panic!("unverified authority was intercepted");
     };

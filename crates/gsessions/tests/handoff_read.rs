@@ -18,7 +18,8 @@ const HANDOFF: Uuid = Uuid::from_u128(0x32000000000040008000000000000012);
 const CHILD: Uuid = Uuid::from_u128(0x32000000000040008000000000000013);
 const SUCCESSOR: Uuid = Uuid::from_u128(0x32000000000040008000000000000014);
 const RUN: Uuid = Uuid::from_u128(0x32000000000040008000000000000015);
-const MARKDOWN: &str = "## Current State\n\nThe fixture is ready.";
+const MARKDOWN: &str = "## Current State\n\nThe fixture is ready.\n\n## Next Steps\n\n1. Resume";
+const CONTENT_HASH: &str = "36ee39ef69c4c2544e1afd80c3c24cc3f8e44434bb99b4a6d00789f7c38138b6";
 const GATE: &str = "context_compact_handoff_result";
 const CONTINUE: &str = "handoff_compact_continue_pending";
 const PENDING: &str = "set_handoff_pending";
@@ -36,8 +37,14 @@ async fn record(pool: &Pool, session_id: Uuid) -> Result<()> {
         .execute(
             "INSERT INTO session_handoffs (id, session_id, current_state, next_steps_json,
              rendered_markdown, content_sha256, authored_at)
-         VALUES ($1, $2, 'The fixture is ready.', '[\"Resume\"]', $3, repeat('a', 64), $4)",
-            &[&HANDOFF, &session_id, &MARKDOWN, &authored_at()],
+         VALUES ($1, $2, 'The fixture is ready.', '[\"Resume\"]', $3, $4, $5)",
+            &[
+                &HANDOFF,
+                &session_id,
+                &MARKDOWN,
+                &CONTENT_HASH,
+                &authored_at(),
+            ],
         )
         .await?;
     Ok(())
@@ -190,6 +197,18 @@ fn agent_end_requires_stored_parent() -> Result<()> {
             .await?;
         assert_eq!(read(SESSION).await?, denied);
         assert_eq!(read(SUCCESSOR).await?, accepted);
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE session_handoffs SET content_sha256 = repeat('a', 64) WHERE id = $1",
+                &[&HANDOFF],
+            )
+            .await?;
+        assert_eq!(
+            read(SUCCESSOR).await?,
+            json!({"success": true, "found": false, "handoff_id": null, "agent_run_id": RUN,
+                "session_id": null, "boundary_kind": "agent_end", "handoff": ""})
+        );
         assert_eq!(state(&pool).await?.1, 1);
         Ok(())
     })

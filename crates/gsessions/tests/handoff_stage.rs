@@ -27,6 +27,7 @@ struct Hosts {
     refuse_revive: bool,
     web_queued: Option<bool>,
     web_dispatch_failure: bool,
+    web_dispatch_refusal: Option<Value>,
     web_dispatches: Mutex<Vec<(Uuid, Uuid, String, Uuid)>>,
 }
 
@@ -96,6 +97,9 @@ impl HandoffStageHost for Hosts {
             if self.web_dispatch_failure {
                 return Err("fixture dispatch failed".into());
             }
+            if let Some(refusal) = &self.web_dispatch_refusal {
+                return Ok(refusal.clone());
+            }
             Ok(json!({"compacted": true, "queued": self.web_queued.expect("registry")}))
         })
     }
@@ -153,7 +157,7 @@ fn stage_gates_match_python_in_order() -> Result<()> {
             (
                 Some(unknown),
                 json!({"success": false, "error_code": "session_not_found",
-                "error": format!("Session {unknown} not found")}),
+                "error": format!("Session {unknown} not found: Session '{unknown}' not found")}),
             ),
             (
                 Some(SESSION),
@@ -367,6 +371,31 @@ fn staging_refuses_during_both_stop_guards() -> Result<()> {
         expected["reused_attempt"] = json!(true);
         assert_eq!(repeated, expected);
         assert_eq!(snapshot(&pool).await?, before_reuse);
+
+        for (host, code, reason) in [
+            (
+                Hosts {
+                    target_missing: true,
+                    ..Hosts::default()
+                },
+                "terminal_target_unavailable",
+                "fixture has no terminal pane",
+            ),
+            (
+                Hosts {
+                    target_dead: true,
+                    ..Hosts::default()
+                },
+                "terminal_target_not_live",
+                "native target fixture-pane is not live",
+            ),
+        ] {
+            assert_eq!(
+                stage(&pool, Some(SESSION), payload(), &host).await,
+                json!({"compacted": false, "error_code": code, "reason": reason})
+            );
+            assert_eq!(snapshot(&pool).await?, before_reuse);
+        }
         Ok(())
     })
 }
@@ -391,6 +420,27 @@ fn web_chat_owner_binding_is_cut_scoped() -> Result<()> {
         };
         let mut expected = before;
         expected["records"] = json!(1);
+        expected["variables"]["failed_handoff_attempt"] = json!({
+            "attempt_id": failed_attempt, "handoff_record_id": failed_record,
+            "delivery_state": "failed_not_deliverable", "found_work": []
+        });
+        assert_eq!(snapshot(&pool).await?, expected);
+
+        let refusal = json!({"compacted": false, "reason": "fixture compact refused"});
+        let refused = Hosts {
+            web_queued: Some(false),
+            web_dispatch_refusal: Some(refusal.clone()),
+            ..Hosts::default()
+        };
+        assert_eq!(
+            stage(&pool, Some(SESSION), payload(), &refused).await,
+            refusal
+        );
+        let dispatches = refused.web_dispatches.into_inner().expect("dispatch calls");
+        let [(_, _, failed_attempt, failed_record)] = dispatches.as_slice() else {
+            anyhow::bail!("expected one refused dispatch: {dispatches:?}");
+        };
+        expected["records"] = json!(2);
         expected["variables"]["failed_handoff_attempt"] = json!({
             "attempt_id": failed_attempt, "handoff_record_id": failed_record,
             "delivery_state": "failed_not_deliverable", "found_work": []
