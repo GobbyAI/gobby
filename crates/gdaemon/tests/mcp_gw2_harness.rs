@@ -283,7 +283,7 @@ fn call_tool(harness: &GatewayHarness, mcp: &str, arguments: Value) -> Value {
 
 /// Creates the rule `name` from `definition` through the backend's rules routes, tagged
 /// with the tag every session's rule selection includes.
-fn create_rule(harness: &GatewayHarness, name: &str, definition: Value) {
+pub(crate) fn create_rule(harness: &GatewayHarness, name: &str, definition: Value) {
     let authorization = json!({"Authorization": format!("Bearer {}", harness.operator_key())});
     let (status, body) = harness.request(
         "POST",

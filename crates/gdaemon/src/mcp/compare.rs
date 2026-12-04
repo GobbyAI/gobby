@@ -301,7 +301,7 @@ impl CompareBackend {
                 && answer.get("content").is_some_and(Value::is_array)
                 && answer.get("error_code").is_none()
             {
-                McpAnswer::ToolResult(answer)
+                McpAnswer::ToolResult(proxy_backend::legacy_tool_result(answer))
             } else {
                 McpAnswer::Shaped(answer)
             },

@@ -8,6 +8,8 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(unix)]
+mod admin_lifecycle;
 mod fixture_database;
 
 #[path = "fixtures/host_process.rs"]
@@ -119,8 +121,14 @@ mod mcp_gateway;
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 
+#[path = "mcp_gw2_agent.rs"]
+mod mcp_gw2_agent;
+
 #[path = "mcp_gw2_harness.rs"]
 mod mcp_gw2_harness;
+
+#[path = "mcp_gw2_replay.rs"]
+mod mcp_gw2_replay;
 
 #[path = "mcp_gw2_stdio.rs"]
 mod mcp_gw2_stdio;
@@ -267,3 +275,6 @@ mod ws_envelope_golden;
 
 #[path = "ws_golden_proxy.rs"]
 mod ws_golden_proxy;
+
+#[path = "write_fence_scan.rs"]
+mod write_fence_scan;

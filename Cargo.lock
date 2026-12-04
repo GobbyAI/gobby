@@ -2551,6 +2551,7 @@ dependencies = [
  "deadpool-postgres",
  "dirs",
  "fancy-regex",
+ "form_urlencoded",
  "futures-util",
  "gobby-core",
  "gobby-projects",
@@ -2666,10 +2667,16 @@ dependencies = [
  "futures-util",
  "gobby-core",
  "http-body-util",
+ "icu_casemap",
+ "icu_locale_core",
+ "icu_normalizer",
+ "icu_properties",
  "log",
+ "num-bigint",
  "openssl",
  "postgres",
  "rand 0.8.6",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -2679,6 +2686,7 @@ dependencies = [
  "tower-service",
  "url",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]

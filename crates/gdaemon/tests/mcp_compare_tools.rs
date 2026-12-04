@@ -192,19 +192,23 @@ impl WorkerChannel for Worker {
     }
 }
 
-async fn endpoint_call(State(trace): State<Arc<Trace>>, bytes: Bytes) -> Response {
+async fn endpoint_call(
+    State(trace): State<Arc<Trace>>,
+    bytes: Bytes,
+    tool_result: Option<Value>,
+) -> Response {
     let request: Value = serde_json::from_slice(&bytes).unwrap();
     trace.push("endpoint", request.clone());
     // Python's request principal reads an API key as the operator.
-    let result = if request["tool_name"] == PRINCIPAL {
-        json!({"principal": "operator"})
-    } else {
-        json!({"ok": "python answer"})
+    let (result_type, result) = match tool_result {
+        Some(result) => ("call_tool_result", result),
+        None if request["tool_name"] == PRINCIPAL => ("dict", json!({"principal": "operator"})),
+        None => ("dict", json!({"ok": "python answer"})),
     };
     json_response(
         200,
         &json!({
-            "compat": 1, "dispatched": true, "outcome_class": "executed", "result_type": "dict",
+            "compat": 1, "dispatched": true, "outcome_class": "executed", "result_type": result_type,
             "server_name": request["server_name"], "tool_name": request["tool_name"],
             "arguments": request["arguments"], "effective_session_id": CALLER_SESSION,
             "project_id": CALLER_PROJECT, "result": result,
@@ -373,19 +377,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        Self::built(false, false).await
+        Self::built(false, false, None).await
     }
 
     async fn with_hanging_native(hangs: bool) -> Self {
-        Self::built(hangs, false).await
+        Self::built(hangs, false, None).await
     }
 
     /// The fixture with [`PRINCIPAL`] registered and compared too.
     async fn with_principal_tool() -> Self {
-        Self::built(false, true).await
+        Self::built(false, true, None).await
     }
 
-    async fn built(hangs: bool, principal: bool) -> Self {
+    async fn built(hangs: bool, principal: bool, tool_result: Option<Value>) -> Self {
         let trace = Arc::new(Trace(Mutex::default(), hangs));
         let registry =
             ToolRegistry::new(vec![Box::new(Family(Arc::clone(&trace), principal))]).unwrap();
@@ -398,7 +402,10 @@ impl Fixture {
         let server_list = Arc::clone(&python_list);
         // One stand-in serves the endpoint and Python's own routes; the door relays to it.
         let router = Router::new()
-            .route(COMPAT_CALL_PATH, post(endpoint_call))
+            .route(
+                COMPAT_CALL_PATH,
+                post(move |state, bytes| endpoint_call(state, bytes, tool_result.clone())),
+            )
             .route(
                 "/api/internal/mcp-compat/tools/context",
                 post(endpoint_context),
@@ -731,6 +738,33 @@ async fn read_compares_the_decided_call_and_completes_the_python_answer_once() {
         Some("MCP HTTP gobby:call_tool")
     );
     assert_eq!(record.outcome, Outcome::Diff);
+}
+
+#[tokio::test]
+async fn compare_mcp_shapes_the_legacy_tool_result_after_completion() {
+    let tool_result = json!({
+        "content": [{"type": "text", "text": "fixture", "annotations": null, "_meta": null}],
+        "isError": false,
+        "resultType": "complete",
+    });
+    let fixture = Fixture::built(false, false, Some(tool_result.clone())).await;
+    let answer = fixture
+        .mcp(
+            "call_tool",
+            json!({"tool_name": READ, "arguments": {"sample": "original"}}),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        json!({"content": [{"type": "text", "text": "fixture"}], "isError": false}),
+    );
+    let events = fixture.trace.take();
+    let completed = events
+        .iter()
+        .find(|(name, _)| *name == "complete")
+        .map(|(_, result)| result);
+    assert_eq!(completed, Some(&tool_result));
+    assert_eq!(fixture.wait_for_record().await.outcome, Outcome::Diff);
 }
 
 #[tokio::test]

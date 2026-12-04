@@ -17,7 +17,7 @@ from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -144,6 +144,9 @@ async def test_marked_worker_binds_the_lease_and_front_door_secret_by_ready(
 
     monkeypatch.setattr("gobby.worker.facade.runner_create_factory", factory)
     monkeypatch.setattr("gobby.worker.stop.arm_stop", recording_arm)
+    # Closing the channel past READY runs the worker's stop. In process, the shutdown sequence
+    # would reap pytest's own children, so it is a no-op here.
+    monkeypatch.setattr("gobby.worker.stop._shutdown_runner", AsyncMock(name="shutdown_runner"))
     monkeypatch.setattr("gobby.runner_backend._front_door_secret", FRONT_DOOR_SECRET)
     monkeypatch.setattr(
         "gobby.runtime_grants.lease_view.psycopg.connect", lambda *_a, **_kw: _Connection()
@@ -155,7 +158,9 @@ async def test_marked_worker_binds_the_lease_and_front_door_secret_by_ready(
     serve = asyncio.create_task(
         run_gobby(
             config_path=config_path,
-            worker=WorkerBoot(channel_fd=child.detach(), credential=CREDENTIAL),
+            worker=WorkerBoot(
+                channel_fd=child.detach(), fencing_epoch=FENCING_EPOCH, credential=CREDENTIAL
+            ),
         )
     )
     try:

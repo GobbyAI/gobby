@@ -10,6 +10,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until};
 
 use super::recovery::driver::RecoveryDriver;
 use super::worker_channel::WorkerLink;
@@ -53,6 +54,30 @@ pub struct Retire {
     pub generation: u64,
 }
 
+/// One exchange generation's stop fence. Once set, the driver writes no further frame for
+/// that generation and every later call is refused; the next generation gets a fresh flag.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Lifts the fence after a stop that never committed, so the live generation serves again.
+    pub(crate) fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Whether `retire` names the attached generation. A Retire from a replaced generation is
 /// stale and never touches its successor.
 pub fn retire_applies(retire: Retire, attached: Option<u64>) -> bool {
@@ -83,6 +108,10 @@ pub enum ExchangeError {
     /// The exchange is draining, closed or retired, and the request had not begun. Nothing was
     /// sent.
     Closed,
+    /// The generation's stop fence was up when the request would have dispatched. Nothing was
+    /// sent. Unlike `Closed` it may pass: an unhanded release lifts the fence, while a
+    /// committed stop goes on to close admission.
+    Fenced,
     /// A `periodic.start`'s iteration budget, or an invoke's `not_after`, was spent when its
     /// frame would have been written. Nothing was sent.
     Expired,
@@ -170,8 +199,23 @@ fn read(state: &SharedState) -> ExchangeState {
     *state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Sets the exchange to `next`. Retired is terminal: a task's poll can outlive the abort that
+/// abandoned its generation, and its later writes must not undo the abandon.
 fn write(state: &SharedState, next: ExchangeState) {
-    *state.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if *state != ExchangeState::Retired {
+        *state = next;
+    }
+}
+
+/// Moves the exchange from `from` to `to` under one lock. Returns whether it moved.
+fn advance(state: &SharedState, from: ExchangeState, to: ExchangeState) -> bool {
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let moved = *state == from;
+    if moved {
+        *state = to;
+    }
+    moved
 }
 
 /// Marks the exchange retired. Returns whether this call did it, so the generation's one
@@ -232,10 +276,12 @@ impl<C: WorkerChannel + Send + 'static> ExchangeClient<C> {
     }
 }
 
-/// The periodic driver's view of an exchange outcome. A raised periodic op is ambiguous.
+/// The periodic driver's view of an exchange outcome. A raised periodic op is ambiguous. A
+/// fenced request is retried as a full queue is: an unhanded release serves it again, and a
+/// committed stop closes admission or detaches the generation, which ends the retry.
 fn port_error(error: ExchangeError) -> PortError {
     match error {
-        ExchangeError::Busy => PortError::Busy,
+        ExchangeError::Busy | ExchangeError::Fenced => PortError::Busy,
         ExchangeError::Closed => PortError::Closed,
         ExchangeError::Expired => PortError::Expired,
         ExchangeError::Unsendable(reason) => PortError::Refused(reason),
@@ -330,6 +376,7 @@ fn classify(error: WorkerCallError, periodic: bool) -> (ExchangeError, bool) {
             (ExchangeError::Unknown, true)
         }
         WorkerCallError::OpFailed(body) => (ExchangeError::OpFailed(body), periodic),
+        WorkerCallError::Fenced(_) => (ExchangeError::Closed, false),
         WorkerCallError::Refused(body) => (ExchangeError::Refused(body), false),
         WorkerCallError::RequestTooLarge { .. } => (
             ExchangeError::Unsendable("request_too_large".to_owned()),
@@ -348,9 +395,13 @@ enum Control {
     Run,
     /// The worker is stopping: admit nothing more, keep the link.
     Stop,
-    Drain,
+    /// Drain, with the in-flight request cut no later than the stop's cut when one is given.
+    Drain(Option<Instant>),
     LeaseLost,
 }
+
+/// How long `drain_by` waits for the task past its cut before it aborts it.
+const DRAIN_JOIN_SLACK: Duration = Duration::from_millis(250);
 
 /// How the in-flight request ended.
 enum Flight {
@@ -369,12 +420,19 @@ struct Core<C> {
     control: watch::Receiver<Control>,
     state: SharedState,
     retire: mpsc::UnboundedSender<Retire>,
+    /// The generation's stop fence, checked at each dispatch.
+    fence: StopFlag,
 }
 
 impl<C> Core<C> {
     /// Closes admission at `next` and answers every unbegun request `Closed`.
     fn close_admission(&mut self, next: ExchangeState) {
         write(&self.state, next);
+        self.close_queue();
+    }
+
+    /// Closes the queue and answers every unbegun request `Closed`.
+    fn close_queue(&mut self) {
         self.queue.close();
         while let Ok(item) = self.queue.try_recv() {
             // An unbegun item's reply answers `Closed` as it drops.
@@ -424,11 +482,15 @@ impl<C> Core<C> {
                     let mode = *self.control.borrow_and_update();
                     match mode {
                         Control::LeaseLost => return Flight::LeaseLost,
-                        Control::Drain => {
-                            if read(&self.state) == ExchangeState::Open {
-                                self.close_admission(ExchangeState::Draining);
+                        Control::Drain(by) => {
+                            if advance(&self.state, ExchangeState::Open, ExchangeState::Draining)
+                            {
+                                self.close_queue();
                             }
                             cut = cut.min(Instant::now() + DRAIN_BOUND);
+                            if let Some(by) = by {
+                                cut = cut.min(by);
+                            }
                         }
                         Control::Stop => self.stop_admission(),
                         Control::Run => {}
@@ -451,7 +513,7 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
         let mut clients_gone = false;
         loop {
             match self.core.observe() {
-                Control::Drain => {
+                Control::Drain(_) => {
                     self.core.close_admission(ExchangeState::Closed);
                     return ExchangeState::Closed;
                 }
@@ -491,6 +553,12 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
         } = self;
         let Item { request, reply } = item;
         let reply = reply.begin()?;
+        // A fenced generation writes no frame: each request dispatched after the stop's `begin`
+        // is answered `Fenced`. Admission stays as it is, so an unhanded release serves again.
+        if core.fence.is_set() {
+            let _ = reply.send(Err(ExchangeError::Fenced));
+            return None;
+        }
         // The budget check and the frame's write share this instant, with no await between.
         let dispatched_at = Instant::now();
         let periodic = matches!(request, Request::Periodic(_));
@@ -543,8 +611,7 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
         };
         let end = if ambiguous {
             Some(core.retire_generation())
-        } else if read(&core.state) == ExchangeState::Draining {
-            write(&core.state, ExchangeState::Closed);
+        } else if advance(&core.state, ExchangeState::Draining, ExchangeState::Closed) {
             Some(ExchangeState::Closed)
         } else {
             None
@@ -571,6 +638,17 @@ impl ExchangeDriver {
         session: WorkerSession,
         retire: mpsc::UnboundedSender<Retire>,
     ) -> (Self, ExchangeClient<C>) {
+        Self::spawn_fenced(channel, session, retire, StopFlag::new())
+    }
+
+    /// As [`ExchangeDriver::spawn`], over `fence`: once `fence` is set, the task writes no
+    /// further frame and answers each later request `Closed`.
+    pub fn spawn_fenced<C: WorkerChannel + Send + 'static>(
+        channel: C,
+        session: WorkerSession,
+        retire: mpsc::UnboundedSender<Retire>,
+        fence: StopFlag,
+    ) -> (Self, ExchangeClient<C>) {
         let generation = session.generation();
         let state: SharedState = Arc::new(Mutex::new(ExchangeState::Open));
         let (queue, requests) = mpsc::channel(QUEUE_DEPTH);
@@ -584,6 +662,7 @@ impl ExchangeDriver {
                 control: controls,
                 state: Arc::clone(&state),
                 retire: retire.clone(),
+                fence,
             },
         };
         let task = tokio::spawn(task.run());
@@ -632,38 +711,60 @@ impl ExchangeDriver {
     /// to the earlier of its deadline and [`DRAIN_BOUND`], and joins the driver task. Returns
     /// the final state: `Closed`, or `Retired` when the in-flight request was cut.
     pub async fn drain(mut self) -> ExchangeState {
+        self.begin_drain(None);
+        self.join_by(None).await
+    }
+
+    /// As [`ExchangeDriver::drain`], with the in-flight request cut at the earlier of its own
+    /// deadline and `cut`. The task is awaited until `cut + 250 ms`, then aborted and abandoned
+    /// (see [`ExchangeDriver::join_by`]).
+    pub async fn drain_by(mut self, cut: Instant) -> ExchangeState {
+        self.begin_drain(Some(cut));
+        self.join_by(Some(cut + DRAIN_JOIN_SLACK)).await
+    }
+
+    /// Joins the driver task, until `by` when one is given. At `by` the task is aborted and the
+    /// generation is abandoned in the same poll, with no further await. The handle stays in
+    /// `self.task` while it is awaited, so a caller that drops the stop first aborts and
+    /// abandons through `Drop` even when the task blocks inside a poll and cannot see the
+    /// closed control sender.
+    async fn join_by(&mut self, by: Option<Instant>) -> ExchangeState {
+        let Some(task) = self.task.as_mut() else {
+            return self.state();
+        };
+        let joined = match by {
+            Some(by) => tokio::time::timeout_at(by, task).await.ok(),
+            None => Some(task.await),
+        };
+        let task = self.task.take();
+        match joined {
+            Some(Ok(end)) => end,
+            Some(Err(_)) => self.abandon(),
+            None => {
+                if let Some(task) = task {
+                    task.abort();
+                }
+                self.abandon()
+            }
+        }
+    }
+
+    /// Moves a running driver to drain; a drain or lease loss already sent stays.
+    fn begin_drain(&self, by: Option<Instant>) {
         self.control.send_if_modified(|mode| {
             let running = matches!(*mode, Control::Run | Control::Stop);
             if running {
-                *mode = Control::Drain;
+                *mode = Control::Drain(by);
             }
             running
         });
-        let Some(task) = self.task.take() else {
-            return self.state();
-        };
-        match task.await {
-            Ok(end) => end,
-            Err(_) => self.abandon(),
-        }
     }
 
     /// Retires the generation: answers every unbegun request `Closed`, aborts the in-flight
     /// request, sends one [`Retire`] and joins the driver task within [`LEASE_LOSS_BOUND`].
     pub async fn lease_lost(mut self) -> ExchangeState {
         self.control.send_replace(Control::LeaseLost);
-        let Some(mut task) = self.task.take() else {
-            return self.state();
-        };
-        match timeout(LEASE_LOSS_BOUND, &mut task).await {
-            Ok(Ok(end)) => end,
-            Ok(Err(_)) => self.abandon(),
-            Err(_) => {
-                task.abort();
-                let _ = task.await;
-                self.abandon()
-            }
-        }
+        self.join_by(Some(Instant::now() + LEASE_LOSS_BOUND)).await
     }
 
     /// Marks a driver task that died or was aborted retired, and sends its one [`Retire`]
