@@ -77,22 +77,23 @@ pub(super) fn descendants(
     found
 }
 
-/// The start time in a `/proc/<pid>/stat` text, given the `/proc/stat` text that holds
-/// the boot time and the number of clock ticks per second.
+/// The boot time in a `/proc/stat` text, in seconds since the Unix epoch.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn linux_start_time(
-    stat: &str,
-    system_stat: &str,
-    ticks_per_second: u32,
-) -> Option<f64> {
-    let (_, fields) = stat.rsplit_once(')')?;
-    let ticks: f64 = fields.split_whitespace().nth(19)?.parse().ok()?;
-    let boot: f64 = system_stat
+pub(super) fn linux_boot_time(system_stat: &str) -> Option<f64> {
+    system_stat
         .lines()
         .find_map(|line| line.strip_prefix("btime "))?
         .trim()
         .parse()
-        .ok()?;
+        .ok()
+}
+
+/// The start time in a `/proc/<pid>/stat` text, given the boot time in seconds since the
+/// Unix epoch and the number of clock ticks per second.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn linux_start_time(stat: &str, boot: f64, ticks_per_second: u32) -> Option<f64> {
+    let (_, fields) = stat.rsplit_once(')')?;
+    let ticks: f64 = fields.split_whitespace().nth(19)?.parse().ok()?;
     Some(boot + ticks / f64::from(ticks_per_second))
 }
 

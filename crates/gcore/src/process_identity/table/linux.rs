@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use crate::process_identity::{parse_cmdline, parse_stat};
 
@@ -13,12 +14,27 @@ fn stat(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// The boot time as this process first read it, in seconds since the Unix epoch.
+///
+/// The kernel derives it from the wall clock, so after a clock step it reads differently.
+/// One value for every reading keeps the start time of a running process the same.
+fn boot_time() -> Option<f64> {
+    static BOOT_TIME: OnceLock<f64> = OnceLock::new();
+
+    if let Some(boot) = BOOT_TIME.get() {
+        return Some(*boot);
+    }
+    let boot = super::linux_boot_time(&fs::read_to_string("/proc/stat").ok()?)?;
+    // Another thread may have kept its reading first. Then that one counts.
+    Some(*BOOT_TIME.get_or_init(|| boot))
+}
+
 pub(super) fn start_time(pid: u32) -> Option<f64> {
     // SAFETY: sysconf takes no pointer and changes nothing.
     let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     super::linux_start_time(
         &stat(pid)?,
-        &fs::read_to_string("/proc/stat").ok()?,
+        boot_time()?,
         u32::try_from(ticks_per_second).ok()?,
     )
 }

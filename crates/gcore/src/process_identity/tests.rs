@@ -434,21 +434,29 @@ fn descendants_of_a_cycle_end() {
 }
 
 /// psutil 6.1.1 `_pslinux.py:1785-1801` and `:1956-1964`: the start ticks are the 20th
-/// field after the name's last parenthesis, counted from the `btime` in `/proc/stat`.
+/// field after the name's last parenthesis, counted from the boot time.
 #[test]
 fn linux_start_time_is_ticks_after_boot() {
     let stat = "4242 (my (droid) x) S 77 4242 4242 0 -1 4194560 \
                 10 11 12 13 14 15 16 17 20 0 1 0 8901234 23 24";
-    let system = "cpu  1 2 3\nctxt 5\nbtime 1700000000\nprocesses 9\n";
+    let boot = 1_700_000_000.0;
 
-    let started = table::linux_start_time(stat, system, 100);
+    let started = table::linux_start_time(stat, boot, 100);
 
     assert!(
         started.is_some_and(|started| (started - 1_700_089_012.34).abs() < 0.001),
         "{started:?}"
     );
-    assert_eq!(table::linux_start_time("4242 (x) S 77", system, 100), None);
-    assert_eq!(table::linux_start_time(stat, "cpu  1 2 3\n", 100), None);
+    assert_eq!(table::linux_start_time("4242 (x) S 77", boot, 100), None);
+}
+
+/// psutil 6.1.1 `_pslinux.py:1631-1641`: the boot time is the `btime` in `/proc/stat`.
+#[test]
+fn linux_boot_time_is_btime_in_system_stat() {
+    let system = "cpu  1 2 3\nctxt 5\nbtime 1700000000\nprocesses 9\n";
+
+    assert_eq!(table::linux_boot_time(system), Some(1_700_000_000.0));
+    assert_eq!(table::linux_boot_time("cpu  1 2 3\n"), None);
 }
 
 /// The value is 2024-01-01T00:00:00.5Z, 13,348,540,800.5 s after 1601.
