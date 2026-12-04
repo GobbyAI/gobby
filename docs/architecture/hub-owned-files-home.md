@@ -34,7 +34,7 @@ Remote bootstrap has no `files_home`. The owner origin is `hub_daemon_url`;
 `daemon_url` identifies the current process. Remote file access uses the
 owner's HTTP routes rather than a second canonical local copy.
 
-## Tree and routes after the attachment cut
+## Current tree and routes
 
 ```text
 <files_home>/
@@ -51,8 +51,9 @@ owner's HTTP routes rather than a second canonical local copy.
 and identity creation does not register it in `project_checkouts`.
 
 `read_user_profile_content()` reads `<files_home>/USER.md` on the owner.
-A remote caller uses `/api/hub/user`. An absent profile returns empty
-content. Chat attachment limits, upload, download, and deletion use
+The canonical profile route is `/api/hub/user`. Python's remote read still
+uses `/api/files/user-md`. An absent profile returns empty content. Chat
+attachment limits, upload, download, and deletion use
 `/api/hub/chat/attachments`. Attachment storage uses the project and
 attachment identifiers under the configured files home. Shared hub forwarding
 preserves authentication, streaming, response handling, and proxy-loop protection.
