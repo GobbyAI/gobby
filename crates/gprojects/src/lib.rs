@@ -4,6 +4,7 @@ pub mod admission_endpoint;
 pub mod attachments;
 pub mod files_owner;
 pub mod inventory;
+pub mod migration;
 pub mod node_admission;
 mod scope;
 pub mod services;

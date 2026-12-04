@@ -11,6 +11,9 @@ mod attachment_content_delete;
 mod attachment_upload;
 #[path = "family.rs"]
 mod family;
+#[cfg(unix)]
+#[path = "files_migration.rs"]
+mod files_migration;
 #[path = "node_admission.rs"]
 mod node_admission;
 #[path = "user_document.rs"]
