@@ -26,16 +26,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
-from gobby.workflows.sync_rules import sync_bundled_rules
-from gobby.workflows.sync_variables import sync_bundled_variables
+from gobby.workflows.sync_rules import get_bundled_rules_path, sync_bundled_rules
+from gobby.workflows.sync_variables import get_bundled_variables_path, sync_bundled_variables
 
 request = json.load(sys.stdin)
 db = PostgresHubDatabase(request['url'])
 try:
     if request['files'] is None:
-        workflows = Path('src/gobby/install/shared/workflows')
-        result = {'rules': sync_bundled_rules(db, workflows / 'rules'),
-                  'variables': sync_bundled_variables(db, workflows / 'variables')}
+        result = {'rules': sync_bundled_rules(db, get_bundled_rules_path()),
+                  'variables': sync_bundled_variables(db, get_bundled_variables_path())}
     else:
         with TemporaryDirectory() as directory:
             root = Path(directory)
