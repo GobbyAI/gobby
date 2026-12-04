@@ -212,6 +212,9 @@ mod startup_readiness_config;
 #[cfg(unix)]
 mod startup_sequence;
 
+#[path = "tpl_retention.rs"]
+mod tpl_retention;
+
 #[path = "waivers.rs"]
 mod waivers;
 
