@@ -15,12 +15,12 @@
 use std::sync::Arc;
 
 use gobby_core::json::{COMPACT, Json, dumps};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_outcomes::{ToolOutcomeStatus, classify_raw_tool_result};
 use gobby_core::tool_results::config::resolve;
 use gobby_core::tool_results::envelope::{
-    OffloadDecision, ResultForm, build_envelope, decide, too_large_envelope,
+    IntentMatch, OffloadDecision, ResultForm, build_envelope, decide, too_large_envelope,
 };
 use gobby_core::tool_results::store::{
     SaveRequest, StoreError, bounded_intent, intent_matches, read_config, save,
@@ -112,12 +112,23 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
         }
     }
 
+    /// The chunks of the stored result that match `intent`, best first.
+    async fn matches(
+        &self,
+        result_id: &str,
+        intent: &str,
+        limit: usize,
+    ) -> Result<Vec<IntentMatch>, StoreError> {
+        let client = self.pool.get().await.map_err(TransactionError::from)?;
+        intent_matches(&**client, result_id, intent, limit).await
+    }
+
     /// The envelope that replaces `input`'s successful result, or `None` when it stays
     /// inline: `_maybe_offload_sync` after its classification, storing in the scope's
     /// dispatch project and session.
     async fn offload(&self, input: &CompletionInput<'_>) -> Option<Value> {
         let (server, tool) = (input.fin.server.as_str(), input.fin.tool.as_str());
-        let mut client = match self.pool.get().await {
+        let client = match self.pool.get().await {
             Ok(client) => client,
             Err(error) => {
                 tracing::warn!(%server, %tool, %error, "offload store unreachable; result inline");
@@ -131,6 +142,8 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                 return None;
             }
         };
+        // The save checks out its own connection, so this one goes back first.
+        drop(client);
         let result = Json::from(&input.result);
         let envelope = match decide(&cfg, server, tool, &result, input.form, false) {
             OffloadDecision::Inline => return None,
@@ -152,24 +165,20 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                             total_chars: total,
                             chunk_chars: cfg.chunk_chars,
                         };
-                        save(&mut **client, &request).await
+                        save(&self.pool, &request).await
                     }
                     None => Err(StoreError::EmptyProject),
                 };
                 match saved {
                     Ok(stored) => {
                         let matches = match bounded_intent(input.intent) {
-                            Some(intent) => intent_matches(
-                                &**client,
-                                &stored.result_id,
-                                &intent,
-                                cfg.intent_match_limit,
-                            )
-                            .await
-                            .inspect_err(|error| {
-                                tracing::warn!(%server, %tool, %error, "intent search failed");
-                            })
-                            .ok(),
+                            Some(intent) => self
+                                .matches(&stored.result_id, &intent, cfg.intent_match_limit)
+                                .await
+                                .inspect_err(|error| {
+                                    tracing::warn!(%server, %tool, %error, "intent search failed");
+                                })
+                                .ok(),
                             None => None,
                         };
                         build_envelope(
