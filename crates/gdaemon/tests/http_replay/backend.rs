@@ -149,6 +149,8 @@ pub struct AgentBearer {
     pub authority: Arc<dyn AgentAuthority>,
     /// The `authorization` header value.
     pub bearer: String,
+    /// The identity headers the recorder sent beside the bearer, naming its claims.
+    pub identity: Vec<(&'static str, String)>,
 }
 
 /// The bearer credential an HTTP case sent through a door carries. A door that proxies the

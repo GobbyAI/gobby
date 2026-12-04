@@ -412,6 +412,7 @@ async fn each_class_reaches_the_endpoint_with_its_credential_the_proof_and_no_cl
                 session_id: Some(SESSION.into()),
                 project_id: Some(PROJECT.into()),
                 dispatch_project_id: Some(PROJECT.into()),
+                server_resolution: None,
             }),
             vec![Received {
                 method: "POST".into(),

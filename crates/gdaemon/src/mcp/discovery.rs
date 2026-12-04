@@ -178,7 +178,7 @@ async fn caller(call: &Call<'_>, parameters: &Map<String, Value>) -> Option<Call
 }
 
 /// A Native tool's entry in a list: its name and Python's brief of it.
-fn entry(tool: &RegisteredTool) -> Value {
+pub(super) fn entry(tool: &RegisteredTool) -> Value {
     json!({
         "name": tool.name(),
         "brief": brief(tool.description(), tool.brief(), tool.input_schema()),
@@ -186,7 +186,7 @@ fn entry(tool: &RegisteredTool) -> Value {
 }
 
 /// A Native tool's schema as Python's internal registry gives it.
-fn schema(tool: &RegisteredTool) -> Value {
+pub(super) fn schema(tool: &RegisteredTool) -> Value {
     let mut described = json!({
         "name": tool.name(),
         "description": tool.description(),
