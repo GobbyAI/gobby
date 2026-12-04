@@ -425,20 +425,52 @@ mod tests {
         }
     }
 
-    /// Python's `_parse_front_door` (`src/gobby/config/bootstrap.py:309-325`) takes any block on
+    /// A host that `is_loopback_host` accepts is stored as the text that was classified, with
+    /// whitespace and either bracket stripped, as Python's `bootstrap_from_mapping` stores it
+    /// (`src/gobby/config/bootstrap.py:244`, `:299-308`). A resolver could answer the raw text
+    /// with another address. The spellings are those of
+    /// `test_direct_backend_binds_the_loopback_host_it_classified`
+    /// (`tests/test_runner_backend.py:76-114`). Every answer is Python 3.14.3's for the same YAML.
+    #[test]
+    fn loopback_bind_host_is_stored_as_it_was_classified() {
+        let python = [
+            (r#""[::1]""#, "::1"),
+            (r#""[127.0.0.1""#, "127.0.0.1"),
+            (r#""127.0.0.1]""#, "127.0.0.1"),
+            (r#""\x1c127.0.0.1\x1f""#, "127.0.0.1"),
+            (r#"" localhost ""#, "localhost"),
+        ]
+        .map(|(yaml, host)| (yaml, Ok((host.to_owned(), true, true))));
+        let native = python.clone().map(|(yaml, _)| (yaml, loaded(yaml, "")));
+        assert_eq!(native, python);
+    }
+
+    /// Python's `bootstrap_from_mapping` (`src/gobby/config/bootstrap.py:244`) stores a host that
+    /// `is_loopback_host` refuses as the file has it. Brackets hold an address, so `[localhost]`
+    /// is not loopback. This passes while every host is stored as written; stripping whitespace
+    /// or brackets from a host that is not loopback turns it red.
+    #[test]
+    fn bind_host_that_is_not_loopback_is_stored_as_written() {
+        let stored = loaded(
+            r#"" [localhost] ""#,
+            "front_door:\n  tls:\n    mode: self-signed\n",
+        );
+        assert_eq!(stored, Ok((" [localhost] ".to_owned(), true, false)));
+    }
+
+    /// Python's `_parse_front_door` (`src/gobby/config/bootstrap.py:316-332`) takes any block on
     /// a host that `is_loopback_host` accepts: the front door may serve plaintext, and it may be
-    /// disabled. `bind_host` keeps the text of the file. Every answer is Python 3.14.3's
-    /// `bootstrap_from_mapping` for the same YAML.
+    /// disabled. Every answer is Python 3.14.3's `bootstrap_from_mapping` for the same YAML.
     #[test]
     fn bind_host_takes_a_plaintext_or_disabled_front_door_where_python_reads_loopback() {
         let loopback = [
-            (r#""::1%lo0""#, "::1%lo0"),
-            (r#""[::1%lo0]""#, "[::1%lo0]"),
-            (r#""::ffff:127.0.0.1""#, "::ffff:127.0.0.1"),
-            (r#""[::1""#, "[::1"),
-            (r#""::1]""#, "::1]"),
-            (r#""\x1c127.0.0.1\x1f""#, "\u{1c}127.0.0.1\u{1f}"),
-            (r#""\x1dlocalhost\x1e""#, "\u{1d}localhost\u{1e}"),
+            r#""::1%lo0""#,
+            r#""[::1%lo0]""#,
+            r#""::ffff:127.0.0.1""#,
+            r#""[::1""#,
+            r#""::1]""#,
+            r#""\x1c127.0.0.1\x1f""#,
+            r#""\x1dlocalhost\x1e""#,
         ];
         let public = [
             r#""::1%""#,
@@ -450,17 +482,16 @@ mod tests {
         ];
         let blocks = ["", "front_door:\n  enabled: false\n"];
 
+        let answer = |yaml: &str, block: &str| {
+            loaded(yaml, block).map(|(_bind_host, enabled, plaintext)| (enabled, plaintext))
+        };
         let native: Vec<_> = loopback
-            .iter()
-            .map(|(yaml, _)| *yaml)
+            .into_iter()
             .chain(public)
-            .map(|yaml| (yaml, blocks.map(|block| loaded(yaml, block))))
+            .map(|yaml| (yaml, blocks.map(|block| answer(yaml, block))))
             .collect();
 
-        let accepted = loopback.map(|(yaml, host)| {
-            let answers = [true, false].map(|enabled| Ok((host.to_owned(), enabled, true)));
-            (yaml, answers)
-        });
+        let accepted = loopback.map(|yaml| (yaml, [Ok((true, true)), Ok((false, true))]));
         let refused = public.map(|yaml| (yaml, [Err("plaintext"), Err("disabled")]));
         let python: Vec<_> = accepted.into_iter().chain(refused).collect();
         assert_eq!(native, python);
