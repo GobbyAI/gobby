@@ -843,10 +843,12 @@ def _run_case(
                     case, run_url=run.url, run_root=daemon.home.parent, seeded=prepared.seeded
                 )
             drained = {index: capture.drain() for index, capture in captures.items()}
-            # The marker is written before the route answers; it is read at once, before the
-            # stop that follows the answer can run far.
+            # Python writes the marker before the route answers and gdaemon just after, so only a
+            # case whose recording holds a marker waits for one.
             for index, digest in markers_before.items():
-                drained[index] = marker_captures(daemon.home, digest)
+                drained[index] = marker_captures(
+                    daemon.home, digest, expected=bool(effects[index].get("recorded"))
+                )
         finished = datetime.now(UTC)
         assert collected.window is not None
         window = Window(start=collected.window.start, end=finished)

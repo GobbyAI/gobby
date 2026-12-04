@@ -529,10 +529,19 @@ def marker_digest(home: Path) -> str | None:
         return None
 
 
-def marker_captures(home: Path, before: str | None) -> list[dict[str, Any]]:
-    """The marker the request wrote, as one capture, or none when the marker is unchanged."""
-    if marker_digest(home) == before:
-        return []
+def marker_captures(
+    home: Path, before: str | None, *, expected: bool = False
+) -> list[dict[str, Any]]:
+    """The marker the request wrote, as one capture, or none when the marker is unchanged.
+
+    With ``expected``, the case's recording holds a marker, and this waits for one: Python writes
+    it before it answers, and gdaemon's stop driver writes it just after.
+    """
+    deadline = time.monotonic() + PROTECTED_RUN_WAIT_SECONDS
+    while marker_digest(home) == before:
+        if not expected or time.monotonic() >= deadline:
+            return []
+        time.sleep(POLL_SECONDS)
     document = json.loads((home / SHUTDOWN_SOURCE_FILE).read_text())
     if not isinstance(document, dict):
         raise RecorderError("the shutdown marker is not a JSON object")
