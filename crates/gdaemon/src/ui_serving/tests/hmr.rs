@@ -37,7 +37,7 @@ const VITE_MESSAGE_LIMIT: usize = 1 << 20;
 /// `ws_max_size` of `uvicorn.Config` (uvicorn 0.40.0), which the daemon leaves at its default.
 const CLIENT_MESSAGE_LIMIT: usize = 16 << 20;
 
-async fn within<T>(step: &str, future: impl Future<Output = T>) -> T {
+pub(super) async fn within<T>(step: &str, future: impl Future<Output = T>) -> T {
     match tokio::time::timeout(GUARD, future).await {
         Ok(value) => value,
         Err(_) => panic!("{step} did not finish within {GUARD:?}"),
@@ -46,19 +46,21 @@ async fn within<T>(step: &str, future: impl Future<Output = T>) -> T {
 
 /// One HTTP/1.1 head, split into its first line and its headers.
 #[derive(Debug)]
-struct Head {
-    line: String,
-    headers: Vec<(String, String)>,
+pub(super) struct Head {
+    pub(super) line: String,
+    pub(super) headers: Vec<(String, String)>,
 }
 
 impl Head {
-    /// Reads up to the blank line and no further, so the first frame stays in the socket.
+    /// Reads up to the blank line and no further, so what follows stays in the socket. Each
+    /// byte is one character.
     async fn read(stream: &mut TcpStream) -> Head {
-        let mut bytes = Vec::new();
-        while !bytes.ends_with(b"\r\n\r\n") {
-            bytes.push(stream.read_u8().await.expect("a whole HTTP head"));
+        let mut text = String::new();
+        while !text.ends_with("\r\n\r\n") {
+            text.push(char::from(
+                stream.read_u8().await.expect("a whole HTTP head"),
+            ));
         }
-        let text = String::from_utf8(bytes).expect("an ASCII head");
         let mut lines = text.trim_end().split("\r\n");
         let line = lines.next().expect("a first line").to_owned();
         let headers = lines
@@ -70,7 +72,7 @@ impl Head {
         Head { line, headers }
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(super) fn get(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key == name)
@@ -88,14 +90,14 @@ impl Head {
     }
 
     /// The second word of the first line: a request's target or a response's status.
-    fn second(&self) -> &str {
+    pub(super) fn second(&self) -> &str {
         self.line.split(' ').nth(1).expect("a second word")
     }
 }
 
 /// What the stub dev server does with a connection once it has read the request.
 #[derive(Clone)]
-enum Answer {
+pub(super) enum Answer {
     /// Accepts, choosing this subprotocol.
     Accept(Option<&'static str>),
     /// Writes this and nothing else, with the proof of the request's key for `{accept}`.
@@ -105,9 +107,9 @@ enum Answer {
 }
 
 /// One connection the proxy opened to the stub, with its request already read.
-struct Dial {
-    request: Head,
-    stream: TcpStream,
+pub(super) struct Dial {
+    pub(super) request: Head,
+    pub(super) stream: TcpStream,
 }
 
 impl Dial {
@@ -116,13 +118,13 @@ impl Dial {
     }
 }
 
-struct Vite {
-    port: u16,
-    dials: mpsc::UnboundedReceiver<Dial>,
+pub(super) struct Vite {
+    pub(super) port: u16,
+    pub(super) dials: mpsc::UnboundedReceiver<Dial>,
 }
 
 impl Vite {
-    async fn start(ip: IpAddr, answer: Answer) -> Vite {
+    pub(super) async fn start(ip: IpAddr, answer: Answer) -> Vite {
         let listener = TcpListener::bind((ip, 0)).await.expect("bind a stub Vite");
         let port = listener.local_addr().expect("the stub's address").port();
         let (seen, dials) = mpsc::unbounded_channel();
@@ -156,14 +158,14 @@ impl Vite {
         Vite { port, dials }
     }
 
-    async fn dialled(&mut self) -> Dial {
+    pub(super) async fn dialled(&mut self) -> Dial {
         within("the dial to Vite", self.dials.recv())
             .await
             .expect("the stub Vite still listens")
     }
 }
 
-fn v4() -> IpAddr {
+pub(super) fn v4() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
@@ -830,14 +832,14 @@ async fn client_message_16mib() {
 
 /// Moves the clock on by `seconds` and lets it run again. A clock left paused would jump
 /// to the next timer whenever the sockets are a moment late.
-async fn skip(seconds: u64) {
+pub(super) async fn skip(seconds: u64) {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(seconds)).await;
     tokio::time::resume();
 }
 
 /// A wait that began after `before` ended in `range` seconds, or a few late on a busy host.
-fn assert_waited(before: Instant, range: std::ops::RangeInclusive<u64>) {
+pub(super) fn assert_waited(before: Instant, range: std::ops::RangeInclusive<u64>) {
     let waited = before.elapsed();
     assert!(
         waited >= Duration::from_secs(*range.start())
