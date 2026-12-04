@@ -440,7 +440,12 @@ def _stub_schema_plan_refusal(context: AdminContext) -> None:
 
 
 def _prime_restart(context: AdminContext) -> None:
-    """A first admitted restart, so the case's request finds the restart already initiated."""
+    """A first admitted restart, so the case's request finds the restart already initiated.
+
+    gdaemon writes this restart's marker just after it answers, so this waits for it: the marker
+    then belongs to the case's baseline and never counts against the case's own request.
+    """
+    before = marker_digest(context.home)
     answer = context.client.post(
         "/api/admin/restart",
         params={"force": "true"},
@@ -449,6 +454,8 @@ def _prime_restart(context: AdminContext) -> None:
     )
     if answer.status_code != 200 or answer.json().get("status") != "restarting":
         raise RecorderError(f"the priming restart was not admitted: {answer.text}")
+    if not marker_captures(context.home, before, expected=True):
+        raise RecorderError("the priming restart wrote no shutdown marker")
 
 
 def _spend_signed_restart(context: AdminContext) -> None:

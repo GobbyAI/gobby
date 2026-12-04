@@ -1409,6 +1409,34 @@ def test_a_recorded_shutdown_marker_is_waited_for_and_one_that_never_comes_fails
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("marker_arrives", [True, False])
+def test_the_priming_restart_returns_only_once_its_own_marker_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker_arrives: bool
+) -> None:
+    """Landing later, the first restart's marker would count against the case's own request."""
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if marker_arrives:
+            (tmp_path / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text('{"intent": "restart"}')
+
+    clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=sleep)
+    monkeypatch.setattr(recorder_admin, "time", clock)
+    admitted = httpx.MockTransport(lambda _: httpx.Response(200, json={"status": "restarting"}))
+    with httpx.Client(transport=admitted, base_url="http://daemon") as client:
+        context = recorder_admin.AdminContext(
+            client=client, operator={}, home=tmp_path, database_url=""
+        )
+        if marker_arrives:
+            recorder_admin.FIXTURES["prime_restart"](context)
+            assert recorder_admin.marker_digest(tmp_path) is not None
+        else:
+            with pytest.raises(SupportRecorderError, match="priming restart wrote no"):
+                recorder_admin.FIXTURES["prime_restart"](context)
+
+
+@pytest.mark.unit
 def test_a_recorder_recipe_without_its_run_is_refused_as_a_recorder_error() -> None:
     with (
         _unreachable_client() as client,
