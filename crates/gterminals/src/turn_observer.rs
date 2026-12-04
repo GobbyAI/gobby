@@ -25,6 +25,7 @@ pub trait TerminalTurnObserver: Send + Sync {
         _terminal_id: Uuid,
         _attachment_id: Uuid,
         _client_write_seq: u64,
+        _payload: &str,
         _outcome: &OperatorWriteOutcome,
     ) {
     }

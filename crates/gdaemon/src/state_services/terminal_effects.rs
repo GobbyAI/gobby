@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::{ATTACH_HISTORY_LINES, TerminalWsEffects};
 use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
+use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 use crate::node_commands::{
     CONTRACT_VERSION, CommandFrame, CommandTag, ReplyFrame, Stage as NodeStage, WriteCommand,
@@ -55,8 +56,8 @@ impl TerminalWsEffects {
     }
 }
 
-pub(super) async fn operator(
-    ops: Option<&WorkerOps>,
+pub(super) async fn operator<C: WorkerChannel + Send + 'static>(
+    ops: Option<&WorkerOps<C>>,
     terminal: &Terminal,
     request: &OperatorWrite,
 ) -> OperatorWriteOutcome {
@@ -106,6 +107,10 @@ pub(super) async fn operator(
         Err(OpError::Deadline | OpError::Channel | OpError::OpFailed(_)) => unknown(),
     }
 }
+
+#[cfg(test)]
+#[path = "terminal_effects/tests.rs"]
+mod tests;
 
 pub(super) struct NodeRuntime(pub Option<Arc<HubNodes>>);
 

@@ -111,7 +111,7 @@ async fn write(request: Request<'_>, kind: Kind, payload: &str) {
                     .complete_write(token, requester, seq, outcome, reason)
                     .await;
                 if let Some(observer) = observer {
-                    observer.admitted_write(token.terminal_id, token.id, seq, &result);
+                    observer.admitted_write(token.terminal_id, token.id, seq, "", &result);
                 }
                 result
             });

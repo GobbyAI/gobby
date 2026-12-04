@@ -985,7 +985,7 @@ async fn terminal_operator_write_fences_uncertainty() {
 
 #[derive(Debug, PartialEq, Eq)]
 enum TurnEvent {
-    Write(Uuid, Uuid, u64, OperatorWriteOutcome),
+    Write(Uuid, Uuid, u64, String, OperatorWriteOutcome),
     Frame(Uuid, Uuid, String),
 }
 
@@ -997,10 +997,17 @@ impl TerminalTurnObserver for WriteObserver {
         terminal: Uuid,
         attachment: Uuid,
         seq: u64,
+        payload: &str,
         outcome: &OperatorWriteOutcome,
     ) {
         self.0
-            .send(TurnEvent::Write(terminal, attachment, seq, outcome.clone()))
+            .send(TurnEvent::Write(
+                terminal,
+                attachment,
+                seq,
+                payload.to_owned(),
+                outcome.clone(),
+            ))
             .expect("write observer");
     }
 
@@ -1035,7 +1042,7 @@ async fn terminal_turn_observer_receives_one_write_then_ordered_relay_frames() {
     let mut client = Client::new(1);
     let id = writing_attachment(&fixture, &mut client, "proxy").await;
     let id_uuid = Uuid::parse_str(id.as_str().unwrap()).unwrap();
-    let message = input(&id, 7, "input");
+    let message = input(&id, 7, "\u{3}");
     let gate = probe.gate.as_ref().unwrap();
 
     tokio::join!(
@@ -1058,11 +1065,35 @@ async fn terminal_turn_observer_receives_one_write_then_ordered_relay_frames() {
     assert_eq!(probe.calls.lock().expect("write calls").len(), 1);
     assert_eq!(
         observed.try_recv().expect("one observed write"),
-        TurnEvent::Write(TERMINAL, id_uuid, 7, OperatorWriteOutcome::Delivered)
+        TurnEvent::Write(
+            TERMINAL,
+            id_uuid,
+            7,
+            "\u{3}".into(),
+            OperatorWriteOutcome::Delivered
+        )
     );
     assert!(
         observed.try_recv().is_err(),
         "joined write is not observed again"
+    );
+    fixture
+        .send(
+            &client,
+            "terminal_paste",
+            json!({"attachment_id": id, "client_write_seq": 8, "text": "pasted"}),
+        )
+        .await;
+    write_answer(&mut client, 8, "delivered", None);
+    assert_eq!(
+        observed.try_recv().expect("observed paste"),
+        TurnEvent::Write(
+            TERMINAL,
+            id_uuid,
+            8,
+            String::new(),
+            OperatorWriteOutcome::Delivered
+        )
     );
 
     for frame in ["first", "second"] {

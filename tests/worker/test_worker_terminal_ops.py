@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -39,6 +41,35 @@ def _terminal_wire_fields(terminal: Terminal) -> dict[str, object]:
     fields = encode_value(terminal)
     assert isinstance(fields, dict)
     return {key: value for key, value in fields.items() if key != "_type"}
+
+
+def test_operator_write_decodes_the_rust_adapter_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture = Path(__file__).parent / "fixtures" / "terminal_operator_write.json"
+    params = json.loads(fixture.read_text(encoding="utf-8"))
+    terminal = OPS["terminal_operator_write"].params["terminal"].decode(params["terminal"])
+    assert isinstance(terminal, Terminal)
+    assert terminal.id == params["terminal_id"]
+    assert terminal.machine_id == "00000000-0000-0000-0000-000000000003"
+    assert terminal.locator == {"host_terminal_id": "terminal-1"}
+    assert terminal.created_at.isoformat() == "2026-12-03T23:00:00+00:00"
+
+    store = MemoryTerminalStore(terminal)
+    runtime = FakeRuntime()
+    coordinator = WriteCoordinator(
+        store,
+        runtime_registry(runtime),
+        lease_registry=TerminalLeaseRegistry(daemon_epoch="test-epoch"),
+    )
+    monkeypatch.setattr(
+        "gobby.terminals.write_coordinator.is_local_machine",
+        lambda machine_id: machine_id == terminal.machine_id,
+    )
+    result = _call(
+        SimpleNamespace(write_coordinator=coordinator), "terminal_operator_write", params
+    )
+
+    assert result == {"outcome": "delivered", "reason": None}
+    assert runtime.write_log == [("input", b"\x03")]
 
 
 @pytest.mark.parametrize(
