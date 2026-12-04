@@ -12,7 +12,7 @@ use crate::lifecycle::worker_handshake::{
     ErrorBody, INIT_PHASES, ProtocolViolation, UnknownOutcome, WorkerCallError, WorkerHandshake,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError, public_refusal_reason};
-use gobby_core::family::lifecycle::StartFailure;
+use gobby_core::family::lifecycle::{PublicRefusal, StartFailure};
 use gobby_core::schema::SchemaIdentityContract;
 use serde_json::json;
 use std::{
@@ -1308,8 +1308,31 @@ fn recovery_fatal(relaunch_could_clear: bool) -> WorkerStartError {
             family: "probe_family",
             message: "probe".to_owned(),
             relaunch_could_clear,
+            public_reason: None,
         }),
     }
+}
+
+/// A recovery failure with a public reason refuses with that text alone.
+#[test]
+fn a_refused_recovery_step_shows_its_public_reason() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let exit = supervisor.handle_handshake_failure(&WorkerStartError::Recovery {
+        step: "worktree_delete_recovery",
+        cause: RecoveryFailure::Fatal(StartFailure {
+            family: "probe_family",
+            message: "the private cause".to_owned(),
+            relaunch_could_clear: false,
+            public_reason: Some(PublicRefusal("the public reason".to_owned())),
+        }),
+    });
+    assert_eq!(exit, Some(SupervisorExit::Refused));
+    assert_eq!(
+        refused_reason(&supervisor).as_deref(),
+        Some("the public reason"),
+    );
+    Ok(())
 }
 
 /// A recovery call's error of any class, an incomplete barrier and a fatal failure a relaunch
