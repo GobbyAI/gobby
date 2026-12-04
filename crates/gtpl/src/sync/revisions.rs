@@ -2,22 +2,16 @@
 
 use tokio_postgres::{Error, Transaction};
 
+pub(crate) const TOUCH_REVISION: &str = "WITH bumped AS (
+    INSERT INTO definition_revisions (domain, revision) VALUES ($1, 1)
+    ON CONFLICT (domain) DO UPDATE
+        SET revision = definition_revisions.revision + 1, updated_at = NOW()
+    RETURNING domain, revision
+)
+SELECT pg_notify('gobby_definition_revisions', domain || ':' || revision::text) FROM bumped";
+
 pub(crate) async fn touch_revision(txn: &Transaction<'_>, domain: &str) -> Result<(), Error> {
-    let row = txn
-        .query_one(
-            "INSERT INTO definition_revisions (domain, revision) VALUES ($1, 1)
-             ON CONFLICT (domain) DO UPDATE
-                 SET revision = definition_revisions.revision + 1, updated_at = NOW()
-             RETURNING revision",
-            &[&domain],
-        )
-        .await?;
-    let revision: i64 = row.get(0);
-    txn.execute(
-        "SELECT pg_notify('gobby_definition_revisions', $1)",
-        &[&format!("{domain}:{revision}")],
-    )
-    .await?;
+    txn.execute(TOUCH_REVISION, &[&domain]).await?;
     Ok(())
 }
 

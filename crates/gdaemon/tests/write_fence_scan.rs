@@ -13,13 +13,45 @@ use std::path::{Path, PathBuf};
 use fancy_regex::Regex;
 
 /// The crates whose code runs on the daemon's native pools.
-const CRATES: [&str; 5] = ["gdaemon", "gruntime", "gterminals", "gprojects", "gcore"];
+const CRATES: [&str; 6] = [
+    "gdaemon",
+    "gruntime",
+    "gterminals",
+    "gprojects",
+    "gcore",
+    "gtpl",
+];
 
 /// The guarded transaction itself, which owns the prelude.
 const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
 
-/// Raw checkouts that write by design, each with why the fence does not apply.
-const ALLOWED: [(&str, &str); 0] = [];
+/// Dormant writers whose listed activation pairs must remove these exceptions.
+const ALLOWED: [(&str, &str); 6] = [
+    (
+        "gtpl/src/sync/detection.rs::save_user_detection_manifest",
+        "DORMANT, no live caller. Remove in 21–22 with the detection writers.",
+    ),
+    (
+        "gtpl/src/sync/detection.rs::sync_bundled_detection_manifests",
+        "DORMANT, no live caller. Remove in 21–22 before startup publication.",
+    ),
+    (
+        "gtpl/src/sync/mcp_templates.rs::publish",
+        "DORMANT, no live caller. Remove in 21–22 before MCP startup publication.",
+    ),
+    (
+        "gtpl/src/sync/mcp_templates/instances.rs::adopt_legacy",
+        "DORMANT, no live caller. Remove in 21–22 before MCP startup publication calls adoption.",
+    ),
+    (
+        "gtpl/src/sync/mcp_templates/instances.rs::refresh_all",
+        "DORMANT, no live caller. Remove in 29–30 before managed MCP refresh.",
+    ),
+    (
+        "gtpl/src/sync/prompts.rs::sync_bundled_prompts",
+        "DORMANT, no live caller. Remove in 21–22 before startup publication.",
+    ),
+];
 
 fn crates_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
