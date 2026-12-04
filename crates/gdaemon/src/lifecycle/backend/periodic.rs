@@ -18,7 +18,7 @@ use super::{BackendSupervisor, SupervisorExit};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::periodic::natives::{NATIVE_STEPS, NativeEntry};
+use crate::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
 use crate::periodic::{
     self, AdmissionDeps, Attachment, DriverHandle, Registry, agent_monitor, steps,
 };
@@ -77,13 +77,14 @@ impl LeaseWork {
     }
 }
 
-/// The daemon's lease: the loop-list table with each native step built over the database URL
-/// in `home`'s bootstrap file, and whether the bootstrap mode is a hub (anything but a node).
-/// A missing bootstrap is the default mode, a hub, with the native steps unbound. A bootstrap
-/// that does not read or parse fails closed: no native step is bound and the lease is not a
-/// hub, so no hub-only group is admitted.
+/// The daemon's lease: the loop-list table with each of `entries` built over the database URL
+/// in `home`'s bootstrap file and over `home`, and whether the bootstrap mode is a hub (anything
+/// but a node). A missing bootstrap is the default mode, a hub, with the native steps unbound. A
+/// bootstrap that does not read or parse fails closed: no native step is bound and the lease is
+/// not a hub, so no hub-only group is admitted.
 fn daemon_lease(
     home: &Path,
+    entries: &[NativeEntry],
     native_families: &BTreeSet<&'static str>,
 ) -> (Arc<Registry>, AdmissionDeps) {
     let registry = Arc::new(Registry::new(steps::groups()));
@@ -112,22 +113,26 @@ fn daemon_lease(
     };
     bind_natives(
         &registry,
-        NATIVE_STEPS,
-        &database_url,
+        entries,
+        &NativeContext {
+            database_url: &database_url,
+            // Not carried yet.
+            home: Path::new(""),
+        },
         native_families,
         deps.hub,
     );
     (registry, deps)
 }
 
-/// Binds each entry's step over `database_url`. An entry gated on a family binds only when
+/// Binds each entry's step, built from `context`. An entry gated on a family binds only when
 /// that family is in `native_families`, the families this process runs Native; under Proxy or
 /// Compare it stays unbound, so admission leaves its step in the Python segment. A hub-only
 /// entry binds only when `hub` is set; on a node it stays with the worker the same way.
 fn bind_natives(
     registry: &Registry,
     entries: &[NativeEntry],
-    database_url: &str,
+    context: &NativeContext<'_>,
     native_families: &BTreeSet<&'static str>,
     hub: bool,
 ) {
@@ -151,7 +156,7 @@ fn bind_natives(
             );
             continue;
         }
-        let bound = (entry.construct)(database_url)
+        let bound = (entry.construct)(context)
             .map_err(anyhow::Error::from)
             .and_then(|step| {
                 registry
@@ -214,9 +219,11 @@ impl BackendSupervisor {
             return Ok(());
         }
         let (registry, deps) = match &self.lease_work.source {
-            LeaseSource::Daemon => {
-                daemon_lease(&self.config.home, &self.lease_work.native_families)
-            }
+            LeaseSource::Daemon => daemon_lease(
+                &self.config.home,
+                NATIVE_STEPS,
+                &self.lease_work.native_families,
+            ),
             LeaseSource::Given { build, deps } => (build(), *deps),
         };
         if let Some(recovery) = &self.recovery {

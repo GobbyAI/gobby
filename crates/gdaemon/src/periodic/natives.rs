@@ -1,10 +1,19 @@
 //! The native steps bound before admission at each lease's start.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::periodic::registry::NativeStep;
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
+
+/// What a lease gives each native step's constructor.
+pub struct NativeContext<'a> {
+    /// The daemon's own database URL.
+    pub database_url: &'a str,
+    /// The daemon's home.
+    pub home: &'a Path,
+}
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
 /// its binding (`None`: no family gate), and whether it binds only on a hub.
@@ -15,13 +24,13 @@ pub struct NativeEntry {
     /// Binds only when the lease is a hub; on a node the step stays unbound, so the worker
     /// keeps it and applies its own hub-only rule.
     pub hub_only: bool,
-    /// Builds the step over the daemon's own database URL.
-    pub construct: fn(&str) -> io::Result<Arc<dyn NativeStep>>,
+    /// Builds the step from the lease's context.
+    pub construct: fn(&NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>>,
 }
 
-fn sweep_step(database_url: &str) -> io::Result<Arc<dyn NativeStep>> {
+fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     Ok(Arc::new(SweepStep::new(SweepLauncher::production(
-        database_url,
+        context.database_url,
     )?)))
 }
 

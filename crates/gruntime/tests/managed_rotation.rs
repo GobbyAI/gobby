@@ -25,20 +25,23 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, ensure};
+use gobby_core::grant::deployment_token;
 use gobby_runtime::managed::{
     Bootstrap, CredentialError, GrantSigning, IssueRequest, MaintenanceRequest, ManagedCredential,
-    ManagedCredentials, NoProbe, OwnerKind, ProbeFuture, ReuseRequest, RotationContext,
-    RotationError, RotationPoint, RotationProbe, materialize_bootstrap, scoped_dsn,
-    write_grant_file,
+    ManagedCredentials, NoProbe, OwnedGrantSigning, OwnerKind, ProbeFuture, ReuseRequest,
+    RotationContext, RotationError, RotationOutcome, RotationPoint, RotationProbe,
+    SWEEP_APPLICATION_NAME, SweepError, materialize_bootstrap, rotate_due, rotate_due_on_hub,
+    scoped_dsn, write_grant_file,
 };
 use serde_json::Value;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
-use super::common::{EPOCH, SECRET, TestDb, database_case, pool};
+use super::common::{EPOCH, SECRET, TestDb, daemon_home, database_case, pool};
+use super::handshake_managed::{hold_execution_lock, parked_waiters, release_execution_lock};
 use super::vectors_a1::{grant_rewrite_vector, launch_grant};
 
 const NOT_LIVE: &str = "managed rotation binding is not live";
@@ -2204,11 +2207,590 @@ async fn post_rename_dir_fsync_failure_counts_as_success() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The periodic sweep, `rotate_due` (managed_credentials.py:557-610)
+
+fn owned_signing() -> OwnedGrantSigning {
+    OwnedGrantSigning {
+        deployment_token: DEPLOYMENT.to_owned(),
+        fencing_epoch: EPOCH,
+        signing_secret: SECRET.to_owned(),
+        signing_key: None,
+    }
+}
+
+async fn sweep(fixture: &Fixture) -> Result<RotationOutcome, RotationError> {
+    rotate_due(fixture.manager.clone(), Some(owned_signing())).await
+}
+
+/// The execution and generation of each credential the sweep answered, in its order.
+fn swept(result: Result<RotationOutcome, RotationError>, what: &str) -> Vec<(Uuid, i32)> {
+    let shown = shown(&result, &[], what);
+    match result {
+        Ok(outcome) => outcome
+            .credentials
+            .iter()
+            .map(|credential| {
+                (
+                    credential.managed_execution_id,
+                    credential.credential_generation,
+                )
+            })
+            .collect(),
+        Err(_) => panic!("{what}: the sweep completes, got {shown}"),
+    }
+}
+
+/// `N` owners in the order the sweep's queries answer them: by execution.
+async fn owners<const N: usize>(db: &TestDb, fixture: &Fixture) -> Result<[Owner; N]> {
+    let mut owners = Vec::with_capacity(N);
+    for _ in 0..N {
+        owners.push(owner(db, fixture).await?);
+    }
+    owners.sort_by_key(|owner| owner.run);
+    owners
+        .try_into()
+        .map_err(|_| anyhow!("the owner count is fixed"))
+}
+
+/// Makes the current binding due for rotation: issued 61 minutes ago, or already expired
+/// (tests/storage/test_managed_rotation_drain.py:29-38).
+async fn age_current(db: &TestDb, execution: Uuid, expired: bool) -> Result<()> {
+    let aged = if expired {
+        "issued_at = now() - interval '2 minutes', expires_at = now() - interval '1 minute'"
+    } else {
+        "issued_at = now() - interval '61 minutes'"
+    };
+    admin_sql(
+        db,
+        &format!(
+            "UPDATE \"{}\".principal_bindings SET {aged} \
+             WHERE managed_execution_id = '{execution}' AND revocation_requested_at IS NULL",
+            db.auth
+        ),
+    )
+    .await
+}
+
+/// A live run whose first binding is due, with a launch grant of `file_mode`.
+async fn due_run(db: &TestDb, fixture: &Fixture, owner: Owner, file_mode: u32) -> Result<()> {
+    issue_first(fixture, owner).await?;
+    place_grant(fixture, owner.run, owner.run, None, file_mode)?;
+    age_current(db, owner.run, false).await
+}
+
+/// A live run whose only binding was revoked, with a launch grant of `file_mode`.
+async fn revoked_run(db: &TestDb, fixture: &Fixture, owner: Owner, file_mode: u32) -> Result<()> {
+    issue_first(fixture, owner).await?;
+    place_grant(fixture, owner.run, owner.run, None, file_mode)?;
+    ensure!(admin_revoke(db, owner.run, 1).await? == 1, "revoked");
+    Ok(())
+}
+
+/// Renames a function of the case's agent-auth schema, so calls to its old name fail.
+async fn rename_function(db: &TestDb, from: &str, to: &str) -> Result<()> {
+    admin_sql(
+        db,
+        &format!("ALTER FUNCTION \"{}\".{from} RENAME TO {to}", db.auth),
+    )
+    .await
+}
+
+/// The bootstrap and the launch grant both name `generation`, its role and one DSN.
+fn assert_published(fixture: &Fixture, execution: Uuid, generation: i32, what: &str) -> Result<()> {
+    let bootstrap: Value = serde_json::from_slice(&fs::read(bootstrap_path(fixture, execution))?)?;
+    let grant: Value = serde_json::from_slice(&fs::read(grant_path(fixture, execution))?)?;
+    let postgres = &grant["capabilities"]["postgres"];
+    assert_eq!(
+        bootstrap["credential_generation"], generation,
+        "{what}: bootstrap"
+    );
+    assert_eq!(
+        postgres["credential_generation"], generation,
+        "{what}: grant generation"
+    );
+    assert_eq!(
+        postgres["role_name"],
+        role(execution, generation).as_str(),
+        "{what}: grant role"
+    );
+    assert!(
+        postgres["dsn"] == bootstrap["database_url"],
+        "{what}: the grant and the bootstrap name one DSN"
+    );
+    Ok(())
+}
+
+/// A live run with no live binding and a launch grant is issued again for 59 minutes, and its
+/// grant rewritten. A run without a `grant.json` (:566-567) and one an operator force-revoked
+/// (migration 475) are left alone. Python's own pins:
+/// tests/storage/test_managed_credential_recovery.py:165-238 and :311-357.
+#[tokio::test]
+async fn sweep_recovers_revoked_live_runs() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let [revoked, without_grant, forced] = owners(db, &fixture).await?;
+        revoked_run(db, &fixture, revoked, 0o600).await?;
+        issue_first(&fixture, without_grant).await?;
+        assert_eq!(admin_revoke(db, without_grant.run, 1).await?, 1, "revoked");
+        issue_first(&fixture, forced).await?;
+        place_grant(&fixture, forced.run, forced.run, None, 0o600)?;
+        assert!(
+            fixture.manager.force_revoke(forced.run).await?.completed,
+            "force-revoked"
+        );
+        let untouched = [
+            state(db, &fixture, without_grant.run).await?,
+            state(db, &fixture, forced.run).await?,
+        ];
+
+        let mark = log_mark();
+        let before = SystemTime::now();
+        let result = sweep(&fixture).await;
+        let after = SystemTime::now();
+        let expires_at = result
+            .as_ref()
+            .ok()
+            .and_then(|outcome| outcome.credentials.first())
+            .map(|credential| credential.expires_at);
+        assert_eq!(swept(result, "recovery"), [(revoked.run, 2)], "recovered");
+        assert_logs_secret_free(mark, &[], "recovery");
+        let lifetime = Duration::from_secs(59 * 60);
+        let slack = Duration::from_secs(1);
+        assert!(
+            expires_at
+                .is_some_and(|at| before + lifetime <= at + slack && at <= after + lifetime + slack),
+            "59 minutes from the issue"
+        );
+        assert_published(&fixture, revoked.run, 2, "recovery")?;
+        assert!(
+            untouched
+                == [
+                    state(db, &fixture, without_grant.run).await?,
+                    state(db, &fixture, forced.run).await?,
+                ],
+            "the run without a grant and the force-revoked run are untouched"
+        );
+        assert_eq!(
+            swept(sweep(&fixture).await, "second sweep"),
+            [],
+            "nothing is left to recover"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Only a binding that is due is rotated. A run whose predecessor still drains waits; once the
+/// deadline has passed the sweep revokes the predecessor and rotates in the same pass
+/// (tests/storage/test_managed_rotation_drain.py:140-176).
+#[tokio::test]
+async fn sweep_rotates_due_bindings_after_draining_predecessors() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let [due, fresh, draining] = owners(db, &fixture).await?;
+        due_run(db, &fixture, due, 0o600).await?;
+        issue_first(&fixture, fresh).await?;
+        drained(db, &fixture, draining).await?;
+        age_current(db, draining.run, false).await?;
+
+        assert_eq!(
+            swept(sweep(&fixture).await, "live drain"),
+            [(due.run, 2)],
+            "only the due run without a live drain"
+        );
+        assert_published(&fixture, due.run, 2, "due")?;
+
+        admin_sql(
+            db,
+            &format!(
+                "UPDATE \"{}\".principal_bindings \
+                 SET revocation_requested_at = now() - interval '1 minute', \
+                 predecessor_drain_deadline = now() - interval '1 second' \
+                 WHERE managed_execution_id = '{}' AND predecessor_drain_deadline IS NOT NULL",
+                db.auth, draining.run
+            ),
+        )
+        .await?;
+        assert_eq!(
+            swept(sweep(&fixture).await, "passed deadline"),
+            [(draining.run, 3)],
+            "drained and rotated in one pass"
+        );
+        assert_eq!(
+            login(db, &role(draining.run, 1)).await?,
+            None,
+            "the predecessor's role is gone"
+        );
+        assert_eq!(
+            marks(db, fresh.run).await?,
+            [(1, false, false, false, false, None)],
+            "a fresh binding is never rotated"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// An expired current binding of a live owner is rotated, with or without a live drain
+/// (tests/storage/test_managed_rotation_drain.py:179-203).
+#[tokio::test]
+async fn sweep_repairs_expired_current_bindings() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let [plain, draining] = owners(db, &fixture).await?;
+        issue_first(&fixture, plain).await?;
+        drained(db, &fixture, draining).await?;
+        for owner in [plain, draining] {
+            age_current(db, owner.run, true).await?;
+        }
+        assert_eq!(
+            swept(sweep(&fixture).await, "expired"),
+            [(plain.run, 2), (draining.run, 3)]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A candidate whose issue or rotation fails is logged and rolled back, and the sweep goes on to
+/// the next one (:580-581, :602-606; tests/storage/test_managed_credentials.py:1290-1343).
+#[tokio::test]
+async fn sweep_skips_failed_candidates() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let [unrecoverable, recoverable] = owners(db, &fixture).await?;
+        let [unrotatable, rotatable] = owners(db, &fixture).await?;
+        // A grant that others can read refuses the rewrite, after the successor exists.
+        revoked_run(db, &fixture, unrecoverable, 0o640).await?;
+        revoked_run(db, &fixture, recoverable, 0o600).await?;
+        due_run(db, &fixture, unrotatable, 0o640).await?;
+        due_run(db, &fixture, rotatable, 0o600).await?;
+
+        let mark = log_mark();
+        assert_eq!(
+            swept(sweep(&fixture).await, "failed candidates"),
+            [(recoverable.run, 2), (rotatable.run, 2)],
+            "the candidates after the failed ones"
+        );
+        assert_logs_secret_free(mark, &[], "failed candidates");
+        let logged = logs_since(mark);
+        for failed in [unrecoverable, unrotatable] {
+            assert_eq!(
+                logged
+                    .iter()
+                    .filter(|(level, message)| *level == log::Level::Error
+                        && message.contains(&failed.run.to_string()))
+                    .count(),
+                1,
+                "one error names the failed execution"
+            );
+        }
+        assert_eq!(
+            audit(db, unrecoverable.run).await?,
+            events(&[("issue", 1), ("revoke", 1), ("issue", 2), ("revoke", 2)]),
+            "the failed recovery is revoked"
+        );
+        assert_eq!(
+            marks(db, unrotatable.run).await?,
+            [
+                (1, false, false, false, false, None),
+                (2, true, true, false, false, None),
+            ],
+            "the failed rotation leaves its predecessor current"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A database error outside the per-candidate `try` ends the sweep there: the owner check's
+/// first read (:620) does so after the recoveries, and the sweep's own four statements before
+/// any rotation. The next sweep rotates every candidate that waited.
+#[tokio::test]
+async fn sweep_ends_on_a_database_error_outside_a_candidate() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let [first, second] = owners(db, &fixture).await?;
+        due_run(db, &fixture, first, 0o600).await?;
+        due_run(db, &fixture, second, 0o600).await?;
+        let waiting = [
+            state(db, &fixture, first.run).await?,
+            state(db, &fixture, second.run).await?,
+        ];
+        let recoverable = owner(db, &fixture).await?;
+        for function in [
+            "heartbeat_daemon",
+            "recoverable_agent_principals",
+            "drain_rotation_predecessors",
+            "principals_due_for_rotation",
+            "managed_binding_states",
+        ] {
+            if function == "managed_binding_states" {
+                revoked_run(db, &fixture, recoverable, 0o600).await?;
+            }
+            rename_function(db, function, "renamed_away").await?;
+            let mark = log_mark();
+            let result = sweep(&fixture).await;
+            rename_function(db, "renamed_away", function).await?;
+            let shown = shown(&result, &[], function);
+            assert_logs_secret_free(mark, &[], function);
+            assert!(
+                matches!(result, Err(RotationError::Credential(_))),
+                "{function}: the error ends the sweep, got {shown}"
+            );
+            assert!(
+                waiting
+                    == [
+                        state(db, &fixture, first.run).await?,
+                        state(db, &fixture, second.run).await?,
+                    ],
+                "{function}: no due binding is touched"
+            );
+        }
+        assert_published(
+            &fixture,
+            recoverable.run,
+            2,
+            "recovered before the owner check",
+        )?;
+        assert_eq!(
+            swept(sweep(&fixture).await, "next sweep"),
+            [(first.run, 2), (second.run, 2)]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// `issue`'s rollback `revoke` runs inside its `except`, so a file error it raises is neither of
+/// the two classes the sweep logs and skips (:205-211, :580): it ends the sweep.
+#[tokio::test]
+async fn sweep_ends_when_a_recovery_rollback_raises() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let [unrecoverable, due] = owners(db, &fixture).await?;
+        revoked_run(db, &fixture, unrecoverable, 0o640).await?;
+        // The rollback deletes this record, which a directory refuses.
+        fs::create_dir(execution_root(&fixture, unrecoverable.run).join("revocation-retry.json"))?;
+        due_run(db, &fixture, due, 0o600).await?;
+        let waiting = state(db, &fixture, due.run).await?;
+
+        let result = sweep(&fixture).await;
+        let shown = shown(&result, &[], "rollback raises");
+        assert!(
+            matches!(result, Err(RotationError::Credential(_))),
+            "the rollback's own error ends the sweep, got {shown}"
+        );
+        assert!(
+            waiting == state(db, &fixture, due.run).await?,
+            "the due binding waits for the next sweep"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Python sweeps in a worker thread, which nothing cancels half way. A sweep dropped while a
+/// rotation waits on its execution's lock still publishes the successor.
+#[tokio::test]
+async fn dropped_sweep_finishes_its_rotation() -> Result<()> {
+    database_case(async |db| {
+        let fixture = fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        due_run(db, &fixture, owner, 0o600).await?;
+
+        hold_execution_lock(db, owner.run).await?;
+        let mut running = Box::pin(sweep(&fixture));
+        let parked = tokio::select! {
+            _ = &mut running => Ok(0),
+            parked = parked_waiters(db, owner.run, 1) => parked,
+        };
+        drop(running);
+        release_execution_lock(db, owner.run).await?;
+        assert!(
+            parked? >= 1,
+            "the sweep reaches the rotation statement before it is dropped"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let published = fs::read(grant_path(&fixture, owner.run))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|grant| {
+                    grant["capabilities"]["postgres"]["credential_generation"] == 2
+                });
+            if published || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_published(&fixture, owner.run, 2, "dropped sweep")
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sweep the daemon's periodic step runs, from its database URL and home (R35.2, R54)
+
+/// A fixture whose managed root is the one under a daemon home, with that home's deployment row.
+async fn home_fixture(db: &TestDb) -> Result<Fixture> {
+    let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
+    db.seed_machine(machine).await?;
+    db.seed_project(project).await?;
+    let work = daemon_home(machine, &db.url)?;
+    db.seed_deployment(&deployment_token(work.path())).await?;
+    let runtime_root = work.path().join("runtime").join("managed-executions");
+    let manager = Arc::new(ManagedCredentials::new(
+        pool(&db.url)?,
+        db.url.clone(),
+        machine,
+        runtime_root.clone(),
+    ));
+    Ok(Fixture {
+        machine,
+        project,
+        work,
+        runtime_root,
+        manager,
+    })
+}
+
+/// The executions and generations a sweep from the home answered.
+fn swept_on_hub(result: Result<RotationOutcome, SweepError>, what: &str) -> Vec<(Uuid, i32)> {
+    let Ok(outcome) = result else {
+        panic!("{what}: the sweep completes");
+    };
+    outcome
+        .credentials
+        .iter()
+        .map(|credential| {
+            (
+                credential.managed_execution_id,
+                credential.credential_generation,
+            )
+        })
+        .collect()
+}
+
+/// The open connections of the sweep's own pool.
+async fn sweep_connections(db: &TestDb) -> Result<i64> {
+    Ok(db
+        .admin()
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
+            &[&SWEEP_APPLICATION_NAME],
+        )
+        .await?
+        .get(0))
+}
+
+/// The sweep opens its own pool, which is in no pool budget, and closes it at the end of the run.
+#[tokio::test]
+async fn sweep_from_the_home_rotates_and_closes_its_pool() -> Result<()> {
+    database_case(async |db| {
+        let fixture = home_fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        due_run(db, &fixture, owner, 0o600).await?;
+
+        hold_execution_lock(db, owner.run).await?;
+        let mut running = Box::pin(rotate_due_on_hub(&db.url, fixture.work.path()));
+        let mut early = None;
+        let parked = tokio::select! {
+            result = &mut running => {
+                early = Some(result);
+                Ok(0)
+            }
+            parked = parked_waiters(db, owner.run, 1) => parked,
+        };
+        let open = sweep_connections(db).await;
+        release_execution_lock(db, owner.run).await?;
+        assert!(parked? >= 1, "the sweep reaches the rotation statement");
+        let open = open?;
+        assert!(
+            (1..=2).contains(&open),
+            "a running sweep holds one or two connections of its own, got {open}"
+        );
+        let result = match early {
+            Some(result) => result,
+            None => running.await,
+        };
+        assert_eq!(swept_on_hub(result, "due run"), [(owner.run, 2)]);
+        assert_published(&fixture, owner.run, 2, "due run")?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sweep_connections(db).await? > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the sweep's pool is gone after the run"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A database error in the owner check ends that sweep and no later one: each sweep starts from
+/// the hub's own state (R11).
+#[tokio::test]
+async fn owner_liveness_db_error_stops_that_sweep_only() -> Result<()> {
+    database_case(async |db| {
+        let fixture = home_fixture(db).await?;
+        let owner = owner(db, &fixture).await?;
+        due_run(db, &fixture, owner, 0o600).await?;
+        let waiting = state(db, &fixture, owner.run).await?;
+
+        rename_function(db, "managed_binding_states", "renamed_away").await?;
+        let result = rotate_due_on_hub(&db.url, fixture.work.path()).await;
+        rename_function(db, "renamed_away", "managed_binding_states").await?;
+        assert!(result.is_err(), "the error ends the sweep");
+        assert!(
+            waiting == state(db, &fixture, owner.run).await?,
+            "the due binding is untouched"
+        );
+        assert_eq!(
+            swept_on_hub(
+                rotate_due_on_hub(&db.url, fixture.work.path()).await,
+                "next sweep"
+            ),
+            [(owner.run, 2)]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Without a deployment row there is no signing context, which only a launch grant needs: a due
+/// run without one is still rotated.
+#[tokio::test]
+async fn sweep_without_a_deployment_row_rotates_a_run_without_a_grant() -> Result<()> {
+    database_case(async |db| {
+        let fixture = home_fixture(db).await?;
+        db.unseed_deployment(&deployment_token(fixture.work.path()))
+            .await?;
+        let owner = owner(db, &fixture).await?;
+        issue_first(&fixture, owner).await?;
+        age_current(db, owner.run, false).await?;
+        assert_eq!(
+            swept_on_hub(
+                rotate_due_on_hub(&db.url, fixture.work.path()).await,
+                "no deployment row"
+            ),
+            [(owner.run, 2)]
+        );
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------------
 // The write boundary (R50)
 
 /// The functions that write managed credentials.
-const WRITERS: [&str; 9] = [
+const WRITERS: [&str; 10] = [
     "cancel_principal_rotation",
+    "drain_rotation_predecessors",
     "force_revoke_principal",
     "heartbeat_daemon",
     "issue_maintenance_principal",
@@ -2241,6 +2823,7 @@ async fn every_managed_write_has_its_own_transaction() -> Result<()> {
             .await;
         let _ = fixture.manager.force_revoke(owner.run).await;
         let _ = fixture.manager.release_forced_revocation(owner.run).await;
+        let _ = sweep(&fixture).await;
         // The hub may refuse these two: the transaction is the point.
         let _ = fixture
             .manager

@@ -9,6 +9,7 @@ mod launch;
 mod maintenance;
 mod retry;
 mod rotation;
+mod sweep;
 
 pub use bootstrap::{Bootstrap, materialize_bootstrap};
 pub use credential::{
@@ -26,4 +27,7 @@ pub(crate) use rotation::{CurrentBinding, current_binding};
 pub use rotation::{
     GrantSigning, NoProbe, ProbeFuture, ReuseRequest, RotationContext, RotationError,
     RotationPoint, RotationProbe,
+};
+pub use sweep::{
+    RotationOutcome, SWEEP_APPLICATION_NAME, SweepError, rotate_due, rotate_due_on_hub,
 };
