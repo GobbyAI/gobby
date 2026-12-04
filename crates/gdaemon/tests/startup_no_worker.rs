@@ -187,17 +187,23 @@ impl Drop for Boot {
 
 /// Boots the fixture in `root`, its isolation checked first; `name` names its output files.
 fn boot(root: &FixtureRoot, name: &str) -> Boot {
-    boot_with(root, name, |_| {})
+    boot_with(root, name, &fixture_path(), |_| {})
 }
 
-/// [`boot`], with `adjust` applied to the command once its isolation is checked.
-fn boot_with(root: &FixtureRoot, name: &str, adjust: impl FnOnce(&mut Command)) -> Boot {
-    let fixture = fixture_path();
+/// [`boot`] of the example at `fixture`, with `adjust` applied to the command once its isolation
+/// is checked.
+fn boot_with(
+    root: &FixtureRoot,
+    name: &str,
+    fixture: &Path,
+    adjust: impl FnOnce(&mut Command),
+) -> Boot {
     assert!(
         fixture.is_file(),
-        "build the no_worker_serve_fixture example first"
+        "build the {} example first",
+        fixture.display()
     );
-    let mut command = fixture_command(&fixture, root.path());
+    let mut command = fixture_command(fixture, root.path());
     assert_fixture_isolation(root, &command);
     adjust(&mut command);
     let stderr = root.path().join(format!("{name}.stderr"));
@@ -542,7 +548,8 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
 }
 
 /// Python resolves a relative home before it creates the key there. A home that contains `..`
-/// is served without a key, because the sandbox policy could deny another directory.
+/// is served without a key, because the sandbox policy could deny another directory. Only a
+/// Rust-mode start creates a key, so this boots the Rust-mode example.
 #[test]
 fn a_relative_home_gets_a_signing_key_unless_it_names_a_parent() -> Result<()> {
     let Some(run) = ready_database() else {
@@ -553,12 +560,13 @@ fn a_relative_home_gets_a_signing_key_unless_it_names_a_parent() -> Result<()> {
     let parent = root.path().parent().expect("the root has a parent");
     let name = Path::new(root.path().file_name().expect("the root has a name"));
     let key = capability_signing_key_path(root.path());
+    let fixture = fixture_path().with_file_name("rust_runner_serve_fixture");
 
     for (label, home, creates) in [
         ("parent", name.join("..").join(name), false),
         ("plain", name.to_owned(), true),
     ] {
-        let mut served = boot_with(&root, label, |command| {
+        let mut served = boot_with(&root, label, &fixture, |command| {
             command.current_dir(parent).env("GOBBY_HOME", &home);
         });
         let seen = wait_accept(&mut served, root.ports.http);
