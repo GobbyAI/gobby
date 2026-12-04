@@ -553,7 +553,7 @@ async fn several_ranges_answer_one_multipart_body() {
         .await
         .unwrap()
         .execute(
-            "UPDATE chat_attachments SET mime_type = 'text/plain' WHERE id = $1",
+            "UPDATE chat_attachments SET mime_type = 'text/caf\u{e9}' WHERE id = $1",
             &[&attachment.id],
         )
         .await
@@ -575,17 +575,20 @@ async fn several_ranges_answer_one_multipart_body() {
     assert_eq!(boundary.len(), 26);
     let length = response.headers()[header::CONTENT_LENGTH].clone();
     let body = to_bytes(response.into_body(), 300_000).await.unwrap();
+    // Part headers are Latin-1, as in Python.
     let part = |range: &str| {
-        format!(
-            "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\
-             Content-Range: bytes {range}/200000\r\n\r\n"
-        )
+        [
+            format!("--{boundary}\r\nContent-Type: ").as_bytes(),
+            b"text/caf\xe9; charset=utf-8\r\n",
+            format!("Content-Range: bytes {range}/200000\r\n\r\n").as_bytes(),
+        ]
+        .concat()
     };
     let expected = [
-        part("0-3").as_bytes(),
+        &part("0-3")[..],
         &content[..4],
         b"\r\n",
-        part("100-199999").as_bytes(),
+        &part("100-199999"),
         &content[100..],
         format!("\r\n--{boundary}--").as_bytes(),
     ]
@@ -595,8 +598,8 @@ async fn several_ranges_answer_one_multipart_body() {
 
     let whole = serve(&family, attachment.content(Caller::BreakGlass)).await;
     assert_eq!(
-        whole.headers()[header::CONTENT_TYPE],
-        "text/plain; charset=utf-8"
+        whole.headers()[header::CONTENT_TYPE].as_bytes(),
+        b"text/caf\xe9; charset=utf-8"
     );
     assert_eq!(
         whole.headers()[header::CONTENT_DISPOSITION],

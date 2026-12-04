@@ -152,7 +152,7 @@ fn respond(
         mime.push_str("; charset=utf-8");
     }
     let boundary = &Uuid::new_v4().simple().to_string()[..26];
-    let plan = Plan::new(&ranges, size, &mime, boundary);
+    let plan = Plan::new(&ranges, size, &mime, boundary)?;
     let disposition = format!(
         "{}; filename=\"{}\"",
         disposition(&attachment.mime_type),
@@ -175,12 +175,19 @@ fn respond(
     Ok(response)
 }
 
-/// A header value as Python encodes one. Text it cannot encode is a failure, as in Python.
 fn header(value: &str) -> Result<HeaderValue, Refused> {
-    let bytes: Option<Vec<u8>> = value.chars().map(|c| u8::try_from(c).ok()).collect();
-    bytes
-        .and_then(|bytes| HeaderValue::from_bytes(&bytes).ok())
-        .ok_or_else(|| Refused::Internal("an attachment field fits no header".into()))
+    HeaderValue::from_bytes(&latin1_bytes(value)?).map_err(|_| unencodable())
+}
+
+/// Header text as Python encodes it. Text it cannot encode is a failure, as in Python.
+fn latin1_bytes(text: &str) -> Result<Vec<u8>, Refused> {
+    text.chars()
+        .map(|c| u8::try_from(c).map_err(|_| unencodable()))
+        .collect()
+}
+
+fn unencodable() -> Refused {
+    Refused::Internal("an attachment field fits no header".into())
 }
 
 fn latin1(value: &HeaderValue) -> String {
@@ -198,7 +205,7 @@ fn disposition(mime: &str) -> &'static str {
 /// One stretch of a response body.
 #[derive(Debug, PartialEq, Eq)]
 enum Piece {
-    Text(String),
+    Text(Vec<u8>),
     File(Range<u64>),
 }
 
@@ -212,10 +219,10 @@ struct Plan {
 
 impl Plan {
     /// No range is the whole file, one is a part of it, and several are a multipart body.
-    fn new(ranges: &[Range<u64>], size: u64, mime: &str, boundary: &str) -> Self {
+    fn new(ranges: &[Range<u64>], size: u64, mime: &str, boundary: &str) -> Result<Self, Refused> {
         let content_range =
             |range: &Range<u64>| format!("bytes {}-{}/{size}", range.start, range.end - 1);
-        match ranges {
+        Ok(match ranges {
             [] => Self {
                 status: StatusCode::OK,
                 content_type: mime.to_owned(),
@@ -231,14 +238,14 @@ impl Plan {
             _ => {
                 let mut pieces = VecDeque::new();
                 for range in ranges {
-                    pieces.push_back(Piece::Text(format!(
+                    pieces.push_back(Piece::Text(latin1_bytes(&format!(
                         "--{boundary}\r\nContent-Type: {mime}\r\nContent-Range: {}\r\n\r\n",
                         content_range(range)
-                    )));
+                    ))?));
                     pieces.push_back(Piece::File(range.clone()));
-                    pieces.push_back(Piece::Text("\r\n".into()));
+                    pieces.push_back(Piece::Text(b"\r\n".into()));
                 }
-                pieces.push_back(Piece::Text(format!("--{boundary}--")));
+                pieces.push_back(Piece::Text(format!("--{boundary}--").into()));
                 Self {
                     status: StatusCode::PARTIAL_CONTENT,
                     content_type: format!("multipart/byteranges; boundary={boundary}"),
@@ -246,7 +253,7 @@ impl Plan {
                     pieces,
                 }
             }
-        }
+        })
     }
 
     fn length(&self) -> u64 {
@@ -266,7 +273,7 @@ fn stream_pieces(file: OpenFile, pieces: VecDeque<Piece>) -> Body {
     Body::from_stream(stream::try_unfold(state, |(file, mut pieces)| async move {
         let bytes = match pieces.pop_front() {
             None => return Ok(None),
-            Some(Piece::Text(text)) => text.into_bytes(),
+            Some(Piece::Text(text)) => text,
             Some(Piece::File(range)) => {
                 let end = range.end.min(range.start + CHUNK);
                 if end < range.end {
@@ -414,7 +421,12 @@ fn python_mtime(modified: SystemTime) -> f64 {
 
 /// The quoted MD5 of the modification time and size, which Starlette uses as the cache tag.
 fn etag(mtime: f64, size: u64) -> String {
-    let digest = Md5::digest(format!("{mtime:?}-{size}"));
+    let mut mtime = format!("{mtime:?}");
+    // Python writes at least two exponent digits.
+    if let Some((digits, exponent)) = mtime.split_once("e-") {
+        mtime = format!("{digits}e-{exponent:0>2}");
+    }
+    let digest = Md5::digest(format!("{mtime}-{size}"));
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("\"{hex}\"")
 }
@@ -549,6 +561,26 @@ mod tests {
                 "c73676617c945acbdf45e3424f9bbbdf",
             ),
             (
+                at(0, 100),
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                "2a3e01f09db8b55743e778138849ae64",
+            ),
+            (
+                at(0, 99_999),
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                "8c7210986cb23aeeb849da4002953a2a",
+            ),
+            (
+                at(0, 100_000),
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                "72263610d2d81a25e46c835d84a54a7f",
+            ),
+            (
+                UNIX_EPOCH - Duration::from_nanos(1),
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                "5dcfacecffed2108753a629e80bf2de3",
+            ),
+            (
                 at(951_782_400, 0),
                 "Tue, 29 Feb 2000 00:00:00 GMT",
                 "3b5bc6f8c4e8b7271756ca59726f4680",
@@ -573,6 +605,17 @@ mod tests {
             assert_eq!(http_date(mtime), date, "{mtime:?}");
             assert_eq!(etag(mtime, 16), format!("\"{tag}\""), "{mtime:?}");
         }
+    }
+
+    /// The length is what Starlette 1.10.0 gave for this type, size and pair of ranges.
+    #[test]
+    fn multipart_headers_are_latin1() {
+        let plan = |mime| Plan::new(&[0..2, 4..6], 16, mime, &"b".repeat(26));
+        let Ok(served) = plan("text/caf\u{e9}; charset=utf-8") else {
+            panic!("a Latin-1 type is served");
+        };
+        assert_eq!(served.length(), 240);
+        assert!(plan("text/\u{20ac}").is_err());
     }
 
     #[test]
