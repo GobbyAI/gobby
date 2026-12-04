@@ -5,6 +5,8 @@
 //! the hooks and is replaced on `/compress` and `/clear`; the TUI is the terminal's
 //! stable identity. This mirrors `_stable_cli_process` in the Python hook tooling.
 
+pub mod table;
+
 /// What the process table reports for one process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
