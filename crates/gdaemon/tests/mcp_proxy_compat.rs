@@ -182,6 +182,8 @@ enum Ep {
     Echo(Value, fn(&mut Value)),
     /// Answers exactly this reply.
     Reply(Value),
+    /// Answers this status with this body.
+    Status(u16, Value),
     /// As [`Ep::Echo`] with this result and no tweak, after this long.
     Slow(Duration, Value),
     /// Reads the request and closes without answering.
@@ -224,22 +226,23 @@ async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr 
                     .expect("the send log")
                     .push(json!({"target": target, "body": request}));
                 let step = steps.lock().expect("the endpoint script").pop_front();
-                let reply = match step {
+                let (status, reply) = match step {
                     Some(Ep::Echo(result, tweak)) => {
                         let mut reply = echoed(&request, result);
                         tweak(&mut reply);
-                        reply
+                        (200, reply)
                     }
-                    Some(Ep::Reply(reply)) => reply,
+                    Some(Ep::Reply(reply)) => (200, reply),
+                    Some(Ep::Status(status, reply)) => (status, reply),
                     Some(Ep::Slow(delay, result)) => {
                         tokio::time::sleep(delay).await;
-                        echoed(&request, result)
+                        (200, echoed(&request, result))
                     }
                     Some(Ep::Lost) | None => return,
                 };
                 let bytes = reply.to_string();
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     bytes.len()
                 );
                 let _ = stream.write_all(head.as_bytes()).await;
@@ -951,6 +954,27 @@ fn a_lost_reply_answers_that_the_call_may_have_run_with_no_after_phase() {
     assert!(hub.stored().is_empty());
 }
 
+/// The endpoint can fail unexpectedly after it dispatched, so its 5xx answers that the call
+/// may have run. A 4xx comes before any dispatch and answers the refusal.
+#[test]
+fn an_endpoint_failure_answers_that_the_call_may_have_run() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        for (status, answer) in [
+            (500, "Error: the call may have run; its reply was lost"),
+            (502, "Error: the call may have run; its reply was lost"),
+            (409, "Error: the compatibility endpoint refused the call"),
+        ] {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(REMOTE, "remote_tool", json!({})));
+            fixture.endpoint(Ep::Status(status, json!({"error": "fixture"})));
+            let (_, result) = fixture.call(REMOTE, "remote_tool", json!({}), None).await;
+            assert_eq!(text(&result), answer, "{status}");
+            assert_eq!(fixture.log.events(), ["op before", "endpoint"], "{status}");
+        }
+    });
+}
+
 /// The first wait tool the wrapper contract names: a call the wrapper guards with a limit.
 fn wait_tool() -> String {
     let contract: Value = serde_json::from_str(include_str!(concat!(
@@ -1181,7 +1205,10 @@ fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
                 .call(REMOTE, "remote_tool", json!({"q": 1}), None)
                 .await;
             if mismatched {
-                assert_eq!(text(&result), "Error: dispatch identity mismatch");
+                assert_eq!(
+                    text(&result),
+                    "Error: the call ran; dispatch identity mismatch"
+                );
                 assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
             } else {
                 assert_eq!(result["isError"], false, "{result}");
@@ -1272,7 +1299,11 @@ fn only_pythons_parent_session_injection_is_accepted() {
                     "{case}"
                 );
             } else {
-                assert_eq!(text(&result), "Error: dispatch identity mismatch", "{case}");
+                assert_eq!(
+                    text(&result),
+                    "Error: the call ran; dispatch identity mismatch",
+                    "{case}"
+                );
                 assert_eq!(fixture.log.events(), ["op before", "endpoint"], "{case}");
             }
         }
@@ -1314,7 +1345,10 @@ fn a_reply_in_another_pair_answers_dispatch_scope_mismatch() {
                 0,
                 "no lease latched"
             );
-            assert_eq!(text(&result), "Error: dispatch scope mismatch");
+            assert_eq!(
+                text(&result),
+                "Error: the call ran; dispatch scope mismatch"
+            );
             assert_eq!(fixture.log.events(), ["op before", "endpoint"]);
         }
     });
