@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::pid_file::{self, Record};
-use super::processes::{Found, is_ui_server};
+use super::processes::{Fate, Found, is_ui_server};
 use super::{Environment, Processes, SystemProcesses};
 use crate::bootstrap::run_mode::python_strip;
 
@@ -32,8 +32,8 @@ pub struct StopRequest<'a> {
 
 /// Stop the server `ui.pid` names. Blocks for up to 5.5 s.
 ///
-/// False when the process it names was left running, because it is not that server or
-/// could not be signalled. Then `ui.pid` is kept.
+/// False when the process it names was left running, because it is not that server, has no
+/// start time that can be read or could not be signalled. Then `ui.pid` is kept.
 pub fn stop(request: &StopRequest<'_>) -> bool {
     stop_with(request, &SystemProcesses)
 }
@@ -79,6 +79,9 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
         }
     };
     let pid = record.pid;
+    // This comes before every check, so each is of this process or of one that is not
+    // signalled.
+    let server = Found::new(processes, pid);
     if !processes.is_alive(pid) {
         if !quiet {
             log::debug!("UI server not running (stale PID file with PID {pid})");
@@ -86,7 +89,9 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
         return pid_file::remove(home).map(|()| true);
     }
 
-    if !record.start_matches(processes.start_time(pid)) {
+    // Python goes on without a start time when none was recorded either
+    // (`src/gobby/cli/utils_ui.py:58-59`).
+    if server.started.is_none() || !record.start_matches(server.started) {
         if !quiet {
             log::warn!("Refusing to stop PID {pid} from ui.pid: process start time does not match");
         }
@@ -100,7 +105,14 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
         }
         return Ok(false);
     }
-    let Some(children) = Found::descendants(processes, pid) else {
+    let children = Found::descendants(processes, pid);
+    match server.fate(processes) {
+        Fate::Running => {}
+        // The descendants may be those of the process that has its pid now.
+        Fate::Exited => return pid_file::remove(home).map(|()| true),
+        Fate::Unknown => return Ok(false),
+    }
+    let Some(children) = children else {
         return pid_file::remove(home).map(|()| true);
     };
 
@@ -115,7 +127,7 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
     }
     for _ in 0..POLLS {
         processes.sleep(POLL);
-        if !processes.is_alive(pid) {
+        if server.fate(processes) == Fate::Exited {
             break;
         }
     }
@@ -125,8 +137,14 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
             let _ = processes.kill(child.pid);
         }
     }
-    if processes.is_alive(pid) && processes.kill(pid).is_ok() {
-        processes.sleep(AFTER_KILL);
+    match server.fate(processes) {
+        Fate::Running => {
+            if processes.kill(pid).is_ok() {
+                processes.sleep(AFTER_KILL);
+            }
+        }
+        Fate::Exited => {}
+        Fate::Unknown => return Ok(false),
     }
     pid_file::remove(home).map(|()| true)
 }

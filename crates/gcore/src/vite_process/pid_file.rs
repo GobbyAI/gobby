@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::processes::{Found, same_start};
+use super::processes::Found;
 use crate::bootstrap::run_mode::python_strip;
 use crate::json::{Json, python_float_repr};
 
@@ -51,10 +51,11 @@ impl Record {
         Ok(Self { pid, started_at })
     }
 
-    /// `_process_start_matches` (`src/gobby/cli/utils_ui.py:57-63`).
+    /// `_process_start_matches` (`src/gobby/cli/utils_ui.py:57-63`): whether the process that
+    /// started at `started` is the recorded one, with less than 1.0 s between the two.
     pub(super) fn start_matches(&self, started: Option<f64>) -> bool {
         self.started_at
-            .is_none_or(|recorded| started.is_some_and(|started| same_start(recorded, started)))
+            .is_none_or(|recorded| started.is_some_and(|started| (recorded - started).abs() < 1.0))
     }
 }
 

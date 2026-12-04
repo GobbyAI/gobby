@@ -666,6 +666,90 @@ fn early_exit_is_logged_and_leaves_no_pid_file() {
     assert!(!fixture.pid_file().exists());
 }
 
+/// Start on a paused clock. It moves on by itself when nothing is left to run, which a
+/// blocking wait puts off until `ready` holds, so the look after 1.0 s comes after that.
+fn start_once(fixture: &Arc<Fixture>, ready: fn(&Fixture) -> bool) -> Started {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("a runtime");
+    let waiting = Arc::clone(fixture);
+    let (server, lines) = capture(|| {
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(move || wait_until(|| ready(&waiting)));
+            fixture
+                .start_async(&(), Arc::new(OwnProcesses::default()))
+                .await
+        })
+    });
+    Started {
+        server,
+        lines,
+        runtime,
+    }
+}
+
+/// Python logs the same error (`src/gobby/cli/utils_ui.py:343-345`) and leaves Vite running,
+/// where no later stop finds it. `running` is still there when the start returns, so only the
+/// start can have ended `npm` and its child.
+#[test]
+fn unwritable_pid_file_ends_vite() {
+    let fixture = Arc::new(Fixture::new());
+    fixture.body("run", WITH_CHILD);
+    // No file can be written over a folder, whoever the user is.
+    std::fs::create_dir(fixture.pid_file()).expect("create a folder named ui.pid");
+    let started = start_once(&fixture, |fixture| fixture.npm.pids().len() == 2);
+
+    assert!(started.server.is_none());
+    assert_eq!(fixture.npm.pids().len(), 2, "npm and its child ran");
+    assert!(
+        wait_until(|| fixture.npm.all_gone()),
+        "Vite outlived the start"
+    );
+    let last = started.lines.last().map(String::as_str);
+    assert!(
+        last.is_some_and(|line| line.starts_with("ERROR: Failed to spawn UI server: ")),
+        "{:?}",
+        started.lines
+    );
+    assert!(
+        std::fs::read(fixture.pid_file()).is_err(),
+        "a record is left"
+    );
+}
+
+/// Python looks at `npm` alone (`src/gobby/cli/utils_ui.py:330-336`) and leaves what it had
+/// started. `running` is still there when the start returns, so only the start can have ended
+/// the child.
+#[test]
+fn early_exit_ends_what_npm_had_started() {
+    const EXITS_BEFORE_ITS_CHILD: &str = r#"
+sh -c 'echo $$ >>"$1/pids"; while [ -e "$1/running" ]; do sleep 0.05; done' child "$state" &
+while [ -e "$state/running" ] && [ "$(wc -l <"$state/pids")" -lt 2 ]; do sleep 0.01; done
+exit 3
+"#;
+    let fixture = Arc::new(Fixture::new());
+    fixture.body("run", EXITS_BEFORE_ITS_CHILD);
+    let started = start_once(&fixture, |fixture| {
+        let pids = fixture.npm.pids();
+        pids.len() == 2 && !table::is_alive(pids[0])
+    });
+
+    assert!(started.server.is_none());
+    let last = started.lines.last().map(String::as_str);
+    assert!(
+        last.is_some_and(|line| line.contains("exited immediately with code 3.")),
+        "{:?}",
+        started.lines
+    );
+    assert_eq!(fixture.npm.pids().len(), 2, "npm and its child ran");
+    assert!(
+        wait_until(|| fixture.npm.all_gone()),
+        "the child outlived the start"
+    );
+}
+
 /// `src/gobby/cli/utils_ui.py:267` stops the recorded server first. That frees the port
 /// here, so the start looks for no holder and sends nothing more.
 #[test]
@@ -754,6 +838,72 @@ fn port_holder_gobby_ui_terminated() {
         killed,
         [(3000, Signal::Kill(UI_PID)), (3000, Signal::Kill(CHILD))]
     );
+}
+
+/// psutil 6.1.1 signals a process only while its pid and creation time are the very same
+/// (`psutil/__init__.py:430-450`, `:622-636`). Here the holder exits, and a process that
+/// started half a second after it gets its pid: before the SIGTERM, or while the start waits
+/// for it to exit. One of its children goes the same way.
+#[test]
+fn process_that_got_the_pid_of_the_port_holder_untouched() {
+    let start = |from: fn(&Activity) -> bool| {
+        let fixture = Fixture::new();
+        let holder = FakeProcesses {
+            change: Some(Change {
+                from,
+                started: Some(STARTED + 0.5),
+            }),
+            exits_after: None,
+            children: Some(vec![(CHILD, Later::Recycled(0.5))]),
+            ..FakeProcesses::ui(&fixture.web())
+        };
+        let holder = Arc::new(port_held_by(&fixture, holder));
+        let started = fixture.start_with(&(), holder.clone());
+        (fixture.calls(&started), holder.signals())
+    };
+    let run = vec!["run".to_owned()];
+
+    assert_eq!(
+        [
+            start(|activity| activity.identified),
+            start(|activity| activity.listed),
+            start(|activity| activity.now >= Duration::from_secs(1)),
+        ],
+        [
+            (run.clone(), Vec::new()),
+            (run.clone(), Vec::new()),
+            (run, vec![(0, Signal::Terminate(UI_PID))]),
+        ]
+    );
+}
+
+/// A holder without a start time cannot be told from another process that gets its pid.
+#[test]
+fn port_holder_with_an_unreadable_start_time_untouched() {
+    let fixture = Fixture::new();
+    let holder = FakeProcesses {
+        started: None,
+        ..FakeProcesses::ui(&fixture.web())
+    };
+    let holder = Arc::new(port_held_by(&fixture, holder));
+    let started = fixture.start_with(&(), holder.clone());
+
+    assert_eq!(
+        (
+            holder.signals(),
+            started.server.is_some(),
+            started.lines.last()
+        ),
+        (
+            Vec::new(),
+            false,
+            Some(&format!(
+                "ERROR: Port {} still in use after cleanup - aborting UI server spawn",
+                fixture.port
+            ))
+        )
+    );
+    assert!(fixture.recorded_calls().is_empty());
 }
 
 /// `src/gobby/cli/utils_ui.py:281-285`. The holder is gone, but another process has taken

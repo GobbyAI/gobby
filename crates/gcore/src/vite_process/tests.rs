@@ -31,17 +31,30 @@ enum Signal {
 enum Later {
     Runs,
     Exits,
-    /// It exits, and another process gets its pid.
-    Recycled,
+    /// It exits, and another process gets its pid, which started this many seconds later.
+    Recycled(f64),
 }
 
 #[derive(Default)]
 struct Activity {
     now: Duration,
+    /// The server's working directory was read, which is the last thing that identifies it.
+    identified: bool,
+    /// The server's descendants were listed, which is the last step before a signal.
+    listed: bool,
     /// Each signal sent, after how many milliseconds of sleep.
     signals: Vec<(u128, Signal)>,
     terminated_at: Option<Duration>,
     killed: BTreeSet<u32>,
+}
+
+/// What the start time of the server's pid becomes, and from when.
+#[derive(Clone, Copy)]
+struct Change {
+    from: fn(&Activity) -> bool,
+    /// That of another process, which got the pid when the server exited, or `None` when the
+    /// server's own cannot be read any more.
+    started: Option<f64>,
 }
 
 /// Processes that exist only here: every pid but a child's is a live Gobby web UI server,
@@ -50,6 +63,7 @@ struct Activity {
 struct FakeProcesses {
     running: bool,
     started: Option<f64>,
+    change: Option<Change>,
     cmdline: Option<String>,
     cwd: Option<PathBuf>,
     children: Option<Vec<(u32, Later)>>,
@@ -69,6 +83,7 @@ impl FakeProcesses {
         Self {
             running: true,
             started: Some(STARTED),
+            change: None,
             cmdline: Some("npm run dev -- --host 127.0.0.1 --port 60889".to_owned()),
             cwd: Some(web_dir.canonicalize().expect("the web dir exists")),
             children: Some(Vec::new()),
@@ -96,13 +111,18 @@ impl FakeProcesses {
             .map(|(_, later)| *later)
     }
 
+    /// The change of the server's pid, once it has come.
+    fn changed(&self, activity: &Activity) -> Option<Change> {
+        self.change.filter(|change| (change.from)(activity))
+    }
+
     fn alive(&self, pid: u32, activity: &Activity) -> bool {
         if activity.killed.contains(&pid) {
             return false;
         }
         match self.child(pid) {
             Some(Later::Exits) => activity.now.is_zero(),
-            Some(Later::Runs | Later::Recycled) => true,
+            Some(Later::Runs | Later::Recycled(_)) => true,
             None => {
                 let exited = activity
                     .terminated_at
@@ -115,7 +135,10 @@ impl FakeProcesses {
 
     /// Close the server's socket if it has exited.
     fn settle(&self, activity: &Activity) {
-        if !self.alive(UI_PID, activity) {
+        let replaced = self
+            .changed(activity)
+            .is_some_and(|change| change.started.is_some());
+        if replaced || !self.alive(UI_PID, activity) {
             self.listener.lock().expect("listener").take();
         }
     }
@@ -127,11 +150,16 @@ impl Processes for FakeProcesses {
     }
 
     fn start_time(&self, pid: u32) -> Option<f64> {
+        const OF_A_CHILD: f64 = STARTED + 1.0;
+
+        let activity = self.activity.lock().expect("activity");
         match self.child(pid) {
-            None => self.started,
-            Some(_) if !self.is_alive(pid) => None,
-            Some(Later::Recycled) if self.slept_ms() > 0 => Some(STARTED + 100.0),
-            Some(_) => Some(STARTED + 1.0),
+            None => self
+                .changed(&activity)
+                .map_or(self.started, |change| change.started),
+            Some(_) if !self.alive(pid, &activity) => None,
+            Some(Later::Recycled(later)) if !activity.now.is_zero() => Some(OF_A_CHILD + later),
+            Some(_) => Some(OF_A_CHILD),
         }
     }
 
@@ -141,10 +169,12 @@ impl Processes for FakeProcesses {
     }
 
     fn cwd(&self, _pid: u32) -> Option<PathBuf> {
+        self.activity.lock().expect("activity").identified = true;
         self.cwd.clone()
     }
 
     fn children_recursive(&self, _pid: u32) -> Option<Vec<u32>> {
+        self.activity.lock().expect("activity").listed = true;
         let children = self.children.as_deref()?;
         Some(children.iter().map(|(pid, _)| *pid).collect())
     }
@@ -532,7 +562,7 @@ fn stop_start_time_mismatch_keeps_file() {
         (r#"{"pid": 4242, "started_at": 1700000000}"#, Some(STARTED)),
         (r#"{"pid": 4242, "started_at": true}"#, Some(1.5)),
         (r#"{"pid": 4242, "started_at": null}"#, Some(STARTED)),
-        (r#"{"pid": 4242}"#, None),
+        (r#"{"pid": 4242}"#, Some(STARTED)),
     ] {
         assert_eq!(
             (stop(record, started), record, started),
@@ -652,7 +682,7 @@ fn stop_polls_every_100_ms_for_5_s_and_waits_500_ms_after_the_last_kill() {
             children: Some(vec![
                 (CHILD, Later::Runs),
                 (CHILD + 1, Later::Exits),
-                (CHILD + 2, Later::Recycled),
+                (CHILD + 2, Later::Recycled(99.0)),
             ]),
             ..FakeProcesses::ui(web.path())
         };
@@ -712,6 +742,173 @@ fn stop_of_a_server_that_exited_or_may_not_be_signalled() {
         Outcome {
             signals: asked,
             ..Outcome::refused()
+        }
+    );
+}
+
+/// Stop a server with a child. Neither exits on SIGTERM, and the start time of the server's
+/// pid becomes `started` when `from` first holds.
+fn stop_changing_server(from: fn(&Activity) -> bool, started: Option<f64>) -> Outcome {
+    let web = tempfile::tempdir().expect("temp dir");
+    let processes = FakeProcesses {
+        change: Some(Change { from, started }),
+        exits_after: None,
+        children: Some(vec![(CHILD, Later::Runs)]),
+        ..FakeProcesses::ui(web.path())
+    };
+    stop_record(RECORD, Some(web.path()), &Environment::new(), &processes)
+}
+
+/// [`stop_changing_server`] when another process gets the pid: one that started an hour after
+/// the server, and one that started so soon after it that `ui.pid` fits both.
+fn stop_replaced_server(from: fn(&Activity) -> bool) -> [Outcome; 2] {
+    [3600.0, 0.5].map(|later| stop_changing_server(from, Some(STARTED + later)))
+}
+
+/// Python signals the bare pid (`src/gobby/cli/utils_ui.py:401`). Here a server that exited
+/// before its SIGTERM is one that Python finds gone there (`:402-404`), also when its pid is
+/// in use again. The descendants listed for that pid can be the other process's.
+#[test]
+fn stop_spares_a_process_that_got_the_pid_before_sigterm() {
+    assert_eq!(
+        [
+            stop_replaced_server(|stop| stop.identified),
+            stop_replaced_server(|stop| stop.listed),
+        ],
+        [
+            [Outcome::unlinked(), Outcome::unlinked()],
+            [Outcome::unlinked(), Outcome::unlinked()],
+        ]
+    );
+}
+
+/// The server exited, so the wait ends (`src/gobby/cli/utils_ui.py:408-412`) and its child is
+/// killed.
+#[test]
+fn stop_spares_a_process_that_got_the_pid_during_the_polls() {
+    let stopped = || Outcome {
+        returned: true,
+        file_kept: false,
+        signals: vec![(0, Signal::Terminate(UI_PID)), (300, Signal::Kill(CHILD))],
+        slept_ms: 300,
+    };
+    assert_eq!(
+        stop_replaced_server(|stop| stop.now >= Duration::from_millis(250)),
+        [stopped(), stopped()]
+    );
+}
+
+/// The server exits after the last poll, while its child is killed. Python looks at the bare
+/// pid once more and kills it (`src/gobby/cli/utils_ui.py:421-424`).
+#[test]
+fn stop_spares_a_process_that_got_the_pid_before_the_last_kill() {
+    let stopped = || Outcome {
+        returned: true,
+        file_kept: false,
+        signals: vec![(0, Signal::Terminate(UI_PID)), (5000, Signal::Kill(CHILD))],
+        slept_ms: 5000,
+    };
+    assert_eq!(
+        stop_replaced_server(|stop| stop.killed.contains(&CHILD)),
+        [stopped(), stopped()]
+    );
+}
+
+/// Python goes on when `ui.pid` has no start time either (`src/gobby/cli/utils_ui.py:58-59`).
+/// Here a live process without one is never signalled, since it cannot be told from another
+/// that gets its pid.
+#[test]
+fn stop_of_a_live_server_with_an_unreadable_start_time_refused() {
+    let web = tempfile::tempdir().expect("temp dir");
+    let stop = |record: &str| {
+        let processes = FakeProcesses {
+            started: None,
+            ..FakeProcesses::ui(web.path())
+        };
+        stop_record(record, Some(web.path()), &Environment::new(), &processes)
+    };
+    let records = [
+        r#"{"pid": 4242}"#,
+        r#"{"pid": 4242, "started_at": null}"#,
+        RECORD,
+    ];
+
+    assert_eq!(
+        records.map(stop),
+        [Outcome::refused(), Outcome::refused(), Outcome::refused()]
+    );
+}
+
+/// As [`stop_of_a_live_server_with_an_unreadable_start_time_refused`], for a server whose
+/// start time could be read at first. It may still run, so it does not count as stopped. The
+/// descendants of such a pid cannot be listed either, for which Python removes the file
+/// (`src/gobby/cli/utils_ui.py:394-398`).
+#[test]
+fn stop_of_a_server_whose_start_time_becomes_unreadable_keeps_file() {
+    let web = tempfile::tempdir().expect("temp dir");
+    let unreadable = FakeProcesses {
+        change: Some(Change {
+            from: |stop| stop.identified,
+            started: None,
+        }),
+        children: None,
+        ..FakeProcesses::ui(web.path())
+    };
+    let asked = Outcome {
+        returned: false,
+        file_kept: true,
+        signals: vec![(0, Signal::Terminate(UI_PID)), (5000, Signal::Kill(CHILD))],
+        slept_ms: 5000,
+    };
+    assert_eq!(
+        [
+            stop_record(RECORD, Some(web.path()), &Environment::new(), &unreadable),
+            stop_changing_server(|stop| stop.listed, None),
+            stop_changing_server(|stop| stop.now >= Duration::from_millis(250), None),
+        ],
+        [Outcome::refused(), Outcome::refused(), asked]
+    );
+}
+
+/// A pid without a process has no start time either, but it is the stopped case of
+/// `src/gobby/cli/utils_ui.py:371-375`.
+#[test]
+fn stop_of_a_gone_server_unlinked_without_a_start_time() {
+    let web = tempfile::tempdir().expect("temp dir");
+    let stop = |record: &str| {
+        let gone = FakeProcesses {
+            running: false,
+            started: None,
+            ..FakeProcesses::ui(web.path())
+        };
+        stop_record(record, Some(web.path()), &Environment::new(), &gone)
+    };
+
+    assert_eq!(
+        [r#"{"pid": 4242}"#, RECORD].map(stop),
+        [Outcome::unlinked(), Outcome::unlinked()]
+    );
+}
+
+/// psutil 6.1.1 takes a child for the same process only with the very same creation time
+/// (`Process.__eq__`, `psutil/__init__.py:430-450`).
+#[test]
+fn stop_spares_a_process_that_got_the_pid_of_a_child_within_a_second() {
+    let web = tempfile::tempdir().expect("temp dir");
+    let processes = FakeProcesses {
+        children: Some(vec![
+            (CHILD, Later::Runs),
+            (CHILD + 1, Later::Recycled(0.5)),
+        ]),
+        ..FakeProcesses::ui(web.path())
+    };
+    assert_eq!(
+        stop_record(RECORD, Some(web.path()), &Environment::new(), &processes),
+        Outcome {
+            returned: true,
+            file_kept: false,
+            signals: vec![(0, Signal::Terminate(UI_PID)), (100, Signal::Kill(CHILD))],
+            slept_ms: 100,
         }
     );
 }

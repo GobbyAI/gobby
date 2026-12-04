@@ -144,17 +144,22 @@ fn end_process(pid: u32) -> io::Result<()> {
     Err(error)
 }
 
-/// Whether two start times are one process's: less than 1.0 s apart
-/// (`src/gobby/cli/utils_ui.py:61`).
-pub(super) fn same_start(one: f64, other: f64) -> bool {
-    (one - other).abs() < 1.0
-}
-
 /// A process as it was when it was found. Its pid may go to another one later.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Found {
     pub(super) pid: u32,
     pub(super) started: Option<f64>,
+}
+
+/// What became of a [`Found`] process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fate {
+    Running,
+    /// It has exited. Another process may have its pid.
+    Exited,
+    /// A process runs with its pid, and a start time that cannot be read leaves open whether
+    /// it is this one.
+    Unknown,
 }
 
 impl Found {
@@ -175,14 +180,24 @@ impl Found {
         )
     }
 
-    /// Whether it still runs, as psutil 6.1.1 compares it (`Process.is_running`,
-    /// `psutil/__init__.py:622`): a process that got its pid is not it.
+    /// Whether it still runs, as psutil 6.1.1 compares it (`Process.is_running` and `__eq__`,
+    /// `psutil/__init__.py:622-636` and `:430-450`): a process that got its pid is not it,
+    /// however soon it started. Unlike there, two missing start times are not equal.
     pub(super) fn is_running(&self, processes: &dyn Processes) -> bool {
-        processes.is_alive(self.pid)
-            && match (self.started, processes.start_time(self.pid)) {
-                (Some(then), Some(now)) => same_start(then, now),
-                (then, now) => then == now,
-            }
+        self.fate(processes) == Fate::Running
+    }
+
+    pub(super) fn fate(&self, processes: &dyn Processes) -> Fate {
+        // This comes first, so a process that exits in between reads as exited.
+        let now = processes.start_time(self.pid);
+        if !processes.is_alive(self.pid) {
+            return Fate::Exited;
+        }
+        match (self.started, now) {
+            (Some(then), Some(now)) if then == now => Fate::Running,
+            (Some(_), Some(_)) => Fate::Exited,
+            _ => Fate::Unknown,
+        }
     }
 }
 
