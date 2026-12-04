@@ -5,11 +5,12 @@
 //! stop-kill case lets the order end first, then kills before a stop or where the stop parked in
 //! Python's shutdown sequence, and relaunches.
 //!
-//! The Python leg is the real gdaemon at its default, whose backend is the full runner; its end
-//! state is recorded by the ignored `record_recovery_crash_points`. The Rust leg serves the
-//! `rust_runner_serve_fixture` example in Rust mode, whose worker runs the recovery order, and
-//! replays the recording. A Rust-only case asserts its authored `expect`. The corpus checks need
-//! no database. Daemon tests print the skip line and return when `DATABASE_URL` is unset.
+//! The Python leg serves the `python_runner_serve_fixture` example in Python mode, whose backend
+//! is the full runner; its end state is recorded by the ignored `record_recovery_crash_points`.
+//! The Rust leg serves the `rust_runner_serve_fixture` example in Rust mode, whose worker runs the
+//! recovery order, and replays the recording. A Rust-only case asserts its authored `expect`. The
+//! corpus checks need no database. Daemon tests print the skip line and return when
+//! `DATABASE_URL` is unset.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +23,7 @@ use gobby_test_support::full_daemon::{
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
+use super::common::{python_serve, rust_serve};
 use super::full_daemon::python_seed;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
@@ -494,14 +496,15 @@ struct Run {
 /// the Rust-only `expect.replaced`.
 fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, String> {
     let seeded = Arc::new(Mutex::new(Seeded::default()));
-    let mut builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+    let serve = match leg {
+        Leg::Python => python_serve(),
+        Leg::Rust => rust_serve(),
+    };
+    let mut daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
-        .seed(seed_step(case.clone(), leg, Arc::clone(&seeded)));
-    if leg == Leg::Rust {
-        builder = builder.serve_binary(&rust_serve());
-    }
-    let mut daemon = builder
+        .serve_binary(&serve)
+        .seed(seed_step(case.clone(), leg, Arc::clone(&seeded)))
         .start()
         .map_err(|error| format!("the daemon starts: {error}"))?;
     let home = home_of(&daemon);
@@ -667,19 +670,6 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         seams,
         failures,
     })
-}
-
-fn rust_serve() -> PathBuf {
-    let example = Path::new(GDAEMON)
-        .parent()
-        .expect("the target directory")
-        .join("examples/rust_runner_serve_fixture");
-    assert!(
-        example.is_file(),
-        "build the examples first: {} is missing",
-        example.display()
-    );
-    example
 }
 
 /// Replays one case's recorded end state on `leg`; returns the failures, prefixed by the case.

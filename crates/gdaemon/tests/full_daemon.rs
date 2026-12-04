@@ -24,6 +24,8 @@ use gobby_test_support::http_sender::{
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, maintenance_url, operator_home};
 use serde_json::{Value, json};
 
+use super::common::{python_serve, rust_serve};
+
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
@@ -579,6 +581,48 @@ fn start_serves_auth_status_and_tears_down() {
     assert!(!report.processes_alive_at_drop);
 }
 
+/// How long a Rust-mode serve may take to open its first generation.
+const ADMISSION_WAIT: Duration = Duration::from_secs(60);
+
+fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + ADMISSION_WAIT;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+/// Whether `/api/health` reports an open generation. Only a Rust-mode serve reports one.
+fn admission_open(daemon: &FullDaemon) -> bool {
+    agent()
+        .get(&format!("{}/api/health", daemon.front_door()))
+        .set(
+            "Authorization",
+            &format!("Bearer {}", daemon.operator_key()),
+        )
+        .call()
+        .ok()
+        .and_then(|response| response.into_json::<Value>().ok())
+        .is_some_and(|body| body["gdaemon"]["admission"]["state"] == "open")
+}
+
+/// The gdaemon binary itself, at its compiled default, serves the Rust runner: its worker shakes
+/// hands and the generation's admission opens.
+#[test]
+fn the_default_serve_opens_admission() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start_daemon().expect("the full daemon starts");
+    assert!(
+        wait_for(|| admission_open(&daemon)),
+        "the default serve opened its generation's admission"
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
 /// `GET /api/auth/status` with `key` as the bearer: the status and the `authenticated` field.
 fn auth_status_with(daemon: &FullDaemon, key: &str) -> (u16, Value) {
     let url = format!("{}/api/auth/status", daemon.front_door());
@@ -948,7 +992,7 @@ fn assert_no_native_lines(daemon: &FullDaemon) {
     for line in log.lines() {
         assert!(
             !NATIVE_LINES.iter().any(|native| line.contains(native)),
-            "a native admin row ran on code defaults: {line}"
+            "a native admin row ran in Python mode: {line}"
         );
     }
 }
@@ -965,14 +1009,23 @@ fn replaced_worker(daemon: &FullDaemon, old: u32, ceiling: Duration) -> Option<u
     None
 }
 
-/// R6 dormancy (plan 5.5 as gobby#22918 ruled it): on code defaults the shutdown and lease
+/// Starts the full daemon with a Python-mode serve and no route override.
+fn start_python_mode() -> FullDaemon {
+    FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .serve_binary(&python_serve())
+        .seed(python_seed)
+        .start()
+        .expect("the Python-mode daemon starts")
+}
+
+/// R6 dormancy (plan 5.5 as gobby#22918 ruled it): in Python mode the shutdown and lease
 /// handoff rows reach Python. The refusals match their recordings and write no marker; the
 /// accepted shutdown and handoff answer as recorded, with the source marker Python's own
 /// route wrote. Each accepted request stops its daemon, so each has a daemon of its own.
 #[test]
 fn dormancy_admin_lifecycle_rows_reach_python() {
     let Some(_url) = test_hub() else { return };
-    let mut daemon = start_daemon().expect("the full daemon starts");
+    let mut daemon = start_python_mode();
     for name in ADMIN_REFUSALS {
         replay_admin(&daemon, name);
         assert!(
@@ -990,7 +1043,7 @@ fn dormancy_admin_lifecycle_rows_reach_python() {
     assert_no_native_lines(&daemon);
     daemon.teardown().expect("teardown");
 
-    let mut daemon = start_daemon().expect("the full daemon starts");
+    let mut daemon = start_python_mode();
     let worker = daemon.worker_pid().expect("readiness recorded the worker");
     let case = replay_admin(&daemon, "admin_lease_handoff_accepted");
     assert_python_marker(&daemon, &case, worker);
@@ -1002,7 +1055,7 @@ fn dormancy_admin_lifecycle_rows_reach_python() {
     daemon.teardown().expect("teardown");
 }
 
-/// R6 dormancy for the restart row: on code defaults Python's route answers the restart as
+/// R6 dormancy for the restart row: in Python mode Python's route answers the restart as
 /// recorded, logs its own request line and writes its marker, and gdaemon respawns the worker.
 /// The restart's start proof checks the installed set and runs the sandbox preflight, so the
 /// daemon runs from the drain tests' stamped native bin directory rather than the unstamped
@@ -1014,9 +1067,10 @@ fn dormancy_admin_restart_reaches_python() {
     let node = crate::service_drain::node_dir().expect("the host's Node.js");
     let daemon = FullDaemon::builder(&bin.gdaemon(), Path::new(REPO_ROOT))
         .path_prefix(&node)
+        .serve_binary(&python_serve())
         .seed(python_seed)
         .start()
-        .expect("the full daemon starts");
+        .expect("the Python-mode daemon starts");
     let worker = daemon.worker_pid().expect("readiness recorded the worker");
     let case = replay_admin(&daemon, "admin_restart_ok");
     assert_python_marker(&daemon, &case, worker);
@@ -1033,17 +1087,18 @@ fn dormancy_admin_restart_reaches_python() {
     daemon.teardown().expect("teardown");
 }
 
-/// R6 dormancy for the drain (DR6-11): on code defaults gdaemon's stop keeps Python mode's
-/// whole 17 s drain sleep, then kills a worker that ignores SIGTERM. SIGHUP's default
-/// disposition is `service_drain::sighup::python_mode_does_not_register_sighup`.
+/// R6 dormancy for the drain (DR6-11): in Python mode gdaemon's stop keeps that mode's whole 17 s
+/// drain sleep, then kills a worker that ignores SIGTERM. SIGHUP's default disposition is
+/// `service_drain::sighup::python_mode_does_not_register_sighup`.
 #[test]
 fn python_mode_drain_unchanged() {
     let Some(_url) = test_hub() else { return };
     let mut daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script("tests/e2e/term_ignoring_bootstrap.py")
+        .serve_binary(&python_serve())
         .seed(python_seed)
         .start()
-        .expect("the full daemon starts with a SIGTERM-ignoring worker");
+        .expect("the Python-mode daemon starts with a SIGTERM-ignoring worker");
     let worker = daemon.worker_pid().expect("readiness recorded the worker");
     let asked = Instant::now();
     daemon.request_stop().expect("SIGTERM to gdaemon");
@@ -1075,7 +1130,6 @@ mod rust_runner_periodic {
     use gobby_core::postgres::connect_readwrite_without_grant;
     use gobby_daemon::periodic::{SegmentSpec, steps};
 
-    const WAIT: Duration = Duration::from_secs(60);
     const CRON_STEP: &str = "cron_startup_reconcile";
     const AGED: &str = "gobby_test_0_1_aged_38be174d";
     const OBSERVER: &str = r#"
@@ -1107,24 +1161,6 @@ main()
         test_hub().expect("DATABASE_URL is required for the periodic full-daemon tests")
     }
 
-    fn rust_fixture() -> PathBuf {
-        Path::new(GDAEMON)
-            .parent()
-            .expect("gdaemon target directory")
-            .join("examples/rust_runner_serve_fixture")
-    }
-
-    fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + WAIT;
-        while !condition() {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        true
-    }
-
     fn start_periodic(
         rust: bool,
         seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
@@ -1133,7 +1169,7 @@ main()
         let script_dir = tempfile::tempdir().expect("observer directory");
         let script = script_dir.path().join("periodic_observer.py");
         fs::write(&script, OBSERVER).expect("write the periodic observer");
-        let serve = if rust { rust_fixture() } else { GDAEMON.into() };
+        let serve = if rust { rust_serve() } else { python_serve() };
         let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
             .environment(move |key| {
                 if key == "DATABASE_URL" {
@@ -1145,7 +1181,7 @@ main()
             .serve_binary(&serve)
             .backend_script(script.to_str().expect("UTF-8 test path"))
             .ready_on_file("recovery-booted")
-            .ready_ceiling(WAIT)
+            .ready_ceiling(ADMISSION_WAIT)
             .seed(move |context| {
                 let operator = python_seed(context)?;
                 fs::write(context.home.join("periodic-test-dsn"), context.database_url)
@@ -1165,19 +1201,6 @@ main()
     fn test_db(daemon: &FullDaemon) -> postgres::Client {
         let url = fs::read_to_string(worker_home(daemon).join("periodic-test-dsn")).unwrap();
         connect_readwrite_without_grant(&url).expect("connect to the per-run test database")
-    }
-
-    fn admission_open(daemon: &FullDaemon) -> bool {
-        agent()
-            .get(&format!("{}/api/health", daemon.front_door()))
-            .set(
-                "Authorization",
-                &format!("Bearer {}", daemon.operator_key()),
-            )
-            .call()
-            .ok()
-            .and_then(|response| response.into_json::<Value>().ok())
-            .is_some_and(|body| body["gdaemon"]["admission"]["state"] == "open")
     }
 
     fn sweep_seed(context: &SeedContext<'_>, fresh: &str) -> Result<(), String> {
@@ -1388,14 +1411,14 @@ main()
     }
 
     #[test]
-    fn rust_runner_periodic_default_runner_never_dispatches_a_segment() {
+    fn rust_runner_periodic_python_mode_never_dispatches_a_segment() {
         // test-quality: allow SLEEP_IN_TEST -- an absence over the monitor's first-run window
         // has no event to wait on, so the test checks it for that wall-clock window
         let (daemon, _observer) = start_periodic(false, |_| Ok(()));
         let auth_status = format!("{}/api/auth/status", daemon.front_door());
         assert!(
             wait_for(|| get_status(&auth_status).ok() == Some(200)),
-            "the default runner serves requests"
+            "the Python-mode serve answers requests"
         );
         // The monitor starts five seconds after admission when the Rust driver is present.
         let results = worker_home(&daemon).join("periodic-results.jsonl");
@@ -1403,7 +1426,7 @@ main()
         while Instant::now() < deadline {
             assert!(
                 !results.exists(),
-                "the default runner dispatched a periodic segment"
+                "the Python-mode serve dispatched a periodic segment"
             );
             std::thread::sleep(Duration::from_millis(100));
         }

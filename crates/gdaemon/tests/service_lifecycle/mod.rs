@@ -1,10 +1,11 @@
 //! A Rust-mode serve runs the worker start list over the genuine runner, and the front door's
 //! per-generation admission gates every write until the generation opens.
 //!
-//! The serve is `examples/rust_runner_serve_fixture` on the full-daemon harness. The backend
-//! script is `tests/e2e/service_lifecycle_bootstrap.py`, which steers and records the start ops
-//! and then runs `tests/e2e/recovery_park_bootstrap.py` and the genuine runner. Tests print the
-//! skip line and return when `DATABASE_URL` is unset.
+//! The serve is `examples/rust_runner_serve_fixture` on the full-daemon harness, and
+//! `examples/python_runner_serve_fixture` for a Python leg. The backend script is
+//! `tests/e2e/service_lifecycle_bootstrap.py`, which steers and records the start ops and then
+//! runs `tests/e2e/recovery_park_bootstrap.py` and the genuine runner. Tests print the skip line
+//! and return when `DATABASE_URL` is unset.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,6 +15,7 @@ use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_s
 use gobby_test_support::http_sender::{agent, post_json};
 use serde_json::{Value, json};
 
+use super::common::{python_serve, rust_serve};
 use super::full_daemon::python_seed;
 
 mod auth;
@@ -56,28 +58,15 @@ from pathlib import Path
 from gobby.config.bootstrap_io import update_bootstrap_yaml
 
 
-def native_row(data):
-    data.setdefault("front_door", {}).setdefault("routes", {})["startup_progress"] = "native"
+def route_row(data):
+    data.setdefault("front_door", {}).setdefault("routes", {})["startup_progress"] = sys.argv[2]
 
 
-update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", native_row)
+update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", route_row)
 "#;
 
 fn test_hub() -> Option<String> {
     test_hub_url_or_skip(&|name| std::env::var(name).ok())
-}
-
-fn rust_serve() -> PathBuf {
-    let example = Path::new(GDAEMON)
-        .parent()
-        .expect("the target directory")
-        .join("examples/rust_runner_serve_fixture");
-    assert!(
-        example.is_file(),
-        "build the examples first: {} is missing",
-        example.display()
-    );
-    example
 }
 
 fn checkout_python() -> PathBuf {
@@ -92,7 +81,8 @@ struct Case {
     park: Value,
     /// Commands of the wake seed script, each run against the home before launch.
     seed_commands: Vec<Vec<&'static str>>,
-    /// The Python leg keeps the startup-progress row on its default route.
+    /// The Python leg proxies the startup-progress row, whose default follows the compiled runner
+    /// and not the mode the leg serves in.
     python_leg: bool,
 }
 
@@ -125,7 +115,7 @@ fn run_wake_seed(python: &Path, home: &Path, command: &[&str]) -> Result<Value, 
     serde_json::from_slice(&output.stdout).map_err(|error| format!("the wake seed's line: {error}"))
 }
 
-/// The installed-user seed, the case's files, and the native startup-progress row.
+/// The installed-user seed, the case's files, and the leg's startup-progress route.
 fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
     move |context| {
         let key = python_seed(context)?;
@@ -142,13 +132,11 @@ fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
         for command in &case.seed_commands {
             run_wake_seed(context.python, context.home, command)?;
         }
-        if case.python_leg {
-            return Ok(key);
-        }
         let output = Command::new(context.python)
             .arg("-c")
             .arg(ROUTE_OVERRIDE)
             .arg(context.home)
+            .arg(if case.python_leg { "proxy" } else { "native" })
             .current_dir(context.repo_root)
             .env("GOBBY_HOME", context.home)
             .env("GOBBY_TEST_PROTECT", "1")

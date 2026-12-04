@@ -1475,7 +1475,7 @@ fn a_fatal_recovery_failure_a_relaunch_cannot_clear_is_a_sticky_refusal() -> any
     Ok(())
 }
 
-/// The Python default draws no generation and its child has no worker attachment, so no
+/// Python mode draws no generation and its child has no worker attachment, so no
 /// handshake and no phase runs.
 #[tokio::test]
 async fn python_mode_runs_no_phase() -> anyhow::Result<()> {
