@@ -128,6 +128,9 @@ async fn run(
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use supported::run;
 
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+mod compatibility_tests;
+
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod supported {
     use std::collections::BTreeMap;
@@ -171,7 +174,7 @@ mod supported {
     }
 
     #[derive(Default)]
-    struct Progress {
+    pub(super) struct Progress {
         report: MigrationReport,
         started: bool,
     }
@@ -195,7 +198,17 @@ mod supported {
         pool: Option<&Pool>,
         import: bool,
     ) -> Result<MigrationReport> {
-        let destination = filesystem(|| local_root(home))?;
+        let (home, destination) = filesystem(|| -> Result<_> {
+            // GOBBY_HOME is operator-selected and may be an alias. Pin the
+            // resolved root for both bootstrap and legacy source discovery.
+            let home = if import && !home.as_os_str().is_empty() {
+                home.canonicalize()?
+            } else {
+                home.to_path_buf()
+            };
+            let destination = local_root(&home)?;
+            Ok((home, destination))
+        })?;
         let mut progress = Progress::default();
         let result = match pool {
             Some(pool) => {
@@ -220,7 +233,7 @@ mod supported {
                             &[],
                         )
                         .await?;
-                    let root = filesystem(|| apply(home, &destination, import, &mut progress))?;
+                    let root = filesystem(|| apply(&home, &destination, import, &mut progress))?;
                     for row in rows {
                         let id: Uuid = row.try_get(0).map_err(TransactionError::from)?;
                         let project: Uuid = row.try_get(1).map_err(TransactionError::from)?;
@@ -257,7 +270,7 @@ mod supported {
                 })
                 .await
             }
-            None => filesystem(|| apply(home, &destination, import, &mut progress)).map(|_| ()),
+            None => filesystem(|| apply(&home, &destination, import, &mut progress)).map(|_| ()),
         };
         match result {
             Ok(()) => Ok(progress.report),
@@ -358,7 +371,7 @@ mod supported {
         }
     }
 
-    fn apply(
+    pub(super) fn apply(
         home: &Path,
         destination: &Path,
         import: bool,
@@ -437,9 +450,7 @@ mod supported {
         }
         if let Some(projects) = home.directory("projects")? {
             for project in projects.names()? {
-                if let Some(path) = projects.subdirectory(&project)?
-                    && let Some(old) = path.directory(ATTACHMENTS)?
-                {
+                if let Some(old) = projects.project_attachments(&project)? {
                     refuse_source_overlap(&old, destination)?;
                     attachment_leaves(&old, &format!("{ATTACHMENTS}/{project}"), &mut pairs)?;
                 }
@@ -482,15 +493,18 @@ mod supported {
 
     fn preflight(root: &Directory, import: bool, pairs: &mut [Pair]) -> Result<()> {
         if import {
-            root.directory(PERSONAL)?;
-            if root
-                .at("USER.md")?
-                .is_some_and(|profile| profile.len().is_none())
-            {
+            if let Some(personal) = root.directory(PERSONAL)? {
+                for name in ["notes", "reminders"] {
+                    personal.kind(name)?;
+                }
+            }
+            if root.kind("USER.md")? == Some(rustix::fs::FileType::Directory) {
                 return Err(root.refuse("unrecognized", "USER.md"));
             }
         }
-        root.directory(ATTACHMENTS)?;
+        if let Some(attachments) = root.directory(ATTACHMENTS)? {
+            attachments.check_tree_kinds()?;
+        }
         let mut targets = BTreeMap::<String, usize>::new();
         let mut attachment_targets = BTreeMap::<String, usize>::new();
         for index in 0..pairs.len() {
@@ -520,7 +534,7 @@ mod supported {
                 }
             }
             if let Some(previous) = targets.get(&pair.target) {
-                if pair.source.aliases(&pairs[*previous].source)? {
+                if pair.source.aliases(&pairs[*previous].source) {
                     return Err(root.refuse("overlap", &pair.target));
                 }
                 if pair.class != "attachments" || !pair.source.same(&pairs[*previous].source)? {
@@ -549,7 +563,7 @@ mod supported {
         for pair in pairs.iter_mut() {
             pair.source.verify()?;
             if let Some(existing) = root.at(&pair.target)? {
-                if pair.source.aliases(&existing)? {
+                if pair.source.aliases(&existing) {
                     return Err(root.refuse("overlap", &pair.target));
                 }
                 if !pair.source.same(&existing)? {
@@ -568,9 +582,6 @@ mod supported {
                         format_args!("unrecognized destination content: {name}"),
                     ));
                 }
-                root.node(&name)?
-                    .ok_or_else(|| root.refuse("changed", &name))?
-                    .verify()?;
             }
             if root
                 .at(MARKER)?
@@ -578,27 +589,27 @@ mod supported {
             {
                 return Err(root.refuse("special", MARKER));
             }
-        } else if let Some(tree) = root.node(ATTACHMENTS)? {
-            tree.verify()?;
-            if tree.len().is_some() {
-                return Err(root.refuse("special", ATTACHMENTS));
-            }
         }
         Ok(())
     }
 
     fn seed(root: &Directory, owner: &FilesHome, seeded: &mut Vec<String>) -> Result<()> {
-        if root.at("USER.md")?.is_none() {
+        if root.kind("USER.md")?.is_none() {
             seed_file(root, "USER.md", b"")?;
             seeded.push("USER.md".into());
         }
-        for path in ["_personal/notes", "_personal/reminders", ATTACHMENTS] {
-            if root.at(path)?.is_none() {
-                root.ensure_path(path)?;
-                seeded.push(path.into());
+        let personal = root.ensure_path(PERSONAL)?;
+        for child in ["notes", "reminders"] {
+            if personal.kind(child)?.is_none() {
+                personal.ensure_path(child)?;
+                seeded.push(format!("{PERSONAL}/{child}"));
             }
         }
-        root.ensure_path(PERSONAL)?.restrict()?;
+        if root.kind(ATTACHMENTS)?.is_none() {
+            root.ensure_path(ATTACHMENTS)?;
+            seeded.push(ATTACHMENTS.into());
+        }
+        personal.restrict()?;
         let prior = root.at(MARKER)?;
         let data = prior
             .as_ref()

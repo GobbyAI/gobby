@@ -1,14 +1,15 @@
 //! Descriptor-relative preflight and publication for maintenance migration.
 
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, mkdirat, openat, renameat_with, statat,
-    unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, mkdirat, openat, readlinkat, renameat_with,
+    statat, unlinkat,
 };
 use rustix::io::Errno;
 use uuid::Uuid;
@@ -51,12 +52,7 @@ impl Directory {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .canonicalize()?;
-        let mut directory = Self(Arc::new(HeldDirectory {
-            file: File::from(openat(rustix::fs::CWD, "/", DIRECTORY, Mode::empty())?),
-            path: PathBuf::from("/"),
-            parent: None,
-            boundary: false,
-        }));
+        let mut directory = Self::filesystem_root()?;
         for component in parent.components() {
             if let Component::Normal(component) = component {
                 let part = component
@@ -68,15 +64,24 @@ impl Directory {
         directory.open_child(name, true)
     }
 
+    fn filesystem_root() -> Result<Self> {
+        Ok(Self(Arc::new(HeldDirectory {
+            file: File::from(openat(rustix::fs::CWD, "/", DIRECTORY, Mode::empty())?),
+            path: PathBuf::from("/"),
+            parent: None,
+            boundary: false,
+        })))
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.0.path
     }
 
     fn within(&self, ancestor: &Directory) -> Result<bool> {
-        let ancestor = identity(&ancestor.0.file)?;
+        let ancestor = identity(&ancestor.0.file.metadata()?);
         let mut current = self;
         loop {
-            if ancestor == identity(&current.0.file)? {
+            if ancestor == identity(&current.0.file.metadata()?) {
                 return Ok(true);
             }
             let Some((parent, _)) = &current.0.parent else {
@@ -129,6 +134,90 @@ impl Directory {
         }
     }
 
+    pub(super) fn project_attachments(&self, name: &str) -> Result<Option<Self>> {
+        self.check()?;
+        match self.entry_type(name)? {
+            Some(FileType::Directory) => self.child(name)?.directory("attachments"),
+            Some(FileType::Symlink) => {
+                self.check_linked_project(name)?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn entry_type(&self, name: &str) -> Result<Option<FileType>> {
+        match statat(&self.0.file, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(FileType::from_raw_mode(stat.st_mode))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn check_linked_project(&self, name: &str) -> Result<()> {
+        let target = match readlinkat(&self.0.file, name, Vec::new()) {
+            Ok(target) => target,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let raw = std::ffi::OsStr::from_bytes(target.as_bytes());
+        let target = match self.path().join(raw).canonicalize() {
+            Ok(target) => target,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) || error.raw_os_error() == Some(Errno::LOOP.raw_os_error()) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !target.symlink_metadata()?.is_dir() {
+            return Ok(());
+        }
+        // The link chain is resolved only for this presence check. The linked
+        // tree is never included in the plan, and attachments itself is no-follow.
+        let directory = if target == Path::new("/") {
+            Self::filesystem_root()?
+        } else {
+            Self::open(&target)?
+        };
+        if directory.entry_type("attachments")? == Some(FileType::Directory)
+            && directory.child("attachments")?.has_entries()?
+        {
+            return Err(MigrationError::refusal(
+                "linked_project_attachments",
+                format_args!(
+                    "To migrate linked project {} (target {}), replace the link with the real directory or move the attachments under the Gobby home, then rerun.",
+                    self.path().join(name).display(),
+                    target.display(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_entries(&self) -> Result<bool> {
+        self.check()?;
+        let fd = openat(&self.0.file, ".", DIRECTORY, Mode::empty())?;
+        for entry in Dir::new(fd)? {
+            if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn check_tree_kinds(&self) -> Result<()> {
+        for name in self.names()? {
+            if let Some(child) = self.subdirectory(&name)? {
+                child.check_tree_kinds()?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn restrict(&self) -> Result<()> {
         self.check()?;
         rustix::fs::fchmod(&self.0.file, PRIVATE_DIRECTORY)?;
@@ -136,7 +225,7 @@ impl Directory {
         Ok(())
     }
 
-    fn kind(&self, name: &str) -> Result<Option<FileType>> {
+    pub(super) fn kind(&self, name: &str) -> Result<Option<FileType>> {
         match statat(&self.0.file, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
                 FileType::Directory => Ok(Some(FileType::Directory)),
@@ -179,35 +268,74 @@ impl Directory {
     }
 
     pub(super) fn node(&self, name: &str) -> Result<Option<Node>> {
-        let payload = match self.kind(name)? {
+        let Some(snapshot) = self.snapshot(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(Node {
+            name: name.to_owned(),
+            path: self.path().join(name),
+            parent: self.location()?,
+            snapshot,
+        }))
+    }
+
+    fn location(&self) -> Result<Location> {
+        let mut current = self;
+        let mut trail = Vec::new();
+        while !current.0.boundary {
+            let Some((parent, name)) = &current.0.parent else {
+                break;
+            };
+            trail.push((name.clone(), identity(&current.0.file.metadata()?)));
+            current = parent;
+        }
+        trail.reverse();
+        Ok(Location {
+            root: current.clone(),
+            trail,
+        })
+    }
+
+    fn snapshot(&self, name: &str) -> Result<Option<Snapshot>> {
+        let snapshot = match self.kind(name)? {
             None => return Ok(None),
             Some(FileType::Directory) => {
                 let directory = self.child(name)?;
+                let metadata = directory.0.file.metadata()?;
                 let children = directory
                     .names()?
                     .into_iter()
                     .map(|child| {
-                        directory
-                            .node(&child)?
-                            .ok_or_else(|| directory.refuse("changed", &child))
+                        let snapshot = directory
+                            .snapshot(&child)?
+                            .ok_or_else(|| directory.refuse("changed", &child))?;
+                        Ok((child, snapshot))
                     })
                     .collect::<Result<_>>()?;
-                Payload::Directory(directory, children)
-            }
-            Some(_) => {
-                let file = File::from(openat(&self.0.file, name, READ, Mode::empty())?);
-                let metadata = self.verify_entry(name, &file)?;
-                if !metadata.is_file() {
-                    return Err(self.refuse("changed", name));
+                Snapshot {
+                    metadata,
+                    children: Some(children),
                 }
-                Payload::File(file, metadata)
             }
+            Some(_) => Snapshot {
+                metadata: self.read_file(name)?.1,
+                children: None,
+            },
         };
-        Ok(Some(Node {
-            name: name.to_owned(),
-            parent: self.clone(),
-            payload,
-        }))
+        Ok(Some(snapshot))
+    }
+
+    fn read_file(&self, name: &str) -> Result<(File, Metadata)> {
+        self.check()?;
+        if self.kind(name)? != Some(FileType::RegularFile) {
+            return Err(self.refuse("changed", name));
+        }
+        let file = File::from(openat(&self.0.file, name, READ, Mode::empty())?);
+        let metadata = self.verify_entry(name, &file)?;
+        if !metadata.is_file() {
+            return Err(self.refuse("changed", name));
+        }
+        Ok((file, metadata))
     }
 
     fn verify_entry(&self, name: &str, file: &File) -> Result<Metadata> {
@@ -288,138 +416,119 @@ impl Directory {
 
 pub(super) struct Node {
     name: String,
-    parent: Directory,
-    payload: Payload,
+    path: PathBuf,
+    parent: Location,
+    snapshot: Snapshot,
 }
 
-enum Payload {
-    File(File, Metadata),
-    Directory(Directory, Vec<Node>),
+type Identity = (u64, u64);
+
+struct Location {
+    root: Directory,
+    trail: Vec<(String, Identity)>,
 }
 
-fn identity(file: &File) -> io::Result<(u64, u64)> {
-    let metadata = file.metadata()?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-impl Node {
-    pub(super) fn path(&self) -> PathBuf {
-        self.parent.path().join(&self.name)
-    }
-
-    pub(super) fn len(&self) -> Option<u64> {
-        match &self.payload {
-            Payload::File(_, metadata) => Some(metadata.len()),
-            Payload::Directory(..) => None,
+impl Location {
+    fn open(&self) -> Result<Directory> {
+        let mut current = self.root.clone();
+        current.check()?;
+        for (name, expected) in &self.trail {
+            let child = current.child(name)?;
+            if identity(&child.0.file.metadata()?) != *expected {
+                return Err(current.refuse("changed", name));
+            }
+            current = child;
         }
+        Ok(current)
     }
+}
 
-    pub(super) fn overlaps(&self, root: &Directory) -> Result<bool> {
-        let path = self.path();
-        if path.starts_with(root.path())
-            || root.path().starts_with(&path)
-            || self.parent.within(root)?
+struct Snapshot {
+    metadata: Metadata,
+    children: Option<Vec<(String, Snapshot)>>,
+}
+
+fn identity(metadata: &Metadata) -> Identity {
+    (metadata.dev(), metadata.ino())
+}
+
+impl Snapshot {
+    fn check_metadata(&self, parent: &Directory, name: &str, current: &Metadata) -> Result<()> {
+        let expected = &self.metadata;
+        if identity(expected) != identity(current)
+            || expected.is_dir() != current.is_dir()
+            || (expected.is_file()
+                && (expected.len(), expected.mtime(), expected.mtime_nsec())
+                    != (current.len(), current.mtime(), current.mtime_nsec()))
         {
-            return Ok(true);
+            return Err(parent.refuse("changed", name));
         }
-        let Payload::Directory(directory, children) = &self.payload else {
-            return Ok(false);
-        };
-        if root.within(directory)? {
-            return Ok(true);
-        }
-        // Physical aliases from a bind mount can bypass lexical overlap.
-        for child in children {
-            if child.overlaps(root)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(())
     }
 
-    pub(super) fn aliases(&self, other: &Self) -> Result<bool> {
-        fn descriptor(node: &Node) -> &File {
-            match &node.payload {
-                Payload::File(file, _) => file,
-                Payload::Directory(directory, _) => &directory.0.file,
-            }
-        }
-        Ok(identity(descriptor(self))? == identity(descriptor(other))?)
+    fn open_file(&self, parent: &Directory, name: &str) -> Result<File> {
+        let (file, metadata) = parent.read_file(name)?;
+        self.check_metadata(parent, name, &metadata)?;
+        Ok(file)
     }
 
-    pub(super) fn child_is_directory(&self, name: &str) -> bool {
-        match &self.payload {
-            Payload::Directory(_, children) => children
+    fn open_directory(&self, parent: &Directory, name: &str) -> Result<Directory> {
+        let child = parent.child(name)?;
+        self.check_metadata(parent, name, &child.0.file.metadata()?)?;
+        Ok(child)
+    }
+
+    fn check(&self, parent: &Directory, name: &str, sync: bool) -> Result<()> {
+        if let Some(children) = &self.children {
+            let directory = self.open_directory(parent, name)?;
+            if !directory
+                .names()?
                 .iter()
-                .any(|child| child.name == name && child.len().is_none()),
-            Payload::File(..) => false,
-        }
-    }
-
-    pub(super) fn read(&self) -> Result<Vec<u8>> {
-        self.verify()?;
-        let Payload::File(file, _) = &self.payload else {
-            return Err(self.parent.refuse("special", &self.name));
-        };
-        let mut file = file;
-        let mut bytes = Vec::new();
-        file.rewind()?;
-        file.read_to_end(&mut bytes)?;
-        self.verify()?;
-        Ok(bytes)
-    }
-
-    pub(super) fn verify(&self) -> Result<()> {
-        self.verify_at(&self.parent, &self.name)
-    }
-
-    fn verify_at(&self, parent: &Directory, name: &str) -> Result<()> {
-        parent.check()?;
-        match &self.payload {
-            Payload::File(file, original) => {
-                let now = parent.verify_entry(name, file)?;
-                if (now.len(), now.mtime(), now.mtime_nsec())
-                    != (original.len(), original.mtime(), original.mtime_nsec())
-                {
-                    return Err(parent.refuse("changed", name));
-                }
+                .map(String::as_str)
+                .eq(children.iter().map(|(name, _)| name.as_str()))
+            {
+                return Err(parent.refuse("changed", name));
             }
-            Payload::Directory(directory, children) => {
-                parent.verify_entry(name, &directory.0.file)?;
-                let reached = parent.child(name)?;
-                if !reached
-                    .names()?
-                    .iter()
-                    .map(String::as_str)
-                    .eq(children.iter().map(|child| child.name.as_str()))
-                {
-                    return Err(parent.refuse("changed", name));
-                }
-                for child in children {
-                    child.verify_at(&reached, &child.name)?;
-                }
+            for (name, child) in children {
+                child.check(&directory, name, sync)?;
+            }
+            if sync {
+                directory.0.file.sync_all()?;
+            }
+        } else {
+            let file = self.open_file(parent, name)?;
+            if sync {
+                file.sync_all()?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn same(&self, other: &Self) -> Result<bool> {
-        self.verify()?;
-        other.verify()?;
-        let same = self.same_payload(other)?;
-        self.verify()?;
-        other.verify()?;
-        Ok(same)
+    // Keep the top-level entry open across a rename. Descendant descriptors
+    // are held only along the active traversal, not for the life of the plan.
+    fn hold(&self, parent: &Directory, name: &str) -> Result<File> {
+        if self.children.is_some() {
+            Ok(self.open_directory(parent, name)?.0.file.try_clone()?)
+        } else {
+            self.open_file(parent, name)
+        }
     }
 
-    fn same_payload(&self, other: &Self) -> io::Result<bool> {
-        match (&self.payload, &other.payload) {
-            (Payload::File(left, a), Payload::File(right, b)) if a.len() == b.len() => {
+    fn equal(
+        &self,
+        left: (&Directory, &str),
+        other: &Self,
+        right: (&Directory, &str),
+    ) -> Result<bool> {
+        match (&self.children, &other.children) {
+            (None, None) if self.metadata.len() == other.metadata.len() => {
+                let left = self.open_file(left.0, left.1)?;
+                let right = other.open_file(right.0, right.1)?;
                 let mut left_buf = [0; 32 * 1024];
                 let mut right_buf = [0; 32 * 1024];
                 let mut offset = 0;
-                while offset < a.len() {
-                    let count = (a.len() - offset).min(left_buf.len() as u64) as usize;
+                while offset < self.metadata.len() {
+                    let count = (self.metadata.len() - offset).min(left_buf.len() as u64) as usize;
                     left.read_exact_at(&mut left_buf[..count], offset)?;
                     right.read_exact_at(&mut right_buf[..count], offset)?;
                     if left_buf[..count] != right_buf[..count] {
@@ -429,9 +538,13 @@ impl Node {
                 }
                 Ok(true)
             }
-            (Payload::Directory(_, a), Payload::Directory(_, b)) if a.len() == b.len() => {
-                for (left, right) in a.iter().zip(b) {
-                    if left.name != right.name || !left.same_payload(right)? {
+            (Some(a), Some(b)) if a.len() == b.len() => {
+                let left = self.open_directory(left.0, left.1)?;
+                let right = other.open_directory(right.0, right.1)?;
+                for ((left_name, a), (right_name, b)) in a.iter().zip(b) {
+                    if left_name != right_name
+                        || !a.equal((&left, left_name), b, (&right, right_name))?
+                    {
                         return Ok(false);
                     }
                 }
@@ -441,44 +554,102 @@ impl Node {
         }
     }
 
-    fn sync_bytes(&self) -> Result<()> {
-        match &self.payload {
-            Payload::File(file, _) => file.sync_all()?,
-            Payload::Directory(directory, children) => {
-                for child in children {
-                    child.sync_bytes()?;
-                }
-                directory.0.file.sync_all()?;
+    fn copy_into(&self, origin: (&Directory, &str), parent: &Directory, name: &str) -> Result<()> {
+        if let Some(children) = &self.children {
+            let source = self.open_directory(origin.0, origin.1)?;
+            let directory = parent.ensure(name)?;
+            for (name, child) in children {
+                child.copy_into((&source, name), &directory, name)?;
             }
+            directory.0.file.sync_all()?;
+        } else {
+            let mut input = self.open_file(origin.0, origin.1)?;
+            let mut output = create_file(parent, name)?;
+            io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
         }
         Ok(())
+    }
+
+    fn contains(&self, directory: Identity) -> bool {
+        self.children.as_ref().is_some_and(|children| {
+            identity(&self.metadata) == directory
+                || children.iter().any(|(_, child)| child.contains(directory))
+        })
+    }
+}
+
+impl Node {
+    pub(super) fn len(&self) -> Option<u64> {
+        self.snapshot
+            .metadata
+            .is_file()
+            .then_some(self.snapshot.metadata.len())
+    }
+
+    pub(super) fn overlaps(&self, root: &Directory) -> Result<bool> {
+        if self.path.starts_with(root.path())
+            || root.path().starts_with(&self.path)
+            || self.parent.open()?.within(root)?
+        {
+            return Ok(true);
+        }
+        let mut current = Some(root);
+        while let Some(ancestor) = current {
+            if self
+                .snapshot
+                .contains(identity(&ancestor.0.file.metadata()?))
+            {
+                return Ok(true);
+            }
+            current = ancestor.0.parent.as_ref().map(|(parent, _)| parent);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn aliases(&self, other: &Self) -> bool {
+        identity(&self.snapshot.metadata) == identity(&other.snapshot.metadata)
+    }
+
+    pub(super) fn child_is_directory(&self, name: &str) -> bool {
+        self.snapshot.children.as_ref().is_some_and(|children| {
+            children
+                .iter()
+                .any(|(entry, child)| entry == name && child.children.is_some())
+        })
+    }
+
+    pub(super) fn read(&self) -> Result<Vec<u8>> {
+        let parent = self.parent.open()?;
+        let mut file = self.snapshot.open_file(&parent, &self.name)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        self.verify()?;
+        Ok(bytes)
+    }
+
+    pub(super) fn verify(&self) -> Result<()> {
+        self.snapshot.check(&self.parent.open()?, &self.name, false)
+    }
+
+    pub(super) fn same(&self, other: &Self) -> Result<bool> {
+        let left = self.parent.open()?;
+        let right = other.parent.open()?;
+        self.snapshot.check(&left, &self.name, false)?;
+        other.snapshot.check(&right, &other.name, false)?;
+        let same =
+            self.snapshot
+                .equal((&left, &self.name), &other.snapshot, (&right, &other.name))?;
+        self.snapshot.check(&left, &self.name, false)?;
+        other.snapshot.check(&right, &other.name, false)?;
+        Ok(same)
     }
 
     pub(super) fn durable(&self) -> Result<()> {
-        self.verify()?;
-        self.sync_bytes()?;
-        self.parent.durable()?;
-        self.verify()
-    }
-
-    fn copy_into(&self, parent: &Directory, name: &str) -> Result<()> {
-        match &self.payload {
-            Payload::File(file, _) => {
-                let mut input = file;
-                input.rewind()?;
-                let mut output = create_file(parent, name)?;
-                io::copy(&mut input, &mut output)?;
-                output.sync_all()?;
-            }
-            Payload::Directory(_, children) => {
-                let directory = parent.ensure(name)?;
-                for child in children {
-                    child.copy_into(&directory, &child.name)?;
-                }
-                directory.0.file.sync_all()?;
-            }
-        }
-        Ok(())
+        let parent = self.parent.open()?;
+        self.snapshot.check(&parent, &self.name, true)?;
+        parent.durable()?;
+        self.snapshot.check(&parent, &self.name, false)
     }
 
     pub(super) fn publish(
@@ -488,20 +659,26 @@ impl Node {
         published: impl FnOnce(),
     ) -> Result<()> {
         let (directory, name) = split(relative);
-        self.verify()?;
+        let source = self.parent.open()?;
+        self.snapshot.check(&source, &self.name, true)?;
+        let held = self.snapshot.hold(&source, &self.name)?;
         let parent = root.ensure_path(directory)?;
-        self.sync_bytes()?;
-        self.verify()?;
+        source.check()?;
         parent.check()?;
-        match rename(&self.parent, &self.name, &parent, name) {
+        match rename(&source, &self.name, &parent, name) {
             Ok(()) => {
                 published();
-                self.verify_at(&parent, name)?;
+                parent.verify_entry(name, &held)?;
+                self.snapshot.check(&parent, name, false)?;
                 parent.durable()?;
-                self.parent.0.file.sync_all()?;
-                self.verify_at(&parent, name)
+                source.0.file.sync_all()?;
+                self.snapshot.check(&parent, name, false)
             }
-            Err(Errno::XDEV) => self.publish_copy(&parent, name, published),
+            Err(Errno::XDEV) => {
+                drop(held);
+                drop(source);
+                self.publish_copy(&parent, name, published)
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -509,70 +686,85 @@ impl Node {
     fn publish_copy(&self, parent: &Directory, name: &str, published: impl FnOnce()) -> Result<()> {
         let (stage_name, stage) = parent.stage()?;
         let outcome = (|| {
-            self.copy_into(&stage, "payload")?;
+            let source = self.parent.open()?;
+            self.snapshot
+                .copy_into((&source, &self.name), &stage, "payload")?;
+            drop(source);
             let copy = stage
                 .node("payload")?
                 .ok_or_else(|| stage.refuse("verify", "payload"))?;
             if !self.same(&copy)? {
                 return Err(stage.refuse("verify", "payload"));
             }
+            let held = copy.snapshot.hold(&stage, "payload")?;
             parent.check()?;
             rename(&stage, "payload", parent, name)?;
             published();
-            copy.verify_at(parent, name)?;
+            parent.verify_entry(name, &held)?;
             parent.durable()?;
-            self.retire_equal(&copy, parent, name)
+            self.retire_equal(&copy.snapshot, parent, name)
         })();
         let cleanup = cleanup_stage(parent, &stage_name, &stage);
         outcome.and(cleanup)
     }
 
     pub(super) fn retire_existing(&self, destination: &Self) -> Result<()> {
-        if self.aliases(destination)? {
-            return Err(destination.parent.refuse("overlap", &destination.name));
+        if self.aliases(destination) {
+            return Err(MigrationError::refusal(
+                "overlap",
+                destination.path.display(),
+            ));
         }
         if !self.same(destination)? {
-            return Err(destination.parent.refuse("divergent", &destination.name));
+            return Err(MigrationError::refusal(
+                "divergent",
+                destination.path.display(),
+            ));
         }
         destination.durable()?;
-        self.retire_equal(destination, &destination.parent, &destination.name)
+        let parent = destination.parent.open()?;
+        self.retire_equal(&destination.snapshot, &parent, &destination.name)
     }
 
-    fn retire_equal(&self, destination: &Self, parent: &Directory, name: &str) -> Result<()> {
-        self.verify()?;
-        let (stage_name, stage) = self.parent.stage()?;
-        if let Err(error) = rename(&self.parent, &self.name, &stage, "payload") {
-            cleanup_stage(&self.parent, &stage_name, &stage)?;
+    fn retire_equal(&self, destination: &Snapshot, parent: &Directory, name: &str) -> Result<()> {
+        let source = self.parent.open()?;
+        let held = self.snapshot.hold(&source, &self.name)?;
+        let (stage_name, stage) = source.stage()?;
+        if let Err(error) = rename(&source, &self.name, &stage, "payload") {
+            cleanup_stage(&source, &stage_name, &stage)?;
             return Err(error.into());
         }
         let verified = (|| {
-            self.verify_at(&stage, "payload")?;
-            destination.verify_at(parent, name)?;
-            if !self.same_payload(destination)? {
+            stage.verify_entry("payload", &held)?;
+            self.snapshot.check(&stage, "payload", false)?;
+            destination.check(parent, name, false)?;
+            if !self
+                .snapshot
+                .equal((&stage, "payload"), destination, (parent, name))?
+            {
                 return Err(parent.refuse("divergent", name));
             }
-            self.verify_at(&stage, "payload")?;
-            destination.verify_at(parent, name)
+            self.snapshot.check(&stage, "payload", false)?;
+            destination.check(parent, name, false)
         })();
         if let Err(error) = verified {
-            // Preserve a replacement without overwriting a new source name.
-            self.parent.check()?;
+            source.check()?;
             stage.check()?;
-            rename(&stage, "payload", &self.parent, &self.name)?;
-            cleanup_stage(&self.parent, &stage_name, &stage)?;
+            rename(&stage, "payload", &source, &self.name)?;
+            cleanup_stage(&source, &stage_name, &stage)?;
             return Err(error);
         }
-        remove_verified(self, &stage, "payload")?;
-        cleanup_stage(&self.parent, &stage_name, &stage)
+        remove_verified(&self.snapshot, &stage, "payload")?;
+        cleanup_stage(&source, &stage_name, &stage)
     }
 }
 
-fn remove_verified(node: &Node, parent: &Directory, name: &str) -> Result<()> {
-    node.verify_at(parent, name)?;
-    let flags = if let Payload::Directory(_, children) = &node.payload {
-        let directory = parent.child(name)?;
-        for child in children {
-            remove_verified(child, &directory, &child.name)?;
+fn remove_verified(node: &Snapshot, parent: &Directory, name: &str) -> Result<()> {
+    node.check(parent, name, false)?;
+    let flags = if let Some(children) = &node.children {
+        let directory = node.open_directory(parent, name)?;
+        for (name, child) in children {
+            remove_verified(child, &directory, name)?;
         }
         directory.check()?;
         directory.0.file.sync_all()?;
@@ -588,7 +780,7 @@ fn remove_verified(node: &Node, parent: &Directory, name: &str) -> Result<()> {
 fn cleanup_stage(parent: &Directory, name: &str, stage: &Directory) -> Result<()> {
     stage.check()?;
     if let Some(payload) = stage.node("payload")? {
-        remove_verified(&payload, stage, "payload")?;
+        remove_verified(&payload.snapshot, stage, "payload")?;
     }
     stage.check()?;
     unlinkat(&parent.0.file, name, AtFlags::REMOVEDIR)?;
