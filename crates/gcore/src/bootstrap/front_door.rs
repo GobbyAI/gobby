@@ -7,7 +7,9 @@
 //! `files` (the front door serves plaintext only to loopback peers).
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
+
+use super::run_mode::python_strip;
 
 const FRONT_DOOR_KEYS: [&str; 3] = ["enabled", "routes", "tls"];
 
@@ -107,18 +109,41 @@ impl Default for FrontDoorBootstrap {
     }
 }
 
-/// True for `localhost` or a loopback IP literal, bracketed or not. Mirrors
-/// `gobby.config.bootstrap.is_loopback_host`.
+/// Python's `is_loopback_host` (`src/gobby/config/bootstrap.py:298-306`): `localhost`, or a
+/// loopback IP literal, with either bracket dropped by itself. An IPv4-mapped loopback
+/// address counts, as it does in Python 3.13 and later.
 pub fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim();
-    if host.eq_ignore_ascii_case("localhost") {
+    let stripped = python_strip(host);
+    if stripped.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    let bare = stripped.strip_prefix('[').unwrap_or(stripped);
+    let bare = bare.strip_suffix(']').unwrap_or(bare);
+    is_loopback_address(bare)
+}
+
+/// Python's `ipaddress.ip_address(text).is_loopback`, where text that is no address is not.
+///
+/// An IPv6 address may carry a `%` scope suffix, accepted as Python's
+/// `IPv6Address._split_scope_id` accepts it: split at the first `%`, with a non-empty
+/// scope holding no further `%`. Python refuses a `/` anywhere in the text, so a scope
+/// holds none either, and is otherwise unchecked. An IPv4 address takes no scope.
+pub fn is_loopback_address(text: &str) -> bool {
+    if let Some((address, scope)) = text.split_once('%') {
+        if scope.is_empty() || scope.contains(['%', '/']) {
+            return false;
+        }
+        return address.parse::<Ipv6Addr>().is_ok_and(is_loopback_v6);
+    }
+    match text.parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) => address.is_loopback(),
+        Ok(IpAddr::V6(address)) => is_loopback_v6(address),
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_v6(address: Ipv6Addr) -> bool {
+    address.is_loopback() || address.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
 }
 
 /// Parse a boolean the same way `src/gobby/config/bootstrap.py` does. PyYAML

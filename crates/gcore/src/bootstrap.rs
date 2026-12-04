@@ -23,7 +23,7 @@ mod run_mode;
 use front_door::parse_front_door;
 pub use front_door::{
     DEFAULT_FRONT_DOOR_CERT, DEFAULT_FRONT_DOOR_KEY, FrontDoorBootstrap, RouteBackend,
-    TlsBootstrap, TlsMode, is_loopback_host,
+    TlsBootstrap, TlsMode, is_loopback_address, is_loopback_host,
 };
 use run_mode::parse_hub_origin;
 

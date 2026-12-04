@@ -20,6 +20,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCod
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::admission::{Admission, AgentClaims, Caller, query_pairs};
+use gobby_core::bootstrap::is_loopback_host;
 use gobby_core::postgres_pool::Pool;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -33,9 +34,7 @@ use crate::front_door::admission::agent::{
     self, AGENT_RUN_HEADER, AgentRequest, CALLER_PROJECT_HEADER, MANAGED_EXECUTION_HEADER,
     SESSION_HEADER, TARGET_PROJECT_HEADER,
 };
-use crate::front_door::admission::browser::{
-    BrowserTestingRegistry, hostname, is_loopback_host, netloc,
-};
+use crate::front_door::admission::browser::{BrowserTestingRegistry, hostname, netloc};
 use crate::front_door::admission::cookie::{SESSION_COOKIE, bearer_token, latin1, token_hash};
 use crate::front_door::admission::local::{BreakGlassRequest, break_glass_admits};
 use crate::front_door::admission::unix_now;
