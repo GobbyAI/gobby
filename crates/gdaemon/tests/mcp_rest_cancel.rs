@@ -26,7 +26,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{Method, Request};
+use axum::http::{HeaderValue, Method, Request};
 use axum::response::Response;
 use axum::routing::post;
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope};
@@ -46,7 +46,7 @@ use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, Wor
 use gobby_daemon::mcp::cancel::{Refused, Registry, Scope};
 use gobby_daemon::mcp::compare::CompareBackend;
 use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CompatClient};
-use gobby_daemon::mcp::dispatch::PreDispatch;
+use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PostDispatch, PreDispatch};
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::preflight::{Preflight, WorkerHandle};
 use gobby_daemon::mcp::rest::ContextBarrier;
@@ -159,6 +159,8 @@ struct Shared {
     send: Park,
     /// Notified by each Compare native leg.
     shadowed: Notify,
+    /// Notified by each call's post-dispatch hook.
+    completed: Notify,
 }
 
 /// The counters a row asserts: context requests, op frames, Native effects, endpoint sends.
@@ -172,6 +174,19 @@ impl Shared {
             self.effects.load(Ordering::SeqCst),
             self.sends.load(Ordering::SeqCst),
         )
+    }
+}
+
+struct Hook(Arc<Shared>);
+
+impl PostDispatch for Hook {
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+        _result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async { self.0.completed.notify_one() })
     }
 }
 
@@ -374,7 +389,8 @@ impl Fixture {
         let log = Arc::new(CompareLog::open(home.path()).unwrap());
         let tools = NativeTools::new(registry, table, Arc::new(FixtureSessions))
             .with_proxy(serve_proxy(WorkerHandle::new(current), client))
-            .with_compare(CompareBackend::new(log));
+            .with_compare(CompareBackend::new(log))
+            .with_post_dispatch(Arc::new(Hook(Arc::clone(&shared))));
         let mut extensions = Extensions::new();
         extensions.insert(tools);
         extensions.insert(Arc::new(Barrier(Arc::clone(&shared))) as Arc<dyn ContextBarrier>);
@@ -429,6 +445,20 @@ impl Fixture {
     }
 
     async fn send(&self, who: Who, path: &str, body: &Value, call_id: Option<&str>) -> Value {
+        let call_id = call_id.map(|call_id| HeaderValue::from_str(call_id).unwrap());
+        let (status, answer) = self.answer(who, path, body, call_id).await;
+        assert_eq!(status, 200, "{path} answers 200");
+        answer
+    }
+
+    /// The status and the JSON body `who` gets for `body` sent to `path`.
+    async fn answer(
+        &self,
+        who: Who,
+        path: &str,
+        body: &Value,
+        call_id: Option<HeaderValue>,
+    ) -> (u16, Value) {
         let text = body.to_string();
         let mut request = Request::builder()
             .method(Method::POST)
@@ -450,11 +480,11 @@ impl Fixture {
                 false,
             )
             .await;
-        assert_eq!(response.status(), 200, "{path} answers 200");
+        let status = response.status().as_u16();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+        (status, serde_json::from_slice(&bytes).unwrap())
     }
 
     /// `who` calls `column`'s tool, with `call_id` when given.
@@ -636,6 +666,53 @@ async fn c_d_a_cancel_of_a_running_call_answers_false_and_it_completes() {
         );
         assert_eq!(fixture.admits(id), 1, "{column:?}");
     }
+}
+
+/// A Native call whose connection drops while its handler runs still finishes: its
+/// post-dispatch hook runs, and its id is Completed.
+#[tokio::test]
+async fn a_native_call_outlives_its_dropped_connection() {
+    let fixture = Fixture::new().await;
+    let before = fixture.shared.counts();
+    let park = fixture.dispatch_park(Column::Native);
+    park.arm();
+    let call = fixture.spawn_call(Who::AgentA, Column::Native, "dropped");
+    park.reached().await;
+    call.abort();
+    assert!(call.await.is_err_and(|error| error.is_cancelled()));
+    park.open();
+    tokio::time::timeout(Duration::from_secs(5), fixture.shared.completed.notified())
+        .await
+        .expect("the dropped call completes within five seconds");
+    assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 1, 0));
+    assert_eq!(fixture.admits("dropped"), 1);
+}
+
+/// A call id header that is not readable text is refused before anything runs. Read as no
+/// id, the call would run while a cancel naming it answers that it never will.
+#[tokio::test]
+async fn an_unreadable_call_id_is_refused() {
+    let fixture = Fixture::new().await;
+    let before = fixture.shared.counts();
+    for column in COLUMNS {
+        let (server, tool) = column.target();
+        let wrapped = json!({"server_name": server, "tool_name": tool, "arguments": {}});
+        let per_tool = format!("/api/mcp/{server}/tools/{tool}");
+        for (path, body) in [(CALL_PATH, &wrapped), (per_tool.as_str(), &json!({}))] {
+            let unreadable = HeaderValue::from_bytes("caf\u{e9}".as_bytes()).unwrap();
+            assert_eq!(
+                fixture
+                    .answer(Who::AgentA, path, body, Some(unreadable))
+                    .await,
+                (
+                    400,
+                    json!({"detail": {"success": false, "error": "Invalid x-gobby-call-id header"}})
+                ),
+                "{column:?} {path}"
+            );
+        }
+    }
+    assert_eq!(delta(before, fixture.shared.counts()), (0, 0, 0, 0));
 }
 
 /// A cancel after the call answered finds it Completed: it answers false and leaves no
