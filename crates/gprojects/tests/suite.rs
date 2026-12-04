@@ -9,6 +9,9 @@ mod attachment_content_delete;
 #[cfg(unix)]
 #[path = "attachment_upload.rs"]
 mod attachment_upload;
+#[cfg(unix)]
+#[path = "checkout_reads.rs"]
+mod checkout_reads;
 #[path = "family.rs"]
 mod family;
 #[cfg(unix)]
