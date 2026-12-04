@@ -850,6 +850,78 @@ fn healthz_does_not_follow_redirects() {
     assert_eq!(requests.len(), 1, "one request reached the first listener");
 }
 
+/// reqwest keeps a custom header such as `api-key` on a redirect to another origin. Python never
+/// follows one: qdrant_client 1.19.0 builds plain httpx clients (`http/api_client.py:74,161`),
+/// and httpx 0.28.1 defaults `follow_redirects` to false (`_client.py:654,1367`).
+#[test]
+fn requests_with_the_api_key_do_not_follow_redirects() {
+    const KEY_HEADER: &str = "api-key: synthetic-qdrant-key";
+    type Call = fn(&QdrantConfig) -> anyhow::Result<()>;
+    let calls: [(&str, Call); 5] = [
+        ("list collections", |config| {
+            list_collections(config).map(drop)
+        }),
+        ("list aliases", |config| list_aliases(config).map(drop)),
+        ("update aliases", |config| {
+            update_aliases(
+                config,
+                &[AliasAction::Delete {
+                    alias_name: "memories",
+                }],
+            )
+        }),
+        ("search", |config| {
+            let request = SearchRequest {
+                vector: vec![0.25],
+                limit: 1,
+                filter: None,
+            };
+            search(config, "memories", request).map(drop)
+        }),
+        ("upsert", |config| {
+            let point = UpsertRequest {
+                id: "point-1".to_string(),
+                vector: vec![0.25],
+                payload: Map::new(),
+            };
+            upsert(config, "memories", vec![point]).map(drop)
+        }),
+    ];
+
+    let observed = calls.map(|(name, call)| {
+        let (port, redirected) = recording_listener();
+        // 307 keeps the method and the body, so every call could be replayed in full.
+        let target = format!("http://127.0.0.1:{port}/redirected");
+        let (base, first) = serve_statuses(vec![(307, Some(target))]);
+        let config = QdrantConfig {
+            url: Some(base),
+            api_key: Some("synthetic-qdrant-key".to_string()),
+        };
+
+        let refused = call(&config).is_err_and(|error| {
+            matches!(
+                error.downcast_ref::<QdrantError>(),
+                Some(QdrantError::HttpStatus { status, .. })
+                    if *status == StatusCode::TEMPORARY_REDIRECT
+            )
+        });
+
+        let first = first.join().expect("join the first listener");
+        let sent_key = first.len() == 1 && first[0].contains(KEY_HEADER);
+        let redirected = recorded(&redirected);
+        let leaked_key = redirected
+            .iter()
+            .any(|request| request.contains(KEY_HEADER));
+        (name, sent_key, redirected.len(), leaked_key, refused)
+    });
+
+    assert_eq!(
+        observed,
+        calls.map(|(name, _)| (name, true, 0, false, true)),
+        "(call, key sent to Qdrant, redirected requests, key sent to the target, 307 returned)"
+    );
+}
+
 #[test]
 fn healthz_returns_the_status() {
     let (base, server) = serve_statuses(vec![(200, None), (503, None)]);
