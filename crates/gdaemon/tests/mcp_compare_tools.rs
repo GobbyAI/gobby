@@ -52,6 +52,7 @@ use crate::mcp_intercept::{
     bearer_key, json_response, send,
 };
 use crate::mcp_rest::{AGENT_SESSION, EveryAgentLive, SIGNING_KEY, agent_bearer, credential_home};
+use crate::mcp_rest_cancel::Park;
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 const SERVER: &str = "fixture-compare";
@@ -366,6 +367,8 @@ struct Fixture {
     door: FrontDoor,
     home: tempfile::TempDir,
     trace: Arc<Trace>,
+    /// Inside the endpoint's call, before it runs.
+    endpoint: Arc<Park>,
     /// Every schema request the stand-in served, Python's route and the endpoint's, in order.
     schemas: Arc<Trace>,
     /// Every schema lease written, by Rust's store and where Python's route writes its own.
@@ -409,11 +412,19 @@ impl Fixture {
         let python_leases = Arc::clone(&leases);
         let python_list = Arc::new(Mutex::new((200, listed())));
         let server_list = Arc::clone(&python_list);
+        let endpoint_park: Arc<Park> = Arc::default();
+        let park = Arc::clone(&endpoint_park);
         // One stand-in serves the endpoint and Python's own routes; the door relays to it.
         let router = Router::new()
             .route(
                 COMPAT_CALL_PATH,
-                post(move |state, bytes| endpoint_call(state, bytes, tool_result.clone())),
+                post(move |state, bytes| {
+                    let (park, tool_result) = (Arc::clone(&park), tool_result.clone());
+                    async move {
+                        park.pass().await;
+                        endpoint_call(state, bytes, tool_result).await
+                    }
+                }),
             )
             .route(
                 "/api/internal/mcp-compat/tools/context",
@@ -549,6 +560,7 @@ impl Fixture {
             door: FrontDoor::new(state.clone(), routes),
             home,
             trace,
+            endpoint: endpoint_park,
             schemas,
             leases,
             python_list,
@@ -747,6 +759,40 @@ async fn read_compares_the_decided_call_and_completes_the_python_answer_once() {
         Some("MCP HTTP gobby:call_tool")
     );
     assert_eq!(record.outcome, Outcome::Diff);
+}
+
+/// A Compare read whose `/mcp` connection drops while the endpoint runs it still finishes:
+/// Python's answer is completed once and compared with the native read.
+#[tokio::test]
+async fn a_compare_read_outlives_its_dropped_connection() {
+    let fixture = Fixture::new().await;
+    fixture.endpoint.arm();
+    let arguments = json!({"tool_name": READ, "arguments": {"sample": "original"}});
+    tokio::select! {
+        answer = fixture.mcp("call_tool", arguments) => {
+            panic!("the call answered before its connection dropped: {answer}")
+        }
+        () = fixture.endpoint.reached() => {}
+    }
+    fixture.endpoint.open();
+    let mut events = Vec::new();
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        while !["native", "complete"]
+            .iter()
+            .all(|step| events.iter().any(|(event, _)| event == step))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            events.extend(fixture.trace.take());
+        }
+    })
+    .await;
+    let mut steps: Vec<_> = events.iter().map(|(event, _)| *event).collect();
+    steps.sort_unstable();
+    assert_eq!(
+        (finished.is_ok(), steps),
+        (true, vec!["complete", "endpoint", "native", "policy"])
+    );
+    assert_eq!(fixture.wait_for_record().await.outcome, Outcome::Diff);
 }
 
 #[tokio::test]

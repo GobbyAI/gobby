@@ -48,6 +48,7 @@ use gobby_daemon::mcp::compare::CompareBackend;
 use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CompatClient};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PostDispatch, PreDispatch};
 use gobby_daemon::mcp::intercept::NativeTools;
+use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::preflight::{Preflight, WorkerHandle};
 use gobby_daemon::mcp::rest::ContextBarrier;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
@@ -112,32 +113,32 @@ impl Column {
 
 /// A point a fixture stops at, once armed, until released.
 #[derive(Default)]
-struct Park {
+pub(crate) struct Park {
     armed: AtomicBool,
     entered: Notify,
     release: Notify,
 }
 
 impl Park {
-    fn arm(&self) {
+    pub(crate) fn arm(&self) {
         self.armed.store(true, Ordering::SeqCst);
     }
 
     /// Stops here when armed, after signalling that it was reached.
-    async fn pass(&self) {
+    pub(crate) async fn pass(&self) {
         if self.armed.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
             self.release.notified().await;
         }
     }
 
-    async fn reached(&self) {
+    pub(crate) async fn reached(&self) {
         tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
             .await
             .expect("the call reaches the armed point within five seconds");
     }
 
-    fn open(&self) {
+    pub(crate) fn open(&self) {
         self.release.notify_one();
     }
 }
@@ -161,6 +162,10 @@ struct Shared {
     shadowed: Notify,
     /// Notified by each call's post-dispatch hook.
     completed: Notify,
+    /// Whether the endpoint's calls answer an argument error carrying the tool's schema.
+    refuses: AtomicBool,
+    /// Notified by each schema lease written.
+    leased: Notify,
 }
 
 /// The counters a row asserts: context requests, op frames, Native effects, endpoint sends.
@@ -187,6 +192,19 @@ impl PostDispatch for Hook {
         _result: &'a Value,
     ) -> BoxFut<'a, ()> {
         Box::pin(async { self.0.completed.notify_one() })
+    }
+}
+
+impl LeaseStore for Hook {
+    fn append<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _entry: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async {
+            self.0.leased.notify_one();
+            Ok(())
+        })
     }
 }
 
@@ -284,13 +302,21 @@ async fn endpoint_call(State(shared): State<Arc<Shared>>, bytes: Bytes) -> Respo
         Some(decided) => decided["session_id"].clone(),
         None => json!(SESSION_A),
     };
+    let result = if shared.refuses.load(Ordering::SeqCst) {
+        json!({
+            "success": false, "error": "fixture refusal", "error_code": "INVALID_ARGUMENTS",
+            "schema": {"type": "object"},
+        })
+    } else {
+        json!({"success": true, "via": "python"})
+    };
     json_response(
         200,
         &json!({
             "compat": 1, "dispatched": true, "outcome_class": "executed", "result_type": "dict",
             "server_name": request["server_name"], "tool_name": request["tool_name"],
             "arguments": request["arguments"], "effective_session_id": session,
-            "project_id": DISPATCH, "result": {"success": true, "via": "python"},
+            "project_id": DISPATCH, "result": result,
         }),
     )
 }
@@ -390,6 +416,7 @@ impl Fixture {
         let tools = NativeTools::new(registry, table, Arc::new(FixtureSessions))
             .with_proxy(serve_proxy(WorkerHandle::new(current), client))
             .with_compare(CompareBackend::new(log))
+            .with_leases(Arc::new(Leases::new(Arc::new(Hook(Arc::clone(&shared))))))
             .with_post_dispatch(Arc::new(Hook(Arc::clone(&shared))));
         let mut extensions = Extensions::new();
         extensions.insert(tools);
@@ -668,24 +695,46 @@ async fn c_d_a_cancel_of_a_running_call_answers_false_and_it_completes() {
     }
 }
 
-/// A Native call whose connection drops while its handler runs still finishes: its
-/// post-dispatch hook runs, and its id is Completed.
+/// A call whose connection drops while its backend runs it still finishes: its
+/// post-dispatch hook runs, the schema lease the endpoint's argument error unlocks is
+/// written, and its id is Completed.
 #[tokio::test]
-async fn a_native_call_outlives_its_dropped_connection() {
-    let fixture = Fixture::new().await;
-    let before = fixture.shared.counts();
-    let park = fixture.dispatch_park(Column::Native);
-    park.arm();
-    let call = fixture.spawn_call(Who::AgentA, Column::Native, "dropped");
-    park.reached().await;
-    call.abort();
-    assert!(call.await.is_err_and(|error| error.is_cancelled()));
-    park.open();
-    tokio::time::timeout(Duration::from_secs(5), fixture.shared.completed.notified())
-        .await
-        .expect("the dropped call completes within five seconds");
-    assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 1, 0));
-    assert_eq!(fixture.admits("dropped"), 1);
+async fn a_call_outlives_its_dropped_connection() {
+    let within = Duration::from_secs(5);
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for column in COLUMNS {
+        let fixture = Fixture::new().await;
+        let shared = &fixture.shared;
+        let proxied = column != Column::Native;
+        shared.refuses.store(true, Ordering::SeqCst);
+        let before = shared.counts();
+        let park = fixture.dispatch_park(column);
+        park.arm();
+        let call = fixture.spawn_call(Who::AgentA, column, "dropped");
+        park.reached().await;
+        call.abort();
+        let dropped = call.await.is_err_and(|error| error.is_cancelled());
+        park.open();
+        let completed = tokio::time::timeout(within, shared.completed.notified())
+            .await
+            .is_ok();
+        let leased = proxied
+            && tokio::time::timeout(within, shared.leased.notified())
+                .await
+                .is_ok();
+        if completed {
+            fixture.settle(column).await;
+        }
+        observed.push((
+            (column, dropped, completed, leased),
+            delta(before, shared.counts()),
+            fixture.admits("dropped"),
+        ));
+        let (effects, sends) = column.admitted();
+        wanted.push(((column, true, true, proxied), (1, 1, effects, sends), 1));
+    }
+    assert_eq!(observed, wanted);
 }
 
 /// A call id header that is not readable text is refused before anything runs. Read as no

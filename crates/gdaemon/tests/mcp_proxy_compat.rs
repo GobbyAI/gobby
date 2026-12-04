@@ -1027,6 +1027,54 @@ fn the_wrapper_limit_bounds_the_endpoint_wait_and_never_cuts_off_completion() {
     });
 }
 
+/// A Proxy call whose connection drops while the endpoint runs it still finishes, with or
+/// without the wrapper's limit: the after phase runs once, and the schema lease the
+/// endpoint's argument error unlocks is written.
+#[test]
+fn a_proxy_call_outlives_its_dropped_connection() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let mut observed = Vec::new();
+        let rows = [
+            ("remote_tool".to_owned(), json!({})),
+            (wait_tool(), json!({"timeout": 120})),
+        ];
+        for (tool, arguments) in rows {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(REMOTE, &tool, arguments.clone()));
+            let refusal = json!({
+                "success": false, "error": "fixture refusal", "error_code": "INVALID_ARGUMENTS",
+                "schema": {"type": "object"},
+            });
+            fixture.endpoint(Ep::Slow(Duration::from_secs(1), refusal));
+            tokio::select! {
+                answer = fixture.call(REMOTE, &tool, arguments, None) => {
+                    panic!("the call answered before its connection dropped: {answer:?}")
+                }
+                () = async {
+                    while fixture.sends().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+            let leased = tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.log.leases.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            observed.push((leased.is_ok(), fixture.log.events()));
+        }
+        let finished = (
+            true,
+            ["op before", "endpoint", "op after"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        assert_eq!(observed, [finished.clone(), finished]);
+    });
+}
+
 fn as_tool_result(reply: &mut Value) {
     reply["result_type"] = json!("call_tool_result");
 }

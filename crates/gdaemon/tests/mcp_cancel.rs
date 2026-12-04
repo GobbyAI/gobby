@@ -914,6 +914,11 @@ async fn a_dropped_call_leaves_a_completed_marker_and_no_running_registration() 
         ("compare_tool", Vec::new()),
     ];
     for (tool, completed_steps) in rows {
+        let still_running = if completed_steps.is_empty() {
+            Ok(())
+        } else {
+            Err(Refused::DuplicateCallId)
+        };
         let fixture = Fixture::new();
         let park = fixture.backend_park(tool);
         park.arm();
@@ -923,6 +928,9 @@ async fn a_dropped_call_leaves_a_completed_marker_and_no_running_registration() 
         let dropped = call.await.is_err_and(|error| error.is_cancelled());
         let cancel = fixture.registry.cancel(&session_a(), "call-1");
         let duplicate = fixture.admit(&session_a(), "call-1");
+        // A Completed marker is gone by now; only a Running id still refuses.
+        tokio::time::advance(RETENTION + Duration::from_secs(1)).await;
+        let past_retention = fixture.admit(&session_a(), "call-1");
         park.open();
         // The clock is paused, so this ends once every other task has run as far as it can.
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -932,12 +940,13 @@ async fn a_dropped_call_leaves_a_completed_marker_and_no_running_registration() 
         let expired = fixture.admit(&session_a(), "call-1");
         observed.push((
             (tool, running, dropped, cancel),
-            (duplicate, after, completed, expired),
+            (duplicate, past_retention, after, completed, expired),
         ));
         expected.push((
             (tool, true, true, false),
             (
                 Err(Refused::DuplicateCallId),
+                still_running,
                 completed_steps,
                 Err(Refused::DuplicateCallId),
                 Ok(()),
