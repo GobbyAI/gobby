@@ -59,6 +59,8 @@ const KEY: &str = "fixture-compare-key";
 const READ: &str = "read_sample";
 const WRITE: &str = "write_sample";
 const DEFAULT: &str = "default_sample";
+/// A registered read-only tool with no table entry, so it is Proxy.
+const PROXIED: &str = "proxied_sample";
 /// A read-only tool whose answer is the principal it runs under.
 const PRINCIPAL: &str = "principal_sample";
 
@@ -128,6 +130,7 @@ impl ToolFamily for Family {
                 tool(READ).brief("Native description.").read_only(true),
                 tool(WRITE).read_only(false),
                 tool(DEFAULT),
+                tool(PROXIED).read_only(true),
             ]
             .into_iter()
             .chain(self.1.then(|| self.principal()))
@@ -205,12 +208,18 @@ async fn endpoint_call(
         None if request["tool_name"] == PRINCIPAL => ("dict", json!({"principal": "operator"})),
         None => ("dict", json!({"ok": "python answer"})),
     };
+    // Python resolves these two samples, as it resolves a reference or an alias.
+    let (tool, arguments) = match request["arguments"]["sample"].as_str() {
+        Some("short") => (request["tool_name"].clone(), json!({"sample": "resolved"})),
+        Some("elsewhere") => (json!(PROXIED), request["arguments"].clone()),
+        _ => (request["tool_name"].clone(), request["arguments"].clone()),
+    };
     json_response(
         200,
         &json!({
             "compat": 1, "dispatched": true, "outcome_class": "executed", "result_type": result_type,
-            "server_name": request["server_name"], "tool_name": request["tool_name"],
-            "arguments": request["arguments"], "effective_session_id": CALLER_SESSION,
+            "server_name": request["server_name"], "tool_name": tool,
+            "arguments": arguments, "effective_session_id": CALLER_SESSION,
             "project_id": CALLER_PROJECT, "result": result,
         }),
     )
@@ -879,6 +888,36 @@ async fn rest_reads_take_one_admit_and_skip_the_policy_for_an_unmarked_key() {
 #[tokio::test]
 async fn rest_answers_while_the_native_read_is_hanging() {
     assert_eq!(rest_read(true).await, Outcome::NativeError);
+}
+
+/// An unmarked read is compared as Python ran it. One that Python resolved to a tool with no
+/// Compare entry answers Python's result and runs no native read.
+#[tokio::test]
+async fn an_unmarked_read_is_compared_as_the_endpoint_ran_it() {
+    let fixture = Fixture::new().await;
+    for sample in ["elsewhere", "short"] {
+        let call = json!({
+            "server_name": SERVER, "tool_name": READ, "arguments": {"sample": sample},
+        });
+        let (status, answer) = fixture
+            .rest(Method::POST, "/api/mcp/tools/call", Some(call))
+            .await;
+        assert_eq!(status, 200, "{sample}: {answer}");
+        assert!(
+            answer.to_string().contains("python answer"),
+            "{sample}: {answer}"
+        );
+    }
+    fixture.wait_for_record().await;
+    let native: Vec<Value> = fixture
+        .trace
+        .take()
+        .into_iter()
+        .filter(|(name, _)| *name == "native")
+        .map(|(_, read)| read["sample"].clone())
+        .collect();
+    assert_eq!(native, [json!("resolved")]);
+    assert_eq!(fixture.records().len(), 1);
 }
 
 /// One unmarked REST read of the Compare tool through the call entry, then the same call id

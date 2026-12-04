@@ -1195,6 +1195,90 @@ fn a_reply_naming_another_call_answers_dispatch_identity_mismatch() {
     });
 }
 
+/// Python fills `parent_session_id` in with the effective session for the two agent spawn
+/// tools when the decided value is absent or falsy. That one change is accepted, and the
+/// after phase gets it. A replaced truthy value, another value than the effective session, a
+/// reply with no effective session, and any other server or tool answer the mismatch.
+#[test]
+fn only_pythons_parent_session_injection_is_accepted() {
+    const AGENTS: &str = "gobby-agents";
+    const SPAWN: &str = "spawn_agent";
+    fn parent(reply: &mut Value) {
+        reply["arguments"]["parent_session_id"] = json!(CALLER_SESSION);
+    }
+    fn other_parent(reply: &mut Value) {
+        reply["arguments"]["parent_session_id"] = json!(OTHER_SESSION);
+    }
+    fn no_session(reply: &mut Value) {
+        reply["arguments"]["parent_session_id"] = Value::Null;
+        reply["effective_session_id"] = Value::Null;
+    }
+    fn empty_session(reply: &mut Value) {
+        reply["arguments"]["parent_session_id"] = json!("");
+        reply["effective_session_id"] = json!("");
+    }
+    let absent = || json!({"q": 1});
+    let given = |value: Value| json!({"q": 1, "parent_session_id": value});
+    let mut cases: Vec<(&str, &str, Value, fn(&mut Value), bool)> = vec![
+        (AGENTS, SPAWN, absent(), parent, true),
+        (AGENTS, "evaluate_spawn", absent(), parent, true),
+    ];
+    for falsy in [
+        Value::Null,
+        json!(false),
+        json!(0),
+        json!(0.0),
+        json!(""),
+        json!([]),
+        json!({}),
+    ] {
+        cases.push((AGENTS, SPAWN, given(falsy), parent, true));
+    }
+    for truthy in [
+        json!(OTHER_SESSION),
+        json!(true),
+        json!(1),
+        json!([0]),
+        json!("0"),
+    ] {
+        cases.push((AGENTS, SPAWN, given(truthy), parent, false));
+    }
+    cases.extend([
+        (
+            AGENTS,
+            SPAWN,
+            absent(),
+            other_parent as fn(&mut Value),
+            false,
+        ),
+        (AGENTS, SPAWN, absent(), no_session, false),
+        (AGENTS, SPAWN, absent(), empty_session, false),
+        (AGENTS, "other_tool", absent(), parent, false),
+        (REMOTE, SPAWN, absent(), parent, false),
+    ]);
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        for (server, tool, decided, tweak, accepted) in cases {
+            let fixture = Fixture::new(&hub, true).await;
+            fixture.decide(ticketed(server, tool, decided.clone()));
+            fixture.endpoint(Ep::Echo(json!({"success": true}), tweak));
+            let (_, result) = fixture.call(server, tool, decided.clone(), None).await;
+            let case = format!("{server}:{tool} {decided}: {result}");
+            if accepted {
+                assert_eq!(result["isError"], false, "{case}");
+                assert_eq!(
+                    fixture.log.ops()[1]["final"]["arguments"],
+                    json!({"q": 1, "parent_session_id": CALLER_SESSION}),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(text(&result), "Error: dispatch identity mismatch", "{case}");
+                assert_eq!(fixture.log.events(), ["op before", "endpoint"], "{case}");
+            }
+        }
+    });
+}
+
 /// A dispatched reply in another session or project than the call's authorized scope
 /// answers `DISPATCH_SCOPE_MISMATCH` with the one handler effect, no after phase, nothing
 /// stored and no lease.

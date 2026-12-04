@@ -442,6 +442,35 @@ async def test_a_prepared_session_reference_reaches_the_handler_unresolved(
     assert world.probes.notes == [arguments]
 
 
+async def test_a_handler_that_changes_a_nested_argument_leaves_the_reply_decided(
+    world: PreparedWorld,
+) -> None:
+    """The gateway refuses a reply whose arguments differ from the decided ones."""
+    registry = world.internal.get_registry(NOTES)
+    assert registry is not None
+
+    def stamp(config: dict[str, Any]) -> dict[str, Any]:
+        config["name"] = "stamped"
+        return {"stamped": config["name"]}
+
+    registry.register(
+        "stamp",
+        "Change a nested argument in place",
+        {"type": "object", "properties": {"config": {"type": "object"}}, "required": ["config"]},
+        stamp,
+    )
+    arguments = {"config": {"name": "given"}}
+    ticket = _issue(world, NOTES, "stamp", arguments, _notes_target(world))
+
+    reply = await _prepared(world, NOTES, "stamp", arguments, ticket)
+
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert body["dispatched"] is True
+    assert body["result"]["stamped"] == "stamped"
+    assert body["arguments"] == {"config": {"name": "given"}}
+
+
 # ---------------------------------------------------------------------------
 # The decided target is the dispatched target
 # ---------------------------------------------------------------------------
