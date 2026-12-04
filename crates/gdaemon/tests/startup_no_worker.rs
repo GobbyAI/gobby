@@ -40,6 +40,7 @@ const NO_USER: &str =
     "Expected exactly one installed user, found 0; run gobby install to repair identity";
 const VERIFY_REFUSED: &str = "database schema does not match this binary; see the daemon log";
 const QDRANT_MISSING: &str = "Qdrant configuration is missing; run `gobby install`";
+const SECRET_VECTOR: &str = include_str!("../../gruntime/tests/fixtures/secret_seal_vector.json");
 /// A run database URL that is never dialed, for the tests that start no hub.
 const UNDIALED_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test_undialed";
 /// How long a boot may take to bind or to exit.
@@ -829,6 +830,95 @@ fn readiness_failure_prints_fatal_error_and_the_message_on_stderr_and_exits_1() 
     );
     assert_exit_1(&seen);
     assert!(!seen.accepted, "the port never accepted");
+    Ok(())
+}
+
+/// Stores the seal vector's `fixture` secret and names it as the FalkorDB password.
+fn seed_password_reference(client: &mut postgres::Client, vector: &Value) -> Result<()> {
+    client.execute(
+        "INSERT INTO secrets (id, name, encrypted_value, project_id) VALUES \
+         (gen_random_uuid(), 'fixture', $1, '00000000-0000-0000-0000-000000000002'::uuid)",
+        &[&vector["encrypted_secret"].as_str()],
+    )?;
+    client.execute(
+        "INSERT INTO config_store (key, value) \
+         VALUES ('databases.falkordb.password', '\"$secret:fixture\"')",
+        &[],
+    )?;
+    Ok(())
+}
+
+/// The real start opens the stored password before any lease lifetime: it gets past the password
+/// to the next refusal, the Qdrant URL no row holds.
+#[test]
+fn readiness_opens_the_stored_password_before_the_lease() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let vector: Value = serde_json::from_str(SECRET_VECTOR)?;
+    let mut seeded = client(run.url())?;
+    seed(&mut seeded, false)?;
+    seed_password_reference(&mut seeded, &vector)?;
+    seeded.execute(
+        "INSERT INTO secret_key_material (id, wrapped_dek, kek_posture) \
+         VALUES ('default', $1, 'key_file')",
+        &[&vector["wrapped_dek"].as_str()],
+    )?;
+    let root = FixtureRoot::new(run.url());
+    let kek = vector["kek"].as_str().expect("the vector's kek");
+    std::fs::write(root.path().join(".secret_kek"), kek)?;
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, BOOT_WAIT, false);
+
+    let stderr = boot.stderr();
+    assert!(
+        stderr.contains(&format!("Fatal error: {QDRANT_MISSING}")),
+        "the start opened the password and went on to the Qdrant check ({seen:?}):\n{stderr}"
+    );
+    assert_exit_1(&seen);
+    Ok(())
+}
+
+/// A password that cannot be opened ends the start with the fixed text, and one stderr line before
+/// it names the error's class. No key material is created for it.
+#[test]
+fn unopened_password_prints_its_class_and_the_fixed_text() -> Result<()> {
+    let Some(run) = ready_database() else {
+        return Ok(());
+    };
+    let vector: Value = serde_json::from_str(SECRET_VECTOR)?;
+    let mut seeded = client(run.url())?;
+    seed(&mut seeded, false)?;
+    seed_password_reference(&mut seeded, &vector)?;
+    let root = FixtureRoot::new(run.url());
+    let mut boot = boot(&root, "boot");
+
+    let seen = watch(&mut boot, root.ports.http, BOOT_WAIT, false);
+
+    let stderr = boot.stderr();
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("FalkorDB"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "readiness: FalkorDB password reference could not be opened (secret key unavailable)",
+            "Fatal error: FalkorDB credentials could not be opened; run `gobby install`",
+        ],
+        "the reason's class precedes the fixed text ({seen:?}):\n{stderr}"
+    );
+    assert_exit_1(&seen);
+    assert_eq!(
+        count(&run, "SELECT count(*) FROM secret_key_material")?,
+        0,
+        "the refused start created no key material"
+    );
+    assert!(
+        !root.path().join(".secret_kek").exists(),
+        "the refused start created no key file"
+    );
     Ok(())
 }
 

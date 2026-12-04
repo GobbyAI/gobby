@@ -170,6 +170,11 @@
       "cut": "CP-PREDELETE-CUT"
     },
     {
+      "id": "task:supervisor-token",
+      "owner_kind": "none",
+      "reason": "no start-list or recovery owner: run_gobby's marked worker branch starts it before serve_worker and cancels it after"
+    },
+    {
       "id": "task:http-server",
       "owner_kind": "r5_start",
       "entry": "http_serve",
