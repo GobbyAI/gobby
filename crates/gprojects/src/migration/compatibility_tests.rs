@@ -150,6 +150,153 @@ async fn import_parity_gobby_home_may_be_a_symlink() {
     assert_eq!(fs::read_link(home_alias).unwrap(), fixture.home.path());
 }
 
+#[tokio::test]
+async fn import_parity_round_two_existing_seed_links_are_preserved() {
+    let fixture = ImportFixture::new();
+    let external = tempfile::tempdir().unwrap();
+    let personal = fixture.files.path().join(PERSONAL);
+    fs::create_dir(&personal).unwrap();
+    for name in ["notes", "reminders"] {
+        let target = external.path().join(name);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("existing"), name).unwrap();
+        symlink(target, personal.join(name)).unwrap();
+    }
+
+    fixture.migrate().await.unwrap();
+
+    fixture.assert_profile_moved();
+    for name in ["notes", "reminders"] {
+        let target = external.path().join(name);
+        assert_eq!(fs::read_link(personal.join(name)).unwrap(), target);
+        assert_eq!(fs::read(target.join("existing")).unwrap(), name.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn import_parity_round_two_unneeded_profile_link_is_preserved() {
+    let fixture = ImportFixture::new();
+    let external = tempfile::tempdir().unwrap();
+    let target = external.path().join("external-profile");
+    fs::write(&target, b"existing profile").unwrap();
+    let profile = fixture.files.path().join("USER.md");
+    symlink(&target, &profile).unwrap();
+    fs::remove_file(fixture.home.path().join("personal/USER.md")).unwrap();
+    fs::write(fixture.home.path().join("personal/extra.md"), b"leftover").unwrap();
+
+    fixture.migrate().await.unwrap();
+
+    assert_eq!(fs::read_link(profile).unwrap(), target);
+    assert_eq!(fs::read(target).unwrap(), b"existing profile");
+    assert_eq!(
+        fs::read(fixture.files.path().join("_personal/extra.md")).unwrap(),
+        b"leftover"
+    );
+}
+
+#[tokio::test]
+async fn import_parity_round_two_linked_projects_root_without_pending_attachments_is_skipped() {
+    let fixture = ImportFixture::new();
+    let external = tempfile::tempdir().unwrap();
+    let target = external.path().canonicalize().unwrap();
+    let empty = target.join("project/attachments/empty");
+    fs::create_dir_all(&empty).unwrap();
+    let projects = fixture.home.path().join("projects");
+    fs::remove_dir(&projects).unwrap();
+    symlink(&target, &projects).unwrap();
+
+    fixture.migrate().await.unwrap();
+
+    fixture.assert_profile_moved();
+    assert_eq!(fs::read_link(projects).unwrap(), target);
+    assert!(empty.is_dir());
+}
+
+#[tokio::test]
+async fn import_parity_round_two_linked_projects_root_with_pending_attachments_refuses_preflight() {
+    let fixture = ImportFixture::new();
+    let external = tempfile::tempdir().unwrap();
+    let target = external.path().canonicalize().unwrap();
+    let pending = target.join("project/attachments/id/file.png");
+    fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    fs::write(&pending, b"keep these bytes").unwrap();
+    let projects = fixture.home.path().canonicalize().unwrap().join("projects");
+    fs::remove_dir(&projects).unwrap();
+    symlink(&target, &projects).unwrap();
+
+    let error = fixture.migrate().await.unwrap_err();
+
+    assert_eq!(error.code(), "linked_project_attachments");
+    assert!(error.to_string().contains(projects.to_str().unwrap()));
+    assert!(error.to_string().contains("then rerun"));
+    assert_eq!(fs::read_link(projects).unwrap(), target);
+    assert_eq!(fs::read(pending).unwrap(), b"keep these bytes");
+    assert!(fixture.home.path().join("personal/USER.md").is_file());
+    assert!(fs::read_dir(fixture.files.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn import_parity_round_two_linked_project_attachment_link_with_entries_refuses_preflight() {
+    let fixture = ImportFixture::new();
+    let checkout = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let target = checkout.path().canonicalize().unwrap();
+    let storage_path = storage.path().canonicalize().unwrap();
+    let pending = storage_path.join("file.png");
+    fs::write(&pending, b"keep these bytes").unwrap();
+    let project = fixture
+        .home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("projects/link");
+    symlink(&target, &project).unwrap();
+    symlink(&storage_path, target.join("attachments")).unwrap();
+
+    let error = fixture.migrate().await.unwrap_err();
+
+    assert_eq!(error.code(), "linked_project_attachments");
+    let detail = error.to_string();
+    assert!(detail.contains(project.to_str().unwrap()));
+    assert!(detail.contains(target.to_str().unwrap()));
+    assert!(detail.contains("then rerun"));
+    assert_eq!(fs::read_link(project).unwrap(), target);
+    assert_eq!(
+        fs::read_link(target.join("attachments")).unwrap(),
+        storage_path
+    );
+    assert_eq!(fs::read(pending).unwrap(), b"keep these bytes");
+    assert!(fixture.home.path().join("personal/USER.md").is_file());
+    assert!(fs::read_dir(fixture.files.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn import_parity_round_two_linked_project_empty_and_dangling_attachment_links_are_skipped() {
+    let fixture = ImportFixture::new();
+    let external = tempfile::tempdir().unwrap();
+    let empty = external.path().join("empty");
+    let absent = external.path().join("absent");
+    fs::create_dir(&empty).unwrap();
+    for (name, storage) in [("empty-project", &empty), ("dangling-project", &absent)] {
+        let target = external.path().join(name);
+        fs::create_dir(&target).unwrap();
+        symlink(storage, target.join("attachments")).unwrap();
+        symlink(target, fixture.home.path().join("projects").join(name)).unwrap();
+    }
+
+    fixture.migrate().await.unwrap();
+
+    fixture.assert_profile_moved();
+    for (name, storage) in [("empty-project", &empty), ("dangling-project", &absent)] {
+        let target = external.path().join(name);
+        assert_eq!(
+            fs::read_link(fixture.home.path().join("projects").join(name)).unwrap(),
+            target
+        );
+        assert_eq!(fs::read_link(target.join("attachments")).unwrap(), *storage);
+    }
+}
+
 fn descriptor_limited_child(test: &str, limit: &str) -> bool {
     const CHILD: &str = "GOBBY_MIGRATION_DESCRIPTOR_FIXTURE";
     if std::env::var_os(CHILD).is_none() {

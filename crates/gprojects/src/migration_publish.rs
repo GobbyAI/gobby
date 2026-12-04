@@ -134,12 +134,36 @@ impl Directory {
         }
     }
 
+    pub(super) fn projects(&self) -> Result<Option<Self>> {
+        const PROJECTS: &str = "projects";
+        self.check()?;
+        if self.entry_type(PROJECTS)? != Some(FileType::Symlink) {
+            return self.directory(PROJECTS);
+        }
+        if let Some(projects) = self.resolve_directory_link(PROJECTS)? {
+            for name in projects.names()? {
+                if let Some(project) = projects.probe_directory(&name)?
+                    && let Some(attachments) = project.probe_directory("attachments")?
+                    && attachments.has_pending_attachment()?
+                {
+                    return Err(self.linked_attachments_refusal(PROJECTS, projects.path()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn project_attachments(&self, name: &str) -> Result<Option<Self>> {
         self.check()?;
         match self.entry_type(name)? {
             Some(FileType::Directory) => self.child(name)?.directory("attachments"),
             Some(FileType::Symlink) => {
-                self.check_linked_project(name)?;
+                if let Some(project) = self.resolve_directory_link(name)?
+                    && let Some(attachments) = project.probe_directory("attachments")?
+                    && attachments.has_entries()?
+                {
+                    return Err(self.linked_attachments_refusal(name, project.path()));
+                }
                 Ok(None)
             }
             _ => Ok(None),
@@ -154,10 +178,21 @@ impl Directory {
         }
     }
 
-    fn check_linked_project(&self, name: &str) -> Result<()> {
+    // These probes classify links for preflight. No resolved linked directory
+    // becomes a source or destination in the migration plan.
+    fn probe_directory(&self, name: &str) -> Result<Option<Self>> {
+        self.check()?;
+        match self.entry_type(name)? {
+            Some(FileType::Directory) => self.child(name).map(Some),
+            Some(FileType::Symlink) => self.resolve_directory_link(name),
+            _ => Ok(None),
+        }
+    }
+
+    fn resolve_directory_link(&self, name: &str) -> Result<Option<Self>> {
         let target = match readlinkat(&self.0.file, name, Vec::new()) {
             Ok(target) => target,
-            Err(Errno::NOENT) => return Ok(()),
+            Err(Errno::NOENT) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let raw = std::ffi::OsStr::from_bytes(target.as_bytes());
@@ -169,33 +204,41 @@ impl Directory {
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                 ) || error.raw_os_error() == Some(Errno::LOOP.raw_os_error()) =>
             {
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(error.into()),
         };
         if !target.symlink_metadata()?.is_dir() {
-            return Ok(());
+            return Ok(None);
         }
-        // The link chain is resolved only for this presence check. The linked
-        // tree is never included in the plan, and attachments itself is no-follow.
-        let directory = if target == Path::new("/") {
-            Self::filesystem_root()?
+        if target == Path::new("/") {
+            Self::filesystem_root().map(Some)
         } else {
-            Self::open(&target)?
-        };
-        if directory.entry_type("attachments")? == Some(FileType::Directory)
-            && directory.child("attachments")?.has_entries()?
-        {
-            return Err(MigrationError::refusal(
-                "linked_project_attachments",
-                format_args!(
-                    "To migrate linked project {} (target {}), replace the link with the real directory or move the attachments under the Gobby home, then rerun.",
-                    self.path().join(name).display(),
-                    target.display(),
-                ),
-            ));
+            Self::open(&target).map(Some)
         }
-        Ok(())
+    }
+
+    fn linked_attachments_refusal(&self, name: &str, target: &Path) -> MigrationError {
+        MigrationError::refusal(
+            "linked_project_attachments",
+            format_args!(
+                "To migrate linked project path {} (target {}), replace the link with the real directory or move the attachments under the Gobby home, then rerun.",
+                self.path().join(name).display(),
+                target.display(),
+            ),
+        )
+    }
+
+    fn has_pending_attachment(&self) -> Result<bool> {
+        for name in self.names()? {
+            let kind = self
+                .entry_type(&name)?
+                .ok_or_else(|| self.refuse("changed", &name))?;
+            if kind != FileType::Directory || self.child(&name)?.has_pending_attachment()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn has_entries(&self) -> Result<bool> {

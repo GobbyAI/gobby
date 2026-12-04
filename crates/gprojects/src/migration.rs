@@ -448,7 +448,7 @@ mod supported {
                 attachment_leaves(&old, ATTACHMENTS, &mut pairs)?;
             }
         }
-        if let Some(projects) = home.directory("projects")? {
+        if let Some(projects) = home.projects()? {
             for project in projects.names()? {
                 if let Some(old) = projects.project_attachments(&project)? {
                     refuse_source_overlap(&old, destination)?;
@@ -493,12 +493,8 @@ mod supported {
 
     fn preflight(root: &Directory, import: bool, pairs: &mut [Pair]) -> Result<()> {
         if import {
-            if let Some(personal) = root.directory(PERSONAL)? {
-                for name in ["notes", "reminders"] {
-                    personal.kind(name)?;
-                }
-            }
-            if root.kind("USER.md")? == Some(rustix::fs::FileType::Directory) {
+            root.directory(PERSONAL)?;
+            if root.entry_type("USER.md")? == Some(rustix::fs::FileType::Directory) {
                 return Err(root.refuse("unrecognized", "USER.md"));
             }
         }
@@ -594,13 +590,13 @@ mod supported {
     }
 
     fn seed(root: &Directory, owner: &FilesHome, seeded: &mut Vec<String>) -> Result<()> {
-        if root.kind("USER.md")?.is_none() {
+        if root.entry_type("USER.md")?.is_none() {
             seed_file(root, "USER.md", b"")?;
             seeded.push("USER.md".into());
         }
         let personal = root.ensure_path(PERSONAL)?;
         for child in ["notes", "reminders"] {
-            if personal.kind(child)?.is_none() {
+            if personal.entry_type(child)?.is_none() {
                 personal.ensure_path(child)?;
                 seeded.push(format!("{PERSONAL}/{child}"));
             }
