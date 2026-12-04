@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
@@ -672,6 +673,8 @@ pub(crate) struct Root {
     /// `None` when the root could not be opened at admission. It then stays unusable,
     /// and stays listed so that the session cwd does not take its place.
     identity: Option<Identity>,
+    /// Windows only: set for every clone by the first failed check, and never cleared.
+    revoked: Option<Arc<AtomicBool>>,
     /// Keeps the inode from being reused. Windows holds no handle between requests, because
     /// it would block renaming or deleting directories there.
     #[cfg(unix)]
@@ -681,8 +684,11 @@ pub(crate) struct Root {
 impl Root {
     /// `current` (what the root's path names now), if it is the directory that was admitted.
     fn verify<T>(&self, current: io::Result<(Identity, T)>) -> io::Result<T> {
-        let (identity, directory) = current?;
-        if Some(identity) != self.identity {
+        let admitted = matches!(&current, Ok((identity, _)) if Some(*identity) == self.identity);
+        let revoked = self.revoked.as_ref();
+        let revoked = revoked.is_some_and(|flag| flag.fetch_or(!admitted, Ordering::SeqCst));
+        let (_, directory) = current?;
+        if revoked || !admitted {
             return Err(io::Error::other("the ACP root was replaced"));
         }
         Ok(directory)
@@ -701,7 +707,7 @@ pub(crate) fn admit_root(value: &str) -> Option<Root> {
     admit(value, cfg!(windows))
 }
 
-fn admit(value: &str, _revocable: bool) -> Option<Root> {
+fn admit(value: &str, revocable: bool) -> Option<Root> {
     let path = root_path_from_value(value)?;
     let directory = Directory::open(&path).ok();
     let identity = directory
@@ -710,6 +716,7 @@ fn admit(value: &str, _revocable: bool) -> Option<Root> {
     Some(Root {
         path,
         identity,
+        revoked: revocable.then(Arc::default),
         #[cfg(unix)]
         _pinned: directory,
     })
