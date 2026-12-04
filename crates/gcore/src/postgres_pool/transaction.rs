@@ -11,12 +11,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use tokio_postgres::Row;
 use tokio_postgres::error::{DbError, SqlState};
 use tokio_postgres::types::ToSql;
+use tokio_postgres::{IsolationLevel, Row};
 
+use super::fence::Binding;
 use super::row::RowError;
 use super::{Pool, PoolError};
+use crate::write_fence::{self, StaleAuthority, WriteFence};
 
 /// A synchronous after-commit callback. One that needs database work signals
 /// an async task (a channel send or `Notify`) instead of blocking a worker.
@@ -48,6 +50,10 @@ pub enum TransactionError {
     EmptyLockTarget,
     #[error(transparent)]
     Row(#[from] RowError),
+    /// The write fence refused: the lease authority this transaction was bound to is no longer
+    /// the hub's. Never a pool outage; retrying under the same authority cannot succeed.
+    #[error(transparent)]
+    Stale(#[from] StaleAuthority),
 }
 
 /// One open transaction, lent to the `Pool::transaction` closure.
@@ -93,6 +99,32 @@ impl Transaction<'_> {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, TransactionError> {
         self.record(self.inner.execute(statement, params).await)
+    }
+
+    async fn batch(&self, statements: &str) -> Result<(), TransactionError> {
+        self.record(self.inner.batch_execute(statements).await)
+    }
+
+    /// The write fence's two commands, pipelined in order on this transaction: the shared lock,
+    /// then the epoch read, a separate statement whose snapshot is taken after the grant. Both
+    /// results are drained and checked before the caller's SQL; a refusal leaves the
+    /// transaction to roll back, which releases the lock.
+    async fn run_prelude(&self, fence: &WriteFence) -> Result<(), TransactionError> {
+        let prelude = write_fence::prelude();
+        let lock = self.record(self.inner.prepare_cached(&prelude.lock).await)?;
+        let epoch = self.record(self.inner.prepare_cached(&prelude.epoch).await)?;
+        let key: [&(dyn ToSql + Sync); 1] = [&fence.key()];
+        let token: [&(dyn ToSql + Sync); 1] = [&fence.token()];
+        let (locked, read) = tokio::join!(
+            self.inner.query_one(&lock, &key),
+            self.inner.query_opt(&epoch, &token),
+        );
+        let locked = self.record(locked);
+        let read = self.record(read);
+        locked?;
+        let found = read?.map(|row| row.try_get::<_, i64>(0)).transpose();
+        fence.check(self.record(found)?)?;
+        Ok(())
     }
 
     fn record<T>(&self, result: Result<T, tokio_postgres::Error>) -> Result<T, TransactionError> {
@@ -165,11 +197,38 @@ impl Pool {
     ///
     /// The two lifetimes in `f`'s argument are independent: tying them
     /// (`&'t Transaction<'t>`) fails the `Send` check of a spawned call.
+    ///
+    /// On an armed pool the transaction is READ COMMITTED and the write fence's prelude runs
+    /// first (see [`crate::write_fence`]); a revoked pool refuses before its checkout, and a
+    /// dormant pool sends nothing extra.
     pub async fn transaction<T, E, F>(&self, lock: Option<&dyn LockTarget>, f: F) -> Result<T, E>
     where
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
+        self.transaction_with_local(None, lock, f).await
+    }
+
+    /// [`Self::transaction`] with `local` (`SET LOCAL` statements) run right after `BEGIN`,
+    /// ahead of the write fence's prelude, so its bounds cover the fence wait too.
+    pub async fn transaction_with_local<T, E, F>(
+        &self,
+        local: Option<&str>,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        // Bound before the checkout wait: work admitted under one binding keeps it.
+        let fence = match self.binding() {
+            Binding::Dormant => None,
+            Binding::Armed(fence) => Some(fence),
+            Binding::Revoked => {
+                return Err(TransactionError::from(StaleAuthority::revoked()).into());
+            }
+        };
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
@@ -180,16 +239,31 @@ impl Pool {
             let object = checkout
                 .object
                 .insert(self.get().await.map_err(TransactionError::from)?);
+            // The fence's epoch read is fresh only under READ COMMITTED, so a guarded
+            // transaction opens in it whatever the connection defaults to.
+            let mut opening = object.build_transaction();
+            if fence.is_some() {
+                opening = opening.isolation_level(IsolationLevel::ReadCommitted);
+            }
             let transaction = Transaction {
-                inner: object.transaction().await.map_err(TransactionError::from)?,
+                inner: opening.start().await.map_err(TransactionError::from)?,
                 failed: AtomicBool::default(),
                 locks: Mutex::default(),
                 callbacks: Mutex::default(),
             };
-            let lock_outcome = match lock {
-                Some(target) => transaction.acquire_lock(target).await,
-                None => Ok(()),
-            };
+            let lock_outcome = async {
+                if let Some(local) = local {
+                    transaction.batch(local).await?;
+                }
+                if let Some(fence) = &fence {
+                    transaction.run_prelude(fence).await?;
+                }
+                match lock {
+                    Some(target) => transaction.acquire_lock(target).await,
+                    None => Ok(()),
+                }
+            }
+            .await;
             let outcome = match lock_outcome {
                 Ok(()) => match f(&transaction).await {
                     Ok(_) if transaction.failed.load(Ordering::Relaxed) => {

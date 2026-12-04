@@ -31,6 +31,7 @@ from gobby.search.keyword import (
     sanitize_pg_search_query,
 )
 from gobby.storage.hub.async_ops import run_bounded_db
+from gobby.storage.hub.write_fence import raw_route
 from gobby.storage.memories_crud import map_get_memories_rows, render_get_memories_statement
 from gobby.storage.memories_scope import MemoryScope
 
@@ -614,6 +615,8 @@ async def _keyword_hits_bulk(
             execute,
             conninfo=db.conninfo,
             deadline_seconds=deadline_seconds,
+            route=raw_route(db, "dream-related"),
+            read_only=True,
         )
     except Exception as exc:
         if not is_pg_search_parse_error(exc):
@@ -701,6 +704,8 @@ async def _hydrate_hits(
         execute,
         conninfo=db.conninfo,
         deadline_seconds=deadline_seconds,
+        route=raw_route(db, "dream-related"),
+        read_only=True,
     )
     return map_get_memories_rows(rows, memory_ids)
 

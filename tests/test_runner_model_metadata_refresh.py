@@ -20,6 +20,7 @@ from gobby.runner_model_metadata_refresh import (
 )
 from gobby.storage.hub.async_ops import BoundedDBTimeoutError
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.hub.write_fence import RawRoute
 
 if TYPE_CHECKING:
     from gobby.runner import GobbyRunner
@@ -150,6 +151,8 @@ async def test_replace_uses_bounded_four_statement_contract(
         "conninfo": "postgresql://metadata",
         "deadline_seconds": 5.0,
         "statement_timeout_remaining": True,
+        # The test database is no hub pool, so the route names nothing and fences nothing.
+        "route": RawRoute(application_name=None, fence=None),
     }
     assert connection.activity[0] == "DELETE FROM model_metadata"
     assert connection.activity[1].startswith("SET LOCAL statement_timeout = ")

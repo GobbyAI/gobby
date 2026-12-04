@@ -73,7 +73,7 @@ fn row_response() -> Response<Body> {
 
 /// The row's backend when `front_door.routes` has no entry for it: Python mode proxies the
 /// row to Python's route, and Rust mode serves it natively.
-fn row_backend(mode: RunnerMode) -> RouteBackend {
+pub(crate) fn row_backend(mode: RunnerMode) -> RouteBackend {
     match mode {
         RunnerMode::Python => RouteBackend::Proxy,
         RunnerMode::Rust => RouteBackend::Native,

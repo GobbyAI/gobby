@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_export_d18_strings",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:12d0f7fa2feb45b2faa2e7758be003181626fdd3"
+  ],
+  "ledger_key": "HTTP POST /api/config/export",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/export",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "PATCH",
+        "path": "/api/config/values",
+        "credential": "operator",
+        "body": {
+          "expected_revision": 1,
+          "values": {
+            "cors_origins": [
+              "0o17",
+              "1e5",
+              "1.5e5",
+              "1E+5",
+              ".5e3"
+            ]
+          },
+          "unset": []
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "revision": 2,
+      "content": "bin_freshness:\n  enabled: false\ncode_index:\n  enabled: false\ncors_origins:\n- 0o17\n- 1e5\n- 1.5e5\n- 1E+5\n- .5e3\ndatabases:\n  qdrant:\n    url: @default_vectors_url@\ngobby-tasks:\n  expansion:\n    enabled: false\n  validation:\n    enabled: false\nmemory:\n  dream:\n    enabled: false\nprovider_capabilities:\n  refresh_enabled: false\nsession_lifecycle:\n  expire_check_interval_minutes: 1440\nterminal_host:\n  health_interval_seconds: 86400.0\n  socket_dir: @pattern@\ntest_mode: true\n"
+    }
+  },
+  "db_delta": [],
+  "normalizers": {
+    "/response/body/content": {
+      "name": "pattern",
+      "pattern": "(?m)/(?:[A-Za-z0-9_.-]+/)*g[0-9a-f]{3}$",
+      "sample": "/tmp/g012"
+    }
+  },
+  "mask": []
+}
