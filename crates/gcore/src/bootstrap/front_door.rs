@@ -470,4 +470,42 @@ mod tests {
         let python: Vec<_> = accepted.into_iter().chain(refused).collect();
         assert_eq!(native, python);
     }
+
+    /// Python's `_parse_yaml_bool` (`src/gobby/config/bootstrap.py:281-295`) drops the characters
+    /// `str.strip` drops around a quoted boolean, U+001C to U+001F with them, and refuses the
+    /// value with any other character around it. Every answer is Python 3.14.3's
+    /// `bootstrap_from_mapping` for the same YAML. The characters tried are all those `str::trim`
+    /// drops, all control characters, and four invisible ones that neither function drops.
+    #[test]
+    fn quoted_boolean_strips_the_whitespace_python_str_strip_does() {
+        let enabled = |space: u32, word: &str| {
+            let contents = format!(
+                "files_home: /srv/gobby\nbind_host: 127.0.0.1\n\
+                 front_door:\n  enabled: \"\\u{space:04x}{word}\\u{space:04x}\"\n"
+            );
+            parse_hub_database_bootstrap(&contents)
+                .map(|parsed| parsed.expect("a mapping").front_door.enabled)
+                .map_err(|error| error.to_string())
+        };
+        let refused = ["yes", "no"].map(|_| Err("front_door.enabled must be a boolean".to_owned()));
+
+        let native: Vec<_> = ('\0'..=char::MAX)
+            .filter(|space| {
+                let near_miss = matches!(space, '\u{180e}' | '\u{200b}' | '\u{2060}' | '\u{feff}');
+                space.is_whitespace() || space.is_control() || near_miss
+            })
+            .map(u32::from)
+            .map(|space| (space, ["yes", "no"].map(|word| enabled(space, word))))
+            .filter(|(_, answers)| *answers != refused)
+            .collect();
+
+        let python: Vec<_> = (0x09..=0x0d)
+            .chain(0x1c..=0x20)
+            .chain([0x85, 0xa0, 0x1680])
+            .chain(0x2000..=0x200a)
+            .chain([0x2028, 0x2029, 0x202f, 0x205f, 0x3000])
+            .map(|space| (space, [Ok(true), Ok(false)]))
+            .collect();
+        assert_eq!(native, python);
+    }
 }
