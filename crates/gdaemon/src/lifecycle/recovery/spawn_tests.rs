@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use axum::Router;
 use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::FamilyContext;
-use gobby_core::family::lifecycle::{ActivationEntry, HookError, SpawnKind};
+use gobby_core::family::lifecycle::{ActivationEntry, HookError, PublicRefusal, SpawnKind};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{
     DrainFields, NativeRecoveryStep, Reached, RecoveryProgress, RecoveryRegistry, RecoverySlot,
@@ -47,6 +47,8 @@ use crate::periodic::{
     Registry, SegmentSpec, steps,
 };
 use crate::startup::progress::shared;
+
+mod back;
 
 const DRAIN: &str = "recovery.hook_inbox_drain";
 const CLASSIFY: &str = "recovery.hook_barrier_classification";
@@ -586,15 +588,20 @@ impl NativeRecoveryStep for Liveness {
     }
 }
 
-/// A synthetic static family whose `before_spawn` records each spawn kind it is given.
+/// A synthetic static family that records spawn kinds and healthy starts.
 #[derive(Default)]
 struct SpawnKinds {
     seen: Mutex<Vec<SpawnKind>>,
+    healthy: AtomicUsize,
 }
 
 impl SpawnKinds {
     fn seen(&self) -> Vec<SpawnKind> {
         lock(&self.seen).clone()
+    }
+
+    fn healthy_calls(&self) -> usize {
+        self.healthy.load(Ordering::SeqCst)
     }
 }
 
@@ -618,6 +625,13 @@ impl RouteFamily<FrontDoorState> for SpawnKinds {
     ) -> BoxFut<'a, Result<(), HookError>> {
         lock(&self.seen).push(spawn);
         Box::pin(async { Ok(()) })
+    }
+
+    fn after_healthy<'a>(&'a self, _ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async {
+            self.healthy.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
     }
 }
 
@@ -1428,7 +1442,28 @@ async fn a_fatal_pre_spawn_error_that_a_relaunch_could_clear_spawns_nothing_and_
 /// and spawns no child.
 #[tokio::test]
 async fn a_fatal_pre_spawn_error_a_relaunch_cannot_clear_refuses_the_backend() {
-    let step = Scripted::new(|_| Err(fatal(false)));
+    pre_spawn_refusal_shows(|_| Err(fatal(false)), FAMILY).await;
+}
+
+/// A refused pre-spawn step refuses the backend with its public reason and spawns no child.
+#[tokio::test]
+async fn a_refused_pre_spawn_step_shows_its_public_reason() {
+    pre_spawn_refusal_shows(
+        |_| {
+            Err(HookError::Refused {
+                message: "the private cause".into(),
+                public_reason: PublicRefusal("the public reason".into()),
+            })
+        },
+        "the public reason",
+    )
+    .await;
+}
+
+/// Runs a pre-spawn step that gives `answer`: the backend is refused with exactly `reason`,
+/// and no child is spawned.
+async fn pre_spawn_refusal_shows(answer: fn(usize) -> Result<StepOutput, HookError>, reason: &str) {
+    let step = Scripted::new(answer);
     let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), Vec::new());
     let (statuses, collector) = Statuses::collect(&rig.supervisor);
     let (exit, ()) = supervise_to_exit(&mut rig.supervisor, async {
@@ -1445,11 +1480,7 @@ async fn a_fatal_pre_spawn_error_a_relaunch_cannot_clear_refuses_the_backend() {
         "the supervisor refused: {:?}",
         statuses.list()
     );
-    assert_eq!(
-        statuses.refused(),
-        Some(FAMILY.to_owned()),
-        "the refusal names the family"
-    );
+    assert_eq!(statuses.refused().as_deref(), Some(reason));
     assert_eq!(statuses.starts(), 0, "no child was spawned");
 }
 
@@ -1895,5 +1926,56 @@ async fn an_incomplete_first_order_then_a_complete_one_sends_recovery_complete_o
     assert!(
         !extra,
         "spawn 3's clean order sent no completion: sent {sent:?}"
+    );
+}
+
+#[derive(Default)]
+struct HeldPreSpawn {
+    entered: Notify,
+}
+
+impl NativeRecoveryStep for HeldPreSpawn {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async {
+            self.entered.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn pre_spawn_pass_aborts_on_exit_intent() {
+    let step = Arc::new(HeldPreSpawn::default());
+    let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), Vec::new());
+    let control = rig.supervisor.stop_control();
+    let (_shutdown, stopped) = watch::channel(false);
+    let lifetime = rig.supervisor.run(stopped);
+    tokio::pin!(lifetime);
+    tokio::select! {
+        hit = timeout(Duration::from_secs(5), step.entered.notified()) => assert!(hit.is_ok(), "the pre-spawn step entered"),
+        exit = &mut lifetime => panic!("the pass ended before entering its native step: {exit:?}"),
+    }
+    let request = crate::lifecycle::stop::control::StopRequest {
+        intent: crate::lifecycle::stop::control::StopIntent::Stop,
+        drain_terminals: false,
+        source: "test",
+        marker: None,
+    };
+    let reservation = control
+        .begin(tokio::time::Instant::now())
+        .expect("the stop is unreserved");
+    assert!(reservation.hand_off(request).is_ok());
+    let result = timeout(Duration::from_millis(500), &mut lifetime).await;
+    assert!(
+        matches!(result, Ok(Ok(SupervisorExit::Stopped))),
+        "the stop must end the pre-spawn pass: {result:?}"
+    );
+    assert!(
+        spawn_pid(rig.home.path(), 1).is_none(),
+        "a cancelled pass spawns nothing"
     );
 }

@@ -1,6 +1,7 @@
 """Native backend bind and supervisor liveness contracts."""
 
 import asyncio
+import contextlib
 import os
 import sys
 from pathlib import Path
@@ -142,6 +143,25 @@ async def test_supervisor_eof_writes_stop_and_requests_drain(
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix pipe readiness contract")
+async def test_supervisor_eof_requests_drain_when_the_stop_marker_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A marker the writer cannot write (it logs the failure) still ends in the drain."""
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr("gobby.runner_backend._supervisor_fd", read_fd)
+    drained = asyncio.Event()
+    with patch("gobby.runner_backend.write_shutdown_intent", side_effect=OSError("disk full")):
+        task = asyncio.create_task(watch_supervisor(drained.set))
+        os.close(write_fd)
+        with contextlib.suppress(OSError):
+            await asyncio.wait_for(task, timeout=2)
+    assert drained.is_set(), "a failed EOF marker skipped the worker's drain"
+    assert task.exception() is None, "the EOF watch failed after the drain request"
+    with pytest.raises(OSError):
+        os.fstat(read_fd)
 
 
 @pytest.mark.parametrize(

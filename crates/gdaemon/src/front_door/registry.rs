@@ -15,15 +15,14 @@ use gobby_core::route_family::RouteFamily;
 use gobby_projects::PROJECTS;
 use gobby_runtime::RuntimeFamily;
 
-use super::FrontDoorState;
-use super::health::HealthFamily;
-use super::routes::TerminalFamily;
 #[cfg(unix)]
 use super::surfaces::{LeaseAdminFamily, TerminalWriteFamily};
 use super::surfaces::{
     MachinesFamily, NodeChannelFamily, NodeInternalFamily, RuntimeChallengeFamily, WsBridgeFamily,
     WsNativeFamily,
 };
+use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
+use crate::admin_lifecycle::AdminLifecycleFamily;
 use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
 
@@ -31,6 +30,7 @@ use crate::startup::family::StartupProgressFamily;
 #[rustfmt::skip]
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AUTH,
+    &AdminLifecycleFamily,
     &HealthFamily,
     &PROJECTS,
     &StartupProgressFamily,

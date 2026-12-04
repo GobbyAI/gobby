@@ -1,6 +1,7 @@
 //! Library surface of `gdaemon`, shared by the binary and its integration tests.
 #![deny(clippy::print_stderr)]
 
+pub mod admin_lifecycle;
 pub mod auth_family;
 mod casefold;
 pub mod family_start;

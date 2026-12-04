@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use bytes::Bytes;
-use common::fixture_isolation::isolated_command;
+use common::fixture_isolation::{FixtureRoot, fixture_command, isolated_command};
 use common::{
     TIMEOUT, frame, head_has, local_non_loopback_ipv4, read_exact_into, refused_addr, self_signed,
     self_signed_settings, start_front_door, start_front_door_on, start_tls_front_door, tls_connect,
@@ -1273,6 +1273,73 @@ fn wait_for_exit(
     }
 }
 
+/// A daemon started from an agent's pane hands none of that pane's identity, and not its agent
+/// token, to the worker it starts.
+#[cfg(unix)]
+#[test]
+fn serve_drops_the_pane_identity_it_inherits() {
+    const INHERITED: [&str; 8] = [
+        "GOBBY_TERMINAL_ID",
+        "GOBBY_NODE_ID",
+        "GOBBY_NODE_REF",
+        "GOBBY_WORKSPACE_ID",
+        "GOBBY_TAB_ID",
+        "GOBBY_PANE_ID",
+        "GOBBY_PANE_REF",
+        "GOBBY_AGENT_API_TOKEN",
+    ];
+    let Some(run) = crate::fixture_database::ready_database() else {
+        return;
+    };
+    // The run has no Qdrant or FalkorDB, so the stored `test_mode` skips the readiness gate that
+    // the Rust runner passes before it starts the worker.
+    gobby_core::postgres::connect_readwrite_without_grant(run.url())
+        .expect("connect to the run database")
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ('test_mode', 'true') \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[],
+        )
+        .expect("store test_mode");
+    let root = FixtureRoot::new(run.url());
+    let mut command = fixture_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), root.path());
+    command
+        .arg("serve")
+        .env(
+            "GOBBY_BACKEND_COMMAND",
+            r#"["/bin/sh","-c","env > \"$GOBBY_HOME/env.tmp\" && mv \"$GOBBY_HOME/env.tmp\" \"$GOBBY_HOME/env\"; exec /bin/sleep 600"]"#,
+        )
+        .env("GOBBY_SCRUB_CONTROL", "kept")
+        .envs(INHERITED.map(|name| (name, "inherited")))
+        .stdin(std::process::Stdio::null());
+    let mut serve = command.spawn().expect("spawn gdaemon serve");
+    let dump = root.path().join("env");
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !dump.exists()
+        && std::time::Instant::now() < deadline
+        && matches!(serve.try_wait(), Ok(None))
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let environment = std::fs::read_to_string(dump);
+    stop_native_fixture(&mut serve);
+    let environment = environment.expect("the worker wrote its environment");
+    let names: Vec<&str> = environment
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+
+    assert!(
+        names.contains(&"GOBBY_SCRUB_CONTROL"),
+        "the worker inherits the rest of the environment"
+    );
+    let leaked: Vec<&str> = INHERITED
+        .into_iter()
+        .filter(|name| names.contains(name))
+        .collect();
+    assert_eq!(leaked, Vec::<&str>::new());
+}
+
 #[cfg(unix)]
 #[test]
 fn native_owner_survives_parent_eof_and_frees_ports_on_stop() {
@@ -2420,16 +2487,26 @@ async fn no_worker_door_dials_nothing_on_any_forwarding_path() {
         let door = if case.compare_door { &compare } else { &native };
         let (status, headers, body) =
             door_answer(door, forwarding_request(case.path, case.upgrade)).await;
+        // A routed health row names an absent backend and keeps the down 503; a path no row
+        // claims, and an upgrade, answer Python's 404 (R6 commit 14).
+        let (expected_status, expected_body) = if case.path == "/api/health" {
+            (StatusCode::SERVICE_UNAVAILABLE, down.clone())
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"detail": "Not Found"}),
+            )
+        };
         assert_eq!(
             status,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{} (compare door: {}) answers the down 503 without dialing; it answered {:?}",
+            expected_status,
+            "{} (compare door: {}) answers without dialing; it answered {:?}",
             case.path,
             case.compare_door,
             String::from_utf8_lossy(&body)
         );
         let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
-        assert_eq!(body, down, "{}", case.path);
+        assert_eq!(body, expected_body, "{}", case.path);
         if !case.compare_door && case.path == "/api/health" {
             assert_eq!(headers["x-gobby-served-by"], "gdaemon");
         }

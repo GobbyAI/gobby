@@ -1,0 +1,76 @@
+//! Native credentials for door tests: a signed agent bearer with its seat headers.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::http::header::AUTHORIZATION;
+use axum::http::request::Builder;
+use gobby_core::admission::AgentClaims;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::FrontDoorState;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
+
+const KEY: [u8; 32] = [41; 32];
+const SESSION: &str = "sess-1";
+const PROJECT: &str = "proj-a";
+const RUN: &str = "run-1";
+
+/// Every verified capability live; session references resolve to nothing.
+struct LiveAgents;
+
+impl AgentAuthority for LiveAgents {
+    fn is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        _reference: &'a str,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// `state` with `home` as its credential home, holding the key [`seat_bearer`] signs with.
+pub(crate) fn with_credentials(state: FrontDoorState, home: &Path) -> FrontDoorState {
+    write_capability_signing_key(home, &KEY).unwrap();
+    state
+        .with_credential_home(home.to_path_buf())
+        .with_agent_authority(Arc::new(LiveAgents))
+}
+
+/// `builder` with a live agent bearer and the identity headers the recorder's seat sends.
+pub(crate) fn seat_bearer(builder: Builder) -> Builder {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed();
+    let token = mint_agent_token(
+        &KEY,
+        &AgentTokenClaims {
+            session_id: SESSION,
+            project_id: PROJECT,
+            machine_id: "machine-1",
+            iat: now - 60,
+            exp: now + 3600,
+            agent_run_id: Some(RUN),
+            managed_execution_id: None,
+            kind: Some("agent_run"),
+        },
+    );
+    builder
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-gobby-session-id", SESSION)
+        .header("x-gobby-project-id", PROJECT)
+        .header("x-gobby-caller-project-id", PROJECT)
+        .header("x-gobby-agent-run-id", RUN)
+}

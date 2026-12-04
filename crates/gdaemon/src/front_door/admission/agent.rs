@@ -275,6 +275,15 @@ impl AgentAuthority for HubAgentAuthority {
     }
 }
 
+/// Class B liveness is the agent bearer's: Python's `_managed_capability_is_live` decides
+/// both (auth_service.py:302, 676). A hub that cannot be reached reads as not live, so the
+/// cookie is refused and never admitted.
+impl super::browser::CapabilityLiveness for HubAgentAuthority {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async move { AgentAuthority::is_live(self, claims).await.unwrap_or(false) })
+    }
+}
+
 /// Whether the one-row `status` that `sql` reads for `id` is one of `statuses`. A missing
 /// row or a NULL status is not.
 pub(crate) async fn status_in(

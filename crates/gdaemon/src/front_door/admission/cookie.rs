@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use gobby_core::admission::{Admission, Caller, Refusal};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use sha2::{Digest, Sha256};
 
 pub(crate) use gobby_core::admission::{is_py_space, py_strip};
@@ -143,15 +143,28 @@ impl SessionCookieVerifier {
                 &[&hash],
             )
             .await?;
+        // The read's checkout goes back before the delete takes its own.
+        drop(client);
         let Some(row) = row else {
             return Ok(session_invalid());
         };
         let expired: bool = row.try_get(1)?;
         if expired {
             // `AuthStore.delete_session`: the row named by the hash is removed on read.
-            client
-                .execute("DELETE FROM auth_sessions WHERE token_hash = $1", &[&hash])
-                .await?;
+            let deleted = self
+                .pool
+                .transaction(None, async |txn| {
+                    txn.execute("DELETE FROM auth_sessions WHERE token_hash = $1", &[&hash])
+                        .await
+                        .map(drop)
+                })
+                .await;
+            match deleted {
+                // A standby or superseded daemon still refuses the expired session; only the
+                // delete, a write, waits for the lease.
+                Ok(()) | Err(TransactionError::Stale(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
             return Ok(session_invalid());
         }
         Ok(Admission::Admitted(Caller::Browser {

@@ -27,7 +27,6 @@ from gobby.storage.tasks._queries import list_blocked_tasks, list_ready_tasks
 
 KEY_COLUMNS = "SELECT t.id, t.parent_task_id, t.priority, t.created_at"
 KEY_ORDER = "ORDER BY t.priority ASC, t.created_at ASC, t.id ASC"
-SNAPSHOT_SQL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
 
 LISTINGS: list[Callable[..., list[Any]]] = [list_ready_tasks, list_blocked_tasks]
 
@@ -113,7 +112,7 @@ def _fake_db(
         raise AssertionError(f"unexpected query: {query}")
 
     @contextlib.contextmanager
-    def transaction() -> Iterator[MagicMock]:
+    def read_only_snapshot() -> Iterator[MagicMock]:
         db.snapshot_depth += 1
         try:
             yield db.txn
@@ -121,7 +120,7 @@ def _fake_db(
             db.snapshot_depth -= 1
 
     db.fetchall.side_effect = fetchall
-    db.transaction.side_effect = transaction
+    db.read_only_snapshot.side_effect = read_only_snapshot
     return db
 
 
@@ -243,6 +242,5 @@ def test_listing_is_read_from_one_snapshot(listing: Callable[..., list[Any]]) ->
 
     assert db.reads_outside_snapshot == []
     assert depths == [1], "blocking hydration belongs to the page's snapshot"
-    assert db.transaction.call_count == 1, "one snapshot, not one per read"
-    statements = [call.args[0] for call in db.txn.execute.call_args_list]
-    assert statements[:1] == [SNAPSHOT_SQL], "the snapshot must be declared before any read"
+    assert db.read_only_snapshot.call_count == 1, "one snapshot, not one per read"
+    assert db.transaction.call_count == 0, "a listing opens no writable transaction"

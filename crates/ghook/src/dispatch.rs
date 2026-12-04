@@ -5,6 +5,7 @@ use crate::action::{
 };
 use crate::args::Args;
 use crate::cli_config::CliConfig;
+use crate::decision::{DecisionHook, LIVE_ID_HEADER};
 use crate::envelope::Envelope;
 use crate::source::detect_source;
 use crate::{
@@ -52,6 +53,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     }
 
     let is_critical = cfg.is_critical_hook(hook_type);
+    let decision = DecisionHook::for_hook(cfg.source, hook_type);
 
     // IMPORTANT: walk up for project context BEFORE any detach.
     // Sandbox FS-read denials or a detached process's cwd semantics on
@@ -94,6 +96,9 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
             }
             let error = e.to_string();
             let _ = transport::quarantine_malformed(&stdin_raw, &error, is_critical);
+            if let Some(hook) = decision {
+                return emit_exit(hook.deny(cfg.source, "invalid hook input"));
+            }
             return emit_exit(action_from_malformed_input(&cfg, hook_type, &error));
         }
     };
@@ -110,10 +115,18 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
         return emit_exit(continue_action(cfg.source, hook_type));
     }
 
-    let env = build_dispatch_envelope(&cfg, hook_type, input_data, context.project_id.as_deref());
+    let mut env =
+        build_dispatch_envelope(&cfg, hook_type, input_data, context.project_id.as_deref());
+    if decision.is_some() {
+        env.headers
+            .insert(LIVE_ID_HEADER.into(), uuid::Uuid::new_v4().to_string());
+    }
 
     let resolve_daemon_url = || {
         gobby_core::daemon_url::daemon_url().map_err(|error| {
+            if let Some(hook) = decision {
+                return emit_exit(hook.deny(cfg.source, "invalid daemon address"));
+            }
             emit_exit(action_from_failure(
                 hook_type,
                 &cfg,
@@ -206,7 +219,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     // Enqueue first (atomic write to ~/.gobby/hooks/inbox/). A git verdict is a
     // synchronous guard and never enters the inbox, so a failed POST cannot be
     // replayed later as a stale allow.
-    let enqueued_path = if crate::git_verdict::is_git_source(cfg.source) {
+    let enqueued_path = if decision.is_some() || crate::git_verdict::is_git_source(cfg.source) {
         PathBuf::new()
     } else {
         let inbox = match transport::inbox_dir() {
@@ -229,13 +242,13 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
         }
     };
 
-    if args.enqueue_only {
+    if args.enqueue_only && decision.is_none() {
         return emit_exit(continue_action(cfg.source, hook_type));
     }
 
     // Detach *after* project walk-up and enqueue — the file on disk is
     // now the source of truth even if we die mid-POST.
-    if args.detach {
+    if args.detach && decision.is_none() {
         detach::detach();
     }
 
@@ -265,6 +278,30 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
             }
         }
         transport::DeliveryOutcome::Enqueued => {
+            if let Some(hook) = decision
+                && report.failure_kind != Some(transport::DeliveryFailureKind::Connect)
+            {
+                let kind = report
+                    .failure_kind
+                    .unwrap_or(transport::DeliveryFailureKind::Other);
+                record_delivery_failure(
+                    &env,
+                    &report,
+                    None,
+                    &daemon_url,
+                    kind.into(),
+                    report.transport_error.as_deref(),
+                );
+                if report.is_adapter_timeout() || kind == transport::DeliveryFailureKind::Timeout {
+                    return emit_exit(hook.on_timeout(cfg.source, cfg.spawned_agent));
+                }
+                let reason = if report.is_retry_backpressure() {
+                    "daemon requested a retry"
+                } else {
+                    "daemon returned no usable verdict"
+                };
+                return emit_exit(hook.deny(cfg.source, reason));
+            }
             // Retryable ingress backpressure (503 + {"status":"retry"}) is not
             // a failure: the envelope stays enqueued for drain replay and the
             // host CLI continues, even on critical hooks — blocking here would
@@ -326,7 +363,18 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
 
     let emitted = emit_action(action);
     if matches!(report.outcome, transport::DeliveryOutcome::Delivered) {
-        settle_delivered_inbox(&enqueued_path, emitted.stdout_succeeded, receipt.as_ref());
+        if let Some(id) = env.headers.get(LIVE_ID_HEADER) {
+            if emitted.stdout_succeeded && receipt.is_some() {
+                match transport::live_receipt_path(id) {
+                    Ok(path) => settle_delivered_inbox(&path, true, receipt.as_ref()),
+                    Err(error) => output::stderr(format_args!(
+                        "ghook: could not prepare receipt acknowledgment: {error}\n"
+                    )),
+                }
+            }
+        } else {
+            settle_delivered_inbox(&enqueued_path, emitted.stdout_succeeded, receipt.as_ref());
+        }
     }
     emitted.exit_code
 }
@@ -508,6 +556,19 @@ fn delivered_action(
 ) -> Result<(HookAction, Option<DeliveryReceiptAck>), ExitCode> {
     let body = report.response_body.as_deref().unwrap_or_default();
     let (stripped, receipt) = extract_delivery_receipt(body);
+    if let Some(hook) = DecisionHook::for_hook(cfg.source, hook_type)
+        && !hook.accepts(cfg.source, &stripped)
+    {
+        record_delivery_failure(
+            envelope,
+            report,
+            None,
+            daemon_url,
+            success_failure_kind(body),
+            Some("malformed decision response"),
+        );
+        return Ok((hook.deny(cfg.source, "malformed decision response"), None));
+    }
     if crate::git_verdict::is_git_source(cfg.source) {
         let verdict = crate::git_verdict::verdict_from_delivery(report.status_code, &stripped);
         return Ok((verdict, receipt));
@@ -523,6 +584,9 @@ fn delivered_action(
                 success_failure_kind(body),
                 Some(&error),
             );
+            if let Some(hook) = DecisionHook::for_hook(cfg.source, hook_type) {
+                return Ok((hook.deny(cfg.source, "malformed decision response"), None));
+            }
             output::stderr(format_args!(
                 "ghook: daemon 2xx response could not be mapped for hook '{hook_type}': {error}\n"
             ));
