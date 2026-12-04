@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import base64
 import threading
 from dataclasses import dataclass
@@ -53,6 +54,57 @@ async def test_fetch_embeddings_associates_out_of_order_vectors_by_index() -> No
 
     assert embeddings == [[1.0, 0.0], [0.0, 1.0]]
     client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fetch_embeddings_keeps_client_setup_off_the_request_loop() -> None:
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    client = AsyncMock()
+
+    def build_client(*, base_url: str, api_key: str) -> AsyncMock:
+        assert base_url == LOCAL_API_BASE
+        assert api_key == "test-key"
+        assert threading.get_ident() != loop_thread
+        return client
+
+    async def request(*, model: str, input: list[str]) -> RawEmbeddingsResponse:
+        assert asyncio.get_running_loop() is loop
+        assert (model, input) == ("test-model", ["first"])
+        return _raw_response(_EmbeddingItem(index=0, embedding=[1.0]))
+
+    async def close() -> None:
+        assert asyncio.get_running_loop() is loop
+
+    client.embeddings.with_raw_response.create.side_effect = request
+    client.close.side_effect = close
+    with patch("openai.AsyncOpenAI", side_effect=build_client):
+        result = await _fetch_embeddings(
+            ["first"], "test-model", LOCAL_API_BASE, "test-key", 0, 0.01, 1
+        )
+
+    assert result == [[1.0]]
+    client.close.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_embedding_client_setup_closes_unused_client() -> None:
+    loop = asyncio.get_running_loop()
+    client = AsyncMock()
+
+    def build_client(**kwargs: str) -> AsyncMock:
+        loop.call_soon_threadsafe(fetch.cancel)
+        return client
+
+    with patch("openai.AsyncOpenAI", side_effect=build_client):
+        fetch = asyncio.create_task(
+            _fetch_embeddings(["first"], "test-model", LOCAL_API_BASE, "test-key", 0, 0.01, 1)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await fetch
+
+    client.embeddings.with_raw_response.create.assert_not_awaited()
+    client.close.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

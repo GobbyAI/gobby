@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import threading
 from collections.abc import Callable
@@ -172,7 +173,9 @@ async def watch_supervisor(on_eof: Callable[[], None]) -> None:
         loop.add_reader(fd, read_ready)
     try:
         await gone
-        write_shutdown_intent("supervisor_liveness_eof", ShutdownIntent.STOP)
+        # The writer logs its own failure; the worker drains with or without the marker.
+        with contextlib.suppress(OSError):
+            write_shutdown_intent("supervisor_liveness_eof", ShutdownIntent.STOP)
         on_eof()
     finally:
         _token.reset()

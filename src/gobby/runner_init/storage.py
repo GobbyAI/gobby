@@ -20,6 +20,7 @@ from gobby.runner_init.helpers import (
     init_hub_database,
 )
 from gobby.shutdown_intent import ShutdownIntent
+from gobby.start_refusal import StartRefusal
 from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.concurrency import CoverageExecutor, resolve_database_concurrency
 from gobby.storage.concurrency_watchdog import DatabaseSaturationWatchdog
@@ -38,10 +39,6 @@ if TYPE_CHECKING:
     from gobby.runner import GobbyRunner
 
 logger = logging.getLogger(__name__)
-
-
-class StartRefusal(RuntimeError):
-    """Deterministic startup refusal that needs operator recovery."""
 
 
 def bundled_content_refusal(runner: GobbyRunner) -> str | None:

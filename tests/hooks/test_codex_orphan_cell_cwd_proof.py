@@ -949,6 +949,31 @@ def test_readers_see_new_competing_call_after_append(tmp_path: Path) -> None:
     assert _pending_shell_lookup(str(transcript), "pwd").outer_call_id == "first"
 
 
+def test_append_during_cwd_lookup_retries_without_reparsing_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gobby.sessions.transcripts.codex import CodexTranscriptParser
+
+    transcript = tmp_path / "rollout.jsonl"
+    transcript.write_text(json.dumps(_call("first", _literal("pwd", tmp_path))) + "\n")
+    second = _call("second", _literal("git status", tmp_path))
+    remember = CodexTranscriptParser._remember_nested_exec_call
+    parsed: list[str] = []
+
+    def append_during_parse(parser: CodexTranscriptParser, payload: dict[str, Any]) -> None:
+        if not parsed:
+            with transcript.open("a") as handle:
+                handle.write(json.dumps(second) + "\n")
+        parsed.append(payload["call_id"])
+        remember(parser, payload)
+
+    monkeypatch.setattr(CodexTranscriptParser, "_remember_nested_exec_call", append_during_parse)
+    racing = _pending_shell_lookup(str(transcript), "git status")
+    assert racing.workdir is None and racing.retryable
+    assert _pending_shell_lookup(str(transcript), "git status").outer_call_id == "second"
+    assert parsed == ["first", "second"]
+
+
 def test_replacement_during_read_refuses_old_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -23,6 +23,7 @@ from gobby.memory.embedding_text import memory_embedding_text
 from gobby.memory.services.crossref import CrossrefService, _crossref_scope_filter
 from gobby.memory.vectorstore import is_recoverable_vector_store_error
 from gobby.storage.hub.async_ops import run_bounded_db
+from gobby.storage.hub.write_fence import RawRoute, WriteFence, check_async, raw_route
 from gobby.storage.memories import LocalMemoryManager, Memory
 from gobby.storage.memories_crud import _memory_lock_key
 
@@ -80,8 +81,13 @@ async def memory_row_session(
     memory_id: str,
     *,
     timeout_seconds: float | None = None,
+    route: RawRoute | None = None,
 ) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
-    """Hold ``pg_advisory_lock(_memory_lock_key)`` with no idle transaction."""
+    """Hold ``pg_advisory_lock(_memory_lock_key)`` with no idle transaction.
+
+    ``route`` names the connection inside its hub's family. Its writes run in
+    ``_run_sql_slice`` or the crossref rebuild, which carry the fence.
+    """
     lock_key = _memory_lock_key(memory_id)
     deadline = _mutator_budget_seconds() if timeout_seconds is None else timeout_seconds
     timeout_ms = _timeout_milliseconds(deadline)
@@ -89,6 +95,8 @@ async def memory_row_session(
         conninfo,
         connect_timeout=max(1, math.ceil(deadline)),
         prepare_threshold=None,
+        # psycopg drops a None parameter, so a dormant route adds nothing.
+        application_name=None if route is None else route.application_name,
     )
     locked = False
     try:
@@ -114,6 +122,7 @@ async def _run_sql_slice[T](
     connection: psycopg.AsyncConnection[Any],
     deadline_seconds: float,
     work: Callable[[psycopg.AsyncConnection[Any]], Awaitable[T]],
+    fence: WriteFence | None = None,
 ) -> T:
     timeout_ms = _timeout_milliseconds(deadline_seconds)
     await connection.execute(
@@ -121,6 +130,8 @@ async def _run_sql_slice[T](
     )
     await connection.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(timeout_ms)))
     try:
+        if fence is not None:
+            await check_async(connection, fence)
         result = await work(connection)
         await connection.commit()
         return result
@@ -327,17 +338,21 @@ async def reconcile_active_snapshot(
     notify_changed: bool = True,
 ) -> bool:
     """Rebuild secondaries only while the scheduled active row remains locked."""
+    route = raw_route(host.storage.db, "memory")
     try:
         async with memory_row_session(
             host.storage.db.conninfo,
             memory.id,
             timeout_seconds=_mutator_budget_seconds(),
+            route=route,
         ) as connection:
 
             async def verify(conn: psycopg.AsyncConnection[Any]) -> Memory | None:
                 return await _load_active_snapshot(conn, memory)
 
-            current = await _run_sql_slice(connection, _mutator_budget_seconds(), verify)
+            current = await _run_sql_slice(
+                connection, _mutator_budget_seconds(), verify, route.fence
+            )
             if current is None:
                 return False
 
@@ -372,7 +387,9 @@ async def reconcile_active_snapshot(
                     search_results=search_results,
                 )
 
-            converged = await _run_sql_slice(connection, _mutator_budget_seconds(), apply)
+            converged = await _run_sql_slice(
+                connection, _mutator_budget_seconds(), apply, route.fence
+            )
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -447,6 +464,7 @@ async def _stamp_recreated_row(host: ReconciliationHost, memory_id: str) -> None
             conninfo=host.storage.db.conninfo,
             deadline_seconds=_supersession_budget_seconds(),
             lock_timeout=True,
+            route=raw_route(host.storage.db, "memory-stamp"),
         )
     except Exception as exc:
         logger.warning("Recreated-row repair stamp failed for %s: %s", memory_id, exc)
@@ -486,14 +504,16 @@ async def purge_secondary_indices(
 
         try:
             budget = _supersession_budget_seconds()
+            route = raw_route(host.storage.db, "memory")
             async with memory_row_session(
                 host.storage.db.conninfo,
                 memory_id,
                 timeout_seconds=budget,
+                route=route,
             ) as connection:
                 started = time.monotonic()
                 sql_budget = budget / 2.0
-                hidden = await _run_sql_slice(connection, sql_budget, load_hidden)
+                hidden = await _run_sql_slice(connection, sql_budget, load_hidden, route.fence)
                 if hidden is None:
                     return
                 remaining = budget - (time.monotonic() - started)
@@ -533,13 +553,17 @@ async def rebuild_crossrefs_for_memory(
     max_links: int | None = None,
 ) -> int:
     """Rebuild one memory's links on the shared active-snapshot fence."""
+    route = raw_route(host.storage.db, "memory")
     async with memory_row_session(
         host.storage.db.conninfo,
         memory.id,
         timeout_seconds=_mutator_budget_seconds(),
+        route=route,
     ) as connection:
         try:
             async with asyncio.timeout(SECONDARY_RECONCILIATION_IO_SECONDS):
+                if route.fence is not None:
+                    await check_async(connection, route.fence)
                 created = await host._crossref_service.rebuild_for_memory(
                     memory,
                     threshold,

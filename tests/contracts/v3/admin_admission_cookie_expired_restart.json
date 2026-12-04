@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "admin_admission_cookie_expired_restart",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "cookie_expired",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "session_invalid"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

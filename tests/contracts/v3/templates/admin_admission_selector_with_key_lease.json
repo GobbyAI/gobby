@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "admin_admission_selector_with_key_lease",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "api_key",
+  "ledger_key": "HTTP POST /api/admin/lease/handoff",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/lease/handoff",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "00000000-0000-4000-8000-00000000c0de"
+    },
+    "body": null
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

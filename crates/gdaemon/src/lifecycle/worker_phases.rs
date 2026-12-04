@@ -41,6 +41,10 @@ pub enum WorkerStartError {
 /// Why the recovery order ended a start.
 #[derive(Debug)]
 pub enum RecoveryFailure {
+    /// An in-progress worker start was interrupted by a stop or lost lease.
+    Interrupted,
+    /// The order could not start another exchange on its fenced attachment.
+    Aborted,
     /// A recovery call failed with a crash-class error.
     Call(WorkerCallError),
     /// A native step failed fatally.
@@ -49,6 +53,31 @@ pub enum RecoveryFailure {
     BarrierIncomplete,
     /// A start list entry failed before the worker's listener was bound; `entry` names it.
     StartBeforeBind { entry: &'static str },
+}
+
+impl WorkerStartError {
+    pub(crate) fn from_fence(
+        step: &'static str,
+        fence: super::worker_handshake::StartFence,
+    ) -> Self {
+        use super::worker_handshake::StartFence;
+        let cause = match fence {
+            StartFence::ReservedStop => RecoveryFailure::Aborted,
+            StartFence::Interrupted => RecoveryFailure::Interrupted,
+        };
+        Self::Recovery { step, cause }
+    }
+
+    pub(crate) fn from_exchange(
+        step: &'static str,
+        error: WorkerCallError,
+        fallback: impl FnOnce(WorkerCallError) -> Self,
+    ) -> Self {
+        match error {
+            WorkerCallError::Fenced(fence) => Self::from_fence(step, fence),
+            error => fallback(error),
+        }
+    }
 }
 
 /// Sends `initialize` for each phase in declaration order and records the outcome in `progress`.
@@ -62,7 +91,9 @@ pub async fn initialize_phases<C: WorkerChannel>(
     for phase in INIT_PHASES {
         let reply = perform_initialize(channel, session, phase, steps)
             .await
-            .map_err(WorkerStartError::Initialize)?;
+            .map_err(|error| {
+                WorkerStartError::from_exchange(phase, error, WorkerStartError::Initialize)
+            })?;
         if let Some(dir) = reply.install_dir.as_deref() {
             progress.set_install_dir(dir);
         }

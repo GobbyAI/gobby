@@ -285,6 +285,41 @@ async fn handshake_rejections_match_python_codes() -> Result<()> {
     .await
 }
 
+/// Python's `issue_interactive` commits its daemon heartbeat before the issuance transaction,
+/// so an issuance the issuer refuses still leaves the heartbeat committed.
+#[tokio::test]
+async fn a_refused_issuance_keeps_its_daemon_heartbeat() -> Result<()> {
+    database_case(async |db| {
+        let (machine, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let home = daemon_home(machine, &db.url)?;
+        let token = deployment_token(home.path());
+        db.seed_machine(machine).await?;
+        db.seed_project(project).await?;
+        db.seed_deployment(&token).await?;
+        db.publish(&token, &vector_case("loopback_direct")?["values"])
+            .await?;
+        let family = family(&db.url, home.path())?;
+
+        let mut unregistered = body(machine, project, None);
+        unregistered["code_overlay_project_id"] = json!(Uuid::new_v4().to_string());
+        let (status, _) = rejected(
+            call(
+                &family,
+                handshake_request(&machine.to_string(), &unregistered),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            db.daemon_registered(machine).await?,
+            "the refused issuance rolled back its daemon heartbeat"
+        );
+        Ok(())
+    })
+    .await
+}
+
 fn claim_for(machine: Uuid, project: Uuid) -> Request<Body> {
     handshake_request(&machine.to_string(), &body(machine, project, None))
 }

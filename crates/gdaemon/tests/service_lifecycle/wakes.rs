@@ -207,11 +207,55 @@ fn a_drain_pass_after(home: &Path, after_ms: u64) -> bool {
     })
 }
 
-/// Whether a hook answer injects the probe message: it carries a receipt or the message text.
-fn injects_message(answer: &Option<(u16, Value)>) -> bool {
-    answer.as_ref().is_some_and(|(_, body)| {
-        !body[RECEIPT_FIELD].is_null() || body["hookSpecificOutput"].to_string().contains(CONTENT)
-    })
+/// The first post-open hook delivers BACK and leaves the acknowledged message consumed.
+fn assert_back_after_open(
+    daemon: &FullDaemon,
+    external: &str,
+    session: &str,
+    message: &str,
+    old_receipt: &Value,
+) {
+    // BACK is sent off the supervisor after the open. Observe the queued message
+    // without issuing a hook that could consume it before the assertion.
+    assert!(
+        wait_until(WAIT, || {
+            let latest = seed_command(daemon, &["latest-message", session]);
+            latest["message_id"]
+                .as_str()
+                .is_some_and(|id| id != message)
+                && latest["delivered_at"].is_null()
+        }),
+        "the new generation queued a notice for the session"
+    );
+    let (answer, receipt) = deliver(daemon, external);
+    let Some((200, body)) = &answer else {
+        panic!("the first post-open hook succeeded: {answer:?}");
+    };
+    let context = body["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !context.contains(message) && !context.contains(CONTENT),
+        "the acknowledged message stays consumed: {body}"
+    );
+    let mut lines = context.lines();
+    assert_eq!(
+        lines.next(),
+        Some("[Pending P2P messages from other sessions]:")
+    );
+    assert!(
+        lines.next().is_some_and(|line| {
+            line.contains("DAEMON BACK: the daemon is healthy. Resume task work.")
+                && line.contains("type=daemon_notice")
+        }) && lines.next().is_none(),
+        "the first post-open hook injects exactly one BACK notice: {body}"
+    );
+    let receipt = receipt.unwrap_or_else(|| panic!("BACK won a receipt: {body}"));
+    assert_ne!(receipt["receipt_id"], old_receipt["receipt_id"]);
+    assert_ne!(
+        receipt["original_envelope_id"], old_receipt["original_envelope_id"],
+        "the post-open receipt belongs to BACK"
+    );
 }
 
 /// Ends the open generation's listener and waits for the replacement to open.
@@ -236,7 +280,7 @@ fn a_won_receipt_marks_its_message_once_and_a_later_generation_marks_nothing() {
     let home = home_of(&daemon);
     assert!(wait_open(&daemon), "the generation opened");
     let external = &provider_session_id();
-    let (_session, message) = session_with_message(&daemon, external);
+    let (session, message) = session_with_message(&daemon, external);
     let (answer, receipt) = deliver(&daemon, external);
     let receipt = receipt.unwrap_or_else(|| panic!("the hook won a receipt: {answer:?}"));
     let (second, _) = deliver(&daemon, external);
@@ -254,15 +298,11 @@ fn a_won_receipt_marks_its_message_once_and_a_later_generation_marks_nothing() {
     );
     replace_generation(&daemon);
     acknowledge(&home, &receipt);
-    let (after, again) = deliver(&daemon, external);
+    assert_back_after_open(&daemon, external, &session, &message, &receipt);
     assert_eq!(
         delivered_at(&daemon, &message),
         marked,
         "the replacement generation marks nothing for the old receipt"
-    );
-    assert!(
-        again.is_none(),
-        "the delivered message is not delivered again: {after:?}"
     );
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
@@ -283,7 +323,7 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     let home = home_of(&daemon);
     assert!(wait_open(&daemon), "the first generation opened");
     let external = &provider_session_id();
-    let (_session, message) = session_with_message(&daemon, external);
+    let (session, message) = session_with_message(&daemon, external);
     let id = envelope_id(now_ms());
     let envelope = pre_tool_use(&daemon, external);
     enqueue(&home, &id, &envelope);
@@ -322,12 +362,7 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
         "nothing marks the message while gated: {unmarked}"
     );
     assert!(wait_open(&daemon), "the replacement opened");
-    let (after_open, _) = deliver(&daemon, external);
-    assert!(
-        !injects_message(&after_open),
-        "the first hook after the open does not inject the acknowledged message again: \
-         {after_open:?}"
-    );
+    assert_back_after_open(&daemon, external, &session, &message, &receipt);
     let marked = wait_until(WAIT, || !delivered_at(&daemon, &message).is_null());
     assert!(
         marked,

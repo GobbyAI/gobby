@@ -7,8 +7,10 @@ use gobby_core::postgres::connect_readwrite;
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
 use gobby_daemon::front_door::compare;
 use gobby_daemon::front_door::waivers::WaiverManifest;
+use gobby_daemon::lifecycle::reexec::{ReexecTarget, reexec_self};
 use gobby_daemon::logging;
 use gobby_daemon::periodic::sweep::run_sweep_cli;
+use gobby_daemon::serve::ServeExit;
 use gobby_daemon::startup::hub::{
     DriverFailure, SchemaConnectUnavailable, resolve_database_url, transient_schema_failure,
     verify_database_identity,
@@ -28,7 +30,12 @@ enum Command {
         command: SchemaCommand,
     },
     /// Own the public HTTP and WS ports and proxy to the Python backend.
-    Serve,
+    Serve {
+        /// The process this one replaces, waited for before anything starts.
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        after_pid: Option<u32>,
+    },
     /// Summarize the front-door compare log; exits 1 on any diff, native_error or
     /// mismatch, and on an empty window.
     CompareReport {
@@ -67,6 +74,7 @@ fn main() -> Result<()> {
     // Before any thread exists: the local offset read is refused once others run.
     logging::install_pre_config();
     logging::capture_local_offset();
+    let target = ReexecTarget::capture();
     let cli = Cli::parse();
     let verifying = matches!(
         &cli.command,
@@ -93,7 +101,16 @@ fn main() -> Result<()> {
         Command::Schema {
             command: SchemaCommand::SweepTestSchemas { age_hours },
         } => run_sweep_cli(age_hours),
-        Command::Serve => gobby_daemon::serve::run(),
+        Command::Serve {
+            #[cfg(windows)]
+            after_pid,
+        } => {
+            #[cfg(windows)]
+            if let Some(pid) = after_pid {
+                gobby_daemon::lifecycle::reexec::await_predecessor(pid)?;
+            }
+            serve(target)
+        }
         Command::CompareReport { since } => compare_report(since),
     };
     if let Err(error) = &result
@@ -104,6 +121,22 @@ fn main() -> Result<()> {
         std::process::exit(75);
     }
     result
+}
+
+/// Serves, then re-executes `target` when a restart asked for it. A re-exec that fails exits 1,
+/// and the service manager starts gdaemon again.
+fn serve(target: std::io::Result<ReexecTarget>) -> Result<()> {
+    match gobby_daemon::serve::run()? {
+        ServeExit::Exit => Ok(()),
+        ServeExit::ReExec => {
+            let error = match target {
+                Ok(target) => reexec_self(&target),
+                Err(error) => anyhow::Error::new(error).context("no re-exec target at start"),
+            };
+            tracing::error!(target: "gobby.daemon", "restart failed: {error:#}");
+            Err(error)
+        }
+    }
 }
 
 fn compare_report(since: Option<i64>) -> Result<()> {

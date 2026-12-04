@@ -19,8 +19,10 @@ from typing import Any
 import httpx2
 import psycopg
 from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from gobby.mcp_proxy.models import MCPAuthorizationRequired, MCPServerConfig
+from gobby.storage.hub.write_fence import raw_route
 from gobby.storage.secrets import SecretStore
 
 logger = logging.getLogger(__name__)
@@ -44,10 +46,17 @@ def oauth_lock_key(name: str) -> int:
 
 
 def conninfo_for_store(store: object) -> str | None:
-    """Return the hub DSN when this store is a real SecretStore."""
+    """Return the hub DSN when this store is a real SecretStore.
+
+    The lock connection is named inside the hub's family, so a successor's gate
+    ends it with the rest of a predecessor runner's backends.
+    """
     database = getattr(store, "db", None)
     conninfo = getattr(database, "_conninfo", None)
-    return conninfo if isinstance(conninfo, str) else None
+    if not isinstance(conninfo, str):
+        return None
+    name = raw_route(database, "oauth-lock").application_name
+    return conninfo if name is None else make_conninfo(conninfo, application_name=name)
 
 
 def oauth_lock_is_held() -> bool:

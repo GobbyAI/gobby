@@ -187,6 +187,19 @@ def _unconfigured_codex_seat_index() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _unarmed_write_fence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with the process write fence unarmed and no launch epoch exported.
+
+    A marked ``run_gobby`` arms the fence for its whole process, so without this reset one
+    worker test would arm every later test's runner pools. Fence tests arm it explicitly.
+    """
+    from gobby.storage.hub import write_fence
+
+    monkeypatch.setattr(write_fence, "_armed_epoch", None)
+    monkeypatch.delenv(write_fence.EPOCH_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _clear_service_launch_marker(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every test outside the service-admission branch.
 

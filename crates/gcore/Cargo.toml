@@ -25,7 +25,9 @@ graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
 # The `RouteFamily` seam gdaemon and its family crates share.
 route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
-full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai"]
+# The loopback break-glass credential: OS-random bytes, base64url-encoded.
+break-glass = ["dep:rand", "dep:base64"]
+full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
 
 [dependencies]
 anyhow = "1"
@@ -48,7 +50,8 @@ postgres-openssl = { version = "0.5", optional = true }
 # DataRow (RUSTSEC-2026-0178).
 tokio-postgres = { version = "0.7.18", optional = true, features = ["with-uuid-1"] }
 deadpool-postgres = { version = "0.14.2", optional = true, features = ["rt_tokio_1"] }
-tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
+# `macros` pipelines the write fence's two prelude commands with `tokio::join!`.
+tokio = { version = "1", optional = true, features = ["macros", "rt", "sync", "time"] }
 # Non-optional + vendored on purpose: `fernet` (always-compiled, used by
 # `secrets`) pulls `openssl`/`openssl-sys` into *every* dependency graph,
 # including graphs that omit the `postgres` feature (ghook's whole graph,

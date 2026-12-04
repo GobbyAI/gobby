@@ -52,9 +52,16 @@ impl Log {
 struct FakeHub {
     log: Log,
     outcome: Box<dyn Fn() -> HubOutcome<(), HubRefusal> + Send + Sync>,
+    /// The schema verify's scripted outcome; ready unless a case sets it.
+    verify: Box<dyn Fn() -> HubOutcome<(), HubRefusal> + Send + Sync>,
 }
 
 impl HubStep for FakeHub {
+    async fn verify(&self) -> HubOutcome<(), HubRefusal> {
+        self.log.push("verify");
+        (self.verify)()
+    }
+
     async fn run(&self, progress: &StartupProgress) -> HubOutcome<(), HubRefusal> {
         self.log.push("hub");
         let outcome = (self.outcome)();
@@ -180,9 +187,10 @@ impl RouteFamily<FrontDoorState> for Hooked {
     }
 }
 
-/// One case's fakes over one log.
+/// One case's fakes over one log, with a temporary home of its own.
 struct Rig {
     log: Log,
+    home: tempfile::TempDir,
     hub: FakeHub,
     reader: FakeReader,
     probes: FakeProbes,
@@ -201,6 +209,7 @@ impl Rig {
             hub: FakeHub {
                 log: log.clone(),
                 outcome: Box::new(outcome),
+                verify: Box::new(|| HubOutcome::Ready(())),
             },
             reader: FakeReader {
                 log: log.clone(),
@@ -218,6 +227,7 @@ impl Rig {
                 reads: AtomicUsize::new(0),
             }),
             log,
+            home: tempfile::tempdir().expect("a temporary home"),
         }
     }
 
@@ -232,11 +242,17 @@ impl Rig {
         }))
     }
 
-    /// The start's inputs with no database, the family routed native so its hook runs.
+    /// The start's inputs with no database over this rig's home, the family routed native so its
+    /// hook runs.
     fn inputs(&self, family: &'static Hooked) -> PrepareInputs {
+        self.inputs_at(family, self.home.path().to_path_buf())
+    }
+
+    /// [`Self::inputs`] over `home`.
+    fn inputs_at(&self, family: &'static Hooked, home: PathBuf) -> PrepareInputs {
         PrepareInputs {
             serve_pool: None,
-            home: PathBuf::from("/nonexistent/gobby-home"),
+            home,
             routes: BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]),
             publisher: Arc::new(NoFrames),
             backend: None,
@@ -257,6 +273,19 @@ impl Rig {
         family: &'static Hooked,
         content: &K,
     ) -> anyhow::Result<StartOutcome> {
+        self.start_over(form, mode, self.inputs(family), content)
+            .await
+    }
+
+    /// Runs `before_bind` for `form` and `mode` over this rig's fakes, `prepare` and `content`.
+    async fn start_over<K: ContentPhase>(
+        &self,
+        form: StartForm,
+        mode: RunnerMode,
+        prepare: PrepareInputs,
+        content: &K,
+    ) -> anyhow::Result<StartOutcome> {
+        let bootstrap_path = prepare.home.join("bootstrap.yaml");
         before_bind(
             form,
             BeforeBind {
@@ -265,9 +294,9 @@ impl Rig {
                 config: &self.reader,
                 probes: &self.probes,
                 content,
-                prepare: self.inputs(family),
+                prepare,
                 progress: shared(),
-                bootstrap_path: PathBuf::from("/nonexistent/gobby-home/bootstrap.yaml"),
+                bootstrap_path,
             },
         )
         .await
@@ -332,8 +361,8 @@ async fn rust_mode_worker_start_runs_readiness_once_before_prepare() {
 
     assert_eq!(
         rig.log.entries(),
-        entries(&["config", "readiness", "epoch", "hook"]),
-        "readiness runs once, before the family start: {}",
+        entries(&["verify", "config", "readiness", "epoch", "hook"]),
+        "the schema verify, then readiness once, before the family start: {}",
         describe(&result)
     );
 }
@@ -581,5 +610,171 @@ async fn fatal_hook_refuses_or_exits_as_its_form_says() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_bind_runs_no_gate() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let family = rig.family(passes);
+
+        let result = rig.start(form, RunnerMode::Rust, family).await;
+
+        assert!(
+            matches!(result, Ok(StartOutcome::Admitted(_))),
+            "{form:?}: the Rust start is admitted: {}",
+            describe(&result)
+        );
+        let known = [
+            "verify",
+            "hub",
+            "config",
+            "readiness",
+            "content",
+            "epoch",
+            "hook",
+        ];
+        let log = rig.log.entries();
+        assert!(
+            log.iter().all(|entry| known.contains(&entry.as_str())),
+            "{form:?}: before_bind runs no gate; the gate runs on the held lease: {log:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn schema_refusal_leaves_predecessor_backends_alive() {
+    let detail = "binary-embedded schema identity v1 does not match database schema v2";
+    let mut rig = Rig::new();
+    rig.hub.verify = Box::new(move || {
+        HubOutcome::Refused(HubRefusal::Verify(VerifyRefusal::drift(detail.to_owned())))
+    });
+    let family = rig.family(passes);
+
+    let result = rig.start(StartForm::Worker, RunnerMode::Rust, family).await;
+
+    assert_eq!(
+        describe(&result),
+        format!("Refused({VERIFY_REFUSED})"),
+        "a worker-form verify refusal refuses with its public reason, before any lease or gate"
+    );
+    assert_eq!(
+        rig.log.entries(),
+        entries(&["verify"]),
+        "nothing runs after the refused verify, so the lifetime and its gate never start"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn python_mode_and_no_worker_form_run_no_worker_verify() {
+    let rig = Rig::new();
+    let family = rig.family(passes);
+    let result = rig
+        .start(StartForm::Worker, RunnerMode::Python, family)
+        .await;
+    assert!(
+        !rig.log.entries().contains(&"verify".to_owned()),
+        "a Python-mode worker start verifies nothing itself: {}",
+        describe(&result)
+    );
+
+    let rig = Rig::new();
+    let family = rig.family(passes);
+    let result = rig
+        .start(StartForm::NoWorker, RunnerMode::Rust, family)
+        .await;
+    assert!(
+        !rig.log.entries().contains(&"verify".to_owned()),
+        "the no-worker hub step verifies; no separate verify runs: {}",
+        describe(&result)
+    );
+}
+
+/// Whether `home` holds a break-glass credential file.
+fn credential_written(home: &std::path::Path) -> bool {
+    gobby_core::break_glass::path(home).exists()
+}
+
+#[tokio::test(start_paused = true)]
+async fn break_glass_written_in_both_rust_arms() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let family = rig.family(passes);
+
+        let result = rig.start(form, RunnerMode::Rust, family).await;
+
+        assert!(
+            matches!(result, Ok(StartOutcome::Admitted(_))),
+            "{form:?}: the Rust start is admitted: {}",
+            describe(&result)
+        );
+        let credential = gobby_core::break_glass::path(rig.home.path());
+        assert!(
+            credential_written(rig.home.path()),
+            "{form:?}: the Rust start wrote {}",
+            credential.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&credential)
+                .expect("the credential's metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "{form:?}: the credential is owner-only");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn break_glass_failure_refuses_start() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let family = rig.family(passes);
+        // A home under a regular file can hold no credential.
+        let blocker = rig.home.path().join("not-a-directory");
+        std::fs::write(&blocker, b"a file").expect("the blocking file");
+        let home = blocker.join("home");
+
+        let result = rig
+            .start_over(
+                form,
+                RunnerMode::Rust,
+                rig.inputs_at(family, home),
+                &rig.content,
+            )
+            .await;
+
+        assert_eq!(
+            describe(&result),
+            "Refused(break-glass credential unavailable)",
+            "{form:?}: a credential write failure refuses the start"
+        );
+        assert_eq!(
+            rig.log.entries(),
+            Vec::<String>::new(),
+            "{form:?}: the credential write is the first step, so nothing else ran"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn python_mode_writes_nothing() {
+    for form in [StartForm::Worker, StartForm::NoWorker] {
+        let rig = Rig::new();
+        let family = rig.family(passes);
+
+        let result = rig.start(form, RunnerMode::Python, family).await;
+
+        assert!(
+            matches!(result, Ok(StartOutcome::Admitted(_))),
+            "{form:?}: the Python-mode start is admitted: {}",
+            describe(&result)
+        );
+        assert!(
+            !credential_written(rig.home.path()),
+            "{form:?}: a Python-mode start writes no credential; Python writes its own"
+        );
     }
 }

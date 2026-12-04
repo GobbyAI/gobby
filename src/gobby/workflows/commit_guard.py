@@ -25,6 +25,7 @@ from gobby.workflows.commit_guard_conflicts import (
     ForeignPathOwner as ForeignPathOwner,
 )
 from gobby.workflows.commit_guard_conflicts import (
+    HeldPaths,
     format_conflict_reason,
     format_dirty_edit_reason,
     format_session_ref,
@@ -45,7 +46,7 @@ from gobby.workflows.git_commit_parsing import (
 )
 from gobby.workflows.git_operation_ownership import (
     GitOperationInspectionError,
-    latest_edit_time,
+    latest_edit_times,
     operation_exemptions,
 )
 from gobby.workflows.ledger_reconcile import (
@@ -602,7 +603,8 @@ def _live_path_owners(
         held: AbstractSet[str] = session_dirty_file_set_for_checkout(variables, checkout_root)
         if paths is not None:
             held = overlapping_task_edit_paths(held, paths)
-        live_sessions.append((row, owner_session_id, variables, held))
+        if held:
+            live_sessions.append((row, owner_session_id, variables, held))
     # The newest Gobby edit of a held path names its ledger owner, whichever session holds it.
     ledger_owners = checkout_path_owners(
         db,
@@ -610,12 +612,12 @@ def _live_path_owners(
         paths={path for _, _, _, held in live_sessions for path in held},
     )
     owners: dict[str, list[ForeignPathOwner]] = {}
+    root_key = normalize_task_checkout_root(checkout_root) or ""
     for row, owner_session_id, variables, held in live_sessions:
         claims = variables.get("claimed_tasks")
         claimed_tasks = claims if isinstance(claims, dict) else {}
         live = variables.get("task_live_edit_starts")
         live_starts = live if isinstance(live, dict) else {}
-        root_key = normalize_task_checkout_root(checkout_root) or ""
         # Only a claim selects a task, so a task's latest selection is its current claim.
         claimed_at: dict[str, float] = {}
         for at, selected in task_selection_events(variables.get("task_selection_history")) or []:
@@ -627,18 +629,20 @@ def _live_path_owners(
             project_name=row["project_name"],
             project_id=row["session_project_id"],
         )
+        scope = HeldPaths(held)
+        task_ids = _live_interval_tasks(live_starts, claimed_tasks, claimed_at, root_key, scope)
+        # A claim with no live interval falls back to the first claim with an exact file record.
+        missing = held - task_ids.keys()
+        for task in claimed_tasks:
+            if not missing:
+                break
+            matches = missing & task_edited_file_set_for_checkout(variables, task, checkout_root)
+            for path in matches:
+                task_ids[path] = task
+            missing -= matches
+        edit_times = latest_edit_times(variables, checkout_root, scope)
         for path in held:
-            # Edit history outlives a clean reconcile; the live interval names the owner.
-            task_id = _live_interval_task(
-                live_starts, claimed_tasks, claimed_at, root_key, path
-            ) or next(
-                (
-                    task
-                    for task in claimed_tasks
-                    if path in task_edited_file_set_for_checkout(variables, task, checkout_root)
-                ),
-                None,
-            )
+            task_id = task_ids.get(path)
             task_ref = str(claimed_tasks[task_id]) if task_id is not None else ""
             owners.setdefault(path, []).append(
                 ForeignPathOwner(
@@ -648,38 +652,37 @@ def _live_path_owners(
                     owner_session_id=owner_session_id,
                     owner_task_id=task_id,
                     ledger_task_id=ledger_owners.get(path),
-                    edited_at=latest_edit_time(variables, checkout_root, path),
+                    edited_at=edit_times.get(path),
                 )
             )
     return {path: tuple(holders) for path, holders in owners.items()}
 
 
-def _live_interval_task(
+def _live_interval_tasks(
     live_starts: dict[str, Any],
     claimed_tasks: dict[str, Any],
     claimed_at: dict[str, float],
     root_key: str,
-    path: str,
-) -> str | None:
-    """The claim whose live attribution interval covers path.
+    held: HeldPaths,
+) -> dict[str, str]:
+    """Select the claim whose live attribution interval covers each held path.
 
     The latest start wins and an equal start goes to the later claim. A claim with no
     recorded selection ranks oldest; the task id keeps the order total.
     """
-    candidates: list[tuple[float, float, str]] = []
+    newest: dict[str, tuple[float, float, str]] = {}
     for task in claimed_tasks:
         by_root = live_starts.get(task)
         starts = by_root.get(root_key) if isinstance(by_root, dict) else None
         if not isinstance(starts, dict):
             continue
-        stamps = [
-            float(stamp)
-            for entry, stamp in starts.items()
-            if isinstance(stamp, (int, float)) and task_edit_path_covers(entry, path)
-        ]
-        if stamps:
-            candidates.append((max(stamps), claimed_at.get(task, 0.0), task))
-    return max(candidates)[2] if candidates else None
+        for entry, stamp in starts.items():
+            if isinstance(stamp, (int, float)):
+                for path in held.covered_by(entry):
+                    candidate = (float(stamp), claimed_at.get(task, 0.0), task)
+                    if path not in newest or candidate > newest[path]:
+                        newest[path] = candidate
+    return {path: rank[2] for path, rank in newest.items()}
 
 
 def _covered_by_holder(path: str, holders: Iterable[str]) -> bool:

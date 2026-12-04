@@ -284,6 +284,15 @@ impl AgentAuthority for HubAgentAuthority {
     }
 }
 
+/// Class B liveness is the agent bearer's: Python's `_managed_capability_is_live` decides
+/// both (auth_service.py:302, 676). A hub that cannot be reached reads as not live, so the
+/// cookie is refused and never admitted.
+impl super::browser::CapabilityLiveness for HubAgentAuthority {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async move { AgentAuthority::is_live(self, claims).await.unwrap_or(false) })
+    }
+}
+
 /// `read` under the statement deadline, a passed deadline reading as an error.
 async fn bounded<T>(read: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     tokio::time::timeout(STATEMENT_TIMEOUT, read).await?

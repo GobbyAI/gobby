@@ -5,7 +5,7 @@
 //! task per op group. It never awaits a worker reply itself. Each group task holds that
 //! group's cursor: the attempt, the segment plan, the poll timer, and the next start.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,13 +14,14 @@ use std::time::Duration;
 use gobby_core::recovery_step::RecoverySlot;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::front_door::worker_admission::AdmissionHandle;
 use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::periodic::AdmissionDeps;
 use crate::periodic::admission::{Admission, AdmittedGroup, PlanSegment, admit_generation};
+use crate::periodic::native_tasks::NativeTasks;
 use crate::periodic::registry::{
     GroupSpec, LastResult, NativeFuture, NativeOutcome, NativeStop, Registry, SegmentSpec,
 };
@@ -32,11 +33,13 @@ const BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// At drain, the one in-flight exchange of a group may run this long.
 const EXCHANGE_DRAIN_BOUND: Duration = Duration::from_secs(30);
 /// A running native step gets this long to stop once it is asked to.
-const NATIVE_STOP_BOUND: Duration = Duration::from_secs(5);
+pub(crate) const NATIVE_STOP_BOUND: Duration = Duration::from_secs(5);
 /// The whole drain.
 const DRAIN_BOUND: Duration = Duration::from_secs(35);
 /// The whole lease-loss teardown.
 const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
+/// With no stop budget, the aborted tasks get this long past the stop bound to finish (T1).
+const ABORT_JOIN_BOUND: Duration = Duration::from_millis(250);
 
 /// One `periodic.*` request. The exchange that carries it writes the frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +80,8 @@ pub struct Delivered {
 /// Why a request produced no reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortError {
-    /// The queue was full. Nothing was sent.
+    /// The queue was full, or the generation's stop fence was up. Nothing was sent; the
+    /// request is retried at the busy backoff.
     Busy,
     /// The exchange is draining or retired. Nothing was sent.
     Closed,
@@ -144,7 +148,8 @@ enum Mode {
 enum Command {
     Attach(Attachment, Option<(AdmissionHandle, u64)>),
     Detach(u64),
-    Drain,
+    /// Drain, with the join bound cut at the deadline when one is given.
+    Drain(Option<Instant>),
     LeaseLost,
 }
 
@@ -152,14 +157,30 @@ enum Command {
 pub struct DriverHandle {
     commands: mpsc::UnboundedSender<Command>,
     task: JoinHandle<()>,
+    /// Clones of the lease's senders, so `drain_by` fences the lease synchronously.
+    mode: watch::Sender<Mode>,
+    native_stop: watch::Sender<bool>,
 }
 
 impl DriverHandle {
     /// Spawns the lease's command loop over `registry`.
     pub(crate) fn spawn(registry: Arc<Registry>, deps: AdmissionDeps) -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
-        let task = tokio::spawn(command_loop(registry, deps, receiver));
-        Self { commands, task }
+        let mode = watch::channel(Mode::Run).0;
+        let native_stop = watch::channel(false).0;
+        let task = tokio::spawn(command_loop(
+            registry,
+            deps,
+            receiver,
+            mode.clone(),
+            native_stop.clone(),
+        ));
+        Self {
+            commands,
+            task,
+            mode,
+            native_stop,
+        }
     }
 
     /// Spawns `attachment`'s admission task.
@@ -188,7 +209,17 @@ impl DriverHandle {
     /// 30 s and a running native step gets 5 s. It joins the native tasks, then the op groups,
     /// under one 35 s bound, and aborts whatever is left at that bound.
     pub async fn drain(self) {
-        self.finish(Command::Drain).await;
+        self.finish(Command::Drain(None)).await;
+    }
+
+    /// As [`DriverHandle::drain`], with the join bound cut at `deadline` when that comes first.
+    /// A deadline already past cuts at once: the warn line and the aborts still happen. The
+    /// call itself fences the lease before it returns, so nothing starts before the returned
+    /// future is first polled. A later lease loss still wins: its stop replaces the mode.
+    pub fn drain_by(self, deadline: Instant) -> impl Future<Output = ()> {
+        self.mode.send_replace(Mode::Drain);
+        self.native_stop.send_replace(true);
+        self.finish(Command::Drain(Some(deadline)))
     }
 
     /// Starts nothing more, stops and aborts every task, and joins within 5 s.
@@ -208,6 +239,8 @@ struct Generation {
     port: Arc<dyn WorkerPort>,
     admission: JoinHandle<()>,
     groups: JoinSet<()>,
+    /// Each group task's group name, by task id.
+    names: HashMap<Id, String>,
 }
 
 impl Generation {
@@ -222,39 +255,49 @@ struct Lease {
     deps: AdmissionDeps,
     mode: watch::Sender<Mode>,
     native_stop: watch::Sender<bool>,
-    natives: JoinSet<()>,
+    natives: NativeTasks,
     current: Option<Generation>,
     admitted: mpsc::UnboundedSender<Admission>,
+}
+
+/// The id of the task a join returned, whether it finished or failed.
+fn joined_id(joined: &Result<(Id, ()), JoinError>) -> Id {
+    match joined {
+        Ok((id, ())) => *id,
+        Err(error) => error.id(),
+    }
 }
 
 async fn command_loop(
     registry: Arc<Registry>,
     deps: AdmissionDeps,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    mode: watch::Sender<Mode>,
+    native_stop: watch::Sender<bool>,
 ) {
     let (admitted, mut admissions) = mpsc::unbounded_channel();
     let mut lease = Lease {
         registry,
         deps,
-        mode: watch::channel(Mode::Run).0,
-        native_stop: watch::channel(false).0,
-        natives: JoinSet::new(),
+        mode,
+        native_stop,
+        natives: NativeTasks::new(),
         current: None,
         admitted,
     };
     lease.start_natives();
-    let end = loop {
+    let (end, deadline) = loop {
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Attach(attachment, admission)) => lease.attach(attachment, admission),
                 Some(Command::Detach(generation)) => lease.detach(generation),
-                Some(Command::Drain) => break Mode::Drain,
-                Some(Command::LeaseLost) | None => break Mode::LeaseLost,
+                Some(Command::Drain(deadline)) => break (Mode::Drain, deadline),
+                Some(Command::LeaseLost) | None => break (Mode::LeaseLost, None),
             },
             Some(admission) = admissions.recv() => lease.admit(admission),
         }
     };
-    lease.stop(end).await;
+    lease.stop(end, deadline).await;
 }
 
 impl Lease {
@@ -303,11 +346,21 @@ impl Lease {
             self.registry
                 .update(index, None, |status| status.enabled = true);
             let first_run = task.spec.cadence.first_run;
-            self.natives.spawn(task.run(None, first_run, plan));
+            let name = task.spec.group.clone();
+            self.natives.spawn(name, task.run(None, first_run, plan));
         }
     }
 
+    /// Whether the lease still runs: an attach or admission that reaches the loop after
+    /// `drain_by` fenced it starts nothing.
+    fn running(&self) -> bool {
+        *self.mode.borrow() == Mode::Run
+    }
+
     fn attach(&mut self, attachment: Attachment, gate: Option<(AdmissionHandle, u64)>) {
+        if !self.running() {
+            return;
+        }
         if let Some(previous) = self.current.take() {
             previous.abort();
         }
@@ -323,16 +376,21 @@ impl Lease {
         let deps = self.deps;
         let admitted = self.admitted.clone();
         let admission_port = Arc::clone(&port);
+        let mut mode = self.mode.subscribe();
         let admission = tokio::spawn(async move {
-            let admission = admit_generation(
-                generation,
-                &*admission_port,
-                &succeeded,
-                &registry,
-                deps,
-                gate,
-            )
-            .await;
+            // Ends at its next poll once the lease is fenced, before any further frame.
+            let admission = tokio::select! {
+                biased;
+                _ = stopping(&mut mode) => None,
+                admission = admit_generation(
+                    generation,
+                    &*admission_port,
+                    &succeeded,
+                    &registry,
+                    deps,
+                    gate,
+                ) => admission,
+            };
             if let Some(admission) = admission {
                 let _ = admitted.send(admission);
             }
@@ -342,6 +400,7 @@ impl Lease {
             port,
             admission,
             groups: JoinSet::new(),
+            names: HashMap::new(),
         });
     }
 
@@ -358,6 +417,9 @@ impl Lease {
     }
 
     fn admit(&mut self, admission: Admission) {
+        if !self.running() {
+            return;
+        }
         let Some(current) = self.current.as_ref() else {
             return;
         };
@@ -386,45 +448,82 @@ impl Lease {
                 generation: current.id,
                 port: Arc::clone(&current.port),
             };
-            current
+            let name = task.spec.group.clone();
+            let spawned = current
                 .groups
                 .spawn(task.run(Some(worker), first_run, plan));
+            current.names.insert(spawned.id(), name);
         }
     }
 
     /// Stops the lease: the admission task is aborted, every group and native task is told at
     /// once, the natives and then the groups are joined under one bound, and what is left at
-    /// the bound is aborted.
-    async fn stop(mut self, mode: Mode) {
+    /// the bound, or at `deadline` when that comes first, is aborted. The warn line names each
+    /// task still running then. Without a `deadline`, the aborted tasks are joined until 250 ms
+    /// past the bound and then detached.
+    async fn stop(mut self, mode: Mode, deadline: Option<Instant>) {
         let bound = match mode {
             Mode::Drain => DRAIN_BOUND,
             _ => LEASE_LOSS_BOUND,
         };
-        let mut groups = match self.current.take() {
+        let mut end = Instant::now() + bound;
+        if let Some(deadline) = deadline {
+            end = end.min(deadline);
+        }
+        let (mut groups, mut names) = match self.current.take() {
             Some(current) => {
                 current.admission.abort();
-                current.groups
+                (current.groups, current.names)
             }
-            None => JoinSet::new(),
+            None => (JoinSet::new(), HashMap::new()),
         };
+        // Replaces an early Drain fence too, so a lease loss is never read as a drain.
         self.mode.send_replace(mode);
         self.native_stop.send_replace(true);
         let natives = &mut self.natives;
-        let joined = timeout(bound, async {
-            while natives.join_next().await.is_some() {}
-            while groups.join_next().await.is_some() {}
+        let running = &mut names;
+        let joined = timeout_at(end, async {
+            natives.join().await;
+            while let Some(joined) = groups.join_next_with_id().await {
+                running.remove(&joined_id(&joined));
+            }
         })
         .await;
         if joined.is_err() {
+            // The native join may have kept groups that already ended from being joined.
+            while let Some(joined) = groups.try_join_next_with_id() {
+                names.remove(&joined_id(&joined));
+            }
+            let mut pending = self.natives.running();
+            pending.extend(names.into_values());
+            pending.sort_unstable();
             tracing::warn!(
                 ?mode,
+                ?pending,
                 "periodic tasks outlived their stop bound; aborting them"
             );
         }
-        self.natives.abort_all();
+        // A native's thread drops its future there; the join below waits for that. A stop
+        // budget's caller bounds it with its own T1. Without one it is bounded here, 250 ms
+        // past the stop bound, and a drop that blocks is detached: dropping the set leaves its
+        // blocking threads to finish alone.
+        self.natives.cancel();
         groups.abort_all();
-        while self.natives.join_next().await.is_some() {}
-        while groups.join_next().await.is_some() {}
+        let natives = &mut self.natives;
+        let aborted = async {
+            natives.join().await;
+            while groups.join_next().await.is_some() {}
+        };
+        if deadline.is_some() {
+            aborted.await;
+        } else if timeout_at(end + ABORT_JOIN_BOUND, aborted).await.is_err() {
+            let pending = self.natives.running();
+            tracing::warn!(
+                ?mode,
+                ?pending,
+                "aborted periodic tasks did not finish inside 250 ms; detaching them"
+            );
+        }
     }
 }
 

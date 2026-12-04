@@ -5,7 +5,7 @@ use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{StartEntry, run_start_list};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_channel::{
-    WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV,
+    WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_FENCING_EPOCH_ENV, WORKER_MARKER_ENV,
 };
 use crate::lifecycle::worker_handshake::WorkerSession;
 use crate::lifecycle::worker_handshake::{
@@ -241,6 +241,8 @@ async fn group_signal_after_leader_exit_is_not_a_permission_error() -> anyhow::R
                 "trial {trial}: signalling a group whose leader exited: {signalled:?}"
             );
             if backend.child.try_wait()?.is_some() {
+                // The leader is reaped, so Drop must not signal its released group ID.
+                backend.group = None;
                 reaped = true;
                 break;
             }
@@ -440,6 +442,7 @@ async fn assert_admission_resets_on_exit(
     let mut supervisor = BackendSupervisor::with_runner(lease, claim, config, RunnerMode::Rust)
         .with_recovery(Arc::new(driver));
     let mut states = supervisor.subscribe();
+    let control = supervisor.stop.clone();
     let (stop, shutdown) = watch::channel(false);
     let interrupt = async {
         states
@@ -452,18 +455,60 @@ async fn assert_admission_resets_on_exit(
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
         assert_eq!(admission.snapshot().state, AdmissionState::Open);
         assert!(admission.snapshot().opened_worker_live);
+        // A lifecycle claim entering now, while admission reads Open.
+        let admitted = control.admitted_under();
+        let mut late_commit = None;
         if let Some(loss) = loss {
             loss.publish();
+            // Review finding 3, round 2: a claim admitted under the lifetime commits after its
+            // loss is published, before the supervisor sees the loss or takes the generation.
+            let reservation = control.begin_admitted(Instant::now(), admitted);
+            late_commit = Some(reservation.is_ok_and(|reservation| {
+                reservation
+                    .hand_off(crate::lifecycle::stop::control::StopRequest {
+                        intent: crate::lifecycle::stop::control::StopIntent::Restart,
+                        drain_terminals: false,
+                        source: "http_restart",
+                        marker: None,
+                    })
+                    .is_ok()
+            }));
         } else {
             stop.send_replace(true);
         }
-        Ok::<_, anyhow::Error>(generation)
+        Ok::<_, anyhow::Error>((generation, admitted, late_commit))
     };
-    let (exit, generation) = timeout(Duration::from_secs(30), async {
+    let (exit, entered) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), interrupt)
     })
     .await?;
+    let (generation, admitted, late_commit) = entered?;
+    assert_ne!(
+        late_commit,
+        Some(true),
+        "a claim committed its stop after its lease lifetime's loss was published"
+    );
     assert_eq!(exit?, expected_exit);
+    if expected_exit == SupervisorExit::LeaseLost {
+        let mut requests = supervisor
+            .stop_requests
+            .try_lock()
+            .expect("the lifetime released the stop requests");
+        assert!(
+            requests.try_recv().is_none(),
+            "a stop of the lost lifetime is still queued for the next one"
+        );
+        // Review finding 3: a preflight delayed across the lease loss commits nothing.
+        assert!(
+            matches!(
+                control.begin_admitted(Instant::now(), admitted),
+                Err(crate::lifecycle::stop::control::BeginError::Superseded)
+            ),
+            "a claim admitted under the lost lease lifetime reserved the stop"
+        );
+        assert!(!control.in_progress());
+    }
+    let generation = Ok::<_, anyhow::Error>(generation);
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation?);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
@@ -1517,7 +1562,7 @@ async fn run_probe(
     config: &BackendConfig,
     source: Option<&GenerationSource>,
 ) -> anyhow::Result<(BackendChild, String)> {
-    let mut child = BackendChild::spawn(config, source).await?;
+    let mut child = BackendChild::spawn_fenced(config, source, Some(PROBE_EPOCH)).await?;
     let status = timeout(Duration::from_secs(10), child.child.wait()).await??;
     child.finish_stderr().await;
     assert!(
@@ -1528,6 +1573,9 @@ async fn run_probe(
     let recorded = std::fs::read_to_string(config.home.join("probe.txt"))?;
     Ok((child, recorded))
 }
+
+/// The lease epoch a probe's lifetime is spawned under.
+const PROBE_EPOCH: i64 = 7;
 
 /// The value a probe recorded for an environment variable, when the variable was set.
 fn recorded_env<'a>(recorded: &'a str, name: &str) -> Option<&'a str> {
@@ -1651,6 +1699,16 @@ async fn rust_mode_spawn_sets_the_marker_and_python_default_does_not() -> anyhow
         recorded_env(&python_recorded, WORKER_MARKER_ENV),
         None,
         "a Python-default start is not marked"
+    );
+    assert_eq!(
+        recorded_env(&rust_recorded, WORKER_FENCING_EPOCH_ENV),
+        Some(PROBE_EPOCH.to_string().as_str()),
+        "a Rust-mode worker is named the lease epoch its lifetime holds"
+    );
+    assert_eq!(
+        recorded_env(&python_recorded, WORKER_FENCING_EPOCH_ENV),
+        None,
+        "a Python-default start is named no epoch"
     );
     Ok(())
 }
@@ -1918,7 +1976,10 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         "HANDSHAKE_TEST_IMPORTED_PATH".into(),
         imported.clone().into_os_string(),
     );
-    let mut child = BackendChild::spawn(&config, Some(&GenerationSource::default())).await?;
+    // The worker launches at the epoch the lease holds, as an admitted lifetime's spawn does.
+    let epoch = lease.write_fence().map(|fence| fence.epoch());
+    let mut child =
+        BackendChild::spawn_fenced(&config, Some(&GenerationSource::default()), epoch).await?;
     assert!(
         child.worker.is_some(),
         "a Rust-mode spawn attaches the worker channel"
@@ -1973,6 +2034,990 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         "the worker exited with {status} after its channel closed"
     );
     Ok(())
+}
+
+/// The startup gate's place in the supervised lifetime (E1, G3, H2, I2): after the entry
+/// heartbeat, on the held lease, before a second heartbeat and the admission. The cases that
+/// need a held lease run on the isolated test hub under the lease fixtures' key, each with its
+/// own temporary home, token and prefix, in nextest's serial database group.
+mod gate {
+    use super::*;
+    use crate::lease::{LeaseMode, LeaseState};
+    use crate::startup::gate::tests::hub::{Hub, Session, hub_case};
+    use crate::startup::gate::{
+        GATE_DEADLINE, GateError, GatePause, GateRequest, PausePoint, StartGate, sever_with,
+    };
+    use futures_util::future::BoxFuture;
+    use gobby_core::deployment::terminal_fence_key;
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_core::write_fence::WriteFence;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    /// A backend command that exits at once; the cases that admit stop before any spawn.
+    const EXIT_AT_ONCE: &str = r#"["/bin/sh","-c","exit 0"]"#;
+
+    /// The ordered record of a case's gate and lease work.
+    #[derive(Clone, Default)]
+    struct Log(Arc<StdMutex<Vec<String>>>);
+
+    impl Log {
+        fn push(&self, entry: impl Into<String>) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(entry.into());
+        }
+
+        fn entries(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    fn entries(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// `supervisor` with a lease registry builder that records `admit` each time a Rust-mode
+    /// lifetime starts its lease work, and that stops the lifetime then when `stop` is set.
+    fn recording(
+        supervisor: BackendSupervisor,
+        log: &Log,
+        stop: Option<watch::Sender<bool>>,
+    ) -> BackendSupervisor {
+        let log = log.clone();
+        let build = move || {
+            log.push("admit");
+            if let Some(stop) = &stop {
+                stop.send_replace(true);
+            }
+            Arc::new(crate::periodic::Registry::new(Vec::new()))
+        };
+        supervisor.with_periodic(build, crate::periodic::AdmissionDeps { hub: true })
+    }
+
+    /// What a scripted gate does on the held lease.
+    enum Script {
+        /// Commits at once.
+        Pass,
+        /// Answers this error.
+        Fail(GateError),
+        /// Publishes the lease lost, then commits, so the heartbeat after the gate fails.
+        LoseLease,
+        /// Records the lease session's last statement, as another session sees it.
+        ObserveLease {
+            observer: Arc<Session>,
+            lease_name: String,
+        },
+        /// Records whether the worker has started, by its marker file.
+        ObserveWorker(PathBuf),
+        /// Signals `entered`, then never finishes.
+        Hold(Arc<Notify>),
+        /// The real gate over `token`, paused before its first termination when `pause` is set,
+        /// recording what it answered.
+        Real {
+            token: String,
+            pause: Option<Arc<GatePause>>,
+            answered: Arc<StdMutex<Option<Result<(), GateError>>>>,
+        },
+    }
+
+    /// A gate that counts its runs, records `gate` and then runs its script.
+    struct ScriptedGate {
+        log: Log,
+        runs: AtomicUsize,
+        script: Script,
+    }
+
+    impl ScriptedGate {
+        fn new(log: &Log, script: Script) -> Arc<Self> {
+            Arc::new(Self {
+                log: log.clone(),
+                runs: AtomicUsize::new(0),
+                script,
+            })
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(Ordering::SeqCst)
+        }
+    }
+
+    impl StartGate for ScriptedGate {
+        fn run<'a>(
+            &'a self,
+            lease: &'a mut ActiveDaemonLease,
+        ) -> BoxFuture<'a, Result<(), GateError>> {
+            Box::pin(async move {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                match &self.script {
+                    Script::Pass => {
+                        self.log.push("gate");
+                        Ok(())
+                    }
+                    Script::Fail(error) => {
+                        self.log.push("gate");
+                        Err(error.clone())
+                    }
+                    Script::LoseLease => {
+                        self.log.push("gate");
+                        lease.loss().publish();
+                        Ok(())
+                    }
+                    Script::ObserveLease {
+                        observer,
+                        lease_name,
+                    } => {
+                        let last = observer
+                            .client
+                            .query_opt(
+                                "SELECT query FROM pg_stat_activity WHERE application_name = $1",
+                                &[lease_name],
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|row| row.try_get::<_, String>(0).ok())
+                            .unwrap_or_default();
+                        self.log.push(format!("gate after {last}"));
+                        Ok(())
+                    }
+                    Script::ObserveWorker(marker) => {
+                        self.log.push(if marker.exists() {
+                            "gate after a worker started"
+                        } else {
+                            "gate before any worker"
+                        });
+                        Ok(())
+                    }
+                    Script::Hold(entered) => {
+                        self.log.push("gate");
+                        entered.notify_one();
+                        std::future::pending().await
+                    }
+                    Script::Real {
+                        token,
+                        pause,
+                        answered,
+                    } => {
+                        self.log.push("gate");
+                        let request = GateRequest {
+                            token,
+                            exclude_family: None,
+                            deadline: GATE_DEADLINE,
+                        };
+                        let outcome = sever_with(lease, request, pause.clone()).await;
+                        *answered
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(outcome.clone());
+                        outcome
+                    }
+                }
+            })
+        }
+    }
+
+    /// A supervisor over `home`'s PID file and `command`, with a short drain.
+    fn supervisor_over(
+        home: &Path,
+        lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
+        mode: RunnerMode,
+        command: &str,
+    ) -> BackendSupervisor {
+        let claim = claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+            .expect("pid file is writable")
+            .expect("fresh pid file is claimable");
+        let mut config =
+            BackendConfig::from_command_json(home, Some(command)).expect("backend config");
+        config.drain_timeout = Duration::from_secs(2);
+        BackendSupervisor::with_runner(lease, claim, config, mode)
+    }
+
+    /// The case's lease, acquired, behind the supervisor's lock.
+    async fn held_lease(hub: &Hub) -> anyhow::Result<(Arc<NamedLock<ActiveDaemonLease>>, String)> {
+        let mut lease = hub.lease()?;
+        anyhow::ensure!(lease.try_acquire().await?, "the case acquires the lease");
+        let name = lease.application_name().to_owned();
+        Ok((Arc::new(NamedLock::new(lease)), name))
+    }
+
+    /// Runs `supervisor`'s lifetime beside `during`, which may flip `stop`.
+    async fn run_beside(
+        supervisor: &mut BackendSupervisor,
+        stop: watch::Receiver<bool>,
+        during: impl Future<Output = ()>,
+    ) -> Result<SupervisorExit> {
+        let (exit, ()) = tokio::join!(
+            timeout(Duration::from_secs(60), supervisor.run(stop)),
+            during
+        );
+        exit.context("the lifetime ended within 60 s")?
+    }
+
+    fn describe(exit: &Result<SupervisorExit>) -> String {
+        match exit {
+            Ok(exit) => format!("{exit:?}"),
+            Err(error) => format!("Err({error:#})"),
+        }
+    }
+
+    #[tokio::test]
+    async fn no_lease_runtime_runs_no_gate() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let log = Log::default();
+        let gate = ScriptedGate::new(&log, Script::Pass);
+        let supervisor = supervisor_over(home.path(), None, RunnerMode::Rust, EXIT_AT_ONCE)
+            .without_child()
+            .with_gate(gate.clone());
+        let (stop, stopped) = watch::channel(false);
+        let mut supervisor = recording(supervisor, &log, Some(stop));
+
+        let exit = run_beside(&mut supervisor, stopped, async {}).await;
+
+        assert_eq!(describe(&exit), "Stopped", "the no-lease lifetime runs");
+        assert_eq!(gate.runs(), 0, "a node owns no hub, so no gate runs");
+        assert_eq!(log.entries(), entries(&["admit"]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn standby_start_never_runs_gate() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        // Never acquired, so the entry heartbeat fails without a statement; nothing connects.
+        let pool = Pool::build(
+            "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-gate-standby-fixture".to_owned(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )?;
+        let lease = ActiveDaemonLease::new(
+            Arc::new(pool),
+            "gate-standby-fixture",
+            "0123456789abcdef",
+            LeaseMode::Standalone,
+        )?;
+        let log = Log::default();
+        let gate = ScriptedGate::new(&log, Script::Pass);
+        let supervisor = supervisor_over(
+            home.path(),
+            Some(Arc::new(NamedLock::new(lease))),
+            RunnerMode::Rust,
+            EXIT_AT_ONCE,
+        )
+        .with_gate(gate.clone());
+        let (stop, stopped) = watch::channel(false);
+        let mut supervisor = recording(supervisor, &log, Some(stop));
+
+        let exit = run_beside(&mut supervisor, stopped, async {}).await;
+
+        assert_eq!(describe(&exit), "Standby", "an unheld lease goes Standby");
+        assert_eq!(gate.runs(), 0, "a Standby start never fences");
+        assert_eq!(log.entries(), Vec::<String>::new(), "nothing is admitted");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gate_runs_after_heartbeat_before_admit() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, lease_name) = held_lease(hub).await?;
+            let observer = Arc::new(hub.session("gdaemon-gate-fixture-observer").await?);
+            let log = Log::default();
+            let gate = ScriptedGate::new(
+                &log,
+                Script::ObserveLease {
+                    observer,
+                    lease_name,
+                },
+            );
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(lease),
+                RunnerMode::Python,
+                EXIT_AT_ONCE,
+            )
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            // Python mode starts no lease work, so the lifetime stops once its gate has run.
+            let mut supervisor = recording(supervisor, &log, None);
+            let gated = log.clone();
+
+            let exit = run_beside(&mut supervisor, stopped, async move {
+                let until = Instant::now() + Duration::from_secs(10);
+                while gated.entries().is_empty() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                stop.send_replace(true);
+            })
+            .await;
+
+            assert_eq!(
+                log.entries(),
+                entries(&["gate after SELECT 1"]),
+                "the gate follows the entry heartbeat, and Python mode admits no lease work"
+            );
+            assert_eq!(describe(&exit), "Stopped");
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn gate_runs_at_same_point_in_no_worker_form() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, lease_name) = held_lease(hub).await?;
+            let observer = Arc::new(hub.session("gdaemon-gate-fixture-observer").await?);
+            let log = Log::default();
+            let gate = ScriptedGate::new(
+                &log,
+                Script::ObserveLease {
+                    observer,
+                    lease_name,
+                },
+            );
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
+
+            assert_eq!(
+                log.entries(),
+                entries(&["gate after SELECT 1", "admit"]),
+                "the no-worker lifetime fences at the worker form's point"
+            );
+            assert_eq!(describe(&exit), "Stopped");
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn lease_lost_between_gate_commit_and_admit_returns_standby() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::LoseLease);
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
+
+            assert_eq!(
+                describe(&exit),
+                "Standby",
+                "the heartbeat after the gate fails"
+            );
+            assert_eq!(
+                log.entries(),
+                entries(&["gate"]),
+                "nothing is admitted after the gate when the lease is lost"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn lease_lost_gate_refusal_goes_standby_not_exit_one() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(
+                &log,
+                Script::Fail(GateError::LeaseLost("fixture lease loss".to_owned())),
+            );
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
+
+            assert_eq!(
+                describe(&exit),
+                "Standby",
+                "a lost lease is Standby, never exit 1"
+            );
+            assert_eq!(log.entries(), entries(&["gate"]), "nothing is admitted");
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn gate_runs_before_first_worker_spawn() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let marker = hub.home.path().join("worker-started");
+            let command = serde_json::to_string(&[
+                "/bin/sh",
+                "-c",
+                r#"touch "$0"; exec sleep 30"#,
+                &marker.to_string_lossy(),
+            ])?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::ObserveWorker(marker.clone()));
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Python, &command)
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, None);
+            let started = marker.clone();
+
+            let exit = run_beside(&mut supervisor, stopped, async move {
+                let until = Instant::now() + Duration::from_secs(10);
+                while !started.exists() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                stop.send_replace(true);
+            })
+            .await;
+
+            assert!(marker.exists(), "the worker started");
+            assert_eq!(
+                log.entries().first().map(String::as_str),
+                Some("gate before any worker"),
+                "the gate runs before the first worker spawn: {:?}",
+                log.entries()
+            );
+            assert_eq!(describe(&exit), "Stopped");
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_gate_admits_nothing() -> anyhow::Result<()> {
+        assert_gate_admits_nothing(false).await?;
+        assert_gate_admits_nothing(true).await
+    }
+
+    fn commit_gate_stop(control: &StopControl) {
+        use crate::lifecycle::stop::control::{StopIntent, StopRequest};
+        let reservation = control
+            .begin(Instant::now())
+            .expect("a free stop reservation");
+        assert!(
+            reservation
+                .hand_off(StopRequest {
+                    intent: StopIntent::Stop,
+                    drain_terminals: false,
+                    source: "test",
+                    marker: None,
+                })
+                .is_ok()
+        );
+    }
+
+    async fn assert_gate_admits_nothing(committed: bool) -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let entered = Arc::new(Notify::new());
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::Hold(Arc::clone(&entered)));
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let control = supervisor.stop_control();
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, None);
+
+            let observe = async {
+                assert!(
+                    timeout(Duration::from_secs(5), entered.notified())
+                        .await
+                        .is_ok(),
+                    "the gate entered"
+                );
+                if committed {
+                    commit_gate_stop(&control);
+                } else {
+                    stop.send_replace(true);
+                }
+            };
+            let (exit, ()) = tokio::join!(
+                timeout(Duration::from_secs(5), supervisor.run(stopped)),
+                observe
+            );
+            assert!(exit.is_ok(), "a stop must cancel the blocked startup gate");
+            let exit = exit.expect("gate ended");
+
+            assert_eq!(
+                log.entries(),
+                entries(&["gate"]),
+                "a stop during the gate admits nothing"
+            );
+            assert_eq!(describe(&exit), "Stopped");
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn gate_failure_exits_one() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let reason = "Predecessor fence deadline expired (fixture)";
+            let gate = ScriptedGate::new(&log, Script::Fail(GateError::Failed(reason.to_owned())));
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
+
+            assert_eq!(
+                describe(&exit),
+                format!("Err({reason})"),
+                "a gate failure is the lifetime's error, which ends serve with status 1"
+            );
+            assert_eq!(log.entries(), entries(&["gate"]), "nothing is admitted");
+            assert!(
+                claim_pid_file(&hub.home.path().join("gobby.pid"), Role::Daemon)?.is_some(),
+                "the PID claim was taken and released"
+            );
+            assert!(
+                lease.lock_as("test").await.fence().is_none(),
+                "the lease was released"
+            );
+            let mut next = hub.lease()?;
+            assert!(
+                next.try_acquire().await?,
+                "another start can take the lease"
+            );
+            next.release().await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Runs `supervisor`'s lifetime with an admission that records `services` and keeps the
+    /// write fence it was handed.
+    async fn run_logging_admission(
+        supervisor: &mut BackendSupervisor,
+        stop: watch::Receiver<bool>,
+        log: &Log,
+    ) -> (Result<SupervisorExit>, Option<Option<WriteFence>>) {
+        let mut admitted = None;
+        let exit = timeout(
+            Duration::from_secs(60),
+            supervisor.run_admitting(stop, async |fence| {
+                log.push("services");
+                admitted = Some(fence);
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the lifetime did not end within 60 s")));
+        (exit, admitted)
+    }
+
+    /// The lease's services start only once the gate has committed and the lease is rechecked,
+    /// bound to the epoch the lease holds.
+    #[tokio::test]
+    async fn services_start_after_the_gate_under_the_lease_fence() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let epoch = lease
+                .lock_as("test")
+                .await
+                .fence()
+                .map(|fence| fence.epoch)
+                .context("a held lease has a fence")?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::Pass);
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let (exit, admitted) = run_logging_admission(&mut supervisor, stopped, &log).await;
+
+            assert_eq!(
+                log.entries(),
+                entries(&["gate", "services", "admit"]),
+                "no service starts before the gate returns"
+            );
+            assert_eq!(
+                admitted,
+                Some(Some(WriteFence::new(&hub.token, epoch))),
+                "the services are bound to the held lease's epoch"
+            );
+            assert_eq!(describe(&exit), "Stopped");
+            Ok(())
+        })
+        .await
+    }
+
+    /// A failed gate activates nothing, and the lease is released.
+    #[tokio::test]
+    async fn gate_failure_activates_no_service() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let reason = "Predecessor fence deadline expired (fixture)";
+            let gate = ScriptedGate::new(&log, Script::Fail(GateError::Failed(reason.to_owned())));
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let (exit, admitted) = run_logging_admission(&mut supervisor, stopped, &log).await;
+
+            assert_eq!(describe(&exit), format!("Err({reason})"));
+            assert_eq!(log.entries(), entries(&["gate"]), "nothing is activated");
+            assert_eq!(admitted, None, "the admission never ran");
+            assert!(
+                lease.lock_as("test").await.fence().is_none(),
+                "the lease was released"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// An admission that fails ends the lifetime with its error, starts no lease work, and
+    /// releases the lease.
+    #[tokio::test]
+    async fn failed_admission_releases_the_lease() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let gate = ScriptedGate::new(&log, Script::Pass);
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::clone(&lease)),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .without_child()
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = timeout(
+                Duration::from_secs(60),
+                supervisor.run_admitting(stopped, async |_| {
+                    log.push("services");
+                    anyhow::bail!("family fixture failed to activate")
+                }),
+            )
+            .await?;
+
+            assert_eq!(describe(&exit), "Err(family fixture failed to activate)");
+            assert_eq!(log.entries(), entries(&["gate", "services"]));
+            assert!(
+                lease.lock_as("test").await.fence().is_none(),
+                "the lease was released"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn granted_pid_claim_with_denied_hub_lease_leaves_predecessor_connected()
+    -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            // A stand-in active daemon holds the hub lease.
+            let mut active = hub.lease()?;
+            assert!(
+                active.try_acquire().await?,
+                "the stand-in active daemon holds it"
+            );
+            let predecessor = hub.predecessor("active-daemon").await?;
+            let mut ours = hub.lease()?;
+            assert!(!ours.try_acquire().await?, "this start's lease is denied");
+            let log = Log::default();
+            let gate = ScriptedGate::new(
+                &log,
+                Script::Real {
+                    token: hub.token.clone(),
+                    pause: None,
+                    answered: Arc::default(),
+                },
+            );
+            let supervisor = supervisor_over(
+                hub.home.path(),
+                Some(Arc::new(NamedLock::new(ours))),
+                RunnerMode::Rust,
+                EXIT_AT_ONCE,
+            )
+            .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
+
+            assert_eq!(describe(&exit), "Standby", "a denied lease goes Standby");
+            assert_eq!(gate.runs(), 0, "a Standby start never fences");
+            assert!(
+                hub.alive(predecessor.pid).await?,
+                "the active daemon's backend stays connected"
+            );
+            active.release().await
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn real_takeover_severs_predecessor_backends() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let predecessor = hub.predecessor("predecessor").await?;
+            let (lease, _) = held_lease(hub).await?;
+            let log = Log::default();
+            let answered = Arc::new(StdMutex::new(None));
+            let gate = ScriptedGate::new(
+                &log,
+                Script::Real {
+                    token: hub.token.clone(),
+                    pause: None,
+                    answered: Arc::clone(&answered),
+                },
+            );
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+
+            let exit = run_beside(&mut supervisor, stopped, async {}).await;
+
+            assert_eq!(
+                log.entries(),
+                entries(&["gate", "admit"]),
+                "the takeover fences before it admits"
+            );
+            assert_eq!(
+                *answered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                Some(Ok(())),
+                "the gate committed"
+            );
+            assert!(
+                hub.gone_within(predecessor.pid).await?,
+                "the predecessor's backend is severed"
+            );
+            assert_eq!(describe(&exit), "Stopped");
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn lease_session_killed_between_fence_and_sever_terminates_nothing() -> anyhow::Result<()>
+    {
+        hub_case(async |hub| {
+            let predecessor = hub.predecessor("predecessor").await?;
+            let (lease, lease_name) = held_lease(hub).await?;
+            let pause = Arc::new(GatePause::at(PausePoint::Start));
+            let answered = Arc::new(StdMutex::new(None));
+            let log = Log::default();
+            let gate = ScriptedGate::new(
+                &log,
+                Script::Real {
+                    token: hub.token.clone(),
+                    pause: Some(Arc::clone(&pause)),
+                    answered: Arc::clone(&answered),
+                },
+            );
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, Some(stop));
+            let contender = StdMutex::new(None::<ActiveDaemonLease>);
+            let took = AtomicUsize::new(0);
+
+            let exit = run_beside(&mut supervisor, stopped, async {
+                if timeout(Duration::from_secs(10), pause.reached())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                // The gate holds the fence on the lease session; that session dies.
+                if hub.terminate_own_lease_session(&lease_name).await.is_err() {
+                    return;
+                }
+                let until = Instant::now() + Duration::from_secs(5);
+                while hub.lease_holders().await.is_ok_and(|held| !held.is_empty())
+                    && Instant::now() < until
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // A stand-in contender takes the lease, which upserts deployment_runtime.
+                if let Ok(mut next) = hub.lease()
+                    && next.try_acquire().await.is_ok_and(|acquired| acquired)
+                {
+                    took.fetch_add(1, Ordering::SeqCst);
+                    *contender
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+                }
+                pause.resume();
+            })
+            .await;
+
+            assert_eq!(
+                took.load(Ordering::SeqCst),
+                1,
+                "the contender took the lease"
+            );
+            assert!(
+                matches!(
+                    *answered
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    Some(Err(GateError::LeaseLost(_)))
+                ),
+                "the old gate's next statement fails and it answers LeaseLost"
+            );
+            assert!(
+                hub.alive(predecessor.pid).await?,
+                "the old gate terminated nothing once its session died"
+            );
+            assert_eq!(describe(&exit), "Standby", "the old start goes Standby");
+            assert_eq!(log.entries(), entries(&["gate"]), "nothing is admitted");
+            let next = contender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut next) = next {
+                next.release().await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn stop_during_gate_drops_the_lease_with_the_transaction() -> anyhow::Result<()> {
+        assert_gate_drops_transaction(false).await
+    }
+
+    #[tokio::test]
+    async fn stop_request_during_gate_admits_nothing() -> anyhow::Result<()> {
+        assert_gate_drops_transaction(true).await
+    }
+
+    async fn assert_gate_drops_transaction(committed: bool) -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let predecessor = hub.predecessor("predecessor").await?;
+            let (lease, _) = held_lease(hub).await?;
+            let states = lease.lock_as("test").await.subscribe();
+            let pause = Arc::new(GatePause::at(PausePoint::Start));
+            let log = Log::default();
+            let gate = ScriptedGate::new(
+                &log,
+                Script::Real {
+                    token: hub.token.clone(),
+                    pause: Some(Arc::clone(&pause)),
+                    answered: Arc::default(),
+                },
+            );
+            let supervisor =
+                supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
+                    .without_child()
+                    .with_gate(gate.clone());
+            let control = supervisor.stop_control();
+            let (stop, stopped) = watch::channel(false);
+            let mut supervisor = recording(supervisor, &log, None);
+            let reached = AtomicUsize::new(0);
+
+            let observe = async {
+                assert!(
+                    timeout(Duration::from_secs(10), pause.reached())
+                        .await
+                        .is_ok(),
+                    "the gate reached its pause"
+                );
+                reached.fetch_add(1, Ordering::SeqCst);
+                if committed {
+                    commit_gate_stop(&control);
+                } else {
+                    stop.send_replace(true);
+                }
+            };
+            let (exit, ()) = tokio::join!(
+                timeout(Duration::from_secs(12), supervisor.run(stopped)),
+                observe
+            );
+            assert!(exit.is_ok(), "the stop cancelled the held gate transaction");
+            let exit = exit.expect("gate ended");
+
+            assert_eq!(
+                reached.load(Ordering::SeqCst),
+                1,
+                "the gate reached its pause"
+            );
+            assert_eq!(log.entries(), entries(&["gate"]), "nothing is admitted");
+            assert_eq!(describe(&exit), "Stopped");
+            let key = terminal_fence_key(&hub.token);
+            let until = Instant::now() + Duration::from_secs(5);
+            let (mut fence, mut held) = (hub.fence_holders(key).await?, hub.lease_holders().await?);
+            while (!fence.is_empty() || !held.is_empty()) && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                (fence, held) = (hub.fence_holders(key).await?, hub.lease_holders().await?);
+            }
+            assert_eq!(
+                fence,
+                Vec::<i32>::new(),
+                "the fence lock ended with the transaction"
+            );
+            assert_eq!(
+                held,
+                Vec::<i32>::new(),
+                "the lease lock ended with its session"
+            );
+            assert_ne!(
+                *states.borrow(),
+                LeaseState::Active,
+                "the lease no longer reads Active"
+            );
+            assert!(
+                hub.alive(predecessor.pid).await?,
+                "nothing was severed by the dropped gate"
+            );
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[test]

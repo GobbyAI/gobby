@@ -377,14 +377,38 @@ def _do_stop(
 def _request_admin_stop(
     http_port: int, *, force: bool, drain_terminals: bool, restart_supervisor: bool = False
 ) -> bool | None:
-    """Ask a serving backend to drain; None permits native signal fallback."""
+    """Ask a serving backend to drain; None permits native signal fallback.
+
+    Each None names its reason on stderr, except when no daemon holds the lock.
+    """
+    outcome = _admin_stop_outcome(
+        http_port,
+        force=force,
+        drain_terminals=drain_terminals,
+        restart_supervisor=restart_supervisor,
+    )
+    if isinstance(outcome, str):
+        _step(f"Admin shutdown route not taken: {outcome}", error=True)
+        return None
+    return outcome
+
+
+def _admin_stop_outcome(
+    http_port: int, *, force: bool, drain_terminals: bool, restart_supervisor: bool
+) -> bool | str | None:
+    """The route's answer, the reason the route was not taken, or None with no daemon."""
     if is_test_protect_enabled():
         marker = os.environ.get(E2E_ISOLATED_HOME_ENV, "")
         if marker != str(get_gobby_home()):
-            return None
+            return f"test home marker {marker!r} is not {get_gobby_home()}"
     owner = probe_daemon_lock(get_gobby_home() / "gobby.pid")
-    if owner.state is not ProbeState.DAEMON or not _is_daemon_healthy(http_port):
+    if owner.state is ProbeState.ABSENT:
         return None
+    if owner.state is not ProbeState.DAEMON:
+        return f"daemon lock is {owner.state}"
+    probed = time.monotonic()
+    if not _is_daemon_healthy(http_port):
+        return f"health probe failed after {time.monotonic() - probed:.2f}s"
     try:
         response = httpx.post(
             f"http://localhost:{http_port}/api/admin/shutdown",
@@ -396,17 +420,17 @@ def _request_admin_stop(
             headers=daemon_auth_headers(),
             timeout=5.0,
         )
-    except httpx.HTTPError:
-        return None
+    except httpx.HTTPError as exc:
+        return f"POST failed: {type(exc).__name__}: {exc}"
     if response.status_code == 503:
-        return None
+        return f"answered 503: {response.text[:200]}"
     if response.status_code != 200:
         _step(f"Shutdown refused: {response.text}", error=True)
         return False
     try:
         payload = response.json()
     except ValueError:
-        return None
+        return f"answered non-JSON: {response.text[:200]}"
     return isinstance(payload, dict) and payload.get("status") == "shutting_down"
 
 

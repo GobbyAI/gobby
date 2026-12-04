@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, cast
 
 import psycopg
@@ -49,11 +49,18 @@ def _database_with_transaction(
 
     @contextmanager
     def open_transaction(
-        *, immediate: bool, lock: object = None
+        *,
+        immediate: bool,
+        lock: object = None,
+        read_only_snapshot: bool = False,
+        bounds: tuple[int, int] | None = None,
     ) -> Iterator[postgres_pool._PostgresTransaction]:
-        yield postgres_pool._PostgresTransaction(
+        txn = postgres_pool._PostgresTransaction(
             cast(psycopg.Connection[Any], transaction), is_immediate=immediate
         )
+        # A new transaction takes its bounds where production does: in transaction_context.
+        with nullcontext() if bounds is None else txn._deadline.bounds(*bounds):
+            yield txn
 
     # Through the ambient entry, as in production: a nested transaction()
     # reuses the open transaction and its deadline instead of a second one.

@@ -14,6 +14,7 @@ from gobby.memory.dream.models import DreamCandidate
 from gobby.search.keyword import fetch_all
 from gobby.storage.hub.async_ops import AsyncDBWork, run_bounded_db
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.hub.write_fence import RawRoute
 
 pytestmark = pytest.mark.integration
 
@@ -63,7 +64,12 @@ async def test_async_keyword_search_keeps_bm25_out_of_parallel_workers(
     plans: list[str] = []
 
     async def inspect_plan(
-        work: AsyncDBWork[list[dict[str, Any]]], *, conninfo: str, deadline_seconds: float
+        work: AsyncDBWork[list[dict[str, Any]]],
+        *,
+        conninfo: str,
+        deadline_seconds: float,
+        route: RawRoute | None = None,
+        read_only: bool = False,
     ) -> list[dict[str, Any]]:
         async def inspect(connection: psycopg.AsyncConnection[Any], remaining: float) -> list[Any]:
             async with connection.cursor(row_factory=dict_row) as cursor:
@@ -80,7 +86,13 @@ async def test_async_keyword_search_keeps_bm25_out_of_parallel_workers(
             plans.append("\n".join(str(row["QUERY PLAN"]) for row in rows))
             return []
 
-        return await run_bounded_db(inspect, conninfo=conninfo, deadline_seconds=deadline_seconds)
+        return await run_bounded_db(
+            inspect,
+            conninfo=conninfo,
+            deadline_seconds=deadline_seconds,
+            route=route,
+            read_only=read_only,
+        )
 
     monkeypatch.setattr(related, "render_bulk_keyword_statement", render_explain)
     monkeypatch.setattr(related, "run_bounded_db", inspect_plan)

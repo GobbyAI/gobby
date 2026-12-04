@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
@@ -100,13 +99,10 @@ def changed_paths(before: Mapping[str, str | None], after: Mapping[str, str | No
 
 
 def is_registered_worktree(db: HubDatabase, project_id: str | None, root: str) -> bool:
-    """Whether ``root`` is a linked worktree registered for ``project_id``."""
-    if project_id is None:
-        return False
-    from gobby.storage.worktrees import LocalWorktreeManager
+    """Whether a registered worktree or clone participates in checkout call tracking."""
+    from gobby.workflows.checkout_task_attribution import registered_checkout_owners
 
-    rows = LocalWorktreeManager(db).list_worktrees(project_id=project_id, limit=None)
-    return any(os.path.realpath(row.worktree_path) == root for row in rows)
+    return project_id is not None and root in registered_checkout_owners(db, project_id)
 
 
 def overlapped_worktree_paths(variables: Mapping[str, Any], root: str) -> frozenset[str]:

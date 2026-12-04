@@ -443,11 +443,13 @@ async def run_adapter_hook(
         admission_wait, queue_duration, execution_duration = durations()
         input_data = payload.get("input_data")
         payload_session_id = input_data.get("session_id") if isinstance(input_data, dict) else None
-        logger.debug(
+        source = payload.get("source")
+        logger.log(
+            logging.INFO if source == "codex" else logging.DEBUG,
             "Hook adapter timing",
             extra={
                 "hook_type": payload.get("hook_type"),
-                "source": payload.get("source"),
+                "source": source,
                 "session_id": session_id or payload_session_id,
                 "timeout_seconds": timeout_seconds,
                 "admission_wait_seconds": admission_wait,

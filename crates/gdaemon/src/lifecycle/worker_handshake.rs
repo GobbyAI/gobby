@@ -216,12 +216,26 @@ pub struct ChannelError;
 
 /// One request-reply exchange with the worker. A caller performs one exchange per command.
 pub trait WorkerChannel {
+    /// A pre-Ready attachment can close admission without closing its in-flight transport.
+    fn start_fence(&self) -> Option<StartFence> {
+        None
+    }
+
     /// Sends `request` and returns the reply, which is at most `reply_limit` bytes.
     fn exchange(
         &mut self,
         request: &[u8],
         reply_limit: usize,
     ) -> impl Future<Output = Result<Vec<u8>, ChannelError>> + Send;
+}
+
+/// Why a pre-Ready attachment cannot continue its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartFence {
+    /// A reservation fenced the next exchange.
+    ReservedStop,
+    /// The supervisor handed the start future to the drain.
+    Interrupted,
 }
 
 /// A command whose reply was lost. The effect may have happened, and nothing was resent.
@@ -262,6 +276,8 @@ pub enum ProtocolViolation {
 /// Why a worker call did not produce a result.
 #[derive(Debug)]
 pub enum WorkerCallError {
+    /// The generation closed admission to the startup command.
+    Fenced(StartFence),
     /// The handshake credential was empty. Nothing was sent.
     CredentialMissing,
     /// The request exceeded its bound. Nothing was sent.
@@ -281,6 +297,8 @@ pub enum WorkerCallError {
 /// next spawn starts a new generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeOutcome {
+    /// Startup stopped before completing the handshake.
+    Aborted,
     Sticky,
     Crash,
 }
@@ -292,6 +310,7 @@ pub enum HandshakeOutcome {
 pub fn handshake_outcome(error: &WorkerCallError) -> HandshakeOutcome {
     match error {
         WorkerCallError::Unknown(_) => HandshakeOutcome::Crash,
+        WorkerCallError::Fenced(_) => HandshakeOutcome::Aborted,
         WorkerCallError::CredentialMissing
         | WorkerCallError::RequestTooLarge { .. }
         | WorkerCallError::Protocol(_)
@@ -506,12 +525,20 @@ async fn exchange<C: WorkerChannel>(
             limit: request_limit,
         });
     }
+    if let Some(fence) = channel.start_fence() {
+        return Err(WorkerCallError::Fenced(fence));
+    }
     let outcome = match deadline {
         Some(deadline) => timeout(deadline, channel.exchange(&request, reply_limit))
             .await
             .unwrap_or(Err(ChannelError)),
         None => channel.exchange(&request, reply_limit).await,
     };
+    // Drain an already-admitted reply before consulting the fence again. Startup must not
+    // report the reply as progress or dispatch anything else after the supervisor takes it.
+    if let Some(fence) = channel.start_fence() {
+        return Err(WorkerCallError::Fenced(fence));
+    }
     let reply_bytes = match outcome {
         Ok(bytes) => bytes,
         Err(ChannelError) => return Err(call.unknown()),

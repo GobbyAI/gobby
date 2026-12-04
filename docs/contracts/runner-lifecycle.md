@@ -225,6 +225,92 @@ The five reserved positions are not run by this order. An owner that fills one m
 this table. Its step must be inert after an incomplete barrier when it changes or ends an active
 run.
 
+## Stop order
+
+The stop order is the sequence of phases that one committed stop runs in Rust mode. R6 owns it.
+The contract is `tests/contracts/shutdown_phase_order.json`. Its `worker` array lists the driver's
+six phases, `python_in_w2` lists Python's own steps inside W2, and `teardown` lists gdaemon's
+phases after the worker is gone. `drain_timeout_terms` lists the Python constants that make up the
+27-second drain timeout. `crates/gdaemon/src/lifecycle/backend/stop_tests/phase_order.rs` pins the
+fixture. The worker phases must match the logged order. Every worker and teardown phase must be
+logged at its named source. Every Python step's text must stand at its cited line. And the drain
+terms must match their source lines and sum to `DRAIN_TIMEOUT`. The bounds and the driver are
+documented in `docs/contracts/worker-protocol.md` under Rust-mode stop.
+
+gdaemon logs each of its phases as `stop phase <name>` at info on the `gobby.daemon` target, when
+the phase ends. A stop that exits logs them in this order:
+
+| Order | Phase | Line | Owner | Source |
+|---|---|---|---|---|
+| 1 | W0 | `stop phase admission_closed` | gdaemon | `crates/gdaemon/src/lifecycle/backend/stop.rs` |
+| 2 | W1 | `stop phase marker_written` | gdaemon | `crates/gdaemon/src/lifecycle/backend/stop.rs` |
+| 3 | W2 | `stop phase worker_terminated` | Python's shutdown runs inside it; gdaemon sends SIGTERM and waits | `crates/gdaemon/src/lifecycle/backend/stop.rs` |
+| 4 | W3 | `stop phase worker_reaped` | gdaemon | `crates/gdaemon/src/lifecycle/backend/stop.rs` |
+| 5 | W4 | `stop phase handoff_released` | gdaemon | `crates/gdaemon/src/lifecycle/backend/stop.rs` |
+| 6 | W5 | `stop phase marker_read` | gdaemon | `crates/gdaemon/src/lifecycle/backend/stop.rs` |
+| 7 | T1 | `stop phase jobs_ended` | gdaemon | `crates/gdaemon/src/lifecycle/backend/teardown.rs` |
+| 8 | T2 | `stop phase lease_released` | gdaemon | `crates/gdaemon/src/lifecycle/backend/teardown.rs` |
+| 9 | T3 | `stop phase handoff_released` | gdaemon | `crates/gdaemon/src/lifecycle/backend/stop.rs` |
+| 10 | T4 | `stop phase services_stopped` | gdaemon | `crates/gdaemon/src/state.rs` |
+| 11 | T5 | `stop phase front_door_closed` | gdaemon | `crates/gdaemon/src/serve/ending.rs` |
+| 12 | T6 | `stop phase exited`, or `stop phase reexec` | gdaemon | `crates/gdaemon/src/serve/ending.rs` |
+
+Python's steps inside W2. The worker runs these between SIGTERM and its exit, in this order. None
+of them logs a `stop phase` line. The worker's stop task first waits up to 1 second for the frame
+lock and logs `worker stop: shutdown entry` (`src/gobby/worker/stop.py`). It then runs
+`shutdown_daemon_services` in `src/gobby/runner_lifecycle_shutdown.py`, which sets its 10-second
+overall deadline (`_OVERALL_SHUTDOWN_DEADLINE_SECONDS`) when it begins:
+
+1. `worktree_delete_admission`: `close_worktree_delete_admission(runner)`.
+2. `hold`: `send_hold_notice_if_restarting(runner)`, the DAEMON HOLD notice.
+3. `terminal_host_fence`: `host.begin_shutdown()`.
+4. `overall_window`: the `async with overall_timeout:` block opens. The steps from here through
+   `cleanup_tail` run inside it. The steps after `cleanup_tail` run in the function's `finally`.
+5. `restart_recovery_stop`: `stop_restart_recovery(runner)`.
+6. `graceful`: `_run_graceful_shutdown_sequence`. Its steps are `stop_hook_grace`,
+   `http_admission_close`, `websocket_session_end`, `http_drain`, `http_server_settle`,
+   `started_services`, `managers_and_storage` and `mcp_disconnect`. `stop_hook_grace` runs only
+   for a stop. A restart skips it.
+7. `cleanup_tail`: `_run_async_shutdown_cleanup`. Its steps are `terminal_delivery_settle`,
+   `terminal_host_stop` and `child_processes`.
+8. `finalizers`: `_settle_finalizers_under_cancellation`.
+9. `database_close`: `runner.database.close()`.
+10. `marker_removal`: the shutdown marker is unlinked.
+
+The worker then closes its channel and exits 0. gdaemon's W2 ends when the worker's leader exits,
+or at the worker deadline, 28 seconds from SIGTERM.
+
+Which lines a stop logs:
+
+- `stop phase marker_written` is logged for every stop that reaches W1, including a signal stop,
+  which writes no marker, and a write that failed or missed its bound.
+- `stop phase handoff_released` is logged twice by a stop that exits: once at W4 and once at T3.
+  Both are logged whether or not the stop holds a handoff guard.
+- A restart that respawns its worker finishes its generation at W5 and logs no T line.
+- A stop whose marker writer is still inside its renames at the reap end exits before W5, with
+  `stop marker still pending; not respawning`. A failed SIGTERM or a failed reap ends the driver
+  before W4. In both cases the T lines follow.
+- A stop committed with no worker alive runs `stop_without_worker` and logs no W line.
+- `stop phase worker_terminated` and `stop phase worker_reaped` come from `end_worker`, which a
+  Retire's drain, a Rust-mode lease-loss drain and an aborted start's drain also run. Those two
+  lines can therefore appear without a committed stop.
+- T lines are logged only while a committed stop's budget is published (`teardown_phase` in
+  `crates/gdaemon/src/lifecycle/stop/control.rs`).
+
+Before the commit. An HTTP restart takes the restart gate, checks protected runs unless `force` is
+set, runs the start proof, takes the handoff guard, reserves the stop and commits it
+(`restart` in `crates/gdaemon/src/admin_lifecycle/handlers.rs`). A refusal at any of those steps
+stops nothing and logs no stop phase. A signal reserves and commits its stop at its arrival, with
+no marker.
+
+Python mode. Python mode has no stop driver, and no `stop phase` line is logged. gdaemon sends
+SIGTERM, sleeps its 17-second `drain_timeout` and then sends SIGKILL (`drain_for_shutdown` in
+`crates/gdaemon/src/lifecycle/backend.rs`). Python's own sequence above runs inside that sleep.
+
+Census routing. This order adds no task, service, identity, error or inventory phase, and R6
+leaves `tests/contracts/runner_lifecycle.json` and `tests/contracts/runner_census.json`
+unchanged. The inventory's `shutdown` stage keeps recording stops as stop owners, not as phases.
+
 ## Runtime census
 
 `tests/contracts/runner_census.json` is recorded from one isolated boot of the genuine runner

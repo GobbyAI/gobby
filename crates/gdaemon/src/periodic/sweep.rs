@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use gobby_core::degradation::redact_database_url;
 use gobby_core::postgres::connect_readwrite;
 use gobby_core::schema::{SchemaRunner, sweep_test_schemas as sweep_orphaned_test_schemas};
+use gobby_core::write_fence::{EPOCH_ENV, TOKEN_ENV, WriteFence};
 use time::OffsetDateTime;
 use tokio::process::Child;
 
@@ -68,16 +69,19 @@ pub struct SweepLauncher {
     pub args: Vec<OsString>,
     /// The daemon's own database URL, which the child is pinned to.
     pub database_url: String,
+    /// The lease lifetime's write fence, which the child's drops run under.
+    pub fence: Option<WriteFence>,
 }
 
 impl SweepLauncher {
     /// The production launcher: [`sweep_program`] with [`sweep_args`], pinned to the
-    /// daemon's own `database_url`.
-    pub fn production(database_url: &str) -> io::Result<Self> {
+    /// daemon's own `database_url` and the lease lifetime's `fence`.
+    pub fn production(database_url: &str, fence: Option<WriteFence>) -> io::Result<Self> {
         Ok(Self {
             program: sweep_program()?,
             args: sweep_args(),
             database_url: database_url.to_owned(),
+            fence,
         })
     }
 
@@ -95,6 +99,17 @@ impl SweepLauncher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .kill_on_drop(true);
+        // The child's drops run under the lifetime's fence; without one it inherits none.
+        match &self.fence {
+            Some(fence) => {
+                command
+                    .env(EPOCH_ENV, fence.epoch().to_string())
+                    .env(TOKEN_ENV, fence.token());
+            }
+            None => {
+                command.env_remove(EPOCH_ENV).env_remove(TOKEN_ENV);
+            }
+        }
         command
     }
 }
@@ -214,6 +229,8 @@ pub fn run_sweep_cli(age_hours: u64) -> Result<()> {
         .unix_timestamp()
         .checked_sub(age_seconds)
         .context("--age-hours is too large")?;
+    // A daemon-launched sweep is handed its lifetime's fence; an operator's run has none.
+    let fence = WriteFence::from_env(&|name| env::var(name).ok()).map_err(anyhow::Error::msg)?;
     let database_url = resolve_database_url()?;
     let mut client = connect_readwrite(&database_url).map_err(|_| {
         anyhow::anyhow!(
@@ -227,7 +244,7 @@ pub fn run_sweep_cli(age_hours: u64) -> Result<()> {
         .context("PostgreSQL connection has no current schema")?;
     verify_database_identity(&mut SchemaRunner::new(&mut client, &schema)?, true)
         .map_err(DriverFailure::redact)?;
-    let dropped = sweep_orphaned_test_schemas(&mut client, cutoff_epoch)?;
+    let dropped = sweep_orphaned_test_schemas(&mut client, cutoff_epoch, fence.as_ref())?;
     println!("swept {dropped} orphaned PostgreSQL test schema(s)");
     Ok(())
 }

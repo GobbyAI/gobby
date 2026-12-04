@@ -616,6 +616,11 @@ def task_checkout_edit_times(
     raw = variables.get("task_edited_checkout_times")
     raw_task = raw.get(task_id) if isinstance(raw, dict) else None
     raw_root = raw_task.get(root) if isinstance(raw_task, dict) and root is not None else None
+    return checkout_edit_times(raw_root)
+
+
+def checkout_edit_times(raw_root: object) -> dict[str, float]:
+    """Decode the path timestamps projected for one checkout."""
     if not isinstance(raw_root, dict):
         return {}
     times: dict[str, float] = {}
@@ -638,6 +643,11 @@ def task_checkout_edit_hashes(
     raw = variables.get("task_edited_checkout_hashes")
     raw_task = raw.get(task_id) if isinstance(raw, dict) else None
     raw_root = raw_task.get(root) if isinstance(raw_task, dict) and root is not None else None
+    return checkout_edit_hashes(raw_root)
+
+
+def checkout_edit_hashes(raw_root: object) -> dict[str, str | None]:
+    """Decode the path fingerprints projected for one checkout, including recorded absences."""
     if not isinstance(raw_root, dict):
         return {}
     hashes: dict[str, str | None] = {}
