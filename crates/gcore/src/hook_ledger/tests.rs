@@ -408,6 +408,51 @@ async fn epoch_pruning_preserves_stop_replay_boundary() {
 }
 
 #[tokio::test]
+async fn scoped_epoch_publication_serializes_with_prune() {
+    let fixture = Fixture::new();
+    let scope = Some(Uuid::parse_str(REMOTE_MACHINE).unwrap());
+    fixture.write_epoch(scope, at(0));
+    let epoch = fixture.epoch_path(scope);
+    File::options()
+        .write(true)
+        .open(&epoch)
+        .unwrap()
+        .set_modified(UNIX_EPOCH)
+        .unwrap();
+
+    let prune_lock = marker_lock(&epoch).unwrap();
+    let rotation = at(PROCESSED_MARKER_RETENTION_SECONDS as i64 + 1);
+    let ledger = fixture.ledger.clone();
+    let mut publish = tokio::spawn(async move {
+        ledger
+            .bump_stop_epoch_for_machine(scope, Some(rotation))
+            .await
+    });
+    let waited_for_lock = tokio::time::timeout(std::time::Duration::from_secs(2), &mut publish)
+        .await
+        .is_err();
+    drop(prune_lock);
+    assert!(waited_for_lock, "epoch publication bypassed the prune lock");
+
+    let (published, pruned) = tokio::join!(
+        publish,
+        fixture
+            .ledger
+            .prune(Some(rotation), PROCESSED_MARKER_RETENTION_SECONDS, 8)
+    );
+    published.unwrap().unwrap();
+    pruned.unwrap();
+    assert_eq!(
+        fixture
+            .ledger
+            .read_stop_epoch_for_machine(scope)
+            .await
+            .unwrap(),
+        Some(rotation)
+    );
+}
+
+#[tokio::test]
 async fn python_marker_codec_and_grace_are_preserved() {
     let fixture = Fixture::new();
     let file = fixture
