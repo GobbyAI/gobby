@@ -54,7 +54,8 @@ impl NativeStep for DefinitionPurge {
         let pool = Arc::clone(&self.0);
         Box::pin(async move {
             gobby_templates::retention::purge_expired(&pool, |kind, error| {
-                tracing::error!(target: "gobby.templates", %kind, %error, "Failed to purge soft-deleted definitions");
+                let error = anyhow::Error::from(error);
+                tracing::error!(target: "gobby.templates", %kind, error = %format_args!("{error:#}"), "Failed to purge soft-deleted definitions");
             })
             .await;
             NativeOutcome {

@@ -210,19 +210,15 @@ fn sweep_child_carries_the_lease_fence() {
 
 #[test]
 fn native_steps_list_the_sweep_once_with_no_family_gate() {
-    let entries: Vec<(&str, &str, Option<&str>)> = NATIVE_STEPS
-        .iter()
-        .map(|entry| (entry.step, entry.group, entry.family))
-        .collect();
-    assert_eq!(
-        entries,
-        [(SWEEP_STEP, SWEEP_GROUP, None)],
-        "the one native step is the test-schema sweep, ungated by family"
+    let mut entries = NATIVE_STEPS.iter().filter(|entry| entry.step == SWEEP_STEP);
+    let sweep = entries.next().expect("the sweep has a native entry");
+    assert!(entries.next().is_none(), "the sweep has exactly one entry");
+    assert_eq!(sweep.group, SWEEP_GROUP);
+    assert_eq!(sweep.family, None);
+    assert!(
+        (sweep.construct)(DAEMON_DATABASE_URL, None).is_ok(),
+        "the production sweep step builds"
     );
-    let built = NATIVE_STEPS
-        .first()
-        .map(|entry| (entry.construct)(DAEMON_DATABASE_URL, None).is_ok());
-    assert_eq!(built, Some(true), "the production sweep step builds");
 }
 
 #[tokio::test(start_paused = true)]
