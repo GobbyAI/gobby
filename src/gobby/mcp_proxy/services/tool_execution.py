@@ -742,6 +742,7 @@ async def _execute_tool(
             start_time = time.perf_counter()
             success = False
             try:
+                prepared = registry is not None
                 if registry is None:
                     registry = service._internal_manager.get_registry(server_name)
                 if registry:
@@ -751,7 +752,11 @@ async def _execute_tool(
                         arguments,
                         effective_session_id,
                     )
-                    result = await registry.call(tool_name, arguments)
+                    # A prepared call's reply names the arguments it was sent with, so a
+                    # handler that changes a nested one changes its own copy.
+                    result = await registry.call(
+                        tool_name, deepcopy(arguments) if prepared else arguments
+                    )
                     normalized_result = normalize_internal_success_result(result)
                     success = True
                     return normalized_result
