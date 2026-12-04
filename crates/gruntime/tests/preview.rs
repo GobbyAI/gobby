@@ -4,6 +4,9 @@
 //! an invalid body's 422 has a fixed text, as the prompt and secret routes answer, and that
 //! a refused configuration's 400 names each field without pydantic's full text.
 
+use std::fmt::Debug;
+use std::sync::{Arc, Mutex};
+
 use anyhow::Result;
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
@@ -12,6 +15,9 @@ use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, Launche
 use gobby_core::grant::deployment_token;
 use gobby_runtime::RuntimeFamily;
 use serde_json::{Value, json};
+use tracing::field::{Field, Visit};
+use tracing::span::{self, Attributes, Id};
+use tracing::{Event, Level, Metadata, Subscriber};
 
 use super::common::{api_key_admission, call, claims, database_case, family, json_body};
 
@@ -461,50 +467,56 @@ async fn deeply_nested_config_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// The daemon installs no logger for the `log` facade, so the cause of a 500 goes to
-/// stderr, which its launcher keeps. This test runs itself again in a child process, which
-/// answers the requests, and reads the child's stderr.
-#[tokio::test]
-async fn server_errors_reach_stderr() -> Result<()> {
-    const CHILD: &str = "GOBBY_TEST_SERVER_ERRORS_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let child = tokio::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "preview::server_errors_reach_stderr",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .await?;
-        let stderr = String::from_utf8(child.stderr)?;
-        assert!(child.status.success(), "{stderr}");
-        for (cause, times) in [
-            (
-                "gdaemon runtime: failed to preview validation detection: \
-                 a lone surrogate has no UTF-8 form",
-                1,
-            ),
-            // The supplied configuration's refusal, then the failed read of the active one.
-            (
-                "gdaemon runtime: failed to preview validation detection: ",
-                2,
-            ),
-            ("gdaemon runtime: config active state read failed: ", 1),
-            (
-                "gdaemon runtime: a refused prompt save body does not render",
-                1,
-            ),
-            (
-                "gdaemon runtime: refused a prompt save: `variables` holds a value \
-                 PostgreSQL cannot store",
-                1,
-            ),
-        ] {
-            assert_eq!(stderr.matches(cause).count(), times, "{cause}\n{stderr}");
-        }
-        return Ok(());
+/// One recorded event: its target, its level and its message, followed by any other field.
+type Record = (String, Level, String);
+
+/// Keeps every event under a `gobby` target, the only ones the daemon records.
+struct Recorder(Arc<Mutex<Vec<Record>>>);
+
+impl Subscriber for Recorder {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target().starts_with("gobby.")
     }
+
+    fn event(&self, event: &Event<'_>) {
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        let metadata = event.metadata();
+        self.0.lock().expect("no holder panics").push((
+            metadata.target().to_owned(),
+            *metadata.level(),
+            text.0,
+        ));
+    }
+
+    // No span is enabled, so none of these does anything.
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _: &Id, _: &span::Record<'_>) {}
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+    fn enter(&self, _: &Id) {}
+    fn exit(&self, _: &Id) {}
+}
+
+struct Text(String);
+
+impl Visit for Text {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        if field.name() == "message" {
+            self.0.push_str(&format!("{value:?}"));
+        } else {
+            self.0.push_str(&format!(" {field}={value:?}"));
+        }
+    }
+}
+
+/// Each failing request logs one event, which names the cause and no value of the request.
+#[tokio::test]
+async fn server_errors_are_logged() -> Result<()> {
+    let records = Arc::new(Mutex::new(Vec::new()));
+    // The test's runtime polls on this thread only, so the thread's default sees every event.
+    let _recording = tracing::subscriber::set_default(Recorder(Arc::clone(&records)));
 
     let home = tempfile::tempdir()?;
     // Nothing listens there, so every read of the hub fails.
@@ -513,36 +525,48 @@ async fn server_errors_reach_stderr() -> Result<()> {
         home.path(),
     )?;
     let save = "/api/config/prompts/synthetic/prompt";
-    for (method, path, body, status) in [
+    for (method, path, body, status, level, message) in [
         (
             Method::POST,
             PREVIEW,
             r#"{"command": "pytest", "config": {"\ud800": 1}}"#,
             StatusCode::INTERNAL_SERVER_ERROR,
+            Level::ERROR,
+            "failed to preview validation detection: a lone surrogate has no UTF-8 form",
         ),
         (
             Method::POST,
             PREVIEW,
             r#"{"command": "pytest"}"#,
             StatusCode::INTERNAL_SERVER_ERROR,
+            Level::ERROR,
+            "failed to preview validation detection: \
+             the Gobby PostgreSQL hub at 127.0.0.1:1/gobby_test is unavailable",
         ),
         (
             Method::GET,
             "/api/config/effective",
             "",
             StatusCode::INTERNAL_SERVER_ERROR,
+            Level::ERROR,
+            "config active state read failed: \
+             the Gobby PostgreSQL hub at 127.0.0.1:1/gobby_test is unavailable",
         ),
         (
             Method::PUT,
             save,
             r#"{"content": NaN}"#,
             StatusCode::INTERNAL_SERVER_ERROR,
+            Level::ERROR,
+            "a refused prompt save body does not render",
         ),
         (
             Method::PUT,
             save,
             r#"{"content": "Body", "variables": {"v": NaN}}"#,
             StatusCode::UNPROCESSABLE_ENTITY,
+            Level::WARN,
+            "refused a prompt save: `variables` holds a value PostgreSQL cannot store",
         ),
     ] {
         let request = Request::builder()
@@ -553,6 +577,11 @@ async fn server_errors_reach_stderr() -> Result<()> {
             .body(Body::from(body))?;
         let (answered, refused) = answer(&family, request).await;
         assert_eq!(answered, status, "{path} {body}: {refused}");
+        assert_eq!(
+            std::mem::take(&mut *records.lock().expect("no holder panics")),
+            [("gobby.runtime".to_owned(), level, message.to_owned())],
+            "{path} {body}"
+        );
     }
     Ok(())
 }

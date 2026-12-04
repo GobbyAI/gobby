@@ -87,7 +87,7 @@ pub(crate) async fn preview(
 fn supplied(config: &PyJson) -> Result<ValidationDetectionConfig, Box<Response<Body>>> {
     // Python's `to_json` raises outside the route's `except`.
     let config = config.to_json().map_err(|error| {
-        eprintln!("gdaemon runtime: failed to {ACTION}: {error}");
+        tracing::error!(target: "gobby.runtime", "failed to {ACTION}: {error}");
         unhandled()
     })?;
     let valid = validate_model(MODEL, &config).map_err(|error| match error {

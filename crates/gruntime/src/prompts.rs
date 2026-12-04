@@ -98,10 +98,9 @@ pub(crate) fn detail(status: StatusCode, message: &str) -> Response<Body> {
     json_response(status, json!({ "detail": message }))
 }
 
-/// Writes the cause to stderr, because the daemon installs no logger for the `log` facade,
-/// and answers Python's generic 500, never echoing the error.
+/// Logs the cause and answers Python's generic 500, never echoing the error.
 pub(crate) fn internal(action: &str, error: &Failure) -> Response<Body> {
-    eprintln!("gdaemon runtime: failed to {action}: {error}");
+    tracing::error!(target: "gobby.runtime", "failed to {action}: {error}");
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
@@ -511,10 +510,11 @@ enum SaveRefusal {
 }
 
 /// Refuses a body whose member `name` holds a non-finite number, a lone surrogate or
-/// U+0000. The line on stderr names the member, never its value.
+/// U+0000. The warning names the member, never its value.
 fn refuse_unstorable(name: &str) -> SaveRefusal {
-    eprintln!(
-        "gdaemon runtime: refused a prompt save: `{name}` holds a value PostgreSQL cannot store"
+    tracing::warn!(
+        target: "gobby.runtime",
+        "refused a prompt save: `{name}` holds a value PostgreSQL cannot store"
     );
     SaveRefusal::Invalid
 }
@@ -627,7 +627,10 @@ fn refused(refusal: SaveRefusal) -> Response<Body> {
         ),
         SaveRefusal::Invalid => detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid prompt request"),
         SaveRefusal::Unrenderable => {
-            eprintln!("gdaemon runtime: a refused prompt save body does not render");
+            tracing::error!(
+                target: "gobby.runtime",
+                "a refused prompt save body does not render"
+            );
             unhandled()
         }
     }

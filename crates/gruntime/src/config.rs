@@ -169,7 +169,7 @@ pub(crate) async fn effective(State(state): State<Arc<RuntimeState>>) -> Respons
         }
         Ok(None) => runtime_starting(),
         Err(error) => {
-            eprintln!("gdaemon runtime: config active state read failed: {error}");
+            tracing::error!(target: "gobby.runtime", "config active state read failed: {error}");
             json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"detail": "Internal server error"}),

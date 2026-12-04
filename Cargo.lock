@@ -2682,6 +2682,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tower-service",
+ "tracing",
  "unicode-properties",
  "url",
  "uuid",
