@@ -3,7 +3,7 @@
 //! The bytes live in the files owner's `files_home` and the rows in the hub database. A
 //! remote-mode daemon answers the limits itself and relays every other route to the owner.
 
-mod content;
+pub(crate) mod content;
 mod delete;
 mod form;
 mod repository;
@@ -175,7 +175,7 @@ fn safe_part(name: &str, fallback: &str) -> String {
 
 /// `name` split before its last extension, as Python's `posixpath.splitext` splits it. Leading
 /// dots begin no extension.
-fn split_extension(name: &str) -> (&str, &str) {
+pub(crate) fn split_extension(name: &str) -> (&str, &str) {
     let base = name.rfind('/').map_or(0, |slash| slash + 1);
     let first = base + name[base..].len() - name[base..].trim_start_matches('.').len();
     let dot = name[first..].rfind('.').map(|dot| first + dot);
@@ -197,7 +197,7 @@ fn mime_type(declared: Option<&str>, filename: &str) -> String {
 }
 
 /// Python's `mimetypes.guess_type` over its built-in tables. A compression extension is skipped.
-fn guessed_type(filename: &str) -> Option<&'static str> {
+pub(crate) fn guessed_type(filename: &str) -> Option<&'static str> {
     let (stem, extension) = split_extension(filename);
     let name = match extension.to_ascii_lowercase().as_str() {
         ".svgz" => format!("{stem}.svg.gz"),

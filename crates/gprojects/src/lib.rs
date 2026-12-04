@@ -2,6 +2,12 @@
 
 pub mod admission_endpoint;
 pub mod attachments;
+pub mod checkout_files;
+#[cfg(unix)]
+mod checkout_git;
+#[cfg(unix)]
+mod checkout_paths;
+mod errors;
 pub mod files_owner;
 pub mod inventory;
 pub mod migration;
@@ -38,6 +44,7 @@ static CLAIMS: LazyLock<Vec<RouteClaim>> = LazyLock::new(|| {
         user_document::CLAIMS,
         attachments::CLAIMS,
         projects::CLAIMS,
+        checkout_files::CLAIMS,
     ]
     .concat()
 });
@@ -45,10 +52,10 @@ static CLAIMS: LazyLock<Vec<RouteClaim>> = LazyLock::new(|| {
 /// The Projects family and the service state its start hook builds.
 ///
 /// It claims the node-admission row, which sits outside the family's prefixes, the
-/// USER.md rows, the attachment rows, and the project read rows. Every other request under its
-/// prefixes is proxied unchanged whatever its backend. Its default backend is Proxy, under
-/// which no row is consulted. Its browser scope governs only claimed requests, so the scope
-/// changes no other traffic.
+/// USER.md rows, the attachment rows, and the project and checkout read rows. Every other
+/// request under its prefixes is proxied unchanged whatever its backend. Its default backend
+/// is Proxy, under which no row is consulted. Its browser scope governs only claimed
+/// requests, so the scope changes no other traffic.
 pub struct ProjectsFamily {
     services: OnceLock<ProjectServices>,
 }
@@ -118,6 +125,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
             }
             Err(match path {
                 user_document::PATH => user_document::serve(self.services(), request).await,
+                checkout_files::TREE_PATH
+                | checkout_files::READ_PATH
+                | checkout_files::IMAGE_PATH => {
+                    checkout_files::serve(self.services(), request).await
+                }
                 _ => admission_endpoint::serve(self.services(), request).await,
             })
         })

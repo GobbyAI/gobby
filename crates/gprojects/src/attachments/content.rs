@@ -83,8 +83,32 @@ async fn read(
     attachment: &StoredAttachment,
 ) -> Result<Response<Body>, Refused> {
     let locator = attachment.locator();
-    let file = blocking(move || OpenFile::open(root.as_deref(), &locator)).await?;
-    respond(file, headers, attachment)
+    let OpenFile {
+        home,
+        file,
+        modified,
+    } = blocking(move || OpenFile::open(root.as_deref(), &locator)).await?;
+    let mut mime = attachment.mime_type.clone();
+    if mime.starts_with("text/") && !mime.to_lowercase().contains("charset=") {
+        mime.push_str("; charset=utf-8");
+    }
+    let disposition = format!(
+        "{}; filename=\"{}\"",
+        disposition(&attachment.mime_type),
+        attachment.filename
+    );
+    let content = Content {
+        size: file.len(),
+        modified,
+        mime: &mime,
+        disposition: Some(&disposition),
+    };
+    respond(content, headers, move |range| {
+        let mut bytes = Vec::new();
+        home.read_range(&file, range, &mut bytes)
+            .map_err(io::Error::other)?;
+        Ok(bytes)
+    })
 }
 
 /// The file a response is read from.
@@ -127,13 +151,23 @@ impl OpenFile {
     }
 }
 
-fn respond(
-    file: OpenFile,
+/// What the headers say of a file that is held open.
+pub(crate) struct Content<'a> {
+    pub(crate) size: u64,
+    pub(crate) modified: SystemTime,
+    pub(crate) mime: &'a str,
+    pub(crate) disposition: Option<&'a str>,
+}
+
+/// Answers with the whole file or the ranges `headers` ask for. `read` gives the bytes of one
+/// range of the held file. It is called off the executor, for at most [`CHUNK`] bytes.
+pub(crate) fn respond(
+    content: Content<'_>,
     headers: &HeaderMap,
-    attachment: &StoredAttachment,
+    read: impl Fn(Range<u64>) -> io::Result<Vec<u8>> + Send + Sync + 'static,
 ) -> Result<Response<Body>, Refused> {
-    let size = file.file.len();
-    let mtime = python_mtime(file.modified);
+    let size = content.size;
+    let mtime = python_mtime(content.modified);
     let last_modified = header(&http_date(mtime))?;
     let etag = header(&etag(mtime, size))?;
     let is_current = headers
@@ -147,22 +181,15 @@ fn respond(
         None => Vec::new(),
     };
 
-    let mut mime = attachment.mime_type.clone();
-    if mime.starts_with("text/") && !mime.to_lowercase().contains("charset=") {
-        mime.push_str("; charset=utf-8");
-    }
     let boundary = &Uuid::new_v4().simple().to_string()[..26];
-    let plan = Plan::new(&ranges, size, &mime, boundary)?;
-    let disposition = format!(
-        "{}; filename=\"{}\"",
-        disposition(&attachment.mime_type),
-        attachment.filename
-    );
+    let plan = Plan::new(&ranges, size, content.mime, boundary)?;
 
     let mut response = Response::new(Body::empty());
     *response.status_mut() = plan.status;
     let fields = response.headers_mut();
-    fields.insert(CONTENT_DISPOSITION, header(&disposition)?);
+    if let Some(disposition) = content.disposition {
+        fields.insert(CONTENT_DISPOSITION, header(disposition)?);
+    }
     fields.insert(CONTENT_TYPE, header(&plan.content_type)?);
     fields.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     fields.insert(CONTENT_LENGTH, HeaderValue::from(plan.length()));
@@ -171,7 +198,7 @@ fn respond(
     if let Some(range) = &plan.content_range {
         fields.insert(CONTENT_RANGE, header(range)?);
     }
-    *response.body_mut() = stream_pieces(file, plan.pieces);
+    *response.body_mut() = stream_pieces(read, plan.pieces);
     Ok(response)
 }
 
@@ -187,7 +214,7 @@ fn latin1_bytes(text: &str) -> Result<Vec<u8>, Refused> {
 }
 
 fn unencodable() -> Refused {
-    Refused::Internal("an attachment field fits no header".into())
+    Refused::Internal("a field of the file fits no header".into())
 }
 
 fn latin1(value: &HeaderValue) -> String {
@@ -268,9 +295,12 @@ impl Plan {
 }
 
 /// Streams the pieces, at most [`CHUNK`] bytes of the file at a time.
-fn stream_pieces(file: OpenFile, pieces: VecDeque<Piece>) -> Body {
-    let state = (Arc::new(file), pieces);
-    Body::from_stream(stream::try_unfold(state, |(file, mut pieces)| async move {
+fn stream_pieces(
+    read: impl Fn(Range<u64>) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+    pieces: VecDeque<Piece>,
+) -> Body {
+    let state = (Arc::new(read), pieces);
+    Body::from_stream(stream::try_unfold(state, |(read, mut pieces)| async move {
         let bytes = match pieces.pop_front() {
             None => return Ok(None),
             Some(Piece::Text(text)) => text,
@@ -279,21 +309,14 @@ fn stream_pieces(file: OpenFile, pieces: VecDeque<Piece>) -> Body {
                 if end < range.end {
                     pieces.push_front(Piece::File(end..range.end));
                 }
-                let source = Arc::clone(&file);
-                let read = tokio::task::spawn_blocking(move || {
-                    let mut bytes = Vec::new();
-                    source
-                        .home
-                        .read_range(&source.file, range.start..end, &mut bytes)
-                        .map(|_| bytes)
-                });
-                read.await?.map_err(|error| {
-                    log::warn!("attachment content was cut short: {error}");
-                    io::Error::other(error)
+                let source = Arc::clone(&read);
+                let bytes = tokio::task::spawn_blocking(move || source(range.start..end));
+                bytes.await?.inspect_err(|error| {
+                    log::warn!("file content was cut short: {error}");
                 })?
             }
         };
-        Ok::<_, io::Error>(Some((bytes, (file, pieces))))
+        Ok::<_, io::Error>(Some((bytes, (read, pieces))))
     }))
 }
 
