@@ -6,10 +6,12 @@ import importlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 from unittest.mock import MagicMock, call, patch
 
 import click
@@ -1269,3 +1271,36 @@ def test_unpack_restore_identity_refuses_key_without_archived_machine_id(
     services.stop_docker.assert_not_called()
     assert bootstrap.read_bytes() == before
     assert (pack_env.home / "machine_id").read_text() == _DESTINATION_MACHINE_ID
+
+
+@pytest.mark.parametrize("exit_code", [0, 3])
+def test_a_restart_without_a_service_runs_gobby_start_and_raises_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exit_code: int
+) -> None:
+    stub = tmp_path / "python"
+    stub.write_text(f"#!/bin/sh\nexit {exit_code}\n")
+    stub.chmod(0o755)
+    spawned: list[subprocess.Popen[Any]] = []
+
+    class _RecordedPopen(subprocess.Popen[Any]):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            spawned.append(self)
+
+    monkeypatch.setattr(sys, "executable", str(stub))
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": False}
+    )
+
+    failure = ""
+    try:
+        pack_module._start_daemon()
+    except click.ClickException as error:
+        failure = error.message
+
+    for process in spawned:
+        process.wait()
+    assert [process.args for process in spawned] == [[str(stub), "-m", "gobby.cli", "start"]]
+    assert ("exited with code 3" in failure) is (exit_code == 3)
+    assert ("Run `gobby start`" in failure) is (exit_code == 3)
