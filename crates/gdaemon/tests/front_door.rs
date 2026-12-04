@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use bytes::Bytes;
-use common::fixture_isolation::isolated_command;
+use common::fixture_isolation::{FixtureRoot, fixture_command, isolated_command};
 use common::{
     TIMEOUT, frame, head_has, local_non_loopback_ipv4, read_exact_into, refused_addr, self_signed,
     self_signed_settings, start_front_door, start_front_door_on, start_tls_front_door, tls_connect,
@@ -1271,6 +1271,63 @@ fn wait_for_exit(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A daemon started from an agent's pane hands none of that pane's identity, and not its agent
+/// token, to the worker it starts.
+#[cfg(unix)]
+#[test]
+fn serve_drops_the_pane_identity_it_inherits() {
+    const INHERITED: [&str; 8] = [
+        "GOBBY_TERMINAL_ID",
+        "GOBBY_NODE_ID",
+        "GOBBY_NODE_REF",
+        "GOBBY_WORKSPACE_ID",
+        "GOBBY_TAB_ID",
+        "GOBBY_PANE_ID",
+        "GOBBY_PANE_REF",
+        "GOBBY_AGENT_API_TOKEN",
+    ];
+    let Some(run) = crate::fixture_database::ready_database() else {
+        return;
+    };
+    let root = FixtureRoot::new(run.url());
+    let mut command = fixture_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), root.path());
+    command
+        .arg("serve")
+        .env(
+            "GOBBY_BACKEND_COMMAND",
+            r#"["/bin/sh","-c","env > \"$GOBBY_HOME/env.tmp\" && mv \"$GOBBY_HOME/env.tmp\" \"$GOBBY_HOME/env\"; exec /bin/sleep 600"]"#,
+        )
+        .env("GOBBY_SCRUB_CONTROL", "kept")
+        .envs(INHERITED.map(|name| (name, "inherited")))
+        .stdin(std::process::Stdio::null());
+    let mut serve = command.spawn().expect("spawn gdaemon serve");
+    let dump = root.path().join("env");
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !dump.exists()
+        && std::time::Instant::now() < deadline
+        && matches!(serve.try_wait(), Ok(None))
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let environment = std::fs::read_to_string(dump);
+    stop_native_fixture(&mut serve);
+    let environment = environment.expect("the worker wrote its environment");
+    let names: Vec<&str> = environment
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .collect();
+
+    assert!(
+        names.contains(&"GOBBY_SCRUB_CONTROL"),
+        "the worker inherits the rest of the environment"
+    );
+    let leaked: Vec<&str> = INHERITED
+        .into_iter()
+        .filter(|name| names.contains(name))
+        .collect();
+    assert_eq!(leaked, Vec::<&str>::new());
 }
 
 #[cfg(unix)]

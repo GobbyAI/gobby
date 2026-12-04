@@ -18,6 +18,21 @@ const CRATES: [&str; 5] = ["gdaemon", "gruntime", "gterminals", "gprojects", "gc
 /// The guarded transaction itself, which owns the prelude.
 const SKIPPED_DIRS: [&str; 1] = ["gcore/src/postgres_pool"];
 
+/// Schema functions that write, so a `SELECT` of one is DML.
+const WRITING_FUNCTIONS: [&str; 11] = [
+    "issue_principal",
+    "issue_tool_principal",
+    "issue_maintenance_principal",
+    "issue_or_reuse_interactive_principal",
+    "replace_interactive_credential_material",
+    "revoke_principal",
+    "force_revoke_principal",
+    "release_forced_revocation",
+    "heartbeat_daemon",
+    "rotate_principal_if_generation",
+    "cancel_principal_rotation",
+];
+
 /// Raw checkouts that write by design, each with why the fence does not apply.
 const ALLOWED: [(&str, &str); 0] = [];
 
@@ -96,9 +111,11 @@ impl Patterns {
                 r"\.get\(\)\s*\.await|dedicated_session\(|&DedicatedSession\b|ClientWrapper\b|deadpool_postgres::Object\b",
             )
             .expect("checkout"),
-            dml: Regex::new(
-                r"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(?:SCHEMA|TABLE)|TRUNCATE\s)",
-            )
+            // A schema function is always called through its schema, as `{auth}.name(`.
+            dml: Regex::new(&format!(
+                r"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(?:SCHEMA|TABLE)|TRUNCATE\s)|[\w}}]\.(?:{})\(",
+                WRITING_FUNCTIONS.join("|")
+            ))
             .expect("dml"),
             raw_transaction: Regex::new(r"\.transaction\(\)").expect("raw transaction"),
             constant: Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Z][A-Z0-9_]*)\s*:")
@@ -181,6 +198,43 @@ fn outside_guarded(body: &str) -> String {
     }
 }
 
+/// Each function of one source file whose body checks out a raw connection and writes, with its
+/// line.
+fn file_violations(patterns: &Patterns, path: &Path, text: &str) -> Vec<(String, usize)> {
+    let lines = production_text(text);
+    let constants = dml_constants(patterns, path, &lines);
+    let mut found = Vec::new();
+    let mut current: Option<(String, usize)> = None;
+    let mut body = String::new();
+    let mut flush = |current: &Option<(String, usize)>, body: &str| {
+        let Some((name, line)) = current else { return };
+        let body = outside_guarded(body);
+        let body = body.as_str();
+        let writes = patterns.dml.is_match(body).unwrap_or(false)
+            || patterns.raw_transaction.is_match(body).unwrap_or(false)
+            || constants.iter().any(|constant| {
+                Regex::new(&format!(r"\b{constant}\b"))
+                    .expect("constant pattern")
+                    .is_match(body)
+                    .unwrap_or(false)
+            });
+        if writes && patterns.checkout.is_match(body).unwrap_or(false) {
+            found.push((name.clone(), *line));
+        }
+    };
+    for (index, line) in lines.iter().enumerate() {
+        if let Ok(Some(function)) = patterns.function.captures(line) {
+            flush(&current, &body);
+            current = Some((function[1].to_owned(), index + 1));
+            body.clear();
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    flush(&current, &body);
+    found
+}
+
 /// Every `path::function` whose body checks out a raw connection and writes.
 fn violations() -> BTreeMap<String, usize> {
     let patterns = Patterns::new();
@@ -199,36 +253,9 @@ fn violations() -> BTreeMap<String, usize> {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("a source file reads");
-            let lines = production_text(&text);
-            let constants = dml_constants(&patterns, &path, &lines);
-            let mut current: Option<(String, usize)> = None;
-            let mut body = String::new();
-            let mut flush = |current: &Option<(String, usize)>, body: &str| {
-                let Some((name, line)) = current else { return };
-                let body = outside_guarded(body);
-                let body = body.as_str();
-                let writes = patterns.dml.is_match(body).unwrap_or(false)
-                    || patterns.raw_transaction.is_match(body).unwrap_or(false)
-                    || constants.iter().any(|constant| {
-                        Regex::new(&format!(r"\b{constant}\b"))
-                            .expect("constant pattern")
-                            .is_match(body)
-                            .unwrap_or(false)
-                    });
-                if writes && patterns.checkout.is_match(body).unwrap_or(false) {
-                    found.insert(format!("{relative}::{name}"), *line);
-                }
-            };
-            for (index, line) in lines.iter().enumerate() {
-                if let Ok(Some(function)) = patterns.function.captures(line) {
-                    flush(&current, &body);
-                    current = Some((function[1].to_owned(), index + 1));
-                    body.clear();
-                }
-                body.push_str(line);
-                body.push('\n');
+            for (name, line) in file_violations(&patterns, &path, &text) {
+                found.insert(format!("{relative}::{name}"), line);
             }
-            flush(&current, &body);
         }
     }
     found
@@ -256,4 +283,45 @@ fn pooled_writes_run_inside_the_guarded_transaction() {
         stale.is_empty(),
         "allowed sites the scan no longer finds: {stale:?}"
     );
+}
+
+/// A raw checkout that calls a writing schema function is flagged. The same call inside a guarded
+/// transaction is not, nor is a Rust function of the same name.
+#[test]
+fn a_raw_call_of_a_writing_schema_function_is_flagged() {
+    let patterns = Patterns::new();
+    for function in WRITING_FUNCTIONS {
+        let source = format!(
+            r#"
+async fn raw(pool: &Pool, auth: &str) -> Result<()> {{
+    let client = pool.get().await?;
+    client.execute(&format!("SELECT {{auth}}.{function}($1)"), &[]).await?;
+    Ok(())
+}}
+
+async fn raw_literal(pool: &Pool) -> Result<()> {{
+    let client = pool.get().await?;
+    client.execute("SELECT role_name FROM gobby_agent_auth.{function}($1)", &[]).await?;
+    Ok(())
+}}
+
+async fn guarded(pool: &Pool, auth: &str) -> Result<()> {{
+    let client = pool.get().await?;
+    client.query("SELECT 1", &[]).await?;
+    pool.transaction(async |tx| tx.execute(&format!("SELECT {{auth}}.{function}($1)"), &[]).await)
+        .await
+}}
+
+async fn native(pool: &Pool) -> Result<()> {{
+    let client = pool.get().await?;
+    {function}(&client).await
+}}
+"#
+        );
+        assert_eq!(
+            file_violations(&patterns, Path::new("synthetic.rs"), &source),
+            [("raw".to_owned(), 2), ("raw_literal".to_owned(), 8)],
+            "{function}"
+        );
+    }
 }

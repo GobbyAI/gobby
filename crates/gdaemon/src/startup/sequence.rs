@@ -174,14 +174,21 @@ where
         progress,
         bootstrap_path: _,
     } = inputs;
-    if mode == RunnerMode::Rust
-        && let Err(error) = write_break_glass(prepare.home.clone()).await
-    {
-        tracing::warn!(
-            target: TARGET,
-            "gdaemon serve: could not create the break-glass credential: {error:#}"
-        );
-        return Ok(StartOutcome::Refused(BREAK_GLASS_UNAVAILABLE.to_owned()));
+    if mode == RunnerMode::Rust {
+        if let Err(error) = write_break_glass(prepare.home.clone()).await {
+            tracing::warn!(
+                target: TARGET,
+                "gdaemon serve: could not create the break-glass credential: {error:#}"
+            );
+            return Ok(StartOutcome::Refused(BREAK_GLASS_UNAVAILABLE.to_owned()));
+        }
+        if let Err(error) = create_signing_key(prepare.home.clone()).await {
+            tracing::warn!(
+                target: TARGET,
+                "gdaemon serve: could not create or check the capability signing key; agent tokens \
+                 are refused unless it can be read: {error:#}"
+            );
+        }
     }
     match form {
         StartForm::Worker => {
@@ -241,6 +248,15 @@ where
 async fn write_break_glass(home: PathBuf) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || gobby_core::break_glass::ensure_credential(&home))
         .await??;
+    Ok(())
+}
+
+/// Creates the capability signing key when the home has none, and checks that it reads.
+async fn create_signing_key(home: PathBuf) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        gobby_core::capability_signing_key::ensure_capability_signing_key(&home)
+    })
+    .await??;
     Ok(())
 }
 

@@ -33,6 +33,10 @@
 //! (`gobby_core::break_glass`), before every step above; a start that cannot write it is a sticky
 //! refusal. The Python mode writes none: its worker writes its own.
 //!
+//! Next, also under the Rust runner mode only, either form creates the capability signing key
+//! (`gobby_core::capability_signing_key`) when the home has none. A key that cannot be created or
+//! read is a warning, and agent tokens are refused until it can be read.
+//!
 //! In either form a decided refusal from `before_bind` is published before any listener serves,
 //! and only a full restart retries it.
 //!
