@@ -954,7 +954,7 @@ async fn only_row(hub: &Hub, name: &str) -> Result<(Uuid, String, Option<String>
 }
 
 #[tokio::test]
-async fn set_in_global_matches_mux1_signature() -> Result<()> {
+async fn set_in_stores_global_secrets() -> Result<()> {
     database_case(async |db| {
         let hub = Hub::new(db).await?;
         let global = Uuid::parse_str(GLOBAL_PROJECT_ID)?;

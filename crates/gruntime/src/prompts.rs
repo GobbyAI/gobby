@@ -94,12 +94,12 @@ fn opens_with_frontmatter(content: &str) -> bool {
             .any(|line| python_strip(line) == "---")
 }
 
-fn detail(status: StatusCode, message: &str) -> Response<Body> {
+pub(crate) fn detail(status: StatusCode, message: &str) -> Response<Body> {
     json_response(status, json!({ "detail": message }))
 }
 
 /// Logs the cause and answers Python's generic 500, never echoing the error.
-fn internal(action: &str, error: &Failure) -> Response<Body> {
+pub(crate) fn internal(action: &str, error: &Failure) -> Response<Body> {
     log::error!("gdaemon runtime: failed to {action}: {error}");
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
@@ -107,7 +107,7 @@ fn internal(action: &str, error: &Failure) -> Response<Body> {
 /// Percent-decodes a request path as the ASGI server does before routing: `%`
 /// and two ASCII hex digits become their byte, anything else stays (so `%+1`
 /// does), and invalid UTF-8 is replaced.
-fn percent_decode(raw: &str) -> String {
+pub(crate) fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -584,7 +584,7 @@ impl SaveRequest {
 /// Whether FastAPI reads the body as JSON: a `content-type` whose media type, read as
 /// `email.message` reads it (before any `;`, stripped, lowercased, exactly one `/`),
 /// is `application/json` or `application/*+json`. A header value's bytes are Latin-1.
-fn declares_json(headers: &HeaderMap) -> bool {
+pub(crate) fn declares_json(headers: &HeaderMap) -> bool {
     let Some(value) = headers.get(CONTENT_TYPE) else {
         return false;
     };

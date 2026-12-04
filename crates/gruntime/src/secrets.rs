@@ -18,7 +18,7 @@ use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::secret_write::SecretWriteError;
+use crate::secret_write::{self, SecretWriteError};
 
 const KEY_MATERIAL_ID: &str = "default";
 const KEK_FILENAME: &str = ".secret_kek";
@@ -148,16 +148,25 @@ impl SecretStore {
     }
 
     /// Stores `value` as the secret `name` of `project_id`, or as the global one for `None`.
-    /// Not implemented: every call is refused, and nothing is read or written.
+    /// Only the global scope is written yet: a project's secret is refused.
     pub async fn set_in(
         &self,
-        _name: &str,
-        _value: &str,
-        _category: &str,
-        _description: Option<&str>,
-        _project_id: Option<Uuid>,
+        name: &str,
+        value: &str,
+        category: &str,
+        description: Option<&str>,
+        project_id: Option<Uuid>,
     ) -> Result<(), SecretWriteError> {
-        Err(SecretWriteError::Store(SecretError::Unavailable))
+        if project_id.is_some() {
+            return Err(SecretWriteError::Invalid(
+                "Project-scoped secrets cannot be written yet".to_string(),
+            ));
+        }
+        self.pool
+            .transaction(None, async |tx| {
+                secret_write::set(tx, self, name, value, category, description).await
+            })
+            .await
     }
 
     /// The plaintext of a stored `encrypted_value`.

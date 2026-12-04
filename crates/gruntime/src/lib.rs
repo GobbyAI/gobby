@@ -11,6 +11,7 @@ pub mod json;
 mod prompt_variables;
 pub mod prompts;
 pub mod pystr;
+mod secret_routes;
 pub mod secret_write;
 pub mod secrets;
 pub mod validation;
@@ -62,32 +63,50 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     NativeRoute {
         method: Method::GET,
         path: "/api/config/prompts",
-        callers: PROMPT_CALLERS,
+        callers: OPERATOR_CALLERS,
         gate: None,
     },
     NativeRoute {
         method: Method::GET,
         path: "/api/config/prompts/{*path}",
-        callers: PROMPT_CALLERS,
+        callers: OPERATOR_CALLERS,
         gate: None,
     },
     NativeRoute {
         method: Method::PUT,
         path: "/api/config/prompts/{*path}",
-        callers: PROMPT_CALLERS,
+        callers: OPERATOR_CALLERS,
         gate: None,
     },
     NativeRoute {
         method: Method::DELETE,
         path: "/api/config/prompts/{*path}",
-        callers: PROMPT_CALLERS,
+        callers: OPERATOR_CALLERS,
         gate: None,
+    },
+    NativeRoute {
+        method: Method::GET,
+        path: "/api/config/secrets",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::POST,
+        path: "/api/config/secrets",
+        callers: OPERATOR_CALLERS,
+        gate: None,
+    },
+    NativeRoute {
+        method: Method::DELETE,
+        path: "/api/config/secrets/{name}",
+        callers: OPERATOR_CALLERS,
+        gate: Some(secret_routes::names_one_segment),
     },
 ];
 
-/// The prompt rows serve the operator: an API key or an unconfined browser session.
+/// The prompt and secret rows serve the operator: an API key or an unconfined browser session.
 /// Every other class, agents included, is forwarded to Python.
-const PROMPT_CALLERS: &[CallerClass] = &[CallerClass::ApiKey, CallerClass::Browser];
+const OPERATOR_CALLERS: &[CallerClass] = &[CallerClass::ApiKey, CallerClass::Browser];
 
 /// State shared by every native handler of the family.
 pub(crate) struct RuntimeState {
@@ -130,6 +149,9 @@ fn handler(row: &NativeRoute) -> MethodRouter<Arc<RuntimeState>> {
         (&Method::GET, "/api/config/prompts/{*path}") => on(filter, prompts::detail_route),
         (&Method::PUT, "/api/config/prompts/{*path}") => on(filter, prompts::save),
         (&Method::DELETE, "/api/config/prompts/{*path}") => on(filter, prompts::reset),
+        (&Method::GET, "/api/config/secrets") => on(filter, secret_routes::list),
+        (&Method::POST, "/api/config/secrets") => on(filter, secret_routes::save),
+        (_, "/api/config/secrets/{name}") => on(filter, secret_routes::delete),
         (method, other) => panic!("native route {method} {other} has no handler"),
     }
 }
