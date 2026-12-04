@@ -92,7 +92,7 @@ fn unavailable(detail: &str) -> Refused {
 }
 
 /// A database failure, with its SQLSTATE and without the statement's values.
-fn database(error: TransactionError) -> Refused {
+pub(crate) fn database(error: TransactionError) -> Refused {
     let state = match &error {
         TransactionError::Server(source) => source.code().map(|code| code.code().to_owned()),
         _ => None,

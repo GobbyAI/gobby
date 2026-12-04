@@ -8,6 +8,7 @@ pub mod migration;
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod migration_publish;
 pub mod node_admission;
+pub mod projects;
 mod scope;
 pub mod services;
 pub mod user_document;
@@ -36,6 +37,7 @@ static CLAIMS: LazyLock<Vec<RouteClaim>> = LazyLock::new(|| {
         admission_endpoint::CLAIMS,
         user_document::CLAIMS,
         attachments::CLAIMS,
+        projects::CLAIMS,
     ]
     .concat()
 });
@@ -43,8 +45,8 @@ static CLAIMS: LazyLock<Vec<RouteClaim>> = LazyLock::new(|| {
 /// The Projects family and the service state its start hook builds.
 ///
 /// It claims the node-admission row, which sits outside the family's prefixes, the
-/// USER.md rows, and the attachment rows. Every other request under its prefixes is proxied
-/// unchanged whatever its backend. Its default backend is Proxy, under
+/// USER.md rows, the attachment rows, and the project read rows. Every other request under its
+/// prefixes is proxied unchanged whatever its backend. Its default backend is Proxy, under
 /// which no row is consulted. Its browser scope governs only claimed requests, so the scope
 /// changes no other traffic.
 pub struct ProjectsFamily {
@@ -110,6 +112,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
             let path = request.uri().path();
             if path.starts_with(attachments::PATH) {
                 return attachments::serve(self.services(), request).await;
+            }
+            if path == projects::FILES_PATH || path.starts_with(projects::PATH) {
+                return projects::serve(self.services(), request).await;
             }
             Err(match path {
                 user_document::PATH => user_document::serve(self.services(), request).await,

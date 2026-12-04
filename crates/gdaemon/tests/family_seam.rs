@@ -1279,8 +1279,9 @@ fn activation_plan_excludes_surfaces() {
     );
 }
 
-/// The paths under each Projects prefix the forwarding and composition tests use.
-const PROJECT_PATHS: [&str; 3] = ["/api/projects/p1", "/api/files/x", "/api/chat/attachments"];
+/// Paths under the Projects prefixes whose GET no row claims. A row claims every GET at and
+/// below `/api/projects`, so that prefix has none.
+const PROJECT_PATHS: [&str; 2] = ["/api/files/x", "/api/chat/attachments"];
 
 fn family_names(families: &[&'static dyn RouteFamily<FrontDoorState>]) -> Vec<&'static str> {
     families.iter().map(|family| family.name()).collect()
