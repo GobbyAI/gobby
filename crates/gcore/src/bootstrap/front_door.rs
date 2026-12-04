@@ -153,7 +153,7 @@ pub(super) fn yaml_bool(value: &serde_yaml::Value) -> Option<bool> {
     if let Some(flag) = value.as_bool() {
         return Some(flag);
     }
-    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+    match python_strip(value.as_str()?).to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" => Some(true),
         "false" | "no" | "off" => Some(false),
         _ => None,
