@@ -2564,6 +2564,7 @@ dependencies = [
  "gobby-runtime",
  "gobby-terminals",
  "gobby-test-support",
+ "gobby-workflows",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
@@ -2787,6 +2788,7 @@ dependencies = [
 name = "gobby-workflows"
 version = "0.5.0"
 dependencies = [
+ "axum",
  "fancy-regex",
  "gobby-assets",
  "gobby-core",

@@ -675,6 +675,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "admin_lifecycle",
             "health",
             "projects",
+            "rules",
             "startup_progress",
             "terminal_ws"
         ]
@@ -789,6 +790,7 @@ fn families_list_holds_no_surface() {
             "admin_lifecycle",
             "health",
             "projects",
+            "rules",
             "startup_progress",
             "terminal_ws"
         ]
@@ -1281,6 +1283,7 @@ fn activation_plan_excludes_surfaces() {
             "admin_lifecycle",
             "health",
             "projects",
+            "rules",
             "startup_progress",
             "terminal_ws"
         ],
@@ -1321,6 +1324,7 @@ async fn composition_preserves_startup() {
             "admin_lifecycle",
             "health",
             "projects",
+            "rules",
             "startup_progress",
             "terminal_ws"
         ],
@@ -1346,6 +1350,7 @@ async fn composition_preserves_startup() {
                 "admin_lifecycle",
                 "health",
                 "projects",
+                "rules",
                 "startup_progress",
                 "terminal_ws",
                 "runtime"

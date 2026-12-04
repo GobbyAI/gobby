@@ -2,3 +2,6 @@
 
 pub mod definitions;
 pub mod event;
+pub mod family;
+
+pub use family::RULES;

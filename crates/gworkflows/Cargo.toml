@@ -12,11 +12,12 @@ description = "Workspace-private rule definitions and rule engine for gdaemon"
 workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false }
 # Exact pin: attestation value_pattern falls back to it (coordinator ruling, RULE-1A commit 2).
 fancy-regex = "=0.11.0"
 regex = "1"
 serde_json = "1"
-gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool"] }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
 uuid = "1"
 tracing = "0.1.44"
 time = "0.3"

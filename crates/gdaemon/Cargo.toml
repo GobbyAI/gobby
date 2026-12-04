@@ -36,6 +36,7 @@ postgres = "0.19"
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
 gobby-terminals = { path = "../gterminals" }
+gobby-workflows = { path = "../gworkflows" }
 http-body-util = "0.1"
 hmac = "0.12"
 hyper = { version = "1", features = ["client", "http1", "server"] }
