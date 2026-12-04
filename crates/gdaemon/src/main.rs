@@ -70,7 +70,25 @@ enum SchemaCommand {
     },
 }
 
+/// The identity of the pane a daemon was started from, and that pane's agent token. They name one
+/// terminal, so no child of the daemon may inherit them. The worker removes the same pane names
+/// (`IDENTITY_ENV_VARS`, `src/gobby/agents/constants.py`).
+const INHERITED_IDENTITY: [&str; 8] = [
+    "GOBBY_TERMINAL_ID",
+    "GOBBY_NODE_ID",
+    "GOBBY_NODE_REF",
+    "GOBBY_WORKSPACE_ID",
+    "GOBBY_TAB_ID",
+    "GOBBY_PANE_ID",
+    "GOBBY_PANE_REF",
+    gobby_core::local_token::AGENT_API_TOKEN_ENV,
+];
+
 fn main() -> Result<()> {
+    for name in INHERITED_IDENTITY {
+        // SAFETY: this is the first statement of `main`, so no other thread reads the environment.
+        unsafe { std::env::remove_var(name) };
+    }
     // Before any thread exists: the local offset read is refused once others run.
     logging::install_pre_config();
     logging::capture_local_offset();
