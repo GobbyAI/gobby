@@ -41,7 +41,7 @@ async fn run_timed<T>(
 ) -> (Ended, T) {
     let lifetime = async {
         let exit = supervisor.run(life.shutdown.subscribe()).await;
-        life.exited.store(true, Ordering::SeqCst);
+        life.exited.get_or_init(std::time::Instant::now);
         Ended {
             exit,
             at: Instant::now(),

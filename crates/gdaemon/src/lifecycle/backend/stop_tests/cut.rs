@@ -648,7 +648,9 @@ mod detach {
                     .await
                     .expect("the standby lease observer runs to its end");
                     let ended = wait_until(Duration::from_secs(5), || life.exited()).await;
-                    let ended_at = std::time::Instant::now();
+                    // The lifetime's own end, so the observer's last lease attempt, which
+                    // connects afresh, does not move it.
+                    let ended_at = life.exited_at().unwrap_or_else(std::time::Instant::now);
                     let runs = probe.runs();
                     // Only now does the held step go on.
                     probe.gate.open();
@@ -707,7 +709,8 @@ mod detach {
         assert!(seen.ended, "the lifetime ended: {:?}", seen.exit);
         assert!(
             seen.ended_at <= cut + MARGIN + TOLERANCE,
-            "the lifetime ended by the cut's T1 bound"
+            "the lifetime ended by the cut's T1 bound: took {:?} past the cut",
+            seen.ended_at.saturating_duration_since(cut)
         );
     }
 
