@@ -37,8 +37,8 @@ use tokio::sync::Notify;
 
 const UPLOAD: &str = "/api/chat/attachments";
 const LIMITS: &str = "/api/chat/attachments/limits";
-const PROJECT: &str = "cf857580-e62a-548b-bfef-90be1a5fc6fc";
-const MACHINE: &str = "be158faf-4266-40d5-91fd-75e7167f2bd8";
+pub(super) const PROJECT: &str = "cf857580-e62a-548b-bfef-90be1a5fc6fc";
+pub(super) const MACHINE: &str = "be158faf-4266-40d5-91fd-75e7167f2bd8";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
 const BOUNDARY: &str = "proj2-upload-boundary";
 const CONTENT_TYPE: &str = "multipart/form-data; boundary=proj2-upload-boundary";
@@ -68,14 +68,14 @@ impl FilesOwner for SocketOwner {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _directory: TempDir,
     home: PathBuf,
-    files: PathBuf,
+    pub(super) files: PathBuf,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().canonicalize().unwrap();
         let files = home.join("files");
@@ -88,7 +88,7 @@ impl Fixture {
         }
     }
 
-    async fn start(
+    pub(super) async fn start(
         &self,
         owner: Option<SocketAddr>,
         epoch: ConfigEpoch,
@@ -128,7 +128,7 @@ impl Fixture {
     }
 }
 
-async fn database() -> Option<(RunDatabase, Arc<Pool>)> {
+pub(super) async fn database() -> Option<(RunDatabase, Arc<Pool>)> {
     let url = match database_url_for_tests() {
         Ok(url) => url,
         Err(DbUrlError::Unset) => {
@@ -180,7 +180,7 @@ async fn database() -> Option<(RunDatabase, Arc<Pool>)> {
     Some((database, pool))
 }
 
-fn configured_limits() -> ConfigEpoch {
+pub(super) fn configured_limits() -> ConfigEpoch {
     let values = json!({
         "chat.attachment_max_file_bytes": 16,
         "chat.attachment_max_files_per_message": 2,
@@ -192,7 +192,7 @@ fn configured_limits() -> ConfigEpoch {
     }
 }
 
-fn request(method: Method, path: &str, body: Body, caller: Caller) -> Request<Body> {
+pub(super) fn request(method: Method, path: &str, body: Body, caller: Caller) -> Request<Body> {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
@@ -202,7 +202,7 @@ fn request(method: Method, path: &str, body: Body, caller: Caller) -> Request<Bo
     request
 }
 
-fn confined_caller() -> Caller {
+pub(super) fn confined_caller() -> Caller {
     Caller::BrowserConfined(Confinement {
         user_id: MACHINE.into(),
         project_id: PROJECT.into(),
@@ -227,7 +227,7 @@ fn multipart(filename: &str, mime: &str, bytes: &[u8]) -> Vec<u8> {
     body
 }
 
-async fn json_response(response: Response<Body>) -> (StatusCode, Value) {
+pub(super) async fn json_response(response: Response<Body>) -> (StatusCode, Value) {
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, 16 * 1024).await.unwrap();
     (parts.status, serde_json::from_slice(&bytes).unwrap())

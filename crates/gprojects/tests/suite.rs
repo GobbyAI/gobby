@@ -4,6 +4,9 @@
 //! single integration test binary.
 
 #[cfg(unix)]
+#[path = "attachment_content_delete.rs"]
+mod attachment_content_delete;
+#[cfg(unix)]
 #[path = "attachment_upload.rs"]
 mod attachment_upload;
 #[path = "family.rs"]
