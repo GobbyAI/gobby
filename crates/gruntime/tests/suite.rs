@@ -29,6 +29,9 @@ mod grant;
 #[path = "handshake.rs"]
 mod handshake;
 
+#[path = "preview.rs"]
+mod preview;
+
 #[path = "prompts.rs"]
 mod prompts;
 
