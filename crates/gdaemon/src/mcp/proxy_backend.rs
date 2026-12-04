@@ -17,14 +17,15 @@ use axum::http::request::Parts;
 use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
-use super::authority::DispatchedPair;
+use super::authority::{AuthorizedScope, DispatchedPair};
 use super::call_tool::failure;
 use super::compat_client::{
-    CallReply, CallReq, CompatClient, CompatError, DecidedPair, PreparedTicket,
+    CallReply, CallReq, CompatClient, CompatError, DecidedPair, PreparedTicket, REQUEST_MAX_BYTES,
 };
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall, PostDispatch, PreDispatch};
 use super::preflight::Served;
+use super::rest_shapes;
 
 /// The argument keys the endpoint may add to a decided call: its schema injection.
 const INJECTED: [&str; 2] = ["session_id", "project_id"];
@@ -49,6 +50,18 @@ pub struct ProxyCall<'a> {
     pub project_ref: Option<&'a str>,
     /// The tool timeout the client guard applies, in seconds.
     pub timeout: Option<f64>,
+    /// The surface the call arrived on.
+    pub surface: Surface<'a>,
+}
+
+/// The surface a Proxy call arrived on.
+#[derive(Debug, Clone, Copy)]
+pub enum Surface<'a> {
+    /// `/mcp`: the call carries the caller's own session and project references.
+    Mcp,
+    /// A REST route: the call carries the route's body, and is sent undecided when no
+    /// policy pass ran.
+    Rest { body: &'a Value, cli_internal: bool },
 }
 
 /// What the backend made of one call.
@@ -85,42 +98,84 @@ impl ProxyBackend {
         &self.policy
     }
 
-    /// Sends `call` to the endpoint once, when its decision carries a ticket.
+    /// The endpoint client the backend sends through.
+    pub fn client(&self) -> &CompatClient {
+        &self.client
+    }
+
+    /// Sends `call` to the endpoint once, when its decision carries a ticket, or undecided
+    /// when it arrived on a REST route and no policy pass ran.
     pub async fn call(&self, call: ProxyCall<'_>) -> Result<Proxied, CompatError> {
-        let stamp = call.context.policy_stamp.get();
-        let (Some(ticket), Some(scope)) = (
-            stamp.and_then(|stamp| stamp.ticket.clone()),
-            call.context.authorized_scope.get(),
-        ) else {
-            let unresolved = stamp.and_then(|stamp| stamp.unresolved.clone());
-            return Ok(Proxied::Answered(
-                unresolved.unwrap_or_else(|| failure("policy evaluation refused")),
-            ));
-        };
-        let request = CallReq {
-            surface: "mcp".to_owned(),
-            server_name: call.call.server.clone(),
-            tool_name: call.call.tool.clone(),
-            arguments: Value::Object(call.call.arguments.clone()),
-            body: None,
-            session_id: Some(call.session_ref.to_owned()),
-            project_id: call.project_ref.map(str::to_owned),
-            decided: Some(DecidedPair {
-                session_id: scope.session_id().map(str::to_owned),
-                project_id: scope.project_id().map(str::to_owned),
-            }),
-            prepared: Some(PreparedTicket { ticket }),
-            timeout: call.timeout,
-            cli_internal: false,
-        };
+        match request(&call) {
+            Ok(request) => self.send(call, request).await,
+            Err(answer) => Ok(Proxied::Answered(answer)),
+        }
+    }
+
+    /// Sends `request`, built for `call`, to the endpoint once.
+    async fn send(&self, call: ProxyCall<'_>, request: CallReq) -> Result<Proxied, CompatError> {
         let mut reply = self.client.call(call.inbound, request).await?;
         let body = std::mem::take(&mut reply.reply);
-        read_reply(call.call, body, reply)
+        let strip_nulls = matches!(call.surface, Surface::Mcp);
+        read_reply(call.call, body, reply, strip_nulls)
     }
 }
 
-/// What the endpoint's `reply` to `call` answers.
-fn read_reply(call: &CanonicalCall, body: Value, held: CallReply) -> Result<Proxied, CompatError> {
+/// The endpoint request for `call`, or what answers it when its decision carries no ticket.
+fn request(call: &ProxyCall<'_>) -> Result<CallReq, Value> {
+    let stamp = call.context.policy_stamp.get();
+    let (surface, body, cli_internal, session_id, project_id) = match call.surface {
+        Surface::Mcp => (
+            "mcp",
+            None,
+            false,
+            Some(call.session_ref.to_owned()),
+            call.project_ref.map(str::to_owned),
+        ),
+        Surface::Rest { body, cli_internal } => {
+            ("rest", Some(body.clone()), cli_internal, None, None)
+        }
+    };
+    let (decided, prepared) = match (stamp, call.surface) {
+        (None, Surface::Rest { .. }) => (None, None),
+        _ => {
+            let (Some(ticket), Some(scope)) = (
+                stamp.and_then(|stamp| stamp.ticket.clone()),
+                call.context.authorized_scope.get(),
+            ) else {
+                let unresolved = stamp.and_then(|stamp| stamp.unresolved.clone());
+                return Err(unresolved.unwrap_or_else(|| failure("policy evaluation refused")));
+            };
+            let decided = DecidedPair {
+                session_id: scope.session_id().map(str::to_owned),
+                project_id: scope.project_id().map(str::to_owned),
+            };
+            (Some(decided), Some(PreparedTicket { ticket }))
+        }
+    };
+    Ok(CallReq {
+        surface: surface.to_owned(),
+        server_name: call.call.server.clone(),
+        tool_name: call.call.tool.clone(),
+        arguments: Value::Object(call.call.arguments.clone()),
+        body,
+        session_id,
+        project_id,
+        decided,
+        prepared,
+        timeout: call.timeout,
+        cli_internal,
+    })
+}
+
+/// What the endpoint's `reply` to `call` answers. An MCP tool result keeps its null fields
+/// on REST, where Python's route serializes the model with them, and loses them on `/mcp`.
+fn read_reply(
+    call: &CanonicalCall,
+    body: Value,
+    held: CallReply,
+    strip_nulls: bool,
+) -> Result<Proxied, CompatError> {
     let Value::Object(mut body) = body else {
         return Err(CompatError::Decode);
     };
@@ -142,7 +197,10 @@ fn read_reply(call: &CanonicalCall, body: Value, held: CallReply) -> Result<Prox
     }
     let tool_result = body.get("result_type").and_then(Value::as_str) == Some("call_tool_result");
     let mut result = body.remove("result").ok_or(CompatError::Decode)?;
-    if tool_result && let Value::Object(map) = &mut result {
+    if tool_result
+        && strip_nulls
+        && let Value::Object(map) = &mut result
+    {
         map.retain(|_, value| !value.is_null());
     }
     if !dispatched {
@@ -307,11 +365,275 @@ pub(super) async fn dispatch_mcp<E>(
             let standing = completed.get("content").is_some_and(Value::is_array)
                 && completed.get("error_code").is_none();
             if tool_result && standing {
-                McpAnswer::ToolResult(completed)
+                McpAnswer::ToolResult(legacy_tool_result(completed))
             } else {
                 McpAnswer::Shaped(completed)
             }
         }
         Err(error) => McpAnswer::Shaped(error_answer(call, &error)),
     })
+}
+
+/// The intercepted MCP versions use the SDK's legacy tool-result model. Its typed fields omit
+/// nulls, while the dictionaries carried in `structuredContent` and `_meta` remain opaque.
+pub(super) fn legacy_tool_result(mut result: Value) -> Value {
+    let Some(result_fields) = result.as_object_mut() else {
+        return result;
+    };
+    result_fields.retain(|name, value| {
+        matches!(
+            name.as_str(),
+            "content" | "isError" | "structuredContent" | "_meta"
+        ) && !value.is_null()
+    });
+    if let Some(blocks) = result_fields
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+    {
+        for block in blocks.iter_mut().filter_map(Value::as_object_mut) {
+            block.retain(|_, value| !value.is_null());
+            omit_model_nulls(block.get_mut("annotations"));
+            match block.get("type").and_then(Value::as_str) {
+                Some("resource") => omit_model_nulls(block.get_mut("resource")),
+                Some("resource_link") => {
+                    if let Some(icons) = block.get_mut("icons").and_then(Value::as_array_mut) {
+                        for icon in icons {
+                            omit_model_nulls(Some(icon));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+fn omit_model_nulls(value: Option<&mut Value>) {
+    if let Some(fields) = value.and_then(Value::as_object_mut) {
+        fields.retain(|_, value| !value.is_null());
+    }
+}
+
+/// One Proxy dispatch on a REST route.
+pub(super) struct RestLeg<'a> {
+    pub(super) proxy: ProxyCall<'a>,
+    pub(super) caller: &'a CanonicalCall,
+    pub(super) served: Served,
+    /// Whether the policy pass ran, so the after phase runs.
+    pub(super) enforce: bool,
+    pub(super) offload: bool,
+    pub(super) intent: Option<&'a str>,
+}
+
+/// Dispatches `leg` through `backend` and completes a dispatched result through `hook`.
+/// A call sent with no policy pass has no authorized scope yet: its scope is its authority
+/// with the pair the endpoint dispatched in, so completion stores a result there.
+pub(super) async fn dispatch_rest(
+    backend: &ProxyBackend,
+    hook: &dyn PostDispatch,
+    leg: RestLeg<'_>,
+) -> RestAnswer {
+    let (context, call) = (leg.proxy.context, leg.proxy.call);
+    let cli_internal = matches!(
+        leg.proxy.surface,
+        Surface::Rest {
+            cli_internal: true,
+            ..
+        }
+    );
+    let request = match request(&leg.proxy) {
+        Ok(request) => request,
+        Err(answer) => return RestAnswer::answered(answer),
+    };
+    // The decided request is checked against the outbound bound itself, so a decision that
+    // grew it past the bound sends nothing and runs no after phase.
+    let encoded = serde_json::to_string(&request).unwrap_or_default();
+    if encoded.len() > REQUEST_MAX_BYTES {
+        return RestAnswer {
+            result: rest_shapes::request_too_large(
+                &call.server,
+                &call.tool,
+                encoded.chars().count(),
+            ),
+            form: RestForm::RequestTooLarge,
+        };
+    }
+    drop(encoded);
+    let dispatched = match backend.send(leg.proxy, request).await {
+        Ok(Proxied::Answered(answer)) => return RestAnswer::answered(answer),
+        Ok(Proxied::Dispatched(dispatched)) => *dispatched,
+        // An endpoint that failed unexpectedly is the route's own unexpected error.
+        Err(CompatError::Status(status, _)) if status >= 500 => {
+            return RestAnswer {
+                result: Value::Null,
+                form: RestForm::InternalError,
+            };
+        }
+        Err(error) => return RestAnswer::plain(error_answer(call, &error)),
+    };
+    let Dispatched {
+        fin,
+        result,
+        session_id,
+        project_id,
+        tool_result,
+        reply,
+    } = dispatched;
+    if context.authorized_scope.get().is_none()
+        && let Some(authority) = context.effect_authority.clone()
+    {
+        let scope = AuthorizedScope::new(
+            authority,
+            session_id.clone(),
+            project_id.clone(),
+            project_id.clone(),
+        );
+        // The context is this call's own, so the scope is unset until this one write.
+        let _ = context.authorized_scope.set(scope);
+    }
+    let finish = Finish {
+        served: leg.served,
+        context,
+        caller: leg.caller,
+        fin: &fin,
+        dispatched_pair: DispatchedPair {
+            session_id: session_id.as_deref(),
+            project_id: project_id.as_deref(),
+        },
+        enforce: leg.enforce,
+        offload: leg.offload,
+        cli_internal,
+        intent: leg.intent,
+        form: if tool_result {
+            ResultForm::CallToolResult
+        } else {
+            ResultForm::Plain
+        },
+    };
+    let completed = completion::finish(hook, finish, result).await;
+    drop(reply);
+    // Completion may replace a tool result with an envelope or a failure, which is no
+    // longer a tool result.
+    let standing = completed.get("content").is_some_and(Value::is_array)
+        && completed.get("error_code").is_none();
+    RestAnswer {
+        result: completed,
+        form: if tool_result && standing {
+            RestForm::ToolResult
+        } else {
+            RestForm::Plain
+        },
+    }
+}
+
+/// What a REST call answered: its result, and how the route shapes it.
+#[derive(Debug)]
+pub struct RestAnswer {
+    pub result: Value,
+    pub form: RestForm,
+}
+
+/// How a REST route shapes a call's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestForm {
+    /// A result that is not an MCP tool result.
+    Plain,
+    /// An MCP tool result.
+    ToolResult,
+    /// The too-large answer to a request over the outbound bound, answered as it stands.
+    RequestTooLarge,
+    /// What the endpoint or the op answered for a call that was not dispatched.
+    Answered,
+    /// An unexpected endpoint failure.
+    InternalError,
+}
+
+impl RestAnswer {
+    /// A result that is not an MCP tool result.
+    pub fn plain(result: Value) -> Self {
+        Self {
+            result,
+            form: RestForm::Plain,
+        }
+    }
+
+    /// The answer to a Proxy call the endpoint or the op answered without a dispatch.
+    fn answered(result: Value) -> Self {
+        Self {
+            result,
+            form: RestForm::Answered,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_tool_result_omits_nulls_from_nested_models() {
+        let answer = legacy_tool_result(json!({
+            "content": [
+                {"type": "text", "text": "fixture", "annotations": null, "_meta": null},
+                {"type": "resource", "annotations": {"priority": 0.5, "audience": null},
+                 "resource": {"uri": "fixture:///file", "text": "fixture", "mimeType": null}},
+            ],
+            "isError": false,
+        }));
+        assert_eq!(
+            answer,
+            json!({
+                "content": [
+                    {"type": "text", "text": "fixture"},
+                    {"type": "resource", "annotations": {"priority": 0.5},
+                     "resource": {"uri": "fixture:///file", "text": "fixture"}},
+                ],
+                "isError": false,
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_tool_result_preserves_nulls_in_opaque_dictionaries() {
+        let answer = json!({
+            "content": [{"type": "text", "text": "fixture", "_meta": {"state": null}}],
+            "structuredContent": {"state": null, "nested": {"state": null}},
+            "_meta": {"state": null},
+        });
+        assert_eq!(legacy_tool_result(answer.clone()), answer);
+    }
+
+    #[test]
+    fn legacy_tool_result_omits_the_modern_result_type() {
+        assert_eq!(
+            legacy_tool_result(json!({"content": [], "resultType": "complete"})),
+            json!({"content": []})
+        );
+    }
+
+    #[test]
+    fn legacy_tool_result_omits_nulls_from_resource_link_icons() {
+        let answer = legacy_tool_result(json!({
+            "content": [{
+                "type": "resource_link", "name": "fixture", "uri": "fixture:///resource",
+                "icons": [
+                    {"src": "fixture:///i", "mimeType": null, "sizes": null, "theme": null},
+                    {"src": "fixture:///j", "mimeType": "image/png", "sizes": ["any"], "theme": "dark"},
+                ],
+            }],
+        }));
+        assert_eq!(
+            answer,
+            json!({
+                "content": [{
+                    "type": "resource_link", "name": "fixture", "uri": "fixture:///resource",
+                    "icons": [
+                        {"src": "fixture:///i"},
+                        {"src": "fixture:///j", "mimeType": "image/png", "sizes": ["any"], "theme": "dark"},
+                    ],
+                }],
+            }),
+        );
+    }
 }
