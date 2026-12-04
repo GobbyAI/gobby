@@ -414,7 +414,7 @@ async def run_gobby(
     from gobby.cli.utils import get_gobby_home
     from gobby.config.bootstrap import load_bootstrap, node_daemon_refusal, resolve_bootstrap_path
     from gobby.deployment import deployment_token
-    from gobby.runner_backend import supervisor_fd, watch_supervisor
+    from gobby.runner_backend import read_supervisor_pipe, supervisor_fd, watch_supervisor
     from gobby.runner_pid_file import SupervisedPidOwnership, claim_pid_file, probe_daemon_lock
     from gobby.runtime_grants.lease_view import RuntimeLeaseView
     from gobby.start_refusal import StartRefusal
@@ -470,6 +470,9 @@ async def run_gobby(
             await asyncio.to_thread(ensure_break_glass_credential, credential_home)
         except Exception:
             logger.warning("Could not create break-glass credential", exc_info=True)
+        # Only for the write token, which the native WebSocket bind proves. The pipe's end stops
+        # nothing here: gdaemon stops a worker through its channel and writes the stop markers.
+        token_reader = asyncio.create_task(read_supervisor_pipe(), name="supervisor-token")
         try:
             await asyncio.to_thread(worker_lease.bind)
             # The worker's HTTP startup refuses to run until this has published a record.
@@ -486,6 +489,9 @@ async def run_gobby(
             raise SystemExit(1) from None
         finally:
             worker_lease.release()
+            token_reader.cancel()
+            with suppress(asyncio.CancelledError):
+                await token_reader
         return
     if ownership_resolution is None:
         if supervisor_fd() is not None:

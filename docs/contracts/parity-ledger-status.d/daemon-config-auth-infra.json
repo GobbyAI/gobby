@@ -445,15 +445,15 @@
   },
   "HTTP POST /api/admin/lease/handoff": {
     "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/admin/_lease.py::register_lease_routes.<locals>.handoff (line 35)`; blocked on native Rust handler for `HTTP POST /api/admin/lease/handoff`. Owner: #21568 Remaining route families."
+    "note": "Native in Rust mode, the default: `crates/gdaemon/src/admin_lifecycle/handlers.rs` (`lease_handoff`). Its blocker counts are hub reads, and it asks the Python worker nothing itself. Python `src/gobby/servers/routes/admin/_lease.py::register_lease_routes.<locals>.handoff (line 35)` serves the row in Python mode only. Owner: #21568 Remaining route families."
   },
   "HTTP POST /api/admin/restart": {
     "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.restart (line 173)`; blocked on native Rust handler for `HTTP POST /api/admin/restart`. Owner: #21568 Remaining route families."
+    "note": "Native in Rust mode, the default: `crates/gdaemon/src/admin_lifecycle/handlers.rs` (`restart`). It still asks the Python worker for managed activation, the protected cron runs and the start proof. Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.restart (line 173)` serves the row in Python mode only. Owner: #21568 Remaining route families."
   },
   "HTTP POST /api/admin/shutdown": {
     "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.shutdown (line 90)`; blocked on native Rust handler for `HTTP POST /api/admin/shutdown`. Owner: #21568 Remaining route families."
+    "note": "Native in Rust mode, the default: `crates/gdaemon/src/admin_lifecycle/handlers.rs` (`shutdown`). It still asks the Python worker for the protected cron runs, and for managed activation when a `restart_supervisor` request carries an agent bearer. Python `src/gobby/servers/routes/admin/_lifecycle.py::register_lifecycle_routes.<locals>.shutdown (line 90)` serves the row in Python mode only. Owner: #21568 Remaining route families."
   },
   "HTTP POST /api/admin/test/register-agent": {
     "status": "proxied",

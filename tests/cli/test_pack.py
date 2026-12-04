@@ -6,10 +6,12 @@ import importlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 from unittest.mock import MagicMock, call, patch
 
 import click
@@ -278,6 +280,23 @@ class TestPackCommand:
         assert result.exception is primary_error
         start_daemon.assert_called_once_with()
         assert "Warning: Failed to restart Docker services: docker restart failed" in result.output
+
+    def test_pack_reports_both_restart_failures_after_a_good_archive(
+        self, pack_env: PackEnv, services: ServiceCalls, tmp_path: Path, runner: CliRunner
+    ) -> None:
+        services.start_docker.side_effect = click.ClickException("docker restart failed")
+        services.start_daemon.side_effect = click.ClickException("daemon restart failed")
+
+        with (
+            patch("gobby.cli.pack._docker_available", return_value=True),
+            patch("gobby.cli.pack._volume_exists", return_value=True),
+            patch("gobby.cli.pack._do_pack"),
+        ):
+            result = runner.invoke(pack, [str(tmp_path / "out.tar.gz")])
+
+        assert result.exit_code == 1
+        assert "Error: docker restart failed" in result.stderr
+        assert "Warning: Failed to restart daemon: daemon restart failed" in result.stderr
 
 
 class TestUnpackCommand:
@@ -961,6 +980,36 @@ class TestDirtyBundledContentBeforeStopping:
         services.start_daemon.assert_called_once()
 
 
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("command", ["pack", "unpack"])
+def test_a_spawned_caller_is_refused_before_the_stop_when_no_service_restarts_the_daemon(
+    pack_env: PackEnv,
+    services: ServiceCalls,
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    installed: bool,
+) -> None:
+    monkeypatch.setenv("GOBBY_AGENT_RUN_ID", "run-1")
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": installed}
+    )
+    monkeypatch.setattr(pack_module, "_do_pack", MagicMock())
+    archive = _unpack_archive(tmp_path, {"gobby/notes.txt": b"note"})
+
+    if command == "pack":
+        result = runner.invoke(pack, [str(tmp_path / "out.tar.gz")])
+    else:
+        result = runner.invoke(unpack, [str(archive), "--force"])
+
+    assert (result.exit_code == 0) is installed, result.output
+    assert services.stop_daemon.called is installed
+    assert services.start_daemon.called is installed
+    assert ("spawned agents may not stop or start the daemon" in result.output) is not installed
+    assert ("The running daemon was left alone." in result.output) is not installed
+
+
 def _unpack_archive(tmp_path: Path, members: dict[str, bytes]) -> Path:
     archive = tmp_path / "unpack.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
@@ -1269,3 +1318,36 @@ def test_unpack_restore_identity_refuses_key_without_archived_machine_id(
     services.stop_docker.assert_not_called()
     assert bootstrap.read_bytes() == before
     assert (pack_env.home / "machine_id").read_text() == _DESTINATION_MACHINE_ID
+
+
+@pytest.mark.parametrize("exit_code", [0, 3])
+def test_a_restart_without_a_service_runs_gobby_start_and_raises_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exit_code: int
+) -> None:
+    stub = tmp_path / "python"
+    stub.write_text(f"#!/bin/sh\nexit {exit_code}\n")
+    stub.chmod(0o755)
+    spawned: list[subprocess.Popen[Any]] = []
+
+    class _RecordedPopen(subprocess.Popen[Any]):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            spawned.append(self)
+
+    monkeypatch.setattr(sys, "executable", str(stub))
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": False}
+    )
+
+    failure = ""
+    try:
+        pack_module._start_daemon()
+    except click.ClickException as error:
+        failure = error.message
+
+    for process in spawned:
+        process.wait()
+    assert [process.args for process in spawned] == [[str(stub), "-m", "gobby.cli", "start"]]
+    assert ("exited with code 3" in failure) is (exit_code == 3)
+    assert ("Run `gobby start`" in failure) is (exit_code == 3)
