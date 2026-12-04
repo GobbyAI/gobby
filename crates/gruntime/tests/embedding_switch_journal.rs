@@ -1,17 +1,19 @@
-#![cfg(feature = "postgres-pool")]
-
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
 use gobby_core::{
     config::EmbeddingConfig,
     embedding_generation::{
-        CapturedEmbeddingConfig, CollectionNameResolver, EmbeddingGenerationError as Error,
+        CapturedEmbeddingConfig, CollectionNameResolver, EmbeddingGenerationError,
         EmbeddingGenerationSnapshot, EmbeddingGenerationState, ProjectionSourceKind, SwitchJournal,
         SwitchPhase, serving_binding,
     },
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     schema::SchemaRunner,
+};
+use gobby_runtime::{
+    embedding_switch::{EmbeddingSwitchError as Error, EmbeddingSwitchJournal},
+    secrets::SecretStore,
 };
 use gobby_test_support::{
     database::start_run_database,
@@ -97,7 +99,13 @@ fn python_journal(dsn: &str, operation: &str, input: &Value) -> Value {
 }
 
 fn with_journal(
-    test: impl FnOnce(&str, &Arc<Pool>, &EmbeddingGenerationState, &tokio::runtime::Runtime),
+    test: impl FnOnce(
+        &str,
+        &Arc<Pool>,
+        &EmbeddingGenerationState,
+        &EmbeddingSwitchJournal<'_>,
+        &tokio::runtime::Runtime,
+    ),
 ) {
     let url = match database_url_for_tests() {
         Ok(url) => url,
@@ -127,7 +135,10 @@ fn with_journal(
         .unwrap(),
     );
     let state = EmbeddingGenerationState::new(Arc::clone(&pool));
-    test(run.url(), &pool, &state, &runtime);
+    let home = tempfile::tempdir().expect("isolated secret store home");
+    let secrets = SecretStore::new(Arc::clone(&pool), home.path().to_path_buf());
+    let writer = EmbeddingSwitchJournal::new(&pool, &secrets);
+    test(run.url(), &pool, &state, &writer, &runtime);
 }
 
 fn legacy_journal(phase: &str) -> Value {
@@ -182,7 +193,7 @@ fn assert_restricted_lifecycle_row(client: &mut postgres::Client, key: &str) {
 
 #[test]
 fn journal_interoperates_with_python() {
-    with_journal(|dsn, pool, state, runtime| {
+    with_journal(|dsn, pool, _state, writer, runtime| {
         let stored = python_journal(dsn, "seed", &legacy_journal("staging"));
         let before = runtime
             .block_on(EmbeddingGenerationSnapshot::read(pool))
@@ -204,7 +215,7 @@ fn journal_interoperates_with_python() {
             .unwrap();
 
         let revision = runtime
-            .block_on(state.compare_and_set_switch_journal(
+            .block_on(writer.compare_and_set_switch_journal(
                 before.revision,
                 Some(RUN_ID),
                 Some(&journal),
@@ -230,7 +241,7 @@ fn journal_interoperates_with_python() {
             (revision, None),
         ] {
             assert!(matches!(
-                runtime.block_on(state.compare_and_set_switch_journal(
+                runtime.block_on(writer.compare_and_set_switch_journal(
                     expected_revision,
                     expected_run,
                     None
@@ -240,7 +251,7 @@ fn journal_interoperates_with_python() {
         }
         assert_eq!(
             runtime
-                .block_on(state.compare_and_set_switch_journal(
+                .block_on(writer.compare_and_set_switch_journal(
                     revision,
                     Some(RUN_ID),
                     Some(&journal)
@@ -251,26 +262,55 @@ fn journal_interoperates_with_python() {
         assert!(pending_config_notifications(&mut listener).is_empty());
         journal.phase = SwitchPhase::Aborted;
         let aborted = runtime
-            .block_on(state.compare_and_set_switch_journal(revision, Some(RUN_ID), Some(&journal)))
+            .block_on(writer.compare_and_set_switch_journal(revision, Some(RUN_ID), Some(&journal)))
             .unwrap();
         assert_eq!(
             python_journal(dsn, "read", &Value::Null)["phase"],
             "aborted"
         );
         assert!(matches!(
-            runtime.block_on(state.compare_and_set_switch_journal(aborted, None, Some(&journal))),
+            runtime.block_on(writer.compare_and_set_switch_journal(aborted, None, Some(&journal))),
             Err(Error::SwitchJournalConflict)
         ));
-        runtime
-            .block_on(state.compare_and_set_switch_journal(aborted, Some(RUN_ID), None))
+        let cleared = runtime
+            .block_on(writer.compare_and_set_switch_journal(aborted, Some(RUN_ID), None))
             .unwrap();
         assert!(python_journal(dsn, "read", &Value::Null).is_null());
+
+        journal.phase = SwitchPhase::Staging;
+        let mut malformed = journal.clone();
+        malformed.run_id = "unknown".into();
+        assert!(matches!(
+            runtime.block_on(writer.compare_and_set_switch_journal(
+                cleared,
+                None,
+                Some(&malformed)
+            )),
+            Err(Error::Generation(
+                EmbeddingGenerationError::InvalidSwitchJournal
+            ))
+        ));
+        let started = runtime
+            .block_on(writer.compare_and_set_switch_journal(cleared, None, Some(&journal)))
+            .expect("start a native switch when there is no owner");
+        assert_eq!(started, cleared + 1);
+        let mut competing = journal.clone();
+        competing.run_id = "1024-other".into();
+        assert!(matches!(
+            runtime.block_on(writer.compare_and_set_switch_journal(
+                started,
+                None,
+                Some(&competing)
+            )),
+            Err(Error::SwitchJournalConflict)
+        ));
+        assert_eq!(python_journal(dsn, "read", &Value::Null)["run_id"], RUN_ID);
     });
 }
 
 #[test]
 fn native_reader_uses_only_the_python_restricted_lifecycle_rows() {
-    with_journal(|dsn, pool, state, runtime| {
+    with_journal(|dsn, pool, state, _writer, runtime| {
         let stored = python_journal(dsn, "seed", &flipping_journal());
         let journal: SwitchJournal = serde_json::from_value(stored).unwrap();
         let mut admin = connect_readwrite_without_grant(dsn).unwrap();
@@ -339,7 +379,7 @@ fn native_reader_uses_only_the_python_restricted_lifecycle_rows() {
 
 #[test]
 fn completion_commits_five_keys_proof_and_gc_obligation_together() {
-    with_journal(|dsn, pool, state, runtime| {
+    with_journal(|dsn, pool, state, writer, runtime| {
         let mut admin = connect_readwrite_without_grant(dsn).unwrap();
         admin
             .batch_execute(
@@ -374,7 +414,7 @@ fn completion_commits_five_keys_proof_and_gc_obligation_together() {
             .unwrap();
         assert!(
             runtime
-                .block_on(state.complete_embedding_switch(before.revision, &journal))
+                .block_on(writer.complete_embedding_switch(before.revision, &journal))
                 .is_err()
         );
         let after_failure = runtime
@@ -398,7 +438,7 @@ fn completion_commits_five_keys_proof_and_gc_obligation_together() {
             .unwrap();
 
         let proof = runtime
-            .block_on(state.complete_embedding_switch(before.revision, &journal))
+            .block_on(writer.complete_embedding_switch(before.revision, &journal))
             .expect("valid completion");
         assert_restricted_lifecycle_row(&mut admin, JOURNAL_KEY);
         assert_restricted_lifecycle_row(&mut admin, PROOF_KEY);
@@ -434,7 +474,7 @@ fn completion_commits_five_keys_proof_and_gc_obligation_together() {
             "blocked"
         );
         assert!(matches!(
-            runtime.block_on(state.compare_and_set_switch_journal(
+            runtime.block_on(writer.compare_and_set_switch_journal(
                 after.revision,
                 None,
                 Some(&journal)
@@ -462,7 +502,7 @@ fn completion_commits_five_keys_proof_and_gc_obligation_together() {
             ["memories".to_owned(), format!("memories@{RUN_ID}")]
         );
         runtime
-            .block_on(state.compare_and_set_switch_journal(after.revision, Some(RUN_ID), None))
+            .block_on(writer.compare_and_set_switch_journal(after.revision, Some(RUN_ID), None))
             .unwrap();
         assert!(python_journal(dsn, "read", &Value::Null).is_null());
     });

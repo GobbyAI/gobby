@@ -1,8 +1,10 @@
 //! Shared serving binding and projection state for a managed embedding generation.
 
+mod journal;
 mod lease;
 mod ledger;
 mod managed;
+mod naming;
 mod seam;
 
 use std::collections::BTreeMap;
@@ -13,6 +15,7 @@ use serde_json::Value;
 pub use lease::EmbeddingServingLease;
 pub use ledger::{EmbeddingGenerationState, ProjectionChange, ProjectionChangeKind};
 pub use managed::{managed_projection_targets, serving_binding};
+pub use naming::CollectionNameResolver;
 pub use seam::{CollectionRebuildSeam, EmbeddingServingSlot, RetargetCapture, ServingGeneration};
 
 use crate::{
@@ -79,43 +82,6 @@ pub struct CompletedSwitchRecord {
     pub target_model: String,
     pub target_query_prefix: Option<String>,
     pub target_api_base: Option<String>,
-}
-
-impl EmbeddingGenerationState {
-    /// Replace or remove a switch journal when its revision and run still match.
-    pub async fn compare_and_set_switch_journal(
-        &self,
-        _expected_revision: i64,
-        _expected_run_id: Option<&str>,
-        _journal: Option<&SwitchJournal>,
-    ) -> Result<i64, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    /// Commit the structural values, completion proof, and GC obligation together.
-    pub async fn complete_embedding_switch(
-        &self,
-        _expected_revision: i64,
-        _journal: &SwitchJournal,
-    ) -> Result<CompletedSwitchRecord, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-}
-
-/// The active aliases and staging collection names for the managed kinds.
-pub struct CollectionNameResolver {
-    pub active_aliases: BTreeMap<ProjectionSourceKind, String>,
-    pub physical_names: BTreeMap<ProjectionSourceKind, String>,
-}
-
-impl CollectionNameResolver {
-    pub fn for_run(_run_id: &str) -> Result<Self, EmbeddingGenerationError> {
-        Err(EmbeddingGenerationError::Unavailable)
-    }
-
-    pub fn retired_kinds() -> &'static [&'static str] {
-        &[]
-    }
 }
 
 /// One embedding config override or allowlisted lifecycle row from the hub.
@@ -250,16 +216,16 @@ pub enum EmbeddingGenerationError {
     LeaseRenewTransient(#[source] TransactionError),
     #[error("embedding serving retarget is no longer current")]
     StaleRetarget,
-    #[error("embedding switch journal revision or run changed")]
-    SwitchJournalConflict,
+    #[error("embedding switch journal is invalid")]
+    InvalidSwitchJournal,
+    #[error("embedding switch run ID is required")]
+    MissingSwitchRunId,
     #[error("embedding serving lease duration is invalid")]
     InvalidLeaseDuration,
     #[error("embedding projection source kind is unsupported")]
     UnsupportedSourceKind,
     #[error("embedding projection source ID is required")]
     MissingSourceId,
-    #[error("embedding generation is unavailable")]
-    Unavailable,
     #[error(transparent)]
     Storage(#[from] TransactionError),
 }

@@ -32,7 +32,7 @@ pub(super) const SNAPSHOT_KEYS: &[&str] = &[
 const MAX_CONFIG_REVISION: i64 = (1 << 53) - 1;
 
 impl ProjectionSourceKind {
-    fn collection_key(self) -> &'static str {
+    pub(super) fn collection_key(self) -> &'static str {
         match self {
             Self::Memory => "memories",
             Self::Tool => "tool_embeddings",

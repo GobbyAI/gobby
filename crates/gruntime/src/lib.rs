@@ -4,6 +4,7 @@
 pub mod capabilities;
 pub mod config;
 pub mod config_write;
+pub mod embedding_switch;
 mod grant;
 mod handshake;
 pub mod json;
