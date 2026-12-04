@@ -128,8 +128,7 @@ class ConfigRepository:
                 resolve_secrets=resolve_secrets,
                 unknown_keys=unknown_keys,
             )
-        with self.db.transaction() as transaction:
-            transaction.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        with self.db.read_only_snapshot() as transaction:
             revision = self.read_revision(transaction)
             rows = self.read_rows(transaction)
             return self.snapshot_from_rows(

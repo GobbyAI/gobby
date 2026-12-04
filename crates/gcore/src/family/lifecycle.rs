@@ -53,14 +53,49 @@ pub enum HookError {
         message: String,
         relaunch_could_clear: bool,
     },
+    /// The phase stops, no relaunch clears the cause, and the refused daemon answers with
+    /// `public_reason`. `message` stays in its log.
+    Refused {
+        message: String,
+        public_reason: PublicRefusal,
+    },
 }
 
-/// A fatal hook failure, named by the family that returned it.
+/// Text a refused daemon may show to anyone who asks it, as its 503 answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicRefusal(pub String);
+
+/// A hook failure that stopped its phase, named by the family that returned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartFailure {
     pub family: &'static str,
     pub message: String,
     pub relaunch_could_clear: bool,
+    /// What the refused daemon answers; without one, the family's name.
+    pub public_reason: Option<PublicRefusal>,
+}
+
+impl HookError {
+    /// The message of an ordinary error, or the failure of `family` that stops the phase.
+    pub fn into_ordinary(self, family: &'static str) -> Result<String, StartFailure> {
+        let (message, relaunch_could_clear, public_reason) = match self {
+            HookError::Ordinary { message } => return Ok(message),
+            HookError::Fatal {
+                message,
+                relaunch_could_clear,
+            } => (message, relaunch_could_clear, None),
+            HookError::Refused {
+                message,
+                public_reason,
+            } => (message, false, Some(public_reason)),
+        };
+        Err(StartFailure {
+            family,
+            message,
+            relaunch_could_clear,
+            public_reason,
+        })
+    }
 }
 
 /// A deactivation failure, named by its family.
@@ -176,20 +211,11 @@ where
         let family = entry.family;
         let outcome = hook(family).await;
         pass.ran.push(entry);
-        match outcome {
-            Ok(()) => {}
-            Err(HookError::Ordinary { message }) => {
-                record_ordinary(ctx, &mut pass.report, family.name(), message);
-            }
-            Err(HookError::Fatal {
-                message,
-                relaunch_could_clear,
-            }) => {
-                pass.fatal = Some(StartFailure {
-                    family: family.name(),
-                    message,
-                    relaunch_could_clear,
-                });
+        let Err(error) = outcome else { continue };
+        match error.into_ordinary(family.name()) {
+            Ok(message) => record_ordinary(ctx, &mut pass.report, family.name(), message),
+            Err(failure) => {
+                pass.fatal = Some(failure);
                 return pass;
             }
         }
@@ -247,22 +273,13 @@ pub async fn activate_families<S: 'static>(
         };
         let outcome = family.activate(&mut activation).await;
         activated.push(entry);
-        match outcome {
-            Ok(()) => {}
-            Err(HookError::Ordinary { message }) => {
-                record_ordinary(ctx, &mut report, family.name(), message);
-            }
-            Err(HookError::Fatal {
-                message,
-                relaunch_could_clear,
-            }) => {
+        let Err(error) = outcome else { continue };
+        match error.into_ordinary(family.name()) {
+            Ok(message) => record_ordinary(ctx, &mut report, family.name(), message),
+            Err(failure) => {
                 let deadline = Instant::now() + unwind_budget;
                 deactivate_families(&activated, StopMode::Stop, deadline).await;
-                return Err(StartFailure {
-                    family: family.name(),
-                    message,
-                    relaunch_could_clear,
-                });
+                return Err(failure);
             }
         }
     }

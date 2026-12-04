@@ -16,7 +16,7 @@ from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions._constants import LIVE_SESSION_STATUS_ORDER
 from gobby.utils.daemon_git import GitOk, daemon_git
 from gobby.workflows.checkout_fingerprint import path_fingerprints
-from gobby.workflows.commit_guard_conflicts import ForeignPathOwner
+from gobby.workflows.commit_guard_conflicts import ForeignPathOwner, HeldPaths
 from gobby.workflows.task_claim_state import task_checkout_edit_times, task_edit_path_covers
 from gobby.workflows.worktree_shell_attribution import (
     overlapped_worktree_paths,
@@ -93,27 +93,27 @@ def retire_operation_calls(variables: dict[str, Any], live_call_ids: set[str]) -
     return cancel_operation_calls(variables, abandoned)
 
 
-def latest_edit_time(variables: dict[str, Any], root: str, path: str) -> float | None:
-    """Read the latest task or unclaimed edit without trusting a historical holder alone."""
-    times: list[float] = []
+def latest_edit_times(variables: dict[str, Any], root: str, held: HeldPaths) -> dict[str, float]:
+    """Read each task or unclaimed edit once, including edits above or below a held path."""
+    times: dict[str, float] = {}
+
+    def record(entry: str, stamp: float) -> None:
+        for path in held.overlapping(entry):
+            times[path] = max(times.get(path, stamp), stamp)
+
     tasks = variables.get("task_edited_checkout_times")
     for task in tasks if isinstance(tasks, dict) else ():
-        times.extend(
-            stamp
-            for held, stamp in task_checkout_edit_times(variables, task, root).items()
-            if task_edit_path_covers(held, path) or task_edit_path_covers(path, held)
-        )
+        for entry, stamp in task_checkout_edit_times(variables, task, root).items():
+            record(entry, stamp)
     unclaimed = variables.get("session_unclaimed_edits")
     entries = unclaimed.get(root) if isinstance(unclaimed, dict) else None
-    for held, entry in entries.items() if isinstance(entries, dict) else ():
-        if not isinstance(entry, dict) or not (
-            task_edit_path_covers(held, path) or task_edit_path_covers(path, held)
-        ):
+    for path, entry in entries.items() if isinstance(entries, dict) else ():
+        if not isinstance(entry, dict):
             continue
-        stamp = entry.get("edited_at")
-        if isinstance(stamp, int | float) and not isinstance(stamp, bool):
-            times.append(float(stamp))
-    return max(times, default=None)
+        edited_at = entry.get("edited_at")
+        if isinstance(edited_at, int | float) and not isinstance(edited_at, bool):
+            record(path, float(edited_at))
+    return times
 
 
 async def operation_exemptions(

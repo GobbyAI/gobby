@@ -6,8 +6,10 @@ subscribers, feedback review runs, memory dream runs, worktree records and pipel
 inbox envelopes and processing markers into an
 isolated run database and temporary home, writes ``<home>/recovery-park.json`` and the fakes every
 worker start installs (the probe, the real panes a session or run seeded with ``pane: true``
-gets, and the agent CLI they run) to ``<home>/recovery-fakes.json``, and for the Rust
-leg routes the startup-progress row native in ``<home>/bootstrap.yaml``. It prints
+gets, and the agent CLI they run) to ``<home>/recovery-fakes.json``, and routes the
+startup-progress and admin lifecycle rows in ``<home>/bootstrap.yaml``: native for the Rust leg
+and proxy for the Python leg.
+It prints
 ``{"tables": [...], "seeded": <snapshot>, "session_ids": {<label>: <id>}, "run_ids": {<label>:
 <id>}}``. ``snapshot`` prints the same snapshot of the case's tables and the inbox. Rows are
 written through the storage managers; the only agent and pipeline names are synthetic ones. Every
@@ -397,11 +399,15 @@ def _seed_envelopes(
     (home / ENVELOPES_FILE).write_text(json.dumps(labels), encoding="utf-8")
 
 
-def _native_row(home: Path) -> None:
+def _route_rows(home: Path, leg: str) -> None:
     from gobby.config.bootstrap_io import update_bootstrap_yaml
 
+    backend = "native" if leg == "rust" else "proxy"
+
     def route(data: dict[str, Any]) -> None:
-        data.setdefault("front_door", {}).setdefault("routes", {})["startup_progress"] = "native"
+        routes = data.setdefault("front_door", {}).setdefault("routes", {})
+        routes["startup_progress"] = backend
+        routes["admin_lifecycle"] = backend
 
     update_bootstrap_yaml(home / "bootstrap.yaml", route)
 
@@ -893,8 +899,7 @@ def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
     _seed_envelopes(home, case, now, session_ids)
     (home / PARK_FILE).write_text(json.dumps(_park_directive(case)), encoding="utf-8")
     (home / FAKES_FILE).write_text(json.dumps(_fakes(case, session_ids)), encoding="utf-8")
-    if leg == "rust":
-        _native_row(home)
+    _route_rows(home, leg)
     return {
         "tables": case["tables"],
         "seeded": snapshot(db, home, case),

@@ -1,0 +1,151 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_import_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:12d0f7fa2feb45b2faa2e7758be003181626fdd3"
+  ],
+  "ledger_key": "HTTP POST /api/config/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/import",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "content": "code_index:\n  maintenance_interval_seconds: 755\n"
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "committed": true,
+      "revision": 2,
+      "changed_keys": [
+        "bin_freshness.enabled",
+        "code_index.enabled",
+        "code_index.maintenance_interval_seconds",
+        "databases.qdrant.url",
+        "gobby-tasks.expansion.enabled",
+        "gobby-tasks.validation.enabled",
+        "memory.dream.enabled",
+        "provider_capabilities.refresh_enabled",
+        "session_lifecycle.expire_check_interval_minutes",
+        "terminal_host.health_interval_seconds",
+        "terminal_host.socket_dir",
+        "test_mode"
+      ],
+      "apply_status": "pending_restart",
+      "pending_restart_keys": [
+        "databases.qdrant.url",
+        "provider_capabilities.refresh_enabled",
+        "test_mode"
+      ],
+      "failed_live_keys": {}
+    }
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value",
+        "source",
+        "revision"
+      ],
+      "normalizers": {},
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "key": "code_index.maintenance_interval_seconds",
+            "value": "@denied@",
+            "source": "user",
+            "revision": 2
+          }
+        ],
+        "removed": [
+          {
+            "key": "bin_freshness.enabled",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "code_index.enabled",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "databases.qdrant.url",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "gobby-tasks.expansion.enabled",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "gobby-tasks.validation.enabled",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "memory.dream.enabled",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "provider_capabilities.refresh_enabled",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "session_lifecycle.expire_check_interval_minutes",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "terminal_host.health_interval_seconds",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "terminal_host.socket_dir",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          },
+          {
+            "key": "test_mode",
+            "value": "@denied@",
+            "source": "e2e-fixture",
+            "revision": 1
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "admin_admission_browser_cookie_live_restart_case",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "browser_cookie_live",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

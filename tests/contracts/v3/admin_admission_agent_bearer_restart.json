@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "admin_admission_agent_bearer_restart",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "agent_bearer",
+  "ledger_key": "HTTP POST /api/admin/restart",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "managed_activation_refused: managed callers may not stop, start, restart or cut over the daemon unless their definition holds activate_daemon; activation follows the configured owner"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

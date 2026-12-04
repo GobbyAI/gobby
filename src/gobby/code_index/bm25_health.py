@@ -12,6 +12,7 @@ from psycopg import sql
 from psycopg.errors import QueryCanceled
 
 from gobby.storage.hub.operation_deadline import current_database_operation_deadline
+from gobby.storage.hub.write_fence import RawRoute, guarded
 
 BM25_INDEXES = (
     "public.code_symbols_search_bm25",
@@ -74,13 +75,21 @@ def repair_bm25_indexes(
     timeout_seconds: float = 900,
     connect_timeout: int = 5,
     lock_poll_seconds: float = 0.25,
+    route: RawRoute | None = None,
 ) -> dict[str, Any]:
-    """Verify and selectively rebuild damaged BM25 indexes."""
+    """Verify and selectively rebuild damaged BM25 indexes.
+
+    ``route`` names the connection inside its hub's family and, for an armed runner
+    hub, runs each REINDEX in its own guarded transaction.
+    """
+    fence = None if route is None else route.fence
     try:
         with psycopg.connect(
             dsn,
             connect_timeout=connect_timeout,
             autocommit=True,
+            # psycopg drops a None parameter, so a dormant route adds nothing.
+            application_name=None if route is None else route.application_name,
         ) as conn:
             conn.execute(
                 "SELECT set_config('statement_timeout', %s, false)",
@@ -105,9 +114,10 @@ def repair_bm25_indexes(
                 rebuild_errors: dict[str, str] = {}
                 for name in damaged:
                     try:
-                        conn.execute(
-                            sql.SQL("REINDEX INDEX {}").format(_qualified_identifier(name))
-                        )
+                        with guarded(conn, fence):
+                            conn.execute(
+                                sql.SQL("REINDEX INDEX {}").format(_qualified_identifier(name))
+                            )
                     except psycopg.Error as exc:
                         rebuild_errors[name] = _postgres_error(exc)
 

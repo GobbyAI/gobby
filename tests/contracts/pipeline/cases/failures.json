@@ -108,16 +108,6 @@
             "outcome": "ok"
           },
           {
-            "collaborator": "session_manager",
-            "method": "db",
-            "outcome": "ok"
-          },
-          {
-            "collaborator": "session_manager",
-            "method": "db",
-            "outcome": "ok"
-          },
-          {
             "collaborator": "broadcaster",
             "method": "broadcast_event",
             "outcome": "ok"
@@ -1639,16 +1629,6 @@
             "outcome": "ok"
           },
           {
-            "collaborator": "session_manager",
-            "method": "db",
-            "outcome": "ok"
-          },
-          {
-            "collaborator": "session_manager",
-            "method": "db",
-            "outcome": "ok"
-          },
-          {
             "collaborator": "broadcaster",
             "method": "broadcast_event",
             "outcome": "ok"
@@ -3041,16 +3021,6 @@
             "outcome": "ok"
           },
           {
-            "collaborator": "session_manager",
-            "method": "db",
-            "outcome": "ok"
-          },
-          {
-            "collaborator": "session_manager",
-            "method": "db",
-            "outcome": "ok"
-          },
-          {
             "collaborator": "broadcaster",
             "method": "broadcast_event",
             "outcome": "ok"
@@ -3166,16 +3136,6 @@
           {
             "collaborator": "progress_tracker",
             "method": "record_tool_start",
-            "outcome": "ok"
-          },
-          {
-            "collaborator": "session_manager",
-            "method": "db",
-            "outcome": "ok"
-          },
-          {
-            "collaborator": "session_manager",
-            "method": "db",
             "outcome": "ok"
           },
           {

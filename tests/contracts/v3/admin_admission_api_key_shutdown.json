@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "admin_admission_api_key_shutdown",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "api_key",
+  "ledger_key": "HTTP POST /api/admin/shutdown",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/shutdown",
+    "query": {
+      "force": "true"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "shutting_down",
+      "message": "Graceful shutdown initiated",
+      "response_time_ms": "@mask@"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": [
+        {
+          "source": "http_shutdown",
+          "intent": "stop",
+          "sender_pid": "@mask@",
+          "timestamp": "@mask@",
+          "details": {
+            "sender_argv": "@mask@",
+            "sender_ppid": "@mask@",
+            "sender_cwd": "@mask@"
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {},
+  "mask": [
+    "/response/body/response_time_ms",
+    "/side_effects/0/recorded/0/sender_pid",
+    "/side_effects/0/recorded/0/timestamp",
+    "/side_effects/0/recorded/0/details/sender_argv",
+    "/side_effects/0/recorded/0/details/sender_ppid",
+    "/side_effects/0/recorded/0/details/sender_cwd"
+  ]
+}

@@ -20,6 +20,10 @@ use tokio_rustls::rustls::ServerConfig;
 
 use super::{TARGET, plaintext_allowed};
 use crate::front_door::FrontDoor;
+#[cfg(unix)]
+use crate::lifecycle::stop::control::StopControl;
+#[cfg(any(unix, windows))]
+use crate::lifecycle::worker_handshake::RunnerMode;
 
 /// How long an accepted connection may take to send its first byte and, for
 /// TLS, finish the handshake before it is dropped.
@@ -195,31 +199,68 @@ where
         .await;
 }
 
-/// Resolves on SIGTERM or SIGINT. Both handlers are registered when this is called, not
-/// when the future is first polled: `serve_doors` spawns the accept loops before it polls
-/// its shutdown future, so `/api/health` can answer first, and a SIGTERM sent then must not
-/// meet the default action, which kills the process before graceful shutdown.
+/// Resolves on SIGTERM or SIGINT, and on SIGHUP under the Rust runner. Every handler is
+/// registered when this is called, not when the future is first polled: `serve_doors`
+/// spawns the accept loops before it polls its shutdown future, so `/api/health` can answer
+/// first, and a signal sent then must not meet the default action, which kills the process
+/// before graceful shutdown. A handler that cannot be installed is logged and never fires.
 #[cfg(unix)]
-pub(super) fn shutdown_signal() -> impl Future<Output = ()> {
+pub(super) fn shutdown_signal(mode: RunnerMode) -> impl Future<Output = ()> {
     use tokio::signal::unix::{SignalKind, signal};
-    let terminate = signal(SignalKind::terminate());
     let interrupt = signal(SignalKind::interrupt());
+    let terminate = signal(SignalKind::terminate());
+    let hangup = (mode == RunnerMode::Rust).then(|| signal(SignalKind::hangup()));
     async move {
-        // As `tokio::signal::ctrl_c` did, an interrupt handler that cannot be installed
-        // resolves at once.
-        let Ok(mut interrupt) = interrupt else {
-            return;
-        };
-        match terminate {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = interrupt.recv() => {}
-                    _ = terminate.recv() => {}
+        tokio::select! {
+            () = wait_signal("SIGINT", interrupt, async |s| s.recv().await) => {}
+            () = wait_signal("SIGTERM", terminate, async |s| s.recv().await) => {}
+            () = async {
+                match hangup {
+                    Some(hangup) => wait_signal("SIGHUP", hangup, async |s| s.recv().await).await,
+                    None => std::future::pending().await,
                 }
+            } => {}
+        }
+    }
+}
+
+/// Resolves with `signal`. With a stop control, which only the Rust runner has here, the
+/// signal's stop is reserved and committed first, so its clock starts at the signal's arrival.
+#[cfg(unix)]
+pub(super) async fn signal_stop(signal: impl Future<Output = ()>, control: Option<StopControl>) {
+    signal.await;
+    if let Some(control) = control {
+        control.commit_signal(tokio::time::Instant::now());
+    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code, reason = "Windows serve has no configured supervisor yet")]
+pub(super) async fn shutdown_signal(_mode: RunnerMode) {
+    use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_shutdown};
+
+    tokio::select! {
+        () = wait_signal("Ctrl-C", ctrl_c(), async |s| s.recv().await) => {}
+        () = wait_signal("CTRL_CLOSE", ctrl_close(), async |s| s.recv().await) => {}
+        () = wait_signal("CTRL_SHUTDOWN", ctrl_shutdown(), async |s| s.recv().await) => {}
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn wait_signal<T>(
+    name: &str,
+    signal: std::io::Result<T>,
+    receive: impl AsyncFnOnce(&mut T) -> Option<()>,
+) {
+    match signal {
+        Ok(mut signal) => {
+            if receive(&mut signal).await.is_none() {
+                std::future::pending::<()>().await;
             }
-            Err(_) => {
-                interrupt.recv().await;
-            }
+        }
+        Err(error) => {
+            tracing::warn!(target: TARGET, signal = name, %error, "shutdown signal registration failed");
+            std::future::pending::<()>().await;
         }
     }
 }

@@ -6,7 +6,10 @@ use std::{
     collections::HashSet,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
 };
 use tokio::sync::{Notify, watch};
 
@@ -32,6 +35,9 @@ struct Fresh {
     digest: [u8; 32],
     restart: bool,
     intent: Intent,
+    /// Who wrote it, and the wall-clock second it was written.
+    source: String,
+    timestamp: f64,
 }
 
 pub struct IntentMarker {
@@ -69,6 +75,18 @@ impl IntentMarker {
     }
 
     pub async fn after_exit(&mut self, now: f64) -> io::Result<Option<Intent>> {
+        Ok(self
+            .after_exit_with_origin(now)
+            .await?
+            .map(|(intent, _, _)| intent))
+    }
+
+    /// Consumes the fresh marker as `after_exit` does, with who wrote it and the wall-clock
+    /// second it was written: the caller judges the very record it applies.
+    pub async fn after_exit_with_origin(
+        &mut self,
+        now: f64,
+    ) -> io::Result<Option<(Intent, String, f64)>> {
         if let Some(hold) = &self.hold {
             let mut held = hold.held.clone();
             if *held.borrow() {
@@ -88,7 +106,7 @@ impl IntentMarker {
                 Err(error) => return Err(error),
             }
         }
-        Ok(Some(marker.intent))
+        Ok(Some((marker.intent, marker.source, marker.timestamp)))
     }
 
     /// Decodes the marker when it is fresh and not yet applied to this backend generation.
@@ -142,10 +160,17 @@ impl IntentMarker {
             (false, true) => Intent::StopTerminals,
             (true, true) => Intent::RestartTerminals,
         };
+        let source = record
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
         Ok(Some(Fresh {
             digest,
             restart,
             intent,
+            source,
+            timestamp,
         }))
     }
 
@@ -157,6 +182,254 @@ impl IntentMarker {
         }
     }
 }
+
+/// The intent an R6 stop marker records, in Python's spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerIntent {
+    Stop,
+    Restart,
+}
+
+/// Whether a stop's marker writer may still publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    /// The committed stop with this id may publish.
+    Open(u64),
+    /// Nothing may publish.
+    Closed,
+}
+
+/// Where a write ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    /// Both files were renamed into place.
+    Renamed,
+    /// The slot was closed: the temps were removed and nothing was published.
+    SlotClosed,
+}
+
+/// The one marker slot a stop control owns, shared by the driver and its blocking writer. Its
+/// lock is held only around the slot check and the two renames, never across an await.
+///
+/// The close never takes the lock. `revoked` and `publishing` are a SeqCst pair: the close
+/// stores `revoked` then loads `publishing`, and a writer under the lock stores `publishing`
+/// then loads `revoked`. At least one sees the other, so either the writer publishes nothing or
+/// the close reports it pending. Stop ids start at 1, and 0 means none.
+pub struct MarkerSlot {
+    publish_lock: std::sync::Mutex<SlotState>,
+    /// The last stop whose close ran: its writer publishes nothing once it reads this.
+    revoked: AtomicU64,
+    /// The stop whose writer is past its revocation check and inside its renames.
+    publishing: AtomicU64,
+}
+
+/// Clears `publishing` on every exit of a writer's renames, rename errors included.
+struct Publishing<'a> {
+    slot: &'a MarkerSlot,
+    stop_id: u64,
+}
+
+impl<'a> Publishing<'a> {
+    fn begin(slot: &'a MarkerSlot, stop_id: u64) -> Self {
+        slot.publishing.store(stop_id, SeqCst);
+        Self { slot, stop_id }
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .slot
+            .publishing
+            .compare_exchange(self.stop_id, 0, SeqCst, SeqCst);
+    }
+}
+
+impl MarkerSlot {
+    pub fn new() -> Self {
+        Self {
+            publish_lock: std::sync::Mutex::new(SlotState::Closed),
+            revoked: AtomicU64::new(0),
+            publishing: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The slot's state now. Blocking while a writer is inside its renames.
+    pub fn state(&self) -> SlotState {
+        *self.lock()
+    }
+
+    /// Holds the publish lock, as a writer inside its renames does, until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.lock()
+    }
+
+    /// Holds the lock as `stop_id`'s writer inside its renames does, past its revocation
+    /// check, until the returned guards drop.
+    #[cfg(test)]
+    pub(crate) fn hold_publishing(
+        &self,
+        stop_id: u64,
+    ) -> (std::sync::MutexGuard<'_, SlotState>, impl Drop + '_) {
+        let state = self.lock();
+        (state, Publishing::begin(self, stop_id))
+    }
+
+    /// Whether `stop_id`'s close has revoked its writer.
+    #[cfg(test)]
+    pub(crate) fn revoked(&self, stop_id: u64) -> bool {
+        self.revoked.load(SeqCst) == stop_id
+    }
+}
+
+impl Default for MarkerSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Opens `slot` for the committed stop `stop_id`. Blocking.
+pub fn open_slot(slot: &MarkerSlot, stop_id: u64) {
+    *slot.lock() = SlotState::Open(stop_id);
+}
+
+/// Closes `slot` for the stop `stop_id`, so its writer still running publishes nothing, and
+/// returns whether that writer is already inside its renames (pending). Never blocks: any
+/// holder of the lock, this stop's writer or a stale one, leaves the revocation in force. A
+/// slot a later stop already opened stays open for the successor's writer.
+pub fn close_slot(slot: &MarkerSlot, stop_id: u64) -> bool {
+    slot.revoked.store(stop_id, SeqCst);
+    let pending = slot.publishing.load(SeqCst) == stop_id;
+    // The state follows when the lock is free; the revocation alone stops the writer.
+    let state = match slot.publish_lock.try_lock() {
+        Ok(state) => Some(state),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    if let Some(mut state) = state
+        && *state == SlotState::Open(stop_id)
+    {
+        *state = SlotState::Closed;
+    }
+    pending
+}
+
+const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
+const SOURCE_MARKER: &str = "shutdown_source.json";
+
+/// One staged `.<name>.<uuid>.tmp` sibling. Dropped, it removes the temp; after its rename the
+/// removal finds nothing.
+struct Staged(PathBuf);
+
+impl Staged {
+    fn write(home: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+        use std::io::Write as _;
+        let path = home.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        let staged = Self(path);
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(staged)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Python's `write_shutdown_intent` record, with gdaemon as the sender.
+fn marker_record(
+    source: &str,
+    intent: MarkerIntent,
+    details: Option<serde_json::Map<String, Value>>,
+) -> io::Result<Vec<u8>> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs_f64();
+    let mut details = details.unwrap_or_default();
+    let argv: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    details.insert("sender_argv".into(), argv.into());
+    #[cfg(unix)]
+    let ppid = Value::from(std::os::unix::process::parent_id());
+    #[cfg(not(unix))]
+    let ppid = Value::Null;
+    details.insert("sender_ppid".into(), ppid);
+    let cwd = std::env::current_dir()
+        .map(|cwd| Value::from(cwd.to_string_lossy().into_owned()))
+        .unwrap_or(Value::Null);
+    details.insert("sender_cwd".into(), cwd);
+    let intent = match intent {
+        MarkerIntent::Stop => "stop",
+        MarkerIntent::Restart => "restart",
+    };
+    let record = serde_json::json!({
+        "source": source,
+        "intent": intent,
+        "sender_pid": std::process::id(),
+        "timestamp": timestamp,
+        "details": details,
+    });
+    serde_json::to_vec(&record).map_err(io::Error::other)
+}
+
+/// Writes Python's two marker files for the stop `stop_id` while `slot` is open for it. Each
+/// file is staged as a `.<name>.<uuid>.tmp` sibling, then both are renamed under the slot
+/// check. A closed slot removes both temps and publishes nothing. Blocking.
+pub fn publish_intent(
+    home: &Path,
+    slot: &MarkerSlot,
+    stop_id: u64,
+    source: &str,
+    intent: MarkerIntent,
+    details: Option<serde_json::Map<String, Value>>,
+) -> io::Result<Published> {
+    let bytes = marker_record(source, intent, details)?;
+    std::fs::create_dir_all(home)?;
+    let staged = [
+        (Staged::write(home, SOURCE_MARKER, &bytes)?, SOURCE_MARKER),
+        (Staged::write(home, ACTIVE_MARKER, &bytes)?, ACTIVE_MARKER),
+    ];
+    {
+        let state = slot.lock();
+        if *state != SlotState::Open(stop_id) {
+            return Ok(Published::SlotClosed);
+        }
+        let _publishing = Publishing::begin(slot, stop_id);
+        if slot.revoked.load(SeqCst) == stop_id {
+            return Ok(Published::SlotClosed);
+        }
+        // Python's order: the persistent source record, then the active marker.
+        for (temp, name) in &staged {
+            std::fs::rename(&temp.0, home.join(name))?;
+        }
+    }
+    drop(staged);
+    #[cfg(unix)]
+    std::fs::File::open(home)?.sync_all()?;
+    Ok(Published::Renamed)
+}
+
+#[cfg(test)]
+#[path = "shutdown_intent/publish_tests.rs"]
+mod publish_tests;
 
 #[cfg(test)]
 mod tests {

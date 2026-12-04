@@ -6,7 +6,8 @@ fn main() -> anyhow::Result<()> {
     // Before any thread exists, as gdaemon's own main does.
     logging::install_pre_config();
     logging::capture_local_offset();
-    serve::run_form(StartForm::NoWorker, |_pool| probes::FixtureProbes)
+    // A fixture never re-executes.
+    serve::run_form(StartForm::NoWorker, |_pool| probes::FixtureProbes).map(|_| ())
 }
 
 #[cfg(unix)]

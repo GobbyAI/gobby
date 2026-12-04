@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 import gobby
+from gobby.storage.hub.write_fence import EPOCH_ENV
 from gobby.worker.channel import WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV
 
 pytestmark = pytest.mark.integration
@@ -177,6 +178,7 @@ def test_marker_present_runs_only_the_worker(tmp_path: Path) -> None:
             WORKER_MARKER_ENV: "1",
             WORKER_CHANNEL_FD_ENV: str(channel.fileno()),
             WORKER_CREDENTIAL_FD_ENV: str(credential_fd),
+            EPOCH_ENV: "1",
         }
         _run_start(home, database_url, boot, pass_fds=(channel.fileno(), credential_fd))
     finally:
@@ -184,6 +186,27 @@ def test_marker_present_runs_only_the_worker(tmp_path: Path) -> None:
         channel.close()
         peer.close()
     assert _events(home) == ["worker-serve"]
+
+
+def test_marker_without_launch_epoch_exits_78_before_any_owner(tmp_path: Path) -> None:
+    """gdaemon names the lease epoch it spawned the worker under; a worker without it refuses."""
+    home, database_url = _write_home(tmp_path)
+    credential_fd = _credential_descriptor(b"driver-credential")
+    channel, peer = socket.socketpair()
+    try:
+        boot = {
+            WORKER_MARKER_ENV: "1",
+            WORKER_CHANNEL_FD_ENV: str(channel.fileno()),
+            WORKER_CREDENTIAL_FD_ENV: str(credential_fd),
+        }
+        result = _run_start(home, database_url, boot, pass_fds=(channel.fileno(), credential_fd))
+    finally:
+        _close_quietly(credential_fd)
+        channel.close()
+        peer.close()
+    assert result.returncode == REFUSED_EXIT_CODE, result.stderr
+    assert EPOCH_ENV in result.stderr
+    assert _events(home) == []
 
 
 def test_marker_without_descriptor_exits_78_before_any_owner(tmp_path: Path) -> None:

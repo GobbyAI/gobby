@@ -13,6 +13,7 @@ import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +36,7 @@ from gobby.config.app import McpExposureConfig, UiExposureConfig
 from gobby.config.logging import RUNTIME_LOG_FILENAME, resolved_log_path
 from gobby.runner_pid_file import PidFileClaim, ProbeState
 from gobby.ui_exposure import UiExposeResult
+from gobby.utils.env import E2E_ISOLATED_HOME_ENV
 from gobby.utils.status import RichStatusProbe
 from tests.fixtures.fake_hub import FAKE_DATABASE_URL
 
@@ -1356,6 +1358,72 @@ def test_refused_admin_stop_never_falls_back(
     assert service_stop.call_count == 0
     assert pid_stop.call_count == 0
     assert "Shutdown refused: shutdown rejected" in capsys.readouterr().err
+
+
+@dataclass(frozen=True)
+class Unrouted:
+    """One way `gobby stop` leaves the admin route for the signal fallback."""
+
+    reason: str
+    marker: str | None = None
+    state: ProbeState = ProbeState.DAEMON
+    healthy: bool = True
+    answer: httpx.Response | None = None
+    error: httpx.HTTPError | None = None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        Unrouted("test home marker '/elsewhere'", marker="/elsewhere"),
+        Unrouted("daemon lock is transitioning", state=ProbeState.TRANSITIONING),
+        Unrouted("health probe failed after", healthy=False),
+        Unrouted(
+            "POST failed: ConnectError: connection refused",
+            error=httpx.ConnectError("connection refused"),
+        ),
+        Unrouted("answered 503: draining", answer=httpx.Response(503, text="draining")),
+        Unrouted("answered non-JSON: <html>", answer=httpx.Response(200, text="<html>")),
+    ],
+    ids=lambda case: case.reason.split(":")[0],
+)
+def test_each_signal_fallback_names_its_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    case: Unrouted,
+) -> None:
+    """`gobby stop` falls back to a signal when the admin route is not taken; the CLI says why."""
+    from gobby.cli import daemon_lifecycle as lifecycle
+
+    def post(*_args: object, **_kwargs: object) -> httpx.Response:
+        if case.error is not None:
+            raise case.error
+        assert case.answer is not None, "a case that reaches the POST supplies its answer"
+        return case.answer
+
+    monkeypatch.setattr(lifecycle, "get_gobby_home", lambda: tmp_path)
+    monkeypatch.setattr(lifecycle, "is_test_protect_enabled", lambda: True)
+    monkeypatch.setenv(E2E_ISOLATED_HOME_ENV, case.marker or str(tmp_path))
+    monkeypatch.setattr(lifecycle, "probe_daemon_lock", lambda _path: MagicMock(state=case.state))
+    monkeypatch.setattr(lifecycle, "_is_daemon_healthy", lambda _port: case.healthy)
+    monkeypatch.setattr(lifecycle, "daemon_auth_headers", lambda: {})
+    monkeypatch.setattr("gobby.cli.daemon_lifecycle.httpx.post", post)
+    assert request_admin_stop(60887, force=True, drain_terminals=False) is None
+    assert f"Admin shutdown route not taken: {case.reason}" in capsys.readouterr().err
+
+
+def test_no_daemon_skips_the_admin_route_quietly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from gobby.cli import daemon_lifecycle as lifecycle
+
+    monkeypatch.setattr(lifecycle, "is_test_protect_enabled", lambda: False)
+    monkeypatch.setattr(
+        lifecycle, "probe_daemon_lock", lambda _path: MagicMock(state=ProbeState.ABSENT)
+    )
+    assert request_admin_stop(60887, force=True, drain_terminals=False) is None
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize("command", ["stop", "restart"])

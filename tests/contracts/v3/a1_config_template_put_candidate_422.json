@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_template_put_candidate_422",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:12d0f7fa2feb45b2faa2e7758be003181626fdd3"
+  ],
+  "ledger_key": "HTTP PUT /api/config/template",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "content": "code_index:\n  enabled: synthetic-not-bool\n"
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "validation_error",
+        "message": "Complete configuration candidate is invalid: 1 validation error for DaemonConfig\ncode_index.enabled\n  Input should be a valid boolean, unable to interpret input [type=bool_parsing, input_value='synthetic-not-bool', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.12/v/bool_parsing",
+        "path": [
+          "content"
+        ],
+        "retryable": false
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

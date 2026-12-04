@@ -209,7 +209,7 @@ def _target_conninfo(name: str) -> str:
 def _realdata_databases() -> set[str]:
     with psycopg.connect(_admin_url(), autocommit=True) as connection:
         rows = connection.execute(
-            "SELECT datname FROM pg_database WHERE datname LIKE 'gobby\\_realdata\\_%'"
+            "SELECT datname FROM pg_database WHERE datname LIKE %s", ("gobby\\_realdata\\_%",)
         ).fetchall()
     return {row[0] for row in rows}
 

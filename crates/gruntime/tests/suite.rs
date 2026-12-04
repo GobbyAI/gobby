@@ -8,11 +8,17 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[path = "candidate.rs"]
+mod candidate;
+
 #[path = "capabilities.rs"]
 mod capabilities;
 
 #[path = "config.rs"]
 mod config;
+
+#[path = "config_write.rs"]
+mod config_write;
 
 #[path = "grant.rs"]
 mod grant;
@@ -20,8 +26,17 @@ mod grant;
 #[path = "handshake.rs"]
 mod handshake;
 
+#[path = "secret_write.rs"]
+mod secret_write;
+
 #[path = "secrets.rs"]
 mod secrets;
 
+#[path = "validation.rs"]
+mod validation;
+
 #[path = "verify.rs"]
 mod verify;
+
+#[path = "yaml12.rs"]
+mod yaml12;

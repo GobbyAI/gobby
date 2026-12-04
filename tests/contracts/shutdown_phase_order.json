@@ -1,0 +1,56 @@
+{
+  "worker": [
+    {"id": "W0", "phase": "admission_closed", "file": "crates/gdaemon/src/lifecycle/backend/stop.rs"},
+    {"id": "W1", "phase": "marker_written", "file": "crates/gdaemon/src/lifecycle/backend/stop.rs"},
+    {"id": "W2", "phase": "worker_terminated", "file": "crates/gdaemon/src/lifecycle/backend/stop.rs"},
+    {"id": "W3", "phase": "worker_reaped", "file": "crates/gdaemon/src/lifecycle/backend/stop.rs"},
+    {"id": "W4", "phase": "handoff_released", "file": "crates/gdaemon/src/lifecycle/backend/stop.rs"},
+    {"id": "W5", "phase": "marker_read", "file": "crates/gdaemon/src/lifecycle/backend/stop.rs"}
+  ],
+  "python_in_w2": [
+    {"step": "worktree_delete_admission", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 852, "text": "close_worktree_delete_admission(runner)"},
+    {"step": "hold", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 858, "text": "await send_hold_notice_if_restarting(runner)"},
+    {"step": "terminal_host_fence", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 861, "text": "host.begin_shutdown()"},
+    {"step": "overall_window", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 865, "text": "async with overall_timeout:"},
+    {"step": "restart_recovery_stop", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 866, "text": "await stop_restart_recovery(runner)"},
+    {"step": "graceful", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 877, "text": "lambda: _run_graceful_shutdown_sequence("},
+    {"step": "stop_hook_grace", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 585, "text": "await_critical_stop_hook_grace_window,"},
+    {"step": "http_admission_close", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 592, "text": "_close_http_admission(runner)"},
+    {"step": "websocket_session_end", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 619, "text": "lambda: shutdown_websocket_server(runner),"},
+    {"step": "http_drain", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 624, "text": "lambda: begin_uvicorn_http_shutdown("},
+    {"step": "http_server_settle", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 644, "text": "lambda: settle_uvicorn_http_server("},
+    {"step": "started_services", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 651, "text": "lambda: _stop_started_services("},
+    {"step": "managers_and_storage", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 688, "text": "lambda: _close_managers_and_storage(runner),"},
+    {"step": "mcp_disconnect", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 692, "text": "runner.mcp_proxy.disconnect_all,"},
+    {"step": "cleanup_tail", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 898, "text": "await _run_async_shutdown_cleanup("},
+    {"step": "terminal_delivery_settle", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 783, "text": "await _settle_terminal_delivery_barrier()"},
+    {"step": "terminal_host_stop", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 807, "text": "lambda: stop(drain_host=drain_host),"},
+    {"step": "child_processes", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 813, "text": "await _shutdown_child_processes("},
+    {"step": "finalizers", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 929, "text": "await _settle_finalizers_under_cancellation("},
+    {"step": "database_close", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 951, "text": "runner.database.close()"},
+    {"step": "marker_removal", "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 964, "text": "get_shutdown_marker_path().unlink()"}
+  ],
+  "teardown": [
+    {"id": "T1", "phase": "jobs_ended", "file": "crates/gdaemon/src/lifecycle/backend/teardown.rs"},
+    {"id": "T2", "phase": "lease_released", "file": "crates/gdaemon/src/lifecycle/backend/teardown.rs"},
+    {"id": "T3", "phase": "handoff_released", "file": "crates/gdaemon/src/lifecycle/backend/stop.rs"},
+    {"id": "T4", "phase": "services_stopped", "file": "crates/gdaemon/src/state.rs"},
+    {"id": "T5", "phase": "front_door_closed", "file": "crates/gdaemon/src/serve/ending.rs"},
+    {"id": "T6", "phase": "exited", "file": "crates/gdaemon/src/serve/ending.rs"},
+    {"id": "T6", "phase": "reexec", "file": "crates/gdaemon/src/serve/ending.rs"}
+  ],
+  "drain_timeout_terms": [
+    {"constant": "_OVERALL_SHUTDOWN_DEADLINE_SECONDS", "seconds": 10.0, "times": 1, "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 47},
+    {"constant": "_HTTP_REQUEST_TASK_CANCEL_TIMEOUT_SECONDS", "seconds": 1.0, "times": 2, "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 45},
+    {"constant": "TRANSCRIPT_POOL_EXIT_SECONDS", "seconds": 0.5, "times": 1, "file": "src/gobby/shutdown_budget.py", "line": 16},
+    {"constant": "TRANSCRIPT_POOL_KILL_REAP_SECONDS", "seconds": 0.5, "times": 1, "file": "src/gobby/shutdown_budget.py", "line": 17},
+    {"constant": "CLI_CALL_CANCEL_SECONDS", "seconds": 1.0, "times": 1, "file": "src/gobby/shutdown_budget.py", "line": 19},
+    {"constant": "AGENT_LISTING_SECONDS", "seconds": 1.0, "times": 1, "file": "src/gobby/shutdown_budget.py", "line": 24},
+    {"constant": "CHILD_ENUMERATION_SECONDS", "seconds": 4.0, "times": 1, "file": "src/gobby/shutdown_budget.py", "line": 26},
+    {"constant": "CHILD_SWEEP_WAIT_SECONDS", "seconds": 0.5, "times": 2, "file": "src/gobby/shutdown_budget.py", "line": 28},
+    {"constant": "_FINALIZER_SETTLE_SECONDS", "seconds": 3.0, "times": 1, "file": "src/gobby/runner_lifecycle_shutdown.py", "line": 50},
+    {"constant": "_COVERAGE_EXECUTOR_JOIN_SECONDS", "seconds": 1.0, "times": 1, "file": "src/gobby/runner_shutdown_storage.py", "line": 15},
+    {"constant": "_DATABASE_EXECUTOR_JOIN_SECONDS", "seconds": 2.0, "times": 1, "file": "src/gobby/runner_shutdown_storage.py", "line": 14},
+    {"constant": "_WORKTREE_DELETE_JOIN_SECONDS", "seconds": 1.0, "times": 1, "file": "src/gobby/runner_shutdown_storage.py", "line": 17}
+  ]
+}

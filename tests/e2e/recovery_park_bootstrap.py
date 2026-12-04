@@ -26,6 +26,9 @@ the file counts every worker the supervisor spawns. It reads ``<home>/recovery-p
   (``block`` sleeps on the calling thread, ``yield`` on the event loop) and ``release``: the first
   call there writes ``<home>/recovery-parked`` and waits, until ``<home>/recovery-release`` exists
   when ``release`` is set and otherwise until the process ends; then it calls the original.
+  ``session_end`` gives the stopping WebSocket server one chat session and records each
+  SESSION_END it fires as a ``session_end`` event. ``frame_wait`` replaces the seconds the stop
+  waits for the frame in flight.
 
 The test removes the park file before it relaunches a killed daemon, so the fakes every worker
 start installs, that relaunch included, come from ``<home>/recovery-fakes.json``:
@@ -108,6 +111,10 @@ SHUTDOWN = "gobby.runner_lifecycle_shutdown"
 FRAME_TARGET = ("gobby.worker.channel", "_Serving.serve_frame")
 SIGNAL_TARGET = ("gobby.runner_maintenance.lifecycle", "setup_signal_handlers")
 SHUTDOWN_TARGET = (SHUTDOWN, "shutdown_daemon_services")
+WEBSOCKET = "gobby.servers.websocket.server"
+CHAT_STOP_TARGET = (WEBSOCKET, "WebSocketServer.stop")
+SESSION_END_TARGET = (WEBSOCKET, "WebSocketServer._fire_session_end")
+PROBE_CHAT = "drain-probe"
 # The drain points a ``drain`` park can name, each the call that opens it.
 DRAIN_TARGETS: dict[str, tuple[str, str]] = {
     "handshake": ("gobby.worker.facade", "WorkerFacade._handshake"),
@@ -115,6 +122,10 @@ DRAIN_TARGETS: dict[str, tuple[str, str]] = {
     "owner_loop_bindings": ("gobby.worker.services", "start_owner_loop_bindings"),
     "start_op": ("gobby.worker.services", "start_web_chat_runtime"),
     "hold_notice": ("gobby.sessions.daemon_notices", "send_hold_notice_if_restarting"),
+    # The DAEMON BACK send inside its op, which gives the frame up at a shutdown request.
+    "back_notice": ("gobby.sessions.daemon_notices", "send_daemon_notice"),
+    # The whole BACK op, so its frame ignores a shutdown request.
+    "notice_op": ("gobby.worker.lifecycle_ops", "restart_notice"),
     "stop_hook_grace": (SHUTDOWN, "_await_critical_stop_hook_grace_window"),
     # The first await after the HTTP admission close.
     "admission_closed": ("gobby.servers.http", "HTTPServer._cleanup_pending_interactions"),
@@ -670,6 +681,44 @@ def _record_stop_hook(home: Path) -> Callable[[Any], Any]:
     return wrap
 
 
+class _ProbeChat:
+    """A chat session the WebSocket server's stop ends: nothing streams in it."""
+
+    async def interrupt(self) -> None:
+        return None
+
+    async def drain_pending_response(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+
+def _seed_chat(original: Any) -> Any:
+    """Give the stopping WebSocket server one chat session, so its stop ends one."""
+
+    @functools.wraps(original)
+    async def stopped(server: Any, *args: Any, **kwargs: Any) -> Any:
+        server._chat_sessions.setdefault(PROBE_CHAT, _ProbeChat())
+        return await original(server, *args, **kwargs)
+
+    return stopped
+
+
+def _record_session_end(home: Path) -> Callable[[Any], Any]:
+    """Record each SESSION_END the WebSocket server fires as a ``session_end`` event."""
+
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def fired(server: Any, conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+            _drain_event(home, "session_end", conversation_id=conversation_id)
+            return await original(server, conversation_id, *args, **kwargs)
+
+        return fired
+
+    return wrap
+
+
 class _RequestLog:
     """An ASGI middleware that records a matching request's arrival before the app runs it."""
 
@@ -697,6 +746,13 @@ def install_drain(home: Path, drain: dict[str, Any]) -> None:
         # Directories the case puts ahead of the worker's PATH, such as the host's Node.js for
         # a restart's sandbox preflight: test-side PATH configuration only.
         os.environ["PATH"] = f"{path}{os.pathsep}{os.environ.get('PATH', '')}"
+    if drain.get("session_end") is True:
+        replace(*CHAT_STOP_TARGET, _seed_chat)
+        replace(*SESSION_END_TARGET, _record_session_end(home))
+    frame_wait = drain.get("frame_wait")
+    if frame_wait is not None:
+        stop: Any = importlib.import_module("gobby.worker.stop")
+        stop.FRAME_WAIT_SECONDS = float(frame_wait)
     requests = drain.get("requests")
     if requests is not None:
         replace(*ROUTES_TARGET, _record_requests(home, str(requests)))

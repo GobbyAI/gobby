@@ -9,7 +9,7 @@ use std::process::Command;
 use gobby_test_support::full_daemon::checkout_python;
 use serde_json::{Value, json};
 
-use super::{Drain, Leg, REPO_ROOT, assert_clean, case, listener, start, test_hub};
+use super::{Drain, Leg, REPO_ROOT, case, listener, start, test_hub};
 
 /// Writes the active shutdown marker with the restart intent in `home`, as a restart's sender
 /// does, through Python's own writer.
@@ -22,7 +22,7 @@ from gobby.shutdown_intent import write_shutdown_intent
 write_shutdown_intent("drain-probe", "restart", home=Path(sys.argv[1]))
 "#;
 
-fn write_restart_marker(home: &Path) -> Result<(), String> {
+pub(super) fn write_restart_marker(home: &Path) -> Result<(), String> {
     let repo = Path::new(REPO_ROOT);
     let output = Command::new(checkout_python(repo))
         .arg("-c")
@@ -124,7 +124,7 @@ fn a_restart_marker_written_after_the_stop_signal_still_sends_the_hold_notice() 
             "the listener holds one hold notice after the late marker: {holds:?}"
         ));
     }
-    assert_clean(&failures);
+    assert_eq!(failures, Vec::<String>::new());
 }
 
 #[test]
@@ -136,5 +136,5 @@ fn a_stop_with_no_marker_at_the_hold_point_sends_no_hold_notice() {
             "the listener holds no hold notice after a plain stop: {holds:?}"
         ));
     }
-    assert_clean(&failures);
+    assert_eq!(failures, Vec::<String>::new());
 }

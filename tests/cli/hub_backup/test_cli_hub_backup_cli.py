@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -1357,3 +1358,60 @@ def test_no_running_daemon_takes_no_admission(
     _run_ok(runtime, tmp_path / "backup")
 
     assert harness.admission_events == []
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_a_spawned_caller_is_refused_before_the_stop_when_no_service_restarts_the_daemon(
+    harness: _Harness,
+    runtime: CliRuntime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    installed: bool,
+) -> None:
+    monkeypatch.setenv("GOBBY_AGENT_RUN_ID", "run-1")
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": installed}
+    )
+
+    result = _invoke(runtime, "--output", str(tmp_path / "backup"))
+
+    assert (result.exit_code == 0) is installed, result.output
+    assert ("stop_daemon" in harness.calls) is installed
+    assert ("spawned agents may not stop or start the daemon" in result.output) is not installed
+    assert ("The running daemon was left alone." in result.output) is not installed
+
+
+@pytest.mark.parametrize("exit_code", [0, 3])
+def test_a_restart_without_a_service_runs_gobby_start_and_reports_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    exit_code: int,
+) -> None:
+    stub = tmp_path / "python"
+    stub.write_text(f"#!/bin/sh\necho start-progress\nexit {exit_code}\n")
+    stub.chmod(0o755)
+    spawned: list[subprocess.Popen[Any]] = []
+
+    class _RecordedPopen(subprocess.Popen[Any]):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            spawned.append(self)
+
+    monkeypatch.setattr(sys, "executable", str(stub))
+    monkeypatch.setattr(subprocess, "Popen", _RecordedPopen)
+    monkeypatch.setattr(hub_cli, "load_rehearsal_profile", lambda: None)
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": False}
+    )
+
+    hub_cli._start_daemon()
+
+    for process in spawned:
+        process.wait()
+    assert [process.args for process in spawned] == [[str(stub), "-m", "gobby.cli", "start"]]
+    captured = capfd.readouterr()
+    assert captured.out == "", "a --json backup keeps stdout for its result"
+    assert "start-progress" in captured.err
+    assert ("exited with code 3" in captured.err) is (exit_code == 3)
+    assert ("Run `gobby start`" in captured.err) is (exit_code == 3)

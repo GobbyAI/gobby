@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::{
     BOOTED, BOOTSTRAP, Case, GDAEMON, MONITOR_PASSES, REPO_ROOT, WAIT, home_of, json_lines,
-    read_json, seed, start, test_hub, wait_until,
+    python_serve, read_json, seed, start, test_hub, wait_until,
 };
 
 const CENSUS_LOG: &str = "logs/task-census.jsonl";
@@ -71,11 +71,12 @@ fn owned_targets() -> BTreeMap<String, String> {
     targets
 }
 
-/// The Python leg: gdaemon's default form, the runner serving directly.
+/// The Python leg: a Python-mode serve, the runner serving directly.
 fn start_python(case: Case) -> FullDaemon {
     FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
+        .serve_binary(&python_serve())
         .seed(seed(case))
         .start()
         .expect("the Python-leg daemon starts with the service lifecycle bootstrap")

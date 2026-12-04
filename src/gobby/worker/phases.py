@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from gobby.start_refusal import StartRefusal
 from gobby.worker.gate import _ACTIVE, ContentSteps, PhaseGate
 from gobby.worker.phase_ids import PHASE_ORDER, InitPhase, PhaseStatus
 
@@ -64,8 +65,6 @@ def runner_create_factory(
 
 
 def _is_start_refusal(exc: BaseException) -> bool:
-    from gobby.runner_init import StartRefusal
-
     return isinstance(exc, StartRefusal)
 
 

@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_build_root_refused",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "agent_build.build_root": "corpus/relative"
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

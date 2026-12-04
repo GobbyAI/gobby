@@ -68,7 +68,17 @@ advertising the capability; adding the string alone is not an implementation.
 
 ## HTTP Response Semantics
 
-Gobby hook delivery is at-least-once. Clients should treat HTTP 409 with
+Tool authorization runs inline. Managed PreToolUse and PermissionRequest send
+a direct request to the daemon. The host receives the decision before it runs
+the tool. Removing an inbox file therefore cannot measure time to a verdict.
+An explicit denial blocks the call in either kind of seat. A decision timeout
+blocks a spawned seat and warns an unspawned seat, which continues under host
+permissions. Missing or malformed verdicts and retry backpressure refuse the
+call. When the daemon is unreachable, the daemon-down policy below applies.
+
+The inbox gives other hooks durable, at-least-once delivery. A decision writes
+an acknowledgement there only when its response carried receipt-staged effects
+and the hook client flushed that response. Clients should treat HTTP 409 with
 `reason: "duplicate envelope already processing"` as an in-flight duplicate for
 the same `X-Gobby-Envelope-Id`, not as a terminal failure. Retry with
 exponential backoff and the same envelope ID; the daemon replays a stored
@@ -83,10 +93,10 @@ critical hook. Other 503 responses follow the failure matrix.
 
 ### Daemon-Down Critical Posture
 
-"Daemon down" means that `ghook` cannot deliver the envelope to the Python
-daemon because the connection fails or times out. The envelope remains queued
-for replay, but only `ghook` and the host CLI can decide whether the current
-invocation blocks. A planned Gobby stop or restart is a separate case: a fresh
+"Daemon down" covers a connection failure or a front door reporting the daemon
+unavailable. Durable events remain queued for replay. Live tool requests end
+with the current invocation. A planned Gobby stop or restart has an additional
+rule. A fresh
 shutdown marker makes `ghook` return a continue response for Stop hooks so an
 intentional daemon shutdown cannot strand an agent.
 
@@ -266,15 +276,10 @@ the switch, not the session. Claude blocks the switch when a `PreModelSwitch` ho
 so the installed 120-second timeout sits outside ghook's 30-second transport
 window: a slow daemon fails open and `/model` proceeds.
 
-Codex `PreModelRequest` and `PostModelRequest` are fire-and-forget
-(`--enqueue-only`). Both record the request's `model` on the session; a native
-subagent's request never overwrites its parent's model. A Codex `before_model` never
-reopens a turn. `PostModelRequest`'s `token_usage` is one attempt's usage, retries
-included, while the session's usage columns are absolute totals the transcript ledger
-owns, so it is not written. A `failed` or `cancelled` `status` is logged with its
-`turn_id` and `error`; the watchdog raises the terminal provider error from the
-transcript, since Codex may retry. Codex treats both outputs as diagnostic only, so
-the adapter returns `{}`.
+The default Codex install reads per-turn model names and token totals from the
+transcript. It omits the diagnostic-only `PreModelRequest` and `PostModelRequest`
+hooks, so model attempts create no inbox traffic. The watchdog reads terminal
+provider errors from the transcript.
 
 Codex `PreToolUse` and `Stop` responses use `systemMessage` for context; Codex
 does not accept `additionalContext` for those hooks.

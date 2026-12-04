@@ -27,7 +27,7 @@ const OLD_SEEN: &str = "2026-01-02 03:04:05+00";
 
 /// A client on the run database with the schema applied to the embedded head.
 fn applied_client(run: &RunDatabase) -> Result<postgres::Client> {
-    Ok(connect_readwrite_without_grant(run.url())?)
+    connect_readwrite_without_grant(run.url())
 }
 
 fn id(text: &str) -> Uuid {

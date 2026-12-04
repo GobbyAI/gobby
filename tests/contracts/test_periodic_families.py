@@ -38,6 +38,7 @@ from gobby.providers.capabilities.models import ProviderSnapshot
 from gobby.providers.capabilities.refresh import CapabilityRefreshCoordinator
 from gobby.providers.capabilities.store import ProviderCapabilityStore
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.hub.write_fence import RawRoute
 from gobby.worker.gate import owner_scope
 from gobby.worker.periodic import families, runtime, steps
 from tests.config_runtime_helpers import static_runtime_capture
@@ -634,6 +635,9 @@ class IndexStorage:
     def list_orphaned_index_projects(self) -> list[str]:
         return []
 
+    def graph_listing_maintenance_targets(self, active_local_ids: list[str]) -> list[str]:
+        return []
+
 
 @dataclass
 class CodeIndexContext:
@@ -643,6 +647,7 @@ class CodeIndexContext:
     calls: list[str] = field(default_factory=list)
     gcode_gateway: object = None
     launch_factory: object = None
+    graph_namespace_lister: object = None
     daemon_config_breaker: object = None
     config: object = field(default_factory=lambda: DaemonConfig().code_index)
 
@@ -740,7 +745,9 @@ class Bm25Repair:
     healthy: bool
     checks: list[str] = field(default_factory=list)
 
-    def __call__(self, dsn: str, *, timeout_seconds: float) -> dict[str, Any]:
+    def __call__(
+        self, dsn: str, *, timeout_seconds: float, route: RawRoute | None = None
+    ) -> dict[str, Any]:
         self.checks.append(dsn)
         index = {
             "name": "synthetic_bm25_index",

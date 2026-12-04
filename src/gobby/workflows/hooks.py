@@ -9,10 +9,16 @@ from typing import TYPE_CHECKING, Any
 
 from psycopg.errors import QueryCanceled
 
+from gobby.hooks.adapter_execution import decision_delivery
 from gobby.hooks.effect_deadline import (
     BlockingEffectDeadline,
 )
-from gobby.hooks.events import HookEvent, HookEventType, HookResponse, tool_execution_id
+from gobby.hooks.events import (
+    HookEvent,
+    HookEventType,
+    HookResponse,
+    tool_execution_id,
+)
 from gobby.hooks.fifo_lock import CrossLoopFifoLock
 from gobby.hooks.receipt_effects import STAGED_EFFECTS_FIELD, record_worker_staging
 from gobby.storage.hub.operation_deadline import (
@@ -237,7 +243,7 @@ class WorkflowHookHandler(WorkflowToolContextMixin):
             event.metadata.get("_platform_session_id") or event.session_id or "unknown",
             getattr(event.source, "value", event.source) or "unknown",
         )
-        if event.event_type == HookEventType.BEFORE_TOOL:
+        if event.event_type == HookEventType.BEFORE_TOOL or decision_delivery(event):
             if controlled_shutdown:
                 # Keep shutdown cancellation outside Exception handlers in both
                 # native hooks and web chat; neither may turn it into a decision.
@@ -285,6 +291,8 @@ class WorkflowHookHandler(WorkflowToolContextMixin):
         then evaluates rules. Persists any changed variables afterward.
         """
         if self.rule_engine is None:
+            if decision_delivery(event):
+                raise RuntimeError("Rule engine unavailable for tool decision")
             return HookResponse(decision="allow")
 
         try:
@@ -377,6 +385,8 @@ class WorkflowHookHandler(WorkflowToolContextMixin):
                     except _DATABASE_TIMEOUTS:
                         raise
                     except Exception as e:
+                        if decision_delivery(event):
+                            raise
                         if event.event_type == HookEventType.STOP:
                             logger.warning(
                                 "Failed to load session variables on STOP - blocking for safety: %s",
@@ -903,8 +913,6 @@ class WorkflowHookHandler(WorkflowToolContextMixin):
         try:
             try:
                 asyncio.get_running_loop()
-                logger.warning("Could not run workflow engine: Event loop is already running.")
-                return HookResponse(decision="allow")
             except RuntimeError:
                 if self._evaluation_runtime is None:
                     raise RuntimeError(
@@ -925,6 +933,10 @@ class WorkflowHookHandler(WorkflowToolContextMixin):
                 if isinstance(staged, dict) and staged:
                     record_worker_staging(staged)
                 return response
+            if decision_delivery(event):
+                raise RuntimeError("Synchronous tool decision requires an adapter worker")
+            logger.warning("Could not run workflow engine: Event loop is already running.")
+            return HookResponse(decision="allow")
 
         except ChildEvaluationCancelled:
             # An in-band child of the evaluation cancelled; the evaluation

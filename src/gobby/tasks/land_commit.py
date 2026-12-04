@@ -430,6 +430,16 @@ def _landing_frozen(db: HubDatabase, common: Path, caller_session_id: str) -> bo
     return freeze.task_id is None or not holds_task_claim(db, freeze.task_id, caller_session_id)
 
 
+def _reread_authority(db: HubDatabase) -> None:
+    """Raise if a fenced worker's deployment epoch moved; an unfenced hub sends nothing.
+
+    This only narrows the window: the epoch can still move before git moves the ref.
+    """
+    if getattr(db, "write_fence", None) is not None:
+        with db.transaction():
+            pass
+
+
 async def candidate_scope_paths(
     main: Path,
     tip: str,
@@ -802,6 +812,7 @@ async def land_candidate(
                         f"lander={caller_session_id}"
                     ),
                 }
+                await asyncio.to_thread(_reread_authority, db)
                 result = await daemon_git.run(
                     ("merge", "--ff-only", target), cwd=main, env=env, timeout=_LANDING_TIMEOUT
                 )

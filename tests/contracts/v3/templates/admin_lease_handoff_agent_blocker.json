@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "admin_lease_handoff_agent_blocker",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/admin/lease/handoff",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/lease/handoff",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "fixture": "agent_blocker"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      }
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

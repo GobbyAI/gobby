@@ -64,7 +64,7 @@ fn names_no_directory(error: &io::Error) -> bool {
 
 /// The writer boundary for one ancestor: owned by uid 0 or the effective uid, and not writable
 /// by group or other unless uid 0 owns it and it is sticky.
-fn check_ancestor(status: &libc::stat, euid: libc::uid_t) -> Result<(), FilesHomeError> {
+pub(crate) fn check_ancestor(status: &libc::stat, euid: libc::uid_t) -> Result<(), FilesHomeError> {
     if status.st_uid != 0 && status.st_uid != euid {
         return Err(FilesHomeError::Untrusted(Untrusted::AncestorOwner));
     }

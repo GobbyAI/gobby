@@ -265,6 +265,8 @@ macro_rules! pause {
 pub(crate) mod sys;
 #[cfg(unix)]
 mod unix;
+#[cfg(all(unix, feature = "route-family"))]
+pub(crate) use unix::check_ancestor;
 
 /// A held files_home root, owned per operation.
 pub struct FilesHome {

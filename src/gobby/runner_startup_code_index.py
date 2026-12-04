@@ -29,6 +29,7 @@ async def _repair_code_index_bm25(
         unavailable_bm25_status,
     )
     from gobby.runner_init.services import mark_service_degraded
+    from gobby.storage.hub.write_fence import raw_route
 
     database_url = runner.startup_config.database_url
     if database_url:
@@ -37,6 +38,7 @@ async def _repair_code_index_bm25(
                 repair_bm25_indexes,
                 database_url,
                 timeout_seconds=config.code_index.maintenance_index_timeout_seconds,
+                route=raw_route(runner.database, "bm25-repair"),
             )
         except Exception as exc:
             logger.exception("Unexpected code-index BM25 recovery failure")

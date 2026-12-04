@@ -7,10 +7,12 @@
 //! deadpool's own timeouts do not enclose its hooks.
 
 mod config;
+mod fence;
 mod row;
 mod session;
 mod transaction;
 
+pub use fence::FenceCapture;
 pub use row::{FromRow, RowError};
 pub use session::DedicatedSession;
 pub use transaction::{LockTarget, Transaction, TransactionError};
@@ -76,6 +78,8 @@ pub struct Pool {
     tls: Option<postgres_openssl::MakeTlsConnector>,
     acquire_timeout: Duration,
     endpoint: String,
+    /// What this pool's guarded transactions are bound to.
+    fence: Arc<fence::FenceSlot>,
     #[cfg(test)]
     create_stall: Arc<AtomicBool>,
     #[cfg(test)]
@@ -135,6 +139,7 @@ impl Pool {
             tls,
             acquire_timeout: settings.acquire_timeout,
             endpoint: target.endpoint,
+            fence: Arc::default(),
             #[cfg(test)]
             create_stall,
             #[cfg(test)]

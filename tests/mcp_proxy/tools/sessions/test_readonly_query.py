@@ -142,3 +142,42 @@ async def test_credential_tables_are_refused(registry: InternalToolRegistry, tab
     result = await _run(registry, sql=f"SELECT count(*) FROM {table}")
 
     assert result["success"] is False
+
+
+def _lock_and_notify_functions(db: HubDatabase) -> list[str]:
+    """Every advisory-lock function the hub has, plus pg_notify: effects READ ONLY allows."""
+    rows = db.fetchall(
+        "SELECT DISTINCT proname::text AS name FROM pg_proc "
+        "WHERE proname LIKE %s OR proname = 'pg_notify' ORDER BY 1",
+        ("pg\\_%advisory\\_%",),
+    )
+    return [str(row["name"]) for row in rows]
+
+
+async def test_lock_and_notify_functions_are_refused_by_name(
+    registry: InternalToolRegistry, temp_db: HubDatabase
+) -> None:
+    names = _lock_and_notify_functions(temp_db)
+    # Session and transaction, shared and exclusive, blocking and try, plus unlock and notify.
+    assert {
+        "pg_advisory_lock",
+        "pg_advisory_lock_shared",
+        "pg_advisory_xact_lock",
+        "pg_advisory_xact_lock_shared",
+        "pg_try_advisory_lock",
+        "pg_try_advisory_lock_shared",
+        "pg_try_advisory_xact_lock",
+        "pg_try_advisory_xact_lock_shared",
+        "pg_advisory_unlock",
+        "pg_advisory_unlock_all",
+        "pg_notify",
+    } <= set(names)
+
+    admitted = []
+    for name in names:
+        for spelling in (name, f"pg_catalog.{name}", f'"{name}"', f'pg_catalog."{name}"'):
+            result = await _run(registry, sql=f"SELECT {spelling}(1) AS v")
+            if result.get("error_code") != "query_refused":
+                admitted.append((spelling, result))
+
+    assert admitted == []

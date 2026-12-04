@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::bundle::{GrantBundle, GrantPrincipal, PrincipalKind, parse_grant_json};
 use super::cache::normalize_endpoint;
 use super::inspection::annotate_source;
-use super::{GrantError, daemon_rejection_code, hex_encode, sha256};
+use super::{GrantError, daemon_rejection_code, hex_encode};
 
 pub const GRANT_HEADER: &str = "X-Gobby-Runtime-Grant";
 pub const MACHINE_HEADER: &str = "X-Gobby-Machine-Id";
@@ -122,9 +122,9 @@ pub fn encode_grant_header(grant: &GrantBundle) -> Result<String, GrantError> {
     Ok(b64url_encode(&grant.model_dump_canonical()?))
 }
 
+/// The deployment token the lease, the grant and Python share: Python's derivation, byte for byte.
 pub fn deployment_token(data_root: &Path) -> String {
-    let root = resolve_path(data_root);
-    hex_encode(&sha256(root.to_string_lossy().as_bytes()))[..16].to_string()
+    crate::deployment::deployment_token(data_root)
 }
 
 pub fn parse_capability_token(token: &str) -> Result<CapabilityClaims, GrantError> {
@@ -436,18 +436,6 @@ fn host_is_loopback(host: &str) -> bool {
 
 fn trim_url(url: &str) -> String {
     normalize_endpoint(url)
-}
-
-fn resolve_path(path: &Path) -> std::path::PathBuf {
-    path.canonicalize().unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                .join(path)
-        }
-    })
 }
 
 fn random_nonce() -> Result<[u8; 32], GrantError> {
