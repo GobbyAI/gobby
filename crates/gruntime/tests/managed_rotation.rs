@@ -2785,6 +2785,65 @@ async fn sweep_without_a_deployment_row_rotates_a_run_without_a_grant() -> Resul
     .await
 }
 
+/// A signing read that fails costs only the candidates whose launch grant needs it, as Python
+/// asks for the signing context inside the rewriter (runner_init/servers.py:632-649). The sweep
+/// records its heartbeat, refuses the run with a grant, whose grant, bootstrap and binding stay
+/// current, and rotates the run without one after it.
+#[tokio::test]
+async fn failed_signing_read_refuses_only_a_run_with_a_grant() -> Result<()> {
+    database_case(async |db| {
+        let fixture = home_fixture(db).await?;
+        let [granted, grantless] = owners(db, &fixture).await?;
+        due_run(db, &fixture, granted, 0o600).await?;
+        issue_first(&fixture, grantless).await?;
+        age_current(db, grantless.run, false).await?;
+        let before = state(db, &fixture, granted.run).await?;
+        let heartbeat = heartbeat_row(db, fixture.machine).await?;
+        admin_sql(
+            db,
+            &format!(
+                "ALTER TABLE \"{}\".deployment_runtime \
+                 RENAME COLUMN grant_signing_secret TO renamed_away",
+                db.schema
+            ),
+        )
+        .await?;
+
+        let mark = log_mark();
+        let result = rotate_due_on_hub(&db.url, fixture.work.path(), None).await;
+        assert_logs_secret_free(mark, &[SECRET], "failed signing read");
+        assert_ne!(
+            heartbeat_row(db, fixture.machine).await?,
+            heartbeat,
+            "the sweep records its heartbeat"
+        );
+        assert_eq!(
+            swept_on_hub(result, "failed signing read"),
+            [(grantless.run, 2)],
+            "only the run without a grant is rotated"
+        );
+        assert_eq!(
+            marks(db, granted.run).await?,
+            [
+                (1, false, false, false, false, None),
+                (2, true, true, false, false, None),
+            ],
+            "the refused rotation leaves its predecessor current"
+        );
+        assert_eq!(
+            login(db, &role(granted.run, 1)).await?,
+            Some(true),
+            "the predecessor's role still logs in"
+        );
+        assert!(
+            before.files == state(db, &fixture, granted.run).await?.files,
+            "the grant and the bootstrap are unchanged"
+        );
+        Ok(())
+    })
+    .await
+}
+
 // ---------------------------------------------------------------------------------------------
 // The lease fence (R54)
 
