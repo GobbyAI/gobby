@@ -11,9 +11,9 @@ use gobby_core::qdrant::UpsertRequest;
 
 use super::embedding::{EmbeddingBackend, EmbeddingSource, dimension_probe_text};
 use super::qdrant::{
-    VECTOR_DISTANCE_COSINE, collection_name, collection_path, delete_project_collection,
-    delete_vectors_for_filter, delete_vectors_for_filter_excluding_ids, parse_collection_schema,
-    qdrant_http_error, qdrant_request_for_config,
+    VECTOR_DISTANCE_COSINE, build_qdrant_client, collection_name, collection_path,
+    delete_project_collection, delete_vectors_for_filter, delete_vectors_for_filter_excluding_ids,
+    parse_collection_schema, qdrant_http_error, qdrant_request_for_config,
 };
 use super::types::{
     CodeSymbolVectorLifecycleAction, CodeSymbolVectorLifecycleOutput, CodeSymbolVectorPayload,
@@ -57,11 +57,7 @@ impl CodeSymbolVectorLifecycle {
 
         let collection = collection_name(CODE_SYMBOL_COLLECTION_PREFIX, &project_id)?;
         let embedding = EmbeddingBackend::new(embedding.into())?;
-        let client =
-            gobby_core::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
-                .timeout(QDRANT_LIFECYCLE_TIMEOUT)
-                .build()
-                .map_err(|err| VectorLifecycleError::QdrantOperation(err.to_string()))?;
+        let client = build_qdrant_client(QDRANT_LIFECYCLE_TIMEOUT)?;
         Ok(Self {
             project_id,
             collection,
