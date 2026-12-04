@@ -119,21 +119,9 @@ pub fn search(
     collection: &str,
     request: SearchRequest,
 ) -> anyhow::Result<Vec<SearchHit>> {
-    let url = config
-        .url
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Qdrant URL not configured"))?
-        .trim_end_matches('/');
-    let client = crate::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
-        .timeout(QDRANT_TIMEOUT)
-        .build()?;
-
     let collection_path = encoded_collection(collection);
     let request_path = format!("/collections/{collection_path}/points/search");
-    let mut req = client.post(format!("{url}{request_path}"));
-    if let Some(key) = &config.api_key {
-        req = req.header("api-key", key);
-    }
+    let req = qdrant_request(config, reqwest::Method::POST, &request_path)?;
 
     let body = serde_json::json!({
         "vector": request.vector,
@@ -477,15 +465,6 @@ pub fn upsert(
     collection: &str,
     points: Vec<UpsertRequest>,
 ) -> anyhow::Result<UpsertResult> {
-    let url = config
-        .url
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Qdrant URL not configured"))?
-        .trim_end_matches('/');
-    let client = crate::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
-        .timeout(QDRANT_TIMEOUT)
-        .build()?;
-
     let points: Vec<Value> = points
         .into_iter()
         .map(|point| {
@@ -500,10 +479,7 @@ pub fn upsert(
 
     let collection_path = encoded_collection(collection);
     let request_path = format!("/collections/{collection_path}/points?wait=true");
-    let mut req = client.put(format!("{url}{request_path}"));
-    if let Some(key) = &config.api_key {
-        req = req.header("api-key", key);
-    }
+    let req = qdrant_request(config, reqwest::Method::PUT, &request_path)?;
 
     let resp = req.json(&body).send()?;
     let status = resp.status();
@@ -681,6 +657,9 @@ fn qdrant_request(
         .trim_end_matches('/');
     let client = crate::loopback::dial_localhost_as_loopback(reqwest::blocking::Client::builder())
         .timeout(QDRANT_TIMEOUT)
+        // reqwest keeps custom headers on a redirect, so following one could send
+        // the api-key to another origin.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut req = client.request(method, format!("{url}{path}"));
     if let Some(key) = &config.api_key {
