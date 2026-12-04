@@ -281,6 +281,23 @@ class TestPackCommand:
         start_daemon.assert_called_once_with()
         assert "Warning: Failed to restart Docker services: docker restart failed" in result.output
 
+    def test_pack_reports_both_restart_failures_after_a_good_archive(
+        self, pack_env: PackEnv, services: ServiceCalls, tmp_path: Path, runner: CliRunner
+    ) -> None:
+        services.start_docker.side_effect = click.ClickException("docker restart failed")
+        services.start_daemon.side_effect = click.ClickException("daemon restart failed")
+
+        with (
+            patch("gobby.cli.pack._docker_available", return_value=True),
+            patch("gobby.cli.pack._volume_exists", return_value=True),
+            patch("gobby.cli.pack._do_pack"),
+        ):
+            result = runner.invoke(pack, [str(tmp_path / "out.tar.gz")])
+
+        assert result.exit_code == 1
+        assert "Error: docker restart failed" in result.stderr
+        assert "Warning: Failed to restart daemon: daemon restart failed" in result.stderr
+
 
 class TestUnpackCommand:
     def _create_fake_archive(self, tmp_path: Path) -> Path:
@@ -961,6 +978,36 @@ class TestDirtyBundledContentBeforeStopping:
         assert result.exit_code == 0, result.output
         services.stop_daemon.assert_called_once()
         services.start_daemon.assert_called_once()
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("command", ["pack", "unpack"])
+def test_a_spawned_caller_is_refused_before_the_stop_when_no_service_restarts_the_daemon(
+    pack_env: PackEnv,
+    services: ServiceCalls,
+    runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    installed: bool,
+) -> None:
+    monkeypatch.setenv("GOBBY_AGENT_RUN_ID", "run-1")
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": installed}
+    )
+    monkeypatch.setattr(pack_module, "_do_pack", MagicMock())
+    archive = _unpack_archive(tmp_path, {"gobby/notes.txt": b"note"})
+
+    if command == "pack":
+        result = runner.invoke(pack, [str(tmp_path / "out.tar.gz")])
+    else:
+        result = runner.invoke(unpack, [str(archive), "--force"])
+
+    assert (result.exit_code == 0) is installed, result.output
+    assert services.stop_daemon.called is installed
+    assert services.start_daemon.called is installed
+    assert ("spawned agents may not stop or start the daemon" in result.output) is not installed
+    assert ("The running daemon was left alone." in result.output) is not installed
 
 
 def _unpack_archive(tmp_path: Path, members: dict[str, bytes]) -> Path:

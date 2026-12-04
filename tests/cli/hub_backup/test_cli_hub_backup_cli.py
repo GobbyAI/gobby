@@ -1360,6 +1360,27 @@ def test_no_running_daemon_takes_no_admission(
     assert harness.admission_events == []
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_a_spawned_caller_is_refused_before_the_stop_when_no_service_restarts_the_daemon(
+    harness: _Harness,
+    runtime: CliRuntime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    installed: bool,
+) -> None:
+    monkeypatch.setenv("GOBBY_AGENT_RUN_ID", "run-1")
+    monkeypatch.setattr(
+        "gobby.cli.installers.service.get_service_status", lambda: {"installed": installed}
+    )
+
+    result = _invoke(runtime, "--output", str(tmp_path / "backup"))
+
+    assert (result.exit_code == 0) is installed, result.output
+    assert ("stop_daemon" in harness.calls) is installed
+    assert ("spawned agents may not stop or start the daemon" in result.output) is not installed
+    assert ("The running daemon was left alone." in result.output) is not installed
+
+
 @pytest.mark.parametrize("exit_code", [0, 3])
 def test_a_restart_without_a_service_runs_gobby_start_and_reports_a_failure(
     monkeypatch: pytest.MonkeyPatch,
