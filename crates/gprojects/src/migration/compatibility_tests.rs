@@ -397,3 +397,89 @@ async fn import_parity_large_legacy_attachment_tree_respects_descriptor_limit() 
         b"attachment"
     );
 }
+
+fn link_source_attachments(
+    fixture: &ImportFixture,
+    source: &str,
+    target: &Path,
+) -> std::path::PathBuf {
+    let link = fixture.home.path().canonicalize().unwrap().join(source);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(target, &link).unwrap();
+    link
+}
+
+fn assert_source_attachment_refusal(
+    fixture: &ImportFixture,
+    error: &MigrationError,
+    link: &Path,
+    target: &Path,
+) {
+    let detail = error.to_string();
+    assert!(detail.contains(link.to_str().unwrap()), "{detail}");
+    assert!(detail.contains("then rerun"), "{detail}");
+    assert_eq!(fs::read_link(link).unwrap(), target);
+    assert_eq!(
+        fs::read(target.join("file.png")).unwrap(),
+        b"keep these bytes"
+    );
+    assert_eq!(
+        fs::read(fixture.home.path().join("personal/USER.md")).unwrap(),
+        b"profile"
+    );
+    assert!(fs::read_dir(fixture.files.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn import_parity_source_attachment_link_in_real_project_refuses_preflight() {
+    let fixture = ImportFixture::new();
+    let storage = tempfile::tempdir().unwrap();
+    fs::write(storage.path().join("file.png"), b"keep these bytes").unwrap();
+    let link = link_source_attachments(&fixture, "projects/real/attachments", storage.path());
+
+    let error = fixture.migrate().await.unwrap_err();
+
+    assert_eq!(error.code(), "linked_project_attachments", "{error}");
+    assert_source_attachment_refusal(&fixture, &error, &link, storage.path());
+}
+
+#[tokio::test]
+async fn import_parity_source_attachment_link_in_personal_refuses_preflight() {
+    let fixture = ImportFixture::new();
+    let storage = tempfile::tempdir().unwrap();
+    fs::write(storage.path().join("file.png"), b"keep these bytes").unwrap();
+    let link = link_source_attachments(&fixture, "personal/attachments", storage.path());
+
+    let error = fixture.migrate().await.unwrap_err();
+
+    assert_eq!(error.code(), "linked_project_attachments", "{error}");
+    assert_source_attachment_refusal(&fixture, &error, &link, storage.path());
+}
+
+#[tokio::test]
+async fn import_parity_source_attachment_link_in_real_project_skips_dangling() {
+    let fixture = ImportFixture::new();
+    let storage = tempfile::tempdir().unwrap();
+    let target = storage.path().join("missing");
+    let link = link_source_attachments(&fixture, "projects/real/attachments", &target);
+
+    fixture.migrate().await.unwrap();
+
+    fixture.assert_profile_moved();
+    assert_eq!(fs::read_link(link).unwrap(), target);
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn import_parity_source_attachment_link_in_personal_skips_dangling() {
+    let fixture = ImportFixture::new();
+    let storage = tempfile::tempdir().unwrap();
+    let target = storage.path().join("missing");
+    let link = link_source_attachments(&fixture, "personal/attachments", &target);
+
+    fixture.migrate().await.unwrap();
+
+    fixture.assert_profile_moved();
+    assert_eq!(fs::read_link(link).unwrap(), target);
+    assert!(!target.exists());
+}
