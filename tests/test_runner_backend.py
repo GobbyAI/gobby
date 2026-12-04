@@ -13,6 +13,7 @@ from gobby.config.bootstrap import (
     BootstrapConfig,
     FrontDoorConfig,
     FrontDoorRouteBackend,
+    bootstrap_from_mapping,
     is_loopback_host,
 )
 from gobby.runner_backend import (
@@ -85,9 +86,13 @@ def test_native_backend_uses_private_loopback_ports(
     ],
 )
 def test_direct_backend_binds_the_loopback_host_it_classified(
-    monkeypatch: pytest.MonkeyPatch, os_name: str, bind_host: str, classified: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    os_name: str,
+    bind_host: str,
+    classified: str,
 ) -> None:
-    """A host that counts as loopback is bound as the text that was classified.
+    """A loopback host read from bootstrap.yaml is bound as the text that was classified.
 
     `is_loopback_host` (src/gobby/config/bootstrap.py:298-306) strips whitespace and either
     bracket first. Binding the raw text would let a resolver answer for another name.
@@ -95,12 +100,15 @@ def test_direct_backend_binds_the_loopback_host_it_classified(
     """
     monkeypatch.setattr("gobby.runner_backend._supervisor_fd", None)
     monkeypatch.setattr("gobby.runner_backend.os", SimpleNamespace(name=os_name, environ={}))
-    bootstrap = BootstrapConfig(
-        bind_host=bind_host,
-        daemon_port=20000,
-        websocket_port=20001,
-        # Windows ignores an enabled front door; elsewhere only a disabled one binds directly.
-        front_door=FrontDoorConfig(enabled=os_name == "nt"),
+    bootstrap = bootstrap_from_mapping(
+        {
+            "files_home": str(tmp_path),
+            "bind_host": bind_host,
+            "daemon_port": 20000,
+            "websocket_port": 20001,
+            # Windows ignores an enabled front door; elsewhere only a disabled one binds directly.
+            "front_door": {"enabled": os_name == "nt"},
+        }
     )
     assert is_loopback_host(bind_host)
     assert backend_bind(bootstrap) == BackendBind(classified, 20000, 20001)
