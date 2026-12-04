@@ -201,23 +201,25 @@ _start_docker_services = _start_services
 
 
 def _start_daemon() -> None:
-    """Start the Gobby daemon via the service manager."""
+    """Start the daemon via the service manager, or with `gobby start` when none is installed."""
     from gobby.cli.installers.service import get_service_status, service_start
 
     svc = get_service_status()
     if svc.get("installed"):
         service_start()
     else:
-        # Fallback: direct process start
+        command = [sys.executable, "-m", "gobby.cli", "start"]
         try:
-            subprocess.Popen(  # nosec B603 # sys.executable launches a fixed module
-                [sys.executable, "-m", "gobby.runner"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except FileNotFoundError:
-            pass
+            returncode = subprocess.run(command, check=False).returncode  # nosec B603 # fixed module
+        except OSError as exc:
+            failure = str(exc)
+        else:
+            if returncode == 0:
+                return
+            failure = f"`gobby start` exited with code {returncode}"
+        raise click.ClickException(
+            f"The Gobby daemon is down or not ready: {failure}. Run `gobby start`."
+        )
 
 
 def _get_pack_size_estimate() -> int:

@@ -782,7 +782,7 @@ def _daemon_is_running() -> bool:
 
 
 def _start_daemon() -> None:
-    """Start the daemon via the service manager, falling back to a direct spawn."""
+    """Start the daemon via the service manager, or with `gobby start` when none is installed."""
     if load_rehearsal_profile() is not None:
         return
     from gobby.cli.installers.service import get_service_status, service_start
@@ -791,14 +791,21 @@ def _start_daemon() -> None:
         service_start()
         return
     try:
-        subprocess.Popen(  # nosec B603 # sys.executable launches a fixed module
-            [sys.executable, "-m", "gobby.runner"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError:
-        click.echo("Warning: could not restart the Gobby daemon", err=True)
+        returncode = subprocess.run(  # nosec B603 # sys.executable launches a fixed module
+            [sys.executable, "-m", "gobby.cli", "start"],
+            stdin=subprocess.DEVNULL,
+            stdout=2,  # stderr, so a --json run keeps stdout parseable
+            check=False,
+        ).returncode
+    except OSError as exc:
+        failure = str(exc)
+    else:
+        if returncode == 0:
+            return
+        failure = f"`gobby start` exited with code {returncode}"
+    click.echo(
+        f"Warning: the Gobby daemon is down or not ready: {failure}. Run `gobby start`.", err=True
+    )
 
 
 # ---------------------------------------------------------------------------
