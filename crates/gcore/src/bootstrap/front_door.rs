@@ -270,7 +270,7 @@ fn parse_sans(value: Option<&serde_yaml::Value>) -> anyhow::Result<Vec<String>> 
         .map(|entry| {
             let name = entry
                 .as_str()
-                .map(str::trim)
+                .map(python_strip)
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| {
                     anyhow::anyhow!("front_door.tls.sans entries must be non-empty strings")
