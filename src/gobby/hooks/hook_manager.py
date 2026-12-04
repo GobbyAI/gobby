@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from gobby.hooks import grok_pending_context
 from gobby.hooks._normalization_apply_rewrite import APPLY_REWRITE_KEY
+from gobby.hooks.adapter_execution import decision_delivery
 from gobby.hooks.agent_run_ingress import (
     TERMINAL_INGRESS_HOOK_TYPES,
     session_end_targets_live_cli,
@@ -480,6 +481,9 @@ class HookManager(HookManagerDispatchMixin, HookManagerIngressMixin):
                         )
                     return HookResponse(decision="allow")
                 self._session_lookup.apply_session_mutations(event, platform_session_id)
+            if platform_session_id and (delivery := decision_delivery(event)):
+                delivery.session_id = platform_session_id
+                delivery.settle_receipts(platform_session_id)
             if event.metadata.pop(
                 "_session_just_materialized", False
             ) or has_deferred_help_activation(self, event):
@@ -752,6 +756,8 @@ class HookManager(HookManagerDispatchMixin, HookManagerIngressMixin):
             except Exception as e:
                 self.logger.warning("Non-blocking webhook dispatch failed: %s", e)
 
+        if (delivery := decision_delivery(event)) and delivery.session_id:
+            delivery.evaluated = True
         return response if preserve_original else observer_response
 
     def _get_event_handler(self, event_type: HookEventType) -> Any | None:

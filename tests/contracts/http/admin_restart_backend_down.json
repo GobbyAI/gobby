@@ -1,0 +1,31 @@
+{
+  "schema_version": 2,
+  "name": "admin_restart_backend_down",
+  "family": "admin_lifecycle",
+  "backend": "down",
+  "credential": "none",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/restart",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "1"
+    },
+    "body": {
+      "status": "unavailable",
+      "backend": {
+        "state": "down",
+        "target": "@mask@"
+      }
+    }
+  },
+  "mask": [
+    "/response/body/backend/target"
+  ]
+}

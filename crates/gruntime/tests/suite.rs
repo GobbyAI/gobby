@@ -8,6 +8,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[path = "candidate.rs"]
+mod candidate;
+
 #[path = "capabilities.rs"]
 mod capabilities;
 
@@ -16,6 +19,9 @@ mod classifier;
 
 #[path = "config.rs"]
 mod config;
+
+#[path = "config_write.rs"]
+mod config_write;
 
 #[path = "grant.rs"]
 mod grant;
@@ -26,11 +32,20 @@ mod handshake;
 #[path = "prompts.rs"]
 mod prompts;
 
+#[path = "secret_write.rs"]
+mod secret_write;
+
 #[path = "secrets.rs"]
 mod secrets;
 
 #[path = "shlex.rs"]
 mod shlex;
 
+#[path = "validation.rs"]
+mod validation;
+
 #[path = "verify.rs"]
 mod verify;
+
+#[path = "yaml12.rs"]
+mod yaml12;

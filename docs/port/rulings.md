@@ -701,14 +701,16 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       REC-MEMORY-COMMS, REC-CLI) finish as they are.
     - This amends ruling 38's second item for REC-WORKFLOWS only. Every family is still
       recorded before its Rust route is trusted; the recording moves into the porting chunk.
-41. No numeric caps without Josh's authorization, and load is his call (Josh, 2026-12-01
-    ~19:50 and ~19:58 CT, over Telegram). "No numeric caps unless authorized by me. You should
-    stop and alert me when load gets excessive. It should decrease dramatically once we're
-    off the python runner." and "You can make temporary calls based on load if I'm
-    unavailable, but they should persist as open questions."
-    - No session adds or raises a numeric cap, limit or bound (slot counts, timeouts, test or
-      gate bounds, resource sizes) on its own. Earlier that day: "18 isn't high load on this
-      machine".
+41. Load is Josh's call, and no session sets an arbitrary limit on the number of concurrent
+    builds (Josh, 2026-12-01 ~19:50 and ~19:58 CT, over Telegram; narrowed by him on
+    2026-12-03). "You should stop and alert me when load gets excessive. It should decrease
+    dramatically once we're off the python runner." and "You can make temporary calls based
+    on load if I'm unavailable, but they should persist as open questions."
+    - Scope, in his words (2026-12-03 ~14:52 CT): "Remove the line about caps. You keep
+      misinterpreting it. It's about setting arbitrary limitations on number of concurrent
+      builds." This ruling covers nothing else. Timeouts, loop and test bounds, sizes, ported
+      Python limits and native timers are judged on their merits and are never cited under
+      this ruling. Earlier: "18 isn't high load on this machine".
     - When load is excessive the port session stops adding work and alerts Josh. If he is
       unavailable it may make a temporary call, which stays listed as an open question until
       he rules on it.
@@ -734,3 +736,76 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       CP-TEMPLATE-CUT". An ORDER dependency gates the cut that activates the chunk.
       Josh retains ownership of activation order, reviews and cutovers. Existing
       review and cutover prerequisites and any explicit landing conditions still apply.
+44. Hook decisions do not wait on the inbox queue, and a decision hook with no verdict denies
+    on a spawned seat and warns on an unspawned one
+    (Josh, 2026-12-02 about 2:40 to 5:40 PM Central, in the port coordinator's terminal and over
+    Telegram to gobby#22918, and through his seat gobby#23087, which owns the fix under
+    #26147). Josh's words, verbatim and in order:
+    - "that sounds like the wrong design. hooks need to be fast. I don't care about whether a hook should have blocked but timed out because of the inbox if the core function of the hook is what we're sacrificing."
+    - "I told 23087 not to preserve hooks since I'm the only user"
+    - "spawned seats need to fail closed on hooks while the daemon is down. this isn't a spawned seat."
+    - "and we're not hardcoding a session in code"
+    - "In normal operation, after we've ported, we'll go back to runbooks. right now I'm not running them to remove friction while we're porting."
+    - "I'm not as hardcore about the hook taking longer than 250ms. It's a goal not a hard requirement, as long as the daemon is stable."
+    - "If we can improve latency great, otherwise good enough until the rust port is done is fine"
+    - "why do we need a one second stop? some hooks take longer than 1s to process"
+    - Asked whether to drop the one-second stop: "yeah fast as in not waiting on an inbox queue"
+    - "if a hook fails due to a timeout, it should fail closed"
+    - Asked which hooks that covers: "think about what we're trying to accomplish. what would a developer expect"
+    - "How does post-tool issue a block? That doesn't make sense"
+    - "Ok, I think we need to make a distinction between spawned seats and not spawned seats. spawned seats always need to fail closed on hook timeouts. seats that aren't spawned should fail open on timeouts with a warning."
+
+    The contract the port carries:
+    - A managed pre-tool request, and each provider's equivalent, goes straight to the daemon.
+      Its decision does not wait on the hook inbox queue.
+    - There is no one-second cutoff. The existing deadlines stay as they are: blocking effects,
+      then workflow evaluation, then the daemon adapter, then the ghook transport, each longer
+      than the one before. A p95 of 250 ms for an allowed call is a goal and gates nothing.
+    - A hook that decides whether an action may happen is PreToolUse with each provider's
+      equivalent, and PermissionRequest. When it gets no verdict by its deadline, the outcome
+      keys on the spawned flag only. On a spawned seat the hook denies: the denial is
+      host-native and says plainly that Gobby could not decide and the tool did not run. On an
+      unspawned seat the tool runs and a visible warning says Gobby could not decide. An
+      explicit deny binds every seat. A late result never authorizes or denies the call and a
+      stale decision is never replayed.
+    - A hook that observes or records never blocks: post-tool, post-tool batch, compaction,
+      subagent and model-switch events. Durable delivery carries the event.
+    - Daemon down (a connection failure): a spawned seat blocks with the existing "[Gobby]
+      Daemon down. Please wait." and keeps its allowlist of coordination and recovery calls. An
+      unspawned seat proceeds. The rule keys on the spawned flag only. No session, seat name or
+      designation appears in code.
+    - Codex PreModelRequest and PostModelRequest are retired. The transcript is the source for
+      per-turn model and token reporting. Lost and accepted: immediate per-attempt
+      notifications, including a failed attempt that Codex retries successfully. Claude's
+      model-switch hooks and AGY's invocation hooks are unchanged.
+    - Unchanged: rule denials, input rewrites, required context, WorktreeCreate, critical
+      session lifecycle hooks, Git hooks and human approval.
+
+    Coordinator's reading, open with Josh where marked:
+    - As landed in 5dc2dea024 (#26147), only a timeout follows the spawned and unspawned
+      split: the daemon adapter's timeout answer or a socket timeout. A response without the
+      daemon's evaluated marker, a malformed verdict and the daemon's `retry` answer refuse
+      the tool on every seat, with a host-native denial that says the tool did not run and to
+      retry the call. Josh's words name the timeout. The coordinator recommended that the
+      other three follow the split too. Open with Josh; the landed behavior stands until he
+      rules.
+    - Claude's UserPromptSubmit can reject a prompt. With no verdict it lets the prompt
+      through, so a stalled daemon never eats what the user typed. Open with Josh.
+    - A Stop hook with no verdict lets the turn end. Blocking it would trap a seat in a retry
+      loop. Open with Josh.
+    - Port seats are launched in panes and are unspawned only for the port. After it, seats are
+      spawned through runbooks and block while the daemon is down. Nothing is built for the
+      interim.
+    - Where this differs from Python at the oracle commit, the Rust port follows this ruling.
+      A recorded Python case that pins continue-on-retry or continue-on-timeout for a decision
+      hook, an inbox envelope on a pre-tool request, or either Codex model-request hook is
+      retired with a record line naming this ruling. A family recorded after the Python fix
+      landed already carries the new contract (ruling 40).
+    - Map: an edge from the hook chunks (HOOK-ENV, HOOK-1 and the adapter chunks after them) to
+      this ruling, and the model-request hooks leave the Codex adapter chunk's goal text.
+    - Rollout: gobby#23087 landed the Python and ghook changes. The port session (gobby#23088,
+      which replaced gobby#22918 on 2026-12-02) activates them in one cutover with its own
+      backup and restore test (ruling 36). That cutover bumps once every managed binary whose
+      source changed since the last one (ruling 29): gcode, gdaemon, ghook, gclient and gmcp.
+      Port seats are unspawned, so a timeout after the cutover runs the tool with a warning
+      and the cutover waits on no timeout count.

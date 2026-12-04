@@ -28,11 +28,12 @@ const MIGRATION: &str =
     include_str!("../../gcore/assets/schema/migrations/469_config_active_state.sql");
 
 /// The daemon role as `crates/gcore/assets/schema/baseline.sql` creates it: the
-/// same advisory lock, idempotent create and attributes. A fresh hub gets this
-/// role from the baseline; the isolated test hub needs it before migration 469's
-/// grant and the schema grant in `database_case` can run.
-const DAEMON_ROLE: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0));
+/// same idempotent create and attributes, under the `pg_authid` lock the schema
+/// runner takes before the baseline. Roles are cluster-wide, so that lock keeps
+/// this setup and a concurrent baseline in turn. A fresh hub gets this role from
+/// the baseline; the isolated test hub needs it before migration 469's grant and
+/// the schema grant in `database_case` can run.
+const DAEMON_ROLE: &str = "LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE;
 DO $roles$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_daemon_runtime') THEN

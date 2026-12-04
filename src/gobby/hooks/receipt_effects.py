@@ -197,6 +197,11 @@ def apply_acknowledged_variables(receipt: Any, *, variable_manager: Any) -> None
     session_id = payload.get("session_id") or getattr(receipt, "session_id", None)
     if not isinstance(session_id, str) or not session_id:
         return
+    grok_components = _string_list(payload.get("grok_context_ids"))
+    if grok_components:
+        from gobby.hooks.grok_pending_context import acknowledge_context
+
+        acknowledge_context(variable_manager, session_id, set(grok_components))
     startup = payload.get("startup_context")
     commit = getattr(variable_manager, "commit_startup_context", None)
     if callable(commit) and isinstance(startup, dict):

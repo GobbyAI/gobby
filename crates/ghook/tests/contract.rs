@@ -15,6 +15,9 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 #[path = "contract/daemon_down.rs"]
 mod daemon_down;
 
+#[path = "contract/live_decisions.rs"]
+mod live_decisions;
+
 const VALID_STDIN: &str = r#"{"session_id":"test-session","transcript_path":"/tmp/test.jsonl"}"#;
 
 #[test]
@@ -25,7 +28,7 @@ fn malformed_stdin_uses_cli_specific_json_error_contract() -> TestResult {
         ("codex", "SessionEnd", 2),
         ("codex", "PreCompact", 2),
         ("codex", "Stop", 1),
-        ("codex", "PreToolUse", 1),
+        ("codex", "PostToolUse", 1),
         ("droid", "SessionStart", 1),
         ("droid", "SessionEnd", 1),
         ("droid", "PreCompact", 1),
@@ -58,11 +61,8 @@ fn malformed_stdin_uses_cli_specific_json_error_contract() -> TestResult {
 }
 
 #[test]
-fn malformed_stdin_agy_fails_open_with_skip_json() -> TestResult {
-    // A non-zero PreToolUse exit blocks the tool in AGY, so malformed input
-    // takes the same fail-open shape as its daemon-down paths.
+fn malformed_stdin_agy_observers_use_skip_json() -> TestResult {
     for (hook_type, expected) in [
-        ("PreToolUse", serde_json::json!({"decision": "allow"})),
         ("PreInvocation", serde_json::json!({})),
         ("PostToolUse", serde_json::json!({})),
         ("PostInvocation", serde_json::json!({})),
@@ -632,10 +632,10 @@ fn lifecycle_hook_preserves_provider_context_and_replaces_untrusted_run_id() -> 
 }
 
 #[test]
-fn tool_hook_enqueues_terminal_context_sender_identity() -> TestResult {
+fn live_tool_hook_posts_terminal_context_sender_identity() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
-    let daemon_url = closed_local_url()?;
+    let (daemon_url, daemon) = start_daemon(http_ok_json(r#"{"continue":true}"#))?;
     let output = run_ghook_with_dirs_and_args(
         home.path(),
         gobby_home.path(),
@@ -651,7 +651,10 @@ fn tool_hook_enqueues_terminal_context_sender_identity() -> TestResult {
     )?;
 
     assert!(output.status.success());
-    let envelope = read_single_inbox_envelope(gobby_home.path())?;
+    let request = join_daemon(daemon)?;
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let envelope: Value = serde_json::from_str(body)?;
+    assert!(inbox_envelopes(gobby_home.path())?.is_empty());
     let context = &envelope["input_data"]["terminal_context"];
     assert_eq!(context["parent_pid"], std::process::id());
     assert_eq!(context.as_object().unwrap().len(), 2);
@@ -792,7 +795,7 @@ fn agy_workspace_paths_manage_when_cwd_is_not_a_project() -> TestResult {
         home.path(),
         gobby_home.path(),
         Some("agy"),
-        Some("PreToolUse"),
+        Some("PostToolUse"),
         &closed_local_url()?,
         &stdin,
         RunGhookExtras {
@@ -803,7 +806,7 @@ fn agy_workspace_paths_manage_when_cwd_is_not_a_project() -> TestResult {
     )?;
 
     assert!(output.status.success());
-    assert_json_stdout(&output, serde_json::json!({"decision": "allow"}))?;
+    assert_json_stdout(&output, serde_json::json!({}))?;
     let envelope = read_single_inbox_envelope(gobby_home.path())?;
     assert_eq!(envelope["source"], "agy");
     assert_eq!(
@@ -940,7 +943,7 @@ fn managed_identity_evidence_enqueues_outside_project_folders() -> TestResult {
             home.path(),
             gobby_home.path(),
             Some("codex"),
-            Some("PreToolUse"),
+            Some("PostToolUse"),
             &closed_local_url()?,
             stdin,
             RunGhookExtras {
@@ -978,7 +981,7 @@ fn environment_project_id_overrides_filesystem_identity() -> TestResult {
         home.path(),
         gobby_home.path(),
         Some("codex"),
-        Some("PreToolUse"),
+        Some("PostToolUse"),
         &closed_local_url()?,
         VALID_STDIN,
         RunGhookExtras {
@@ -1007,7 +1010,7 @@ fn managed_hook_without_agent_run_env_omits_agent_run_header() -> TestResult {
         home.path(),
         gobby_home.path(),
         Some("codex"),
-        Some("PreToolUse"),
+        Some("PostToolUse"),
         &daemon_url,
         VALID_STDIN,
         RunGhookExtras {
@@ -1062,7 +1065,7 @@ fn detached_noncritical_action_ignores_closed_stdout_pipe() -> TestResult {
 
 #[test]
 fn daemon_success_maps_deny_and_block_bodies() -> TestResult {
-    let deny_body = r#"{"decision":"deny","reason":"policy"}"#;
+    let deny_body = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"policy"}}"#;
     let deny_response = http_ok_json(deny_body);
     let (deny_url, deny_daemon) = start_daemon(deny_response)?;
     let deny_output = run_temp_ghook("codex", "PreToolUse", &deny_url, VALID_STDIN, &[])?;
@@ -1119,7 +1122,7 @@ fn daemon_success_maps_deny_and_block_bodies() -> TestResult {
         "PostToolUse",
         "Stop",
     ] {
-        let body = r#"{"decision":"accept","reason":"ok"}"#;
+        let body = r#"{"decision":"allow","reason":"ok"}"#;
         let (agy_url, agy_daemon) = start_daemon(http_ok_json(body))?;
         let agy_output = run_temp_ghook("agy", hook_type, &agy_url, VALID_STDIN, &[])?;
         let agy_request = join_daemon(agy_daemon)?;
@@ -1142,7 +1145,7 @@ fn daemon_post_includes_local_machine_identity() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
     fs::write(gobby_home.path().join("machine_id"), "machine-client\n")?;
-    let body = r#"{"decision":"accept","reason":"ok"}"#;
+    let body = r#"{"continue":true}"#;
     let (daemon_url, daemon) = start_daemon(http_ok_json(body))?;
     let output = run_ghook_with_dirs(
         home.path(),
@@ -1169,7 +1172,7 @@ fn daemon_post_includes_local_machine_identity() -> TestResult {
 fn daemon_post_uses_bootstrap_daemon_url_when_env_url_is_empty() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
-    let body = r#"{"decision":"accept","reason":"ok"}"#;
+    let body = r#"{"continue":true}"#;
     let (daemon_url, daemon) = start_daemon(http_ok_json(body))?;
     fs::write(
         gobby_home.path().join("bootstrap.yaml"),
@@ -1199,7 +1202,7 @@ fn daemon_post_uses_bootstrap_daemon_url_when_env_url_is_empty() -> TestResult {
 fn valid_daemon_success_removes_envelope_and_writes_no_failure() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
-    let body = r#"{"decision":"accept","reason":"ok"}"#;
+    let body = r#"{"continue":true}"#;
     let (daemon_url, daemon) = start_daemon(http_ok_json(body))?;
 
     let output = run_ghook_with_dirs(
@@ -1341,10 +1344,10 @@ fn grok_stop_block_writes_complete_json_before_removing_envelope() -> TestResult
 }
 
 #[test]
-fn stdout_failure_keeps_successful_daemon_envelope() -> TestResult {
+fn stdout_failure_leaves_no_live_tool_request_or_acknowledgment() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
-    let body = r#"{"decision":"deny","reason":"retry"}"#;
+    let body = r#"{"decision":"deny","reason":"retry","_gobby_delivery_receipt":{"receipt_id":"abc","original_envelope_id":"first","delivery_generation":1}}"#;
     let (daemon_url, daemon) = start_daemon(http_ok_json(body))?;
     let output = run_ghook_with_closed_stdout(
         home.path(),
@@ -1356,7 +1359,7 @@ fn stdout_failure_keeps_successful_daemon_envelope() -> TestResult {
     )?;
     let _request = join_daemon(daemon)?;
 
-    assert_eq!(inbox_envelopes(gobby_home.path())?.len(), 1);
+    assert!(inbox_envelopes(gobby_home.path())?.is_empty());
     assert!(output.stderr.is_empty());
 
     Ok(())
@@ -1432,7 +1435,7 @@ fn daemon_retry_backpressure_continues_critical_hook_and_keeps_envelope() -> Tes
 }
 
 #[test]
-fn daemon_retry_backpressure_continues_noncritical_hook_and_keeps_envelope() -> TestResult {
+fn daemon_retry_backpressure_denies_live_tool_without_enqueuing_it() -> TestResult {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
     let (daemon_url, daemon) = start_daemon(http_json_status(
@@ -1453,10 +1456,16 @@ fn daemon_retry_backpressure_continues_noncritical_hook_and_keeps_envelope() -> 
     let _request = join_daemon(daemon)?;
 
     assert_eq!(output.status.code(), Some(0));
-    assert_json_stdout(&output, serde_json::json!({"continue": true}))?;
-    assert_stderr_empty(&output, "noncritical retry backpressure")?;
-    assert_eq!(inbox_envelopes(gobby_home.path())?.len(), 1);
-    assert!(read_failure_artifacts(gobby_home.path())?.is_empty());
+    let response: Value = serde_json::from_slice(&output.stdout)?;
+    let verdict = &response["hookSpecificOutput"];
+    assert_eq!(verdict["permissionDecision"], "deny");
+    assert!(
+        verdict["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("tool did not run")
+    );
+    assert!(inbox_envelopes(gobby_home.path())?.is_empty());
 
     Ok(())
 }
@@ -1498,11 +1507,11 @@ fn daemon_adapter_timeout_fails_closed_on_critical_hook() -> TestResult {
 
 #[test]
 fn daemon_adapter_timeout_agy_skip_stdout_is_protojson_legal() -> TestResult {
-    // AGY declares no critical hook in `CliConfig`, so the matrix alone lets
-    // every native event continue past an adapter timeout — no source-specific
-    // clause in the dispatcher.
     for (hook_type, expected) in [
-        ("PreToolUse", serde_json::json!({"decision": "allow"})),
+        (
+            "PreToolUse",
+            serde_json::json!({"reason": "Gobby timed out before checking this call. Continuing with the host's normal permissions."}),
+        ),
         ("PreInvocation", serde_json::json!({})),
         ("PostInvocation", serde_json::json!({})),
         ("PostToolUse", serde_json::json!({})),
@@ -1531,8 +1540,16 @@ fn daemon_adapter_timeout_agy_skip_stdout_is_protojson_legal() -> TestResult {
         assert_json_stdout(&output, expected.clone())?;
         assert_ne!(stdout, serde_json::json!({"continue": true}), "{hook_type}");
         assert_ne!(stdout.get("status"), Some(&Value::String("error".into())));
-        assert_stderr_empty(&output, &format!("agy {hook_type} adapter timeout"))?;
-        assert_eq!(inbox_envelopes(gobby_home.path())?.len(), 1, "{hook_type}");
+        if hook_type == "PreToolUse" {
+            assert!(String::from_utf8(output.stderr)?.contains("timed out"));
+        } else {
+            assert_stderr_empty(&output, &format!("agy {hook_type} adapter timeout"))?;
+        }
+        assert_eq!(
+            inbox_envelopes(gobby_home.path())?.len(),
+            usize::from(hook_type != "PreToolUse"),
+            "{hook_type}"
+        );
         let failures = read_failure_artifacts(gobby_home.path())?;
         assert_eq!(failures.len(), 1, "{hook_type}");
         assert_eq!(failures[0]["hook_type"], hook_type);
@@ -1639,7 +1656,7 @@ fn daemon_503_without_retry_body_keeps_noncritical_fail_open() -> TestResult {
         home.path(),
         gobby_home.path(),
         Some("codex"),
-        Some("PreToolUse"),
+        Some("PostToolUse"),
         &daemon_url,
         VALID_STDIN,
         &[],
@@ -1794,7 +1811,7 @@ fn owner_only_inbox_permission_failure_uses_direct_post() -> TestResult {
         fs::create_dir(&inbox).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
-    let body = r#"{"decision":"accept","reason":"ok"}"#;
+    let body = r#"{"continue":true}"#;
     let (daemon_url, daemon) = start_daemon(http_ok_json(body))?;
     let result = run_ghook_with_dirs(
         home.path(),
@@ -2325,7 +2342,11 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
 }
 
 fn http_ok_json(body: &str) -> String {
-    http_json_status(200, "OK", body)
+    http_json_status(200, "OK", body).replacen(
+        "Content-Type:",
+        "X-Gobby-Hook-Verdict: evaluated\r\nContent-Type:",
+        1,
+    )
 }
 
 fn http_json_status(status: u16, reason: &str, body: &str) -> String {

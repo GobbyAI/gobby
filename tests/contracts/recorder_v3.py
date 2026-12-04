@@ -64,6 +64,16 @@ from tests.contracts.normalizers_v3 import (
     normalize_document,
     unordered_key,
 )
+from tests.contracts.recorder_admin import (
+    ADMIN_FAMILY,
+    ADMIN_REQUEST_TIMEOUT_SECONDS,
+    FIXTURES,
+    AdminContext,
+    admin_daemon_environment,
+    assert_sandbox_flags_off,
+    marker_captures,
+    marker_digest,
+)
 from tests.contracts.recorder_daemon_v3 import own_run_daemon
 from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
 from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
@@ -197,12 +207,25 @@ def apply_seed(
     loopback_fakes: Mapping[str, LoopbackProvider] | None = None,
     qdrant_proxy: HoldableProxy | None = None,
     dispatch_step: Callable[[Mapping[str, Any]], bool] | None = None,
+    context: AdminContext | None = None,
 ) -> None:
-    """Apply one case's seed steps in order; a failing step fails the run."""
+    """Apply one case's seed steps in order; a failing step fails the run.
+
+    A fixture step names a recorder fixture (``recorder_admin.FIXTURES``), which runs against the
+    case's context: an unknown name is refused before anything runs.
+    """
     for index, step in enumerate(steps):
         if dispatch_step is not None and dispatch_step(step):
             continue
-        if "sql" in step:
+        if "fixture" in step:
+            name = step["fixture"]
+            fixture = FIXTURES.get(name)
+            if fixture is None:
+                raise RecorderError(f"seed step {index}: unknown recorder fixture {name!r}")
+            if context is None:
+                raise RecorderError(f"seed step {index}: fixture {name!r} needs the case context")
+            fixture(context)
+        elif "sql" in step:
             text = seed_sql_path(step["sql"], seed_dir=seed_dir).read_text()
             try:
                 with psycopg.connect(run.url) as connection:
@@ -605,7 +628,7 @@ def _run_case(
     """
     from tests.contracts.catalog.daemon_restart import CaseBinding, case_seed_step
     from tests.contracts.recorder_daemon_v3 import default_vectors_as_token
-    from tests.contracts.recorder_v3_case import prepare_case, resolve_step
+    from tests.contracts.recorder_v3_case import Prepared, prepare_case, resolve_step
     from tests.contracts.recorder_v3_minted import attachment_ids_as_placeholders as minted_as
     from tests.contracts.recorder_v3_minted import minted_attachment_ids
     from tests.contracts.recorder_v3_seeds import response_paths_as_placeholders
@@ -616,6 +639,10 @@ def _run_case(
     window_start = datetime.now(UTC)
     # The attachment ids an upload minted, which its answer and its captures write as placeholders.
     minted: list[str] = []
+    # An admin lifecycle case keeps its own client, recipes and fixtures (recorder_admin): it is
+    # neither a pilot case nor sent through the send policy, and its stop or restart outlasts the
+    # usual request timeout.
+    admin = case.get("family") == ADMIN_FAMILY
     with ExitStack() as clients, daemon_cases.case_scope(daemon) as cleanup:
 
         def open_pool(current: Any) -> pilot_send.ClientPool:
@@ -637,10 +664,26 @@ def _run_case(
             pool = open_pool(current)
             return pool.client(case)
 
-        binding = CaseBinding(daemon, pool.client(case), case)
-        prepared = prepare_case(
-            run, daemon, case, client=binding.client, registry=run_registry, operator=operator
-        )
+        admin_context: AdminContext | None = None
+        if admin:
+            admin_client = clients.enter_context(
+                httpx.Client(base_url=daemon.http_url, timeout=ADMIN_REQUEST_TIMEOUT_SECONDS)
+            )
+            admin_context = AdminContext(
+                client=admin_client,
+                operator=operator,
+                home=daemon.home,
+                database_url=run.url,
+                request=case.get("request", {}),
+            )
+            assert_sandbox_flags_off(run.url)
+            binding = CaseBinding(daemon, admin_client, case)
+            prepared = Prepared(sent=dict(case))
+        else:
+            binding = CaseBinding(daemon, pool.client(case), case)
+            prepared = prepare_case(
+                run, daemon, case, client=binding.client, registry=run_registry, operator=operator
+            )
         context = prepared.context
         captured: dict[str, str] = {}
 
@@ -668,6 +711,7 @@ def _run_case(
             loopback_fakes=daemon_cases._fakes_of(daemon),
             qdrant_proxy=daemon_cases.qdrant_proxy_of(daemon),
             dispatch_step=lambda step: case_seed_step(step, binding, cleanup, client_for),
+            context=admin_context,
         )
         daemon, client = binding.daemon, binding.client
         entries = list(case.get("db_delta", []))
@@ -679,6 +723,11 @@ def _run_case(
             )
             for index, effect in enumerate(effects)
             if effect["channel"] == "files_home_write"
+        }
+        markers_before = {
+            index: marker_digest(daemon.home)
+            for index, effect in enumerate(effects)
+            if effect["channel"] == "shutdown_marker"
         }
         checkout = prepared.seeded.checkout
         git_before = daemon_cases.case_boundary(daemon, effects, checkout)
@@ -754,6 +803,7 @@ def _run_case(
                     operator=operator,
                     scratch=scratch,
                     context=context,
+                    admin=admin_context,
                     run=run,
                     cli_files=cli_files,
                     edge=edge,
@@ -793,6 +843,10 @@ def _run_case(
                     case, run_url=run.url, run_root=daemon.home.parent, seeded=prepared.seeded
                 )
             drained = {index: capture.drain() for index, capture in captures.items()}
+            # The marker is written before the route answers; it is read at once, before the
+            # stop that follows the answer can run far.
+            for index, digest in markers_before.items():
+                drained[index] = marker_captures(daemon.home, digest)
         finished = datetime.now(UTC)
         assert collected.window is not None
         window = Window(start=collected.window.start, end=finished)
@@ -850,6 +904,7 @@ def _send(
     operator: Mapping[str, str],
     scratch: Path,
     context: Any = None,
+    admin: AdminContext | None = None,
     run: RunDatabase | None = None,
     cli_files: Sequence[Any] = (),
     edge: ProviderEdgeLog | None = None,
@@ -857,7 +912,8 @@ def _send(
 ) -> Any:
     """Send one case of the given kind and return its raw response, redacted by kind.
 
-    With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
+    With a recipe ``context`` the case's declared credential sends its recipe's headers; an admin
+    lifecycle case's ``admin`` context builds its recorder-only recipes instead. A cli
     case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
     and arms its ``cli_files`` captures just before its child starts. A cli case's child goes
     through ``edge``, the run's provider edge, as the run's daemon does. Each loopback fake URL,
@@ -875,7 +931,7 @@ def _send(
         return case_headers(
             str(case.get("credential", "none")),
             context=context,
-            landed=lambda: recorder_credential_headers(client, case["credential"], operator),
+            landed=lambda: recorder_credential_headers(client, case["credential"], operator, admin),
             request=case.get("request"),
         )
 
@@ -1120,7 +1176,10 @@ def record_in_own_run(
     newly records in the run database must match the role issuer block.
     """
     require_provider_edge(edge, "a recording in its own run")
-    with own_run_daemon(startup=startup, edge=edge) as (run, daemon):
+    with (
+        admin_daemon_environment(str(template.get("family", ""))),
+        own_run_daemon(startup=startup, edge=edge) as (run, daemon),
+    ):
         return record_template(
             run,
             daemon,

@@ -23,7 +23,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Optional, Spec, Str, StrArray
+from gobby.worker.decode import Bool, Int, Literal, Optional, Spec, Str, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -183,6 +183,30 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="recovery.wake_replay_open",
         func="gobby.worker.recovery:wake_replay_open",
         params={"held_session_ids": StrArray()},
+    ),
+    # Lifecycle ops of the Rust-mode supervisor. No float decoder exists, so a budget in
+    # seconds travels as decimal text.
+    DomainOp(
+        name="restart_notice",
+        func="gobby.worker.lifecycle_ops:restart_notice",
+        params={"notice": Literal(values=("back",)), "timeout_seconds": Str()},
+    ),
+    DomainOp(
+        name="restart_start_proof",
+        func="gobby.worker.lifecycle_ops:restart_start_proof",
+        params={"action": Literal(values=("begin", "poll")), "proof_id": Str()},
+    ),
+    DomainOp(
+        name="admit_managed_activation",
+        func="gobby.worker.lifecycle_ops:admit_managed_activation",
+        params={
+            "method": Str(),
+            "raw_path": Str(),
+            "query_string": Str(),
+            "body": Str(),
+            "headers": Str(),
+            "budget_ms": Int(),
+        },
     ),
     DomainOp(
         name="recovery.feedback_orphan_mark",

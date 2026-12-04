@@ -4,6 +4,7 @@ The family modules are written by the recorder's ``--pins``; ``ALL`` is the mani
 """
 
 from tests.contracts.v3_pins.a1 import A1 as A1
+from tests.contracts.v3_pins.admin_lifecycle import ADMIN_LIFECYCLE as ADMIN_LIFECYCLE
 from tests.contracts.v3_pins.agents_http import AGENTS_HTTP as AGENTS_HTTP
 from tests.contracts.v3_pins.agents_mcp import AGENTS_MCP as AGENTS_MCP
 from tests.contracts.v3_pins.auth import AUTH as AUTH
@@ -87,4 +88,5 @@ ALL: tuple[str, ...] = (
     *COMMS_EXT,
     *CHAT_HISTORY,
     *MCP_CORS,
+    *ADMIN_LIFECYCLE,
 )

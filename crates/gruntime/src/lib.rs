@@ -4,12 +4,18 @@
 pub mod capabilities;
 pub mod classifier;
 pub mod config;
+pub mod config_write;
 mod grant;
 mod handshake;
+pub mod json;
 mod prompt_variables;
 pub mod prompts;
+pub mod pystr;
+pub mod secret_write;
 pub mod secrets;
+pub mod validation;
 mod verify;
+pub mod yaml;
 
 use std::future::Future;
 use std::path::PathBuf;

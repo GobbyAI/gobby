@@ -1,11 +1,13 @@
 """Hook failure, timeout, and denial response shaping for the hooks route."""
 
 import logging
+from collections.abc import Callable
 from typing import Any, cast
 
 from gobby.adapters.capabilities import ContextChannel, get_provider_capabilities
 from gobby.adapters.claude_contract import get_claude_contract
 from gobby.adapters.degradation import AdapterDegradationKind, record_adapter_degradation
+from gobby.hooks.events import HookResponse
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +197,35 @@ def _normalize_hold_open_hook_type(hook_type: str | None) -> str | None:
     return HOLD_OPEN_HOOK_TYPE_MAP.get(hook_type)
 
 
+def live_interaction_response(
+    translate: Callable[[HookResponse, str], dict[str, Any]],
+    hook_type: str,
+    result: dict[str, Any],
+    interaction: dict[str, Any],
+) -> dict[str, Any]:
+    """Render a human answer in the provider's grammar and retain approved rewrites and context."""
+    answer = interaction.get("decision")
+    if answer in ("approve", "deny"):
+        approved = answer == "approve"
+        response = HookResponse(
+            decision="allow" if approved else "deny",
+            permission_decision="allow" if approved else "deny",
+            reason=interaction.get("reason"),
+        )
+        interaction = translate(response, hook_type)
+    if _result_encodes_denial(interaction):
+        return interaction
+    merged = {**result, **interaction}
+    if isinstance(result.get("hookSpecificOutput"), dict) and isinstance(
+        interaction.get("hookSpecificOutput"), dict
+    ):
+        merged["hookSpecificOutput"] = {
+            **result["hookSpecificOutput"],
+            **interaction["hookSpecificOutput"],
+        }
+    return merged
+
+
 def _result_encodes_denial(result: dict[str, Any]) -> bool:
     """Return whether an adapter result already denies the hook operation."""
     if result.get("continue") is False:
@@ -210,6 +241,9 @@ def _result_encodes_denial(result: dict[str, Any]) -> bool:
 
     hook_output = result.get("hookSpecificOutput")
     if isinstance(hook_output, dict):
+        decision = hook_output.get("decision")
+        if isinstance(decision, dict) and decision.get("behavior") == "deny":
+            return True
         permission_decision = hook_output.get("permissionDecision")
         if isinstance(permission_decision, str) and permission_decision.casefold() == "deny":
             return True
