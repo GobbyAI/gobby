@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
-use gobby_core::admission::Caller;
+use gobby_core::admission::{AgentClaims, Caller};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_projects::ProjectsFamily;
@@ -297,6 +297,82 @@ async fn confined_project_objects_404_for_foreign_project() {
             .get(&format!("{PROJECTS}/{OTHER}/checkouts"), caller)
             .await,
         (StatusCode::OK, json!({"checkout": null}))
+    );
+}
+
+/// An agent acts for the owner of its machine. A machine nobody owns gives it no user.
+#[tokio::test]
+async fn an_agent_reads_only_its_machine_owners_machines() {
+    let Some((_db, inventory)) = fixture().await else {
+        return;
+    };
+    let agent = |machine: &str| {
+        Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: "49210000-0000-4000-8000-000000000005".into(),
+            project_id: PROJECT.into(),
+            machine_id: machine.into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 0,
+            exp: i64::MAX,
+        })
+    };
+    let remote = format!("{PROJECTS}?machine_id={REMOTE}");
+    assert_eq!(
+        inventory.get(&remote, agent(MACHINE)).await,
+        (
+            StatusCode::OK,
+            json!([project(OTHER, "Other", checkout(REMOTE, &inventory.remote))])
+        )
+    );
+    // A request that names no machine asks for this one.
+    for (path, machine) in [
+        (remote.as_str(), NON_OWNER_MACHINE),
+        (PROJECTS, NON_OWNER_MACHINE),
+        (PROJECTS, ABSENT),
+    ] {
+        assert_eq!(
+            inventory.get(path, agent(machine)).await,
+            (
+                StatusCode::FORBIDDEN,
+                json!({"success": false, "error": "machine_not_owned", "error_code": "machine_not_owned", "stage": "none"})
+            ),
+            "{path} from {machine}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_personal_project_leads_the_file_inventory_only() {
+    let Some((_db, pool)) = database().await else {
+        return;
+    };
+    let inventory = Inventory::seed(pool.clone()).await;
+    pool.get()
+        .await
+        .unwrap()
+        .batch_execute(&format!(
+            "UPDATE projects SET deleted_at = '{STAMP}', updated_at = '{STAMP}' WHERE id = '{PERSONAL}'"
+        ))
+        .await
+        .unwrap();
+    let other = project(OTHER, "Other", Value::Null);
+    let mut personal = project(PERSONAL, "_personal", Value::Null);
+    personal["deleted_at"] = json!(STAMP);
+    assert_eq!(
+        inventory.get(FILE_PROJECTS, Caller::BreakGlass).await,
+        (
+            StatusCode::OK,
+            json!([personal, inventory.local_project(STAMP_Z), other])
+        )
+    );
+    assert_eq!(
+        inventory.get(PROJECTS, Caller::BreakGlass).await,
+        (
+            StatusCode::OK,
+            json!([inventory.local_project(STAMP), other])
+        )
     );
 }
 
