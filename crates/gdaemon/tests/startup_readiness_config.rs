@@ -477,16 +477,16 @@ fn missing_config_state_row_is_an_error() -> Result<()> {
     Ok(())
 }
 
-/// The baseline's two idempotent role statements, under its advisory lock, and nothing else.
+/// The baseline's two idempotent role statements and nothing else, under the `pg_authid`
+/// lock the schema runner takes before the baseline. Roles are cluster-wide, so that lock
+/// keeps this setup and a concurrent baseline in turn.
 fn runtime_role_only(run: &RunDatabase) -> Result<()> {
     let baseline = gobby_core::schema::BASELINE_SQL;
     let roles = section(baseline, "DO $roles$", "$roles$;")?;
     let membership = section(baseline, "DO $runtime_membership$", "$runtime_membership$;")?;
     let mut client = connect_readwrite_without_grant(run.url())?;
     let mut transaction = client.transaction()?;
-    transaction.batch_execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0))",
-    )?;
+    transaction.batch_execute("LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")?;
     transaction.batch_execute(roles)?;
     transaction.batch_execute(membership)?;
     transaction.commit()?;
