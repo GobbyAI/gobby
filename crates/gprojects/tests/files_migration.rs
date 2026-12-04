@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_projects::migration::{SingletonClaim, migrate, relocate_attachments};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
@@ -61,6 +62,10 @@ impl MigrationFixture {
         write(&self.home.join("personal/notes/note.md"), NOTE);
         write(&self.home.join("personal").join(final_locator()), PAYLOAD);
         write(&self.home.join("comms_attachments/keep"), "comms bytes");
+    }
+
+    fn configure(&self, bootstrap: &str) {
+        fs::write(self.home.join("bootstrap.yaml"), bootstrap).unwrap();
     }
 
     async fn python_cli(&self) -> Output {
@@ -189,6 +194,11 @@ async fn command_matches_python() {
     let mut report = result.unwrap().to_json();
     report["published"][2] = json!(format!("attachments:{}", old_locator()));
     assert_eq!(report, python_report());
+    assert!(fixture.files.join("_personal/reminders").is_dir());
+    let identity = fs::read(fixture.files.join("_personal/.gobby/project.json")).unwrap();
+    let identity: Value = serde_json::from_slice(&identity).unwrap();
+    assert_eq!(identity["id"], PERSONAL_PROJECT_ID);
+    assert_eq!(identity["name"], "_personal");
 
     let blocked = MigrationFixture::new();
     blocked.seed_legacy();
@@ -206,6 +216,23 @@ async fn command_matches_python() {
         read(&blocked.home.join("personal/USER.md")).as_deref(),
         Some(PROFILE)
     );
+
+    let overlapping = MigrationFixture::new();
+    overlapping.seed_legacy();
+    let notes = overlapping.home.join("personal/notes");
+    let root = serde_json::to_string(notes.to_str().unwrap()).unwrap();
+    overlapping.configure(&format!("datastore_mode: local\nfiles_home: {root}\n"));
+    let error = migrate(&overlapping.home, &FixtureClaim, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "overlap");
+    assert_eq!(read(&notes.join("note.md")).as_deref(), Some(NOTE));
+    assert_eq!(
+        read(&overlapping.home.join("personal/USER.md")).as_deref(),
+        Some(PROFILE)
+    );
+    assert!(!notes.join("USER.md").exists());
+    assert!(!notes.join("attachments").exists());
 }
 
 #[tokio::test]
@@ -286,6 +313,95 @@ async fn relocation_replays_without_loss() {
     assert_eq!(read(&new).as_deref(), Some(PAYLOAD));
     assert_eq!(read(&earlier).as_deref(), Some("unrelated earlier leaf"));
     assert!(!earlier_destination.exists());
+    assert_eq!(locator(&pool, id).await, final_locator());
+
+    for (bootstrap, code) in [
+        (
+            "datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:9\n",
+            "remote_target",
+        ),
+        ("datastore_mode: local\n", "missing_files_home"),
+    ] {
+        let blocked = MigrationFixture::new();
+        blocked.seed_legacy();
+        let owned_existing = blocked.files.join(old_locator());
+        write(&owned_existing, PAYLOAD);
+        blocked.configure(bootstrap);
+        let import = migrate(&blocked.home, &FixtureClaim, Some(&pool)).await;
+        let relocation = relocate_attachments(&blocked.home, &FixtureClaim, &pool).await;
+        assert_eq!(import.unwrap_err().code(), code, "legacy import");
+        assert_eq!(relocation.unwrap_err().code(), code, "one-time relocation");
+        assert_eq!(
+            read(&blocked.home.join("personal/USER.md")).as_deref(),
+            Some(PROFILE)
+        );
+        assert_eq!(
+            read(&blocked.home.join("personal").join(final_locator())).as_deref(),
+            Some(PAYLOAD)
+        );
+        assert_eq!(read(&owned_existing).as_deref(), Some(PAYLOAD));
+        assert!(!blocked.files.join("USER.md").exists());
+        assert!(!blocked.files.join(final_locator()).exists());
+        assert_eq!(locator(&pool, id).await, final_locator());
+    }
+
+    let legacy = MigrationFixture::new();
+    legacy.seed_legacy();
+    let personal = legacy.home.join("personal").join(final_locator());
+    let project_source = legacy.home.join(format!(
+        "projects/{PROJECT}/attachments/88/{ATTACHMENT}/pixel.png"
+    ));
+    let legacy_destination = legacy.files.join(final_locator());
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE chat_attachments SET local_path = $2 WHERE id = $1",
+            &[&id, &old_locator()],
+        )
+        .await
+        .unwrap();
+    write(&project_source, "project copy differs");
+
+    let refused = migrate(&legacy.home, &FixtureClaim, Some(&pool))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "collision");
+    assert_eq!(read(&personal).as_deref(), Some(PAYLOAD));
+    assert_eq!(
+        read(&project_source).as_deref(),
+        Some("project copy differs")
+    );
+    assert!(!legacy.files.join("USER.md").exists());
+    assert!(!legacy_destination.exists());
+    assert_eq!(locator(&pool, id).await, old_locator());
+
+    write(&project_source, PAYLOAD);
+    let imported = migrate(&legacy.home, &FixtureClaim, Some(&pool))
+        .await
+        .unwrap();
+    let entry = format!("attachments:{}", final_locator());
+    assert_eq!(
+        imported
+            .published
+            .iter()
+            .filter(|path| *path == &entry)
+            .count(),
+        1
+    );
+    assert_eq!(
+        imported
+            .skipped
+            .iter()
+            .filter(|path| *path == &entry)
+            .count(),
+        1
+    );
+    assert_eq!(imported.rewritten_attachments, 1);
+    assert!(imported.unrewritten_attachments.is_empty());
+    assert_eq!(read(&legacy_destination).as_deref(), Some(PAYLOAD));
+    assert!(!personal.exists());
+    assert!(!project_source.exists());
     assert_eq!(locator(&pool, id).await, final_locator());
 }
 
