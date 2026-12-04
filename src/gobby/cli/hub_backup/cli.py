@@ -26,7 +26,7 @@ import click
 from gobby.cli._daemon_handoffs import protect_pending_handoffs
 from gobby.cli._daemon_protected_runs import clear_protected_runs, fetch_protected_runs
 from gobby.cli.daemon import _services_start, _services_stop
-from gobby.cli.daemon_preflight import restart_start_refusal
+from gobby.cli.daemon_preflight import restart_start_refusal, serviceless_start_refusal
 from gobby.cli.hub_backup._integrity import (
     create_staging_directory,
     publish_staged_backup,
@@ -251,7 +251,7 @@ def hub_backup(
     if restart_daemon and target.rehearsal is None:
         # Prove the start half before stopping: a start refused after the stop leaves the
         # daemon down, with no backup taken.
-        if refusal := restart_start_refusal(get_cli_runtime(ctx)):
+        if refusal := serviceless_start_refusal() or restart_start_refusal(get_cli_runtime(ctx)):
             raise click.ClickException(
                 f"Refusing to back up: {refusal} The running daemon was left alone."
             )

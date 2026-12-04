@@ -19,7 +19,7 @@ from typing import Self
 
 import click
 
-from gobby.cli.daemon_preflight import restart_start_refusal
+from gobby.cli.daemon_preflight import restart_start_refusal, serviceless_start_refusal
 from gobby.cli.hub_backup import bootstrap_restore
 from gobby.cli.hub_backup.files_home import (
     PACK_FILES_PREFIX,
@@ -367,7 +367,7 @@ def _plan_unpack(
 
 def _refuse_before_stopping_daemon(action: str) -> None:
     """Refuse the daemon stop when its start half would fail, leaving the daemon up."""
-    if refusal := restart_start_refusal(get_cli_runtime()):
+    if refusal := serviceless_start_refusal() or restart_start_refusal(get_cli_runtime()):
         raise click.ClickException(
             f"Refusing to {action}: {refusal} The running daemon was left alone."
         )
@@ -600,18 +600,15 @@ def pack(output: str | None, no_docker: bool, no_transcripts: bool, dry_run: boo
             except BaseException as error:
                 cleanup_errors.append(("restart daemon", error))
 
-        if cleanup_errors:
-            if primary_error is None:
-                action, cleanup_error = cleanup_errors[0]
-                for later_action, later_error in cleanup_errors[1:]:
-                    cleanup_error.add_note(f"Also failed to {later_action}: {later_error}")
-                cleanup_error.add_note(f"Failed to {action} after packing")
-                raise cleanup_error
-            for action, cleanup_error in cleanup_errors:
-                click.echo(
-                    f"  Warning: Failed to {action}: {cleanup_error}",
-                    err=True,
-                )
+        # The first failure is raised when packing itself succeeded. Click prints no notes, so
+        # every other one goes to stderr.
+        raised = cleanup_errors.pop(0) if cleanup_errors and primary_error is None else None
+        for action, cleanup_error in cleanup_errors:
+            click.echo(f"  Warning: Failed to {action}: {cleanup_error}", err=True)
+        if raised is not None:
+            action, cleanup_error = raised
+            cleanup_error.add_note(f"Failed to {action} after packing")
+            raise cleanup_error
 
 
 def _do_pack(
