@@ -318,9 +318,12 @@ async fn request_framing() {
     );
     let length = &[("content-length", "4")];
     let chunked = &[("transfer-encoding", "chunked")];
-    let cases: [Case; 5] = [
+    // The chunks stand, and Vite must not read the body by the length.
+    let both = &[("content-length", "9"), ("transfer-encoding", "chunked")];
+    let cases: [Case; 6] = [
         ("POST", length, true, length),
         ("POST", chunked, true, chunked),
+        ("POST", both, true, chunked),
         ("GET", chunked, true, chunked),
         ("GET", &[], false, &[]),
         ("HEAD", &[], false, &[]),
@@ -560,11 +563,13 @@ async fn non_ascii_request_header_relayed() {
 }
 
 /// `Headers.items` joins repeated headers with a comma and a space (`httpx/_models.py`), and
-/// `_proxied_response_headers` reads the answer through it (`_app_ui.py:218-219`).
+/// `_proxied_response_headers` reads the answer through it (`_app_ui.py:218-219`). A repeated
+/// `Content-Length` is one already when httpx gets it (`h11/_headers.py`,
+/// `normalize_and_validate`).
 #[tokio::test]
 async fn repeated_headers_joined() {
     let head = "200 OK\r\nVary: Origin\r\nSet-Cookie: a=1; Path=/\r\nX-Empty:\r\n\
-                VARY: Accept\r\nSet-Cookie: b=2\r\nContent-Length: 2";
+                VARY: Accept\r\nSet-Cookie: b=2\r\nContent-Length: 2\r\nContent-Length: 2";
     let (mut answered, _) = exchange(get("/x"), &reply(head, b"ok")).await;
     answered.headers.sort();
     let expected = [
@@ -889,6 +894,10 @@ async fn broken_answer_502() {
         ("no answer", Vec::new()),
         ("no HTTP", b"nonsense\r\n\r\n".to_vec()),
         (
+            "a switch nobody asked for",
+            reply("101 Switching Protocols", b""),
+        ),
+        (
             "a short body",
             reply("200 OK\r\nContent-Length: 10", b"short"),
         ),
@@ -901,6 +910,31 @@ async fn broken_answer_502() {
         let (answered, _) = exchange(get("/x"), &reply).await;
         assert_eq!(answered.text(), UNAVAILABLE, "{case}");
     }
+}
+
+/// The head of an answer has no limit but its size, 100 KiB (`MAX_INCOMPLETE_EVENT_SIZE`,
+/// `httpcore/_async/http11.py:45`).
+#[tokio::test]
+async fn answer_head_up_to_100_kib() {
+    let many: String = (0..1000).map(|n| format!("X-{n}: 1\r\n")).collect();
+    let long = format!("X-Long: {}\r\n", "x".repeat(99 * 1024));
+    for headers in [many, long] {
+        let head = format!("200 OK\r\n{headers}Content-Length: 2");
+        let (answered, _) = exchange(get("/x"), &reply(&head, b"ok")).await;
+        let relayed = answered.headers.len() - 1;
+        assert_eq!((answered.status, relayed), (200, headers.lines().count()));
+    }
+
+    let mut vite = Vite::start(v4(), Answer::Silent).await;
+    let mut asked = ask(get("/x"), vite.port);
+    let mut dial = reached(&mut vite, &mut asked).await;
+    let start = b"HTTP/1.1 200 OK\r\nX-Long: ";
+    dial.stream.write_all(start).await.expect("answer");
+    within("the end of an endless head", async {
+        while dial.stream.write_all(&[b'x'; 1024]).await.is_ok() {}
+    })
+    .await;
+    assert_eq!(answer(asked).await.text(), UNAVAILABLE);
 }
 
 const CHUNK: usize = 1 << 16;
@@ -938,15 +972,62 @@ async fn settle() {
     sleep(Duration::from_millis(100)).await;
 }
 
-/// Vite hangs up in the middle of an upload. httpcore then looks for an answer, and there is
-/// none (`httpcore/_async/http11.py`, `handle_async_request`).
+/// Vite hangs up in the middle of an upload. httpcore then looks for an answer
+/// (`httpcore/_async/http11.py:89-95`), but the broken connection gives httpx none, also when
+/// Vite sent one before: httpx raises `ReadError`.
 #[tokio::test]
 async fn vite_gone_during_an_upload_502() {
+    for early in [
+        Vec::new(),
+        reply("413 Too Large\r\nContent-Length: 2", b"no"),
+    ] {
+        let mut vite = Vite::start(v4(), Answer::Silent).await;
+        let (_, body) = ready(512);
+        let mut asked = ask(request("POST", "/upload", &[], body), vite.port);
+        let mut dial = reached(&mut vite, &mut asked).await;
+        dial.stream.write_all(&early).await.expect("answer early");
+        drop(dial);
+        assert_eq!(
+            answer(asked).await.text(),
+            UNAVAILABLE,
+            "after {}",
+            early.escape_ascii()
+        );
+    }
+}
+
+/// httpx's one client opens 100 connections at most, and a request beyond them waits 30 s for
+/// one (`httpx/_config.py:247`, `httpcore/_async/connection_pool.py`). The tests run in
+/// processes of their own, so the 99 taken here are no other test's.
+#[tokio::test]
+async fn request_beyond_100_connections_waits_30s_for_one() {
+    assert_eq!(dev_proxy::CONNECTIONS.available_permits(), 100);
+    let _others = dev_proxy::CONNECTIONS
+        .try_acquire_many(99)
+        .expect("99 other connections");
     let mut vite = Vite::start(v4(), Answer::Silent).await;
-    let (_, body) = ready(512);
-    let mut asked = ask(request("POST", "/upload", &[], body), vite.port);
-    drop(reached(&mut vite, &mut asked).await);
-    assert_eq!(answer(asked).await.text(), UNAVAILABLE);
+    let (client, body) = upload();
+    let mut last = ask(request("POST", "/last", &[], body), vite.port);
+    let mut dial = reached(&mut vite, &mut last).await;
+
+    let before = Instant::now();
+    let refused = ask(get("/refused"), vite.port);
+    settle().await;
+    skip(29).await;
+    assert_eq!(answer(refused).await.text(), UNAVAILABLE);
+    assert_waited(before, 30..=30);
+
+    let mut waiting = ask(get("/waiting"), vite.port);
+    settle().await;
+    assert!(vite.dials.try_recv().is_err(), "a connection too many");
+    drop(client);
+    dial.stream.write_all(&ok()).await.expect("answer the last");
+    assert_eq!(answer(last).await.status, 200);
+
+    let mut dial = reached(&mut vite, &mut waiting).await;
+    assert_eq!(dial.request.second(), "/waiting");
+    dial.stream.write_all(&ok()).await.expect("answer the next");
+    assert_eq!(answer(waiting).await.status, 200);
 }
 
 /// `httpx.AsyncClient(timeout=30.0)` (`_app_ui.py:239`) bounds each read: the wait for the

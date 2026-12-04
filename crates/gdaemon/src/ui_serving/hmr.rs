@@ -198,7 +198,7 @@ fn upstream_target(request: &Request<Body>) -> anyhow::Result<String> {
 }
 
 /// `urllib.parse.quote`: escapes every byte that is neither unreserved nor in `safe`.
-fn quote(text: &str, safe: &[u8]) -> String {
+pub(super) fn quote(text: &str, safe: &[u8]) -> String {
     let mut quoted = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"_.-~".contains(&byte) || safe.contains(&byte) {
