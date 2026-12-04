@@ -9,7 +9,12 @@ from unittest.mock import patch
 
 import pytest
 
-from gobby.config.bootstrap import BootstrapConfig, FrontDoorConfig, FrontDoorRouteBackend
+from gobby.config.bootstrap import (
+    BootstrapConfig,
+    FrontDoorConfig,
+    FrontDoorRouteBackend,
+    is_loopback_host,
+)
 from gobby.runner_backend import (
     SUPERVISOR_FD_ENV,
     BackendBind,
@@ -65,6 +70,40 @@ def test_native_backend_uses_private_loopback_ports(
         if supervised
         else BackendBind("0.0.0.0", 20000, 20001)
     )
+
+
+@pytest.mark.parametrize("os_name", ["nt", "posix"])
+@pytest.mark.parametrize(
+    ("bind_host", "classified"),
+    [
+        ("[::1]", "::1"),
+        ("[127.0.0.1", "127.0.0.1"),
+        ("127.0.0.1]", "127.0.0.1"),
+        ("\x1c127.0.0.1\x1f", "127.0.0.1"),
+        (" localhost ", "localhost"),
+        ("127.0.0.1", "127.0.0.1"),
+    ],
+)
+def test_direct_backend_binds_the_loopback_host_it_classified(
+    monkeypatch: pytest.MonkeyPatch, os_name: str, bind_host: str, classified: str
+) -> None:
+    """A host that counts as loopback is bound as the text that was classified.
+
+    `is_loopback_host` (src/gobby/config/bootstrap.py:298-306) strips whitespace and either
+    bracket first. Binding the raw text would let a resolver answer for another name.
+    The plain `127.0.0.1` rows pass without that; changing a plain address turns them red.
+    """
+    monkeypatch.setattr("gobby.runner_backend._supervisor_fd", None)
+    monkeypatch.setattr("gobby.runner_backend.os", SimpleNamespace(name=os_name, environ={}))
+    bootstrap = BootstrapConfig(
+        bind_host=bind_host,
+        daemon_port=20000,
+        websocket_port=20001,
+        # Windows ignores an enabled front door; elsewhere only a disabled one binds directly.
+        front_door=FrontDoorConfig(enabled=os_name == "nt"),
+    )
+    assert is_loopback_host(bind_host)
+    assert backend_bind(bootstrap) == BackendBind(classified, 20000, 20001)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix pipe readiness contract")
