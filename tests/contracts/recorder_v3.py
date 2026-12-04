@@ -843,12 +843,10 @@ def _run_case(
                     case, run_url=run.url, run_root=daemon.home.parent, seeded=prepared.seeded
                 )
             drained = {index: capture.drain() for index, capture in captures.items()}
-            # Python writes the marker before the route answers and gdaemon just after, so only a
-            # case whose recording holds a marker waits for one.
+            # Python writes the marker before the route answers; it is read at once, before the
+            # stop that follows the answer can run far.
             for index, digest in markers_before.items():
-                drained[index] = marker_captures(
-                    daemon.home, digest, expected=bool(effects[index].get("recorded"))
-                )
+                drained[index] = marker_captures(daemon.home, digest)
         finished = datetime.now(UTC)
         assert collected.window is not None
         window = Window(start=collected.window.start, end=finished)
@@ -857,6 +855,11 @@ def _run_case(
         if kind == "http":
             request = case["request"]
             check_after_activation(request["method"], request["path"], client, daemon)
+        # gdaemon writes the marker just after it answers, so a case whose recording holds one
+        # waits for it. The wait is last: a restarting daemon soon stops answering the probe.
+        for index, digest in markers_before.items():
+            if effects[index].get("recorded") and not drained[index]:
+                drained[index] = marker_captures(daemon.home, digest, expected=True)
     observed_db = [
         table_delta(b, a, e, window=window) for b, a, e in zip(before, after, entries, strict=True)
     ]

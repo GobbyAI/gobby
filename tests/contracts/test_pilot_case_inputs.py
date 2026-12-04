@@ -73,6 +73,7 @@ from tests.contracts import (
     pilot_replay,
     pilot_send,
     pilot_writer,
+    recorder_admin,
     recorder_daemon_v3,
     recorder_v3,
     recorder_v3_captures,
@@ -569,7 +570,9 @@ def _session_case(name: str, method: str, path: str) -> dict[str, Any]:
     }
 
 
-def _activation_daemon(seen: list[tuple[str, str]], auth_status: int) -> Any:
+def _activation_daemon(
+    seen: list[tuple[str, str]], auth_status: int
+) -> Callable[[httpx.Request], httpx.Response]:
     def handler(request: httpx.Request) -> httpx.Response:
         route = (request.method, request.url.path)
         seen.append(route)
@@ -663,6 +666,43 @@ def test_activation_case_refuses_a_daemon_that_is_not_the_same_live_process(
     assert refusal is None, f"the activation case is refused before its liveness: {refusal}"
     assert liveness is not None, f"an {failure} daemon passes the activation liveness check"
     assert reason in liveness, f"an {failure} daemon is refused for another reason: {liveness}"
+
+
+def test_activation_case_probes_the_daemon_before_it_waits_for_a_recorded_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gdaemon stops answering soon after it accepts a restart, so a wait must not delay the probe."""
+    _seeded_live_session(monkeypatch)
+    monkeypatch.setattr(recorder_admin, "PROTECTED_RUN_WAIT_SECONDS", 0.0)
+    home, operator = _run_home(tmp_path)
+    (home / "gobby.pid").write_text(str(os.getpid()))
+    marker = {"source": "http_restart", "intent": "restart", "details": {}}
+    answer = _activation_daemon([], 200)
+
+    def marker_lands_after_the_probe(request: httpx.Request) -> httpx.Response:
+        if (request.method, request.url.path) == AUTH_STATUS_ROUTE:
+            (home / recorder_admin.SHUTDOWN_SOURCE_FILE).write_text(json.dumps(marker))
+        return answer(request)
+
+    _scripted_pool(monkeypatch, marker_lands_after_the_probe)
+    effect = {
+        "channel": "shutdown_marker",
+        "match": {"file": recorder_admin.SHUTDOWN_SOURCE_FILE},
+        "recorded": [marker],
+    }
+    case = {**_session_case("pilot_input_late_marker", *ACTIVATION_ROUTE), "side_effects": [effect]}
+
+    observation, _window = recorder_v3._run_case(
+        PROBE_RUN,
+        _RunDaemon(home, operator, pid=os.getpid()),
+        case,
+        operator={"Authorization": f"Bearer {operator}"},
+        scratch=tmp_path / "scratch",
+        registry=SecretRegistry(),
+    )
+
+    ((capture,),) = observation.side_effects
+    assert capture["source"] == "http_restart"
 
 
 # The grant file a case's daemon writes.
