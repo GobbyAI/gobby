@@ -1,17 +1,19 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request};
+use axum::http::HeaderMap;
 use axum::http::StatusCode as Status;
 use axum::http::request::Parts;
 use chrono::Utc;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class, http};
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::admission::ManualAdmission;
 use crate::family::CronFamily;
-use crate::jobs::{FUTURE_SCHEDULE_REQUIRED, Jobs};
+use crate::jobs::{FUTURE_SCHEDULE_REQUIRED, Jobs, storage_error};
 use crate::scheduler::RECONCILIATION_PENDING;
 use crate::service::{CreateJob, project_exists};
 
@@ -55,7 +57,11 @@ fn legacy_interval(value: &Value) -> Option<i32> {
         Value::String(value) => {
             let value = value.trim();
             let integer = match value.split_once('.') {
-                Some((integer, fraction)) if fraction.bytes().all(|digit| digit == b'0') => integer,
+                Some((integer, fraction))
+                    if !fraction.is_empty() && fraction.bytes().all(|digit| digit == b'0') =>
+                {
+                    integer
+                }
                 _ => value,
             };
             integer.parse().ok()
@@ -103,30 +109,36 @@ pub(super) async fn create(
             Some(json!({"error": {}})),
         ));
     }
-    let project_ref = body
-        .get("project_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            parts
-                .extensions
-                .get::<ProjectContext>()
-                .map(|ctx| ctx.0.as_str())
-        })
-        .or_else(|| {
-            parts
-                .headers
-                .get("x-gobby-project-id")
-                .and_then(|value| value.to_str().ok())
-        })
-        .unwrap_or(PERSONAL_PROJECT_ID);
+    let project_ref = match body.get("project_id").and_then(Value::as_str) {
+        Some(project) if !project.is_empty() => Cow::Borrowed(project),
+        _ => match session_header_project(&parts.headers, db)
+            .await
+            .map_err(domain)?
+        {
+            Some(project) => Cow::Owned(project.to_string()),
+            None => Cow::Borrowed(
+                parts
+                    .extensions
+                    .get::<ProjectContext>()
+                    .map(|ctx| ctx.0.as_str())
+                    .or_else(|| {
+                        parts
+                            .headers
+                            .get("x-gobby-project-id")
+                            .and_then(|value| value.to_str().ok())
+                            .filter(|value| !value.is_empty())
+                    })
+                    .unwrap_or(PERSONAL_PROJECT_ID),
+            ),
+        },
+    };
     let missing = || {
         detail(
             Status::NOT_FOUND,
             format!("Project not found: {project_ref}"),
         )
     };
-    let project = Uuid::parse_str(project_ref).map_err(|_| missing())?;
+    let project = Uuid::parse_str(&project_ref).map_err(|_| missing())?;
     if scope.is_some_and(|scope| scope != project)
         || !project_exists(db, project).await.map_err(domain)?
     {
@@ -158,6 +170,26 @@ pub(super) async fn create(
             _ => domain(error),
         })?;
     job_reply(db, job).await
+}
+
+async fn session_header_project(
+    headers: &HeaderMap,
+    db: &Client,
+) -> Result<Option<Uuid>, DomainError> {
+    let Some(session) = headers
+        .get("x-gobby-session-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+    else {
+        return Ok(None);
+    };
+    db.query_opt("SELECT project_id FROM sessions WHERE id = $1", &[&session])
+        .await
+        .map_err(storage_error)?
+        .map(|row| row.try_get(0))
+        .transpose()
+        .map(Option::flatten)
+        .map_err(storage_error)
 }
 
 /// Project chosen by the native caller's project context.

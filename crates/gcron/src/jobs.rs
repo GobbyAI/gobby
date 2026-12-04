@@ -546,9 +546,14 @@ pub(crate) fn parse_patch_time(value: &Value) -> Result<Option<DateTime<Utc>>, D
     if let Ok(time) = DateTime::parse_from_rfc3339(&raw) {
         return Ok(Some(time.to_utc()));
     }
-    if let Some(time) = ["%Y-%m-%dT%H:%M%:z", "%Y-%m-%d %H:%M%:z"]
-        .into_iter()
-        .find_map(|format| DateTime::parse_from_str(&raw, format).ok())
+    if let Some(time) = [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M%z",
+        "%Y-%m-%d %H:%M%z",
+    ]
+    .into_iter()
+    .find_map(|format| DateTime::parse_from_str(&raw, format).ok())
     {
         return Ok(Some(time.to_utc()));
     }
@@ -559,7 +564,9 @@ pub(crate) fn parse_patch_time(value: &Value) -> Result<Option<DateTime<Utc>>, D
         "%Y-%m-%d %H:%M",
     ]
     .into_iter()
-    .find_map(|format| NaiveDateTime::parse_from_str(&raw, format).ok())
+    .find_map(|format| {
+        NaiveDateTime::parse_from_str(raw.strip_suffix('Z').unwrap_or(&raw), format).ok()
+    })
     .or_else(|| {
         NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
             .ok()

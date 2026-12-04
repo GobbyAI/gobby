@@ -7,6 +7,7 @@ mod http;
 
 use anyhow::{Context, Result};
 use axum::http::{Method, StatusCode};
+use chrono::{DateTime, FixedOffset};
 use gobby_core::admission::Caller;
 use gobby_cron::scheduler::{Scheduler, SchedulerConfig};
 use serde_json::{Value, json};
@@ -156,6 +157,13 @@ async fn legacy_create_scalar_inputs() -> Result<()> {
             json!(300),
         ),
         (
+            "quoted-zero-fraction",
+            "interval",
+            "interval_seconds",
+            json!("300.0"),
+            json!(300),
+        ),
+        (
             "integral-float",
             "interval",
             "interval_seconds",
@@ -186,6 +194,83 @@ async fn legacy_create_scalar_inputs() -> Result<()> {
     Ok(())
 }
 
+async fn create_run_at(db: &TestDb, input: &str) -> Result<DateTime<FixedOffset>> {
+    let case = Case::http("get_existing")?;
+    case.seed(db).await?;
+    let reply = send(
+        &family(db)?,
+        request(
+            Method::POST,
+            "/api/cron/jobs",
+            &json!({
+                "name": "run-at-form", "project_id": case.project.to_string(),
+                "schedule_type": "once", "action_type": "pipeline", "run_at": input,
+            }),
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    let body = reply.json()?;
+    assert_eq!(reply.status, StatusCode::OK, "{input}: {body}");
+    let actual = body["job"]["run_at"].as_str().context("job run_at")?;
+    Ok(DateTime::parse_from_rfc3339(actual)?)
+}
+
+#[tokio::test]
+async fn create_accepts_minute_precision_zulu() -> Result<()> {
+    if let Some(db) = TestDb::open().await? {
+        assert_eq!(
+            create_run_at(&db, "2099-01-01T10:00Z").await?,
+            DateTime::parse_from_rfc3339("2099-01-01T10:00:00Z")?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_accepts_space_separator_without_offset() -> Result<()> {
+    if let Some(db) = TestDb::open().await? {
+        assert_eq!(
+            create_run_at(&db, "2099-01-01 10:00:30").await?,
+            DateTime::parse_from_rfc3339("2099-01-01T10:00:30Z")?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_accepts_dot_fraction_and_colon_offset() -> Result<()> {
+    if let Some(db) = TestDb::open().await? {
+        assert_eq!(
+            create_run_at(&db, "2099-01-01T10:00:30.5+01:30").await?,
+            DateTime::parse_from_rfc3339("2099-01-01T08:30:30.5Z")?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_accepts_offset_without_colon() -> Result<()> {
+    if let Some(db) = TestDb::open().await? {
+        assert_eq!(
+            create_run_at(&db, "2099-01-01 10:00:30-0130").await?,
+            DateTime::parse_from_rfc3339("2099-01-01T11:30:30Z")?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_accepts_minute_precision_with_compact_offset() -> Result<()> {
+    if let Some(db) = TestDb::open().await? {
+        assert_eq!(
+            create_run_at(&db, "2099-01-01 10:00+0130").await?,
+            DateTime::parse_from_rfc3339("2099-01-01T08:30:00Z")?
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn legacy_create_past_once_and_reviewed_error_differences() -> Result<()> {
     let Some(db) = TestDb::open().await? else {
@@ -201,6 +286,11 @@ async fn legacy_create_past_once_and_reviewed_error_differences() -> Result<()> 
             "enabled cron job requires a valid future schedule",
         ),
         ("not-a-date", "Invalid cron job field"),
+        ("2099-01-01T10", "Invalid cron job field"),
+        ("20990101", "Invalid cron job field"),
+        ("20990101T100000", "Invalid cron job field"),
+        ("2099-01-01T10:00:00,5", "Invalid cron job field"),
+        ("2099-W01-1", "Invalid cron job field"),
     ] {
         let input = json!({
             "name": "rejected", "project_id": case.project.to_string(), "schedule_type": "once",
@@ -252,6 +342,67 @@ async fn legacy_create_past_once_and_reviewed_error_differences() -> Result<()> 
 }
 
 #[tokio::test]
+async fn create_rejects_interval_with_a_bare_decimal_point() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("get_existing")?;
+    case.seed(&db).await?;
+    let before = snapshot(&db).await?;
+    let reply = send(
+        &family(&db)?,
+        request(
+            Method::POST,
+            "/api/cron/jobs",
+            &json!({
+                "name": "bad-interval", "project_id": case.project.to_string(),
+                "schedule_type": "interval", "interval_seconds": "300.",
+                "action_type": "pipeline",
+            }),
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    let body = reply.json()?;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["body", "interval_seconds"])
+    );
+    check_unchanged(&db, &before).await
+}
+
+#[tokio::test]
+async fn create_refuses_oversized_body_without_writing() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("get_existing")?;
+    case.seed(&db).await?;
+    let before = snapshot(&db).await?;
+    let reply = send(
+        &family(&db)?,
+        request(
+            Method::POST,
+            "/api/cron/jobs",
+            &json!({
+                "name": "oversized", "project_id": case.project.to_string(),
+                "schedule_type": "interval", "interval_seconds": 300,
+                "action_type": "pipeline", "description": "x".repeat(2 * 1024 * 1024),
+            }),
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        reply.json()?,
+        json!({"detail": "Invalid cron request body"})
+    );
+    check_unchanged(&db, &before).await
+}
+
+#[tokio::test]
 async fn legacy_patch_scalar_inputs() -> Result<()> {
     let Some(db) = TestDb::open().await? else {
         return Ok(());
@@ -273,6 +424,32 @@ async fn legacy_patch_scalar_inputs() -> Result<()> {
         assert_eq!(reply.json()?["job"]["interval_seconds"], 300);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn legacy_patch_reports_one_detail_for_two_invalid_fields() -> Result<()> {
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let case = Case::http("get_existing")?;
+    case.seed(&db).await?;
+    let target = case.request()?.uri().path().to_owned();
+    let before = snapshot(&db).await?;
+    let reply = send(
+        &family(&db)?,
+        request(
+            Method::PATCH,
+            &target,
+            &json!({"interval_seconds": "300.5", "enabled": 2}),
+            Some(Caller::BreakGlass),
+        )?,
+    )
+    .await?;
+    let body = reply.json()?;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let detail = body["detail"].as_array().context("422 detail entries")?;
+    assert_eq!(detail.len(), 1, "{body}");
+    check_unchanged(&db, &before).await
 }
 
 #[tokio::test]
@@ -300,6 +477,20 @@ async fn create_resolves_implicit_project() -> Result<()> {
     case.assert_body(&expected, &reply.json()?);
 
     let mut body = case.fixture["request"]["body"].clone();
+    body["name"] = json!("cron-with-empty-project-header");
+    let mut request_with_empty_header = http::request(
+        Method::POST,
+        "/api/cron/jobs",
+        &body,
+        Some(Caller::BreakGlass),
+    )?;
+    request_with_empty_header
+        .headers_mut()
+        .insert("x-gobby-project-id", "".parse()?);
+    let reply = send(&native, request_with_empty_header).await?;
+    case.assert_status(&reply);
+    assert_eq!(reply.json()?["job"]["project_id"], PERSONAL_PROJECT_ID);
+
     body["name"] = json!("cron-with-injected-project");
     let mut request = http::request(
         Method::POST,
@@ -313,6 +504,75 @@ async fn create_resolves_implicit_project() -> Result<()> {
     let reply = send(&native, request).await?;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.json()?["job"]["project_id"], case.project.to_string());
+    Ok(())
+}
+
+async fn create_with_session_header(
+    db: &TestDb,
+    case: &Case,
+    known_session: bool,
+    header_project: Option<Uuid>,
+) -> Result<Value> {
+    case.seed(db).await?;
+    let personal: Uuid = gobby_core::project::PERSONAL_PROJECT_ID.parse()?;
+    db.client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, '_personal') ON CONFLICT (id) DO NOTHING",
+            &[&personal],
+        )
+        .await?;
+    let session = Uuid::new_v4();
+    if known_session {
+        db.client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                 VALUES ($1, 'cron-project-context', $2, 'codex', $3)",
+                &[&session, &http::MACHINE, &case.project],
+            )
+            .await?;
+    }
+    let mut request = case.request()?;
+    request
+        .headers_mut()
+        .insert("x-gobby-session-id", session.to_string().parse()?);
+    if let Some(header_project) = header_project {
+        request
+            .headers_mut()
+            .insert("x-gobby-project-id", header_project.to_string().parse()?);
+    }
+    let reply = send(&family(db)?, request).await?;
+    case.assert_status(&reply);
+    reply.json()
+}
+
+#[tokio::test]
+async fn create_uses_the_session_project_without_a_project_header() -> Result<()> {
+    if let Some(db) = TestDb::open().await? {
+        let case = Case::http("create_without_project_context")?;
+        let body = create_with_session_header(&db, &case, true, None).await?;
+        assert_eq!(body["job"]["project_id"], case.project.to_string());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_uses_the_session_project_before_the_project_header() -> Result<()> {
+    if let Some(db) = TestDb::open().await? {
+        let case = Case::http("create_without_project_context")?;
+        let personal: Uuid = gobby_core::project::PERSONAL_PROJECT_ID.parse()?;
+        let body = create_with_session_header(&db, &case, true, Some(personal)).await?;
+        assert_eq!(body["job"]["project_id"], case.project.to_string());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_falls_back_when_the_session_is_unknown() -> Result<()> {
+    if let Some(db) = TestDb::open().await? {
+        let case = Case::http("create_without_project_context")?;
+        let body = create_with_session_header(&db, &case, false, Some(case.project)).await?;
+        assert_eq!(body["job"]["project_id"], case.project.to_string());
+    }
     Ok(())
 }
 
