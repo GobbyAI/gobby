@@ -25,6 +25,8 @@ graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
 # The `RouteFamily` seam gdaemon and its family crates share.
 route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
+# Starts and stops the web UI's Vite server.
+vite-process = ["dep:tokio", "tokio/process"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai"]
 
 [dependencies]
@@ -77,14 +79,18 @@ axum = { version = "0.8", default-features = false, optional = true }
 
 # The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
 # The process table's: toolhelp snapshots, process times, and another process's parameters.
+# The Vite server's: the job object that holds its tree, and the owners of listening ports.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_Kernel",
     "Win32_System_Threading",
     "Win32_UI_Shell",
@@ -93,7 +99,7 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 tempfile = "3"
 serial_test = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 gobby-test-support = { path = "../gtest-support" }
 [[test]]
 name = "suite"
