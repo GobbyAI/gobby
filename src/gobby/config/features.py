@@ -359,7 +359,7 @@ class ChatConfig(FeatureDefaultConfig):
         """Validate default_mode is a known chat mode."""
         valid = {"normal", "accept_edits", "bypass", "plan"}
         if v not in valid:
-            raise ValueError(f"default_mode must be one of {valid}, got '{v}'")
+            raise ValueError(f"default_mode must be one of {sorted(valid)}, got '{v}'")
         return v
 
     @model_validator(mode="after")

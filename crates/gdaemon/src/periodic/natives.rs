@@ -4,6 +4,8 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_core::write_fence::WriteFence;
+
 use crate::periodic::registry::NativeStep;
 use crate::periodic::sweep::{SWEEP_GROUP, SWEEP_STEP, SweepLauncher, SweepStep};
 
@@ -13,6 +15,8 @@ pub struct NativeContext<'a> {
     pub database_url: &'a str,
     /// The daemon's home.
     pub home: &'a Path,
+    /// The lease lifetime's write fence, which the step's writes run under.
+    pub fence: Option<&'a WriteFence>,
 }
 
 /// One native step: the loop-list step it runs, its group, the family whose activity gates
@@ -31,6 +35,7 @@ pub struct NativeEntry {
 fn sweep_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     Ok(Arc::new(SweepStep::new(SweepLauncher::production(
         context.database_url,
+        context.fence.cloned(),
     )?)))
 }
 

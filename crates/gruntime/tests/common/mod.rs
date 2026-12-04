@@ -315,6 +315,21 @@ impl TestDb {
         Ok(row.try_get(0)?)
     }
 
+    /// Whether a daemon heartbeat for `machine` is committed in the daemon registry.
+    pub async fn daemon_registered(&self, machine: Uuid) -> Result<bool> {
+        let row = self
+            .admin
+            .query_one(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM \"{}\".daemon_registry WHERE machine_id = $1)",
+                    self.auth
+                ),
+                &[&machine],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
     /// Removes the writer for fresh credential material, so issuance fails outside the
     /// overlay SQLSTATEs and the handshake reports credential issuance failure.
     pub async fn drop_credential_writer(&self) -> Result<()> {

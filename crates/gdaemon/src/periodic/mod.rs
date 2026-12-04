@@ -7,6 +7,7 @@
 mod admission;
 pub(crate) mod agent_monitor;
 pub mod driver;
+mod native_tasks;
 pub mod natives;
 pub(crate) mod readiness;
 pub mod registry;

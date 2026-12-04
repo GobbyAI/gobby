@@ -258,6 +258,24 @@ static PHASE_CLAIMS: &[RouteClaim] = &[
         peer: PeerRule::Any,
         kind: Kind::Any,
     },
+    // Python's two signed routes (signed_request.py `_SIGNED_ROUTES`), claimed for every
+    // method so a signed request on another method is observed too.
+    RouteClaim {
+        method: None,
+        path: PathMatch::Exact("/api/admin/restart"),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
+    RouteClaim {
+        method: None,
+        path: PathMatch::Exact("/api/admin/cron/protected-runs"),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::Any,
+        kind: Kind::Any,
+    },
 ];
 
 /// A claim-phase family that records the admission `serve_claim` reads and answers
@@ -1186,5 +1204,135 @@ async fn forged_identity_headers_never_admit_and_never_reach_python() {
             vec![Forwarded::unstamped(admitted_item, None, None)],
         ),
     ];
+    assert_eq!(observed, expected);
+}
+
+/// Python admits a signed request with `admit_signed_request` instead of `authenticate`
+/// when it carries no class B cookie, its method and path are a signed route, and it
+/// presents any of the three signed headers (middleware/auth.py:106-115). The one signed
+/// route a native handler verifies is `POST /api/admin/restart`, so admission defers that
+/// request to its claim as `Unauthenticated`. A signed header anywhere else, a class B
+/// cookie beside one, or the protected-runs route, which no native handler verifies, is
+/// admitted as if no signed header were present.
+#[tokio::test]
+async fn a_signed_restart_is_deferred_to_its_claim_and_nothing_else_is() {
+    let (backend, seen) = recording_backend().await;
+    let family = ClaimFamily::leak();
+    let registry = Arc::new(BrowserTestingRegistry::new());
+    let liveness: Arc<dyn CapabilityLiveness> = Arc::new(Live);
+    let door = door(backend, &[family], &BTreeMap::new(), |state| {
+        state.with_browser_testing(BrowserTestingOwner::Native, Arc::clone(&registry), liveness)
+    });
+    let class_b = format!(
+        "gobby_session={}",
+        registry.mint(
+            "user-1",
+            &AgentClaims {
+                kind: "agent_run".into(),
+                session_id: "sess-1".into(),
+                project_id: "proj-a".into(),
+                machine_id: "machine-1".into(),
+                agent_run_id: Some("run-1".into()),
+                managed_execution_id: None,
+                iat: 0,
+                exp: i64::MAX,
+            },
+        )
+    );
+    let restart = "/api/admin/restart";
+    let protected_runs = "/api/admin/cron/protected-runs";
+    let other = "/api/wiring/after-authenticated";
+    type Headers<'a> = Vec<(&'static str, &'a str)>;
+    let rows: Vec<(&str, Method, &str, Headers<'_>)> = vec![
+        (
+            "restart, payload",
+            Method::POST,
+            restart,
+            vec![("x-gobby-signed-payload", "p")],
+        ),
+        (
+            "restart, nonce",
+            Method::POST,
+            restart,
+            vec![("x-gobby-signed-nonce", "n")],
+        ),
+        (
+            "restart, mac",
+            Method::POST,
+            restart,
+            vec![("x-gobby-signed-mac", "m")],
+        ),
+        (
+            "restart, all three beside an agent bearer",
+            Method::POST,
+            restart,
+            vec![
+                ("x-gobby-signed-payload", "p"),
+                ("x-gobby-signed-nonce", "n"),
+                ("x-gobby-signed-mac", "m"),
+                ("authorization", AGENT_BEARER),
+            ],
+        ),
+        ("restart, unsigned", Method::POST, restart, vec![]),
+        (
+            "restart, signed, GET",
+            Method::GET,
+            restart,
+            vec![("x-gobby-signed-nonce", "n")],
+        ),
+        (
+            "protected runs, signed",
+            Method::GET,
+            protected_runs,
+            vec![("x-gobby-signed-nonce", "n")],
+        ),
+        (
+            "other route, signed",
+            Method::POST,
+            other,
+            vec![("x-gobby-signed-nonce", "n")],
+        ),
+        (
+            "restart, class B cookie, signed",
+            Method::POST,
+            restart,
+            vec![("cookie", &class_b), ("x-gobby-signed-nonce", "n")],
+        ),
+        (
+            "restart, class B cookie, unsigned",
+            Method::POST,
+            restart,
+            vec![("cookie", &class_b)],
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (label, method, path, pairs) in rows {
+        let answer = send(&door, request(method, path, &pairs)).await;
+        observed.push((label, code_of(&answer), drain(&family.served)));
+    }
+    assert!(take_forwarded(&seen).is_empty(), "every request is claimed");
+    // A class B cookie beside a signed header is answered as the cookie alone is.
+    let class_b_signed = observed.remove(8);
+    let class_b_unsigned = observed.remove(8);
+    assert_eq!(
+        (class_b_signed.1, class_b_signed.2),
+        (class_b_unsigned.1, class_b_unsigned.2)
+    );
+    let deferred = ((200, NATIVE.to_owned()), strings(&["unauthenticated"]));
+    let refused = ((401, "missing_auth".to_owned()), vec![]);
+    let expected = vec![
+        ("restart, payload", deferred.clone()),
+        ("restart, nonce", deferred.clone()),
+        ("restart, mac", deferred.clone()),
+        ("restart, all three beside an agent bearer", deferred),
+        ("restart, unsigned", refused.clone()),
+        ("restart, signed, GET", refused.clone()),
+        ("protected runs, signed", refused.clone()),
+        ("other route, signed", refused),
+    ];
+    let observed: Vec<_> = observed
+        .into_iter()
+        .map(|(label, answer, served)| (label, (answer, served)))
+        .collect();
     assert_eq!(observed, expected);
 }

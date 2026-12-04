@@ -86,6 +86,12 @@ filter = 'package(gobby-daemon) & (test(retention::tests::database) | test(/^sta
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
+# The startup gate's hub cases terminate backends under their own case's prefix and hold the
+# database-wide lease, so they run one at a time beside the other database groups' cases.
+filter = 'package(gobby-daemon) & (test(/^startup::gate::tests::on_hub::/) | test(/^lifecycle::backend::tests::gate::/))'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
 filter = 'package(gobby-code) & (test(::serial_db::) | test(serial_db::))'
 test-group = 'serial-db'
 
@@ -158,11 +164,32 @@ filter = 'package(gobby-daemon) & test(/^lifecycle::recovery::spawn_tests::/)'
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
+# The periodic cut's detach tests hold a real lease on the shared hub (J13c), so they join the
+# serial database group ahead of the stop tests' slot below.
+filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::cut::detach::/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
+# The guard tests hold an advisory-lock transaction and exercise Python staging on the
+# shared hub, so they join the serial database group ahead of the stop tests' slot.
+filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::admin_lifecycle::supervisor_races::guard_hub::/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
+# The stop driver's tests time SIGTERM and the worker's exit against real Python fixture
+# workers, so they take the same one slot rather than starve each other's imports.
+filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::/)'
+test-group = 'harness-full-daemon'
+
+[[profile.default.overrides]]
 # The support crate's database tests create and drop per-run databases on the shared test hub,
 # so they join the serial database group with the other DB-backed suites.
 filter = 'package(gobby-test-support) & binary(suite) & test(/^database::/)'
 test-group = 'serial-db'
 
+[[profile.default.overrides]]
+filter = 'package(gobby-daemon) & (test(/^admin_lifecycle::/) | test(/^http_replay::admin_lifecycle::/))'
+test-group = 'serial-db'
 # The daemon suites run gterm and the gdaemon fixture examples. Build them before
 # any test's timeout starts. Two cargo invocations, because one build of both
 # packages would unify their features and rebuild each against the other's set.

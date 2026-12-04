@@ -672,6 +672,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(
         selected,
         [
+            "admin_lifecycle",
             "health",
             "projects",
             "runtime_signed",
@@ -727,7 +728,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 5, "one family per line in FAMILIES");
+    assert_eq!(entries.len(), 6, "one family per line in FAMILIES");
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -783,6 +784,7 @@ fn families_list_holds_no_surface() {
     assert_eq!(
         names,
         [
+            "admin_lifecycle",
             "health",
             "projects",
             "runtime_signed",
@@ -1275,6 +1277,7 @@ fn activation_plan_excludes_surfaces() {
     assert_eq!(
         names,
         [
+            "admin_lifecycle",
             "health",
             "projects",
             "runtime_signed",
@@ -1315,6 +1318,7 @@ async fn composition_preserves_startup() {
     assert_eq!(
         family_names(&families),
         [
+            "admin_lifecycle",
             "health",
             "projects",
             "runtime_signed",
@@ -1340,6 +1344,7 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "admin_lifecycle",
                 "health",
                 "projects",
                 "runtime_signed",

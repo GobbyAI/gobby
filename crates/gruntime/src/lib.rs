@@ -5,16 +5,22 @@ pub mod active_credentials;
 pub mod capabilities;
 mod challenge;
 pub mod config;
+pub mod config_write;
 mod conninfo;
 mod grant;
 mod handshake;
+pub mod json;
 pub mod managed;
 pub mod notice;
 mod presentation;
+pub mod pystr;
+pub mod secret_write;
 pub mod secrets;
 pub mod signed;
 mod signed_family;
+pub mod validation;
 mod verify;
+pub mod yaml;
 
 pub use signed_family::{RUNTIME_SIGNED, RuntimeSignedFamily};
 

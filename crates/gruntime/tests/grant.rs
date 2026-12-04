@@ -32,8 +32,7 @@ const MIGRATION: &str =
     include_str!("../../gcore/assets/schema/migrations/469_config_active_state.sql");
 // The pool checks out as `gobby_daemon_runtime`, and Postgres drops schemas that role
 // cannot use from the search path. Mirrors the role setup in `tests/config.rs`.
-const DAEMON_ROLE: &str =
-    "SELECT pg_advisory_xact_lock(hashtextextended('gobby:agent-authorization:v1', 0));
+const DAEMON_ROLE: &str = "LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE;
 DO $roles$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gobby_daemon_runtime') THEN

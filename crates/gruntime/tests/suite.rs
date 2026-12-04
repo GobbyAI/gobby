@@ -11,6 +11,9 @@ mod common;
 #[path = "active_credentials.rs"]
 mod active_credentials;
 
+#[path = "candidate.rs"]
+mod candidate;
+
 #[path = "capabilities.rs"]
 mod capabilities;
 
@@ -20,6 +23,9 @@ mod challenge;
 
 #[path = "config.rs"]
 mod config;
+
+#[path = "config_write.rs"]
+mod config_write;
 
 #[path = "grant.rs"]
 mod grant;
@@ -51,6 +57,9 @@ mod managed_rotation;
 #[cfg(unix)]
 mod renewal;
 
+#[path = "secret_write.rs"]
+mod secret_write;
+
 #[path = "secrets.rs"]
 mod secrets;
 
@@ -62,5 +71,11 @@ mod signed;
 #[cfg(unix)]
 mod vectors_a1;
 
+#[path = "validation.rs"]
+mod validation;
+
 #[path = "verify.rs"]
 mod verify;
+
+#[path = "yaml12.rs"]
+mod yaml12;
