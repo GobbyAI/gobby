@@ -83,6 +83,8 @@ fn dispatch_is_exact() {
         (Method::POST, "/api/nodes/admission"),
         (Method::GET, "/api/files/user-md"),
         (Method::PUT, "/api/files/user-md"),
+        (Method::GET, "/api/chat/attachments/limits"),
+        (Method::POST, "/api/chat/attachments"),
     ];
     assert_eq!(claims.len(), rows.len(), "exactly the listed rows");
     for (row, (method, path)) in claims.iter().zip(rows) {

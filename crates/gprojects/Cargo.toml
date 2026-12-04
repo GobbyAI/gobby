@@ -21,13 +21,19 @@ axum = { version = "0.8", default-features = false }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
 log = "0.4"
 serde_json = "1"
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 futures-util = "0.3"
 gobby-test-support = { path = "../gtest-support" }
-tempfile = "3"
+# The files owner fixture's client; already locked through gdaemon.
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "test-util", "time"] }
 
 [[test]]

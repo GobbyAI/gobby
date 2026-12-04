@@ -10,6 +10,7 @@ use std::pin::Pin;
 
 use axum::body::{Body, HttpBody};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use gobby_core::admission::{ADMISSION_UNAVAILABLE, Admission, Refusal, of};
 use gobby_core::bootstrap::{DatastoreMode, read_files_home_view_at};
@@ -23,7 +24,7 @@ use crate::services::ProjectServices;
 pub const PATH: &str = "/api/files/user-md";
 
 /// The document's two rows, answered after the refusal gate and the credential check.
-pub const CLAIMS: &[RouteClaim] = &[claim(Method::GET), claim(Method::PUT)];
+pub const CLAIMS: &[RouteClaim] = &[claim(Method::GET, PATH), claim(Method::PUT, PATH)];
 
 /// The document's name below `files_home`.
 const FILE_NAME: &str = "USER.md";
@@ -32,10 +33,11 @@ const CONTENT_LIMIT: usize = 1_048_576;
 /// The largest PUT body read: a document at its limit with every byte escaped.
 const WIRE_LIMIT: usize = 6_291_470;
 
-const fn claim(method: Method) -> RouteClaim {
+/// A row answered after the refusal gate and the credential check.
+pub(crate) const fn claim(method: Method, path: &'static str) -> RouteClaim {
     RouteClaim {
         method: Some(method),
-        path: PathMatch::Exact(PATH),
+        path: PathMatch::Exact(path),
         gate: Gate::AfterRefusal,
         credential: Credential::AfterAuthenticate,
         peer: PeerRule::Any,
@@ -45,7 +47,7 @@ const fn claim(method: Method) -> RouteClaim {
 
 /// Why a request was not served.
 #[derive(Debug, PartialEq, Eq)]
-enum Refused {
+pub(crate) enum Refused {
     /// This daemon is not the files owner.
     RemoteTarget,
     /// The status and its `detail` text.
@@ -55,7 +57,7 @@ enum Refused {
 }
 
 impl Refused {
-    fn detail(status: StatusCode, detail: &str) -> Self {
+    pub(crate) fn detail(status: StatusCode, detail: &str) -> Self {
         Self::Detail(status, detail.to_owned())
     }
 
@@ -71,7 +73,7 @@ impl Refused {
         }
     }
 
-    fn into_response(self) -> Response<Body> {
+    pub(crate) fn into_response(self) -> Response<Body> {
         match self {
             Self::RemoteTarget => reply(
                 StatusCode::CONFLICT,
@@ -82,7 +84,7 @@ impl Refused {
             ),
             Self::Detail(status, detail) => reply(status, &json!({ "detail": detail })),
             Self::Internal(cause) => {
-                log::error!("USER.md request failed: {cause}");
+                log::error!("files request failed: {cause}");
                 reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &json!({
@@ -96,20 +98,29 @@ impl Refused {
     }
 }
 
+/// The services an admitted caller reaches, or why it reaches none.
+pub(crate) fn admitted<'a>(
+    services: Option<&'a ProjectServices>,
+    parts: &Parts,
+) -> Result<&'a ProjectServices, Refusal> {
+    match of(parts) {
+        Admission::Admitted(_) => services.ok_or_else(|| {
+            Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(ADMISSION_UNAVAILABLE))
+        }),
+        Admission::Unauthenticated => {
+            Err(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
+        }
+        Admission::Rejected(refused) => Err(refused.clone()),
+    }
+}
+
 /// Answers the claimed request. The caller and the files owner are checked before the body is
 /// read, and the whole body is checked before `files_home` is touched.
 pub async fn serve(services: Option<&ProjectServices>, request: Request<Body>) -> Response<Body> {
     let (parts, body) = request.into_parts();
-    match of(&parts) {
-        Admission::Admitted(_) => {}
-        Admission::Unauthenticated => {
-            return Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")).into_response();
-        }
-        Admission::Rejected(refused) => return refused.clone().into_response(),
-    }
-    let Some(services) = services else {
-        return Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(ADMISSION_UNAVAILABLE))
-            .into_response();
+    let services = match admitted(services, &parts) {
+        Ok(services) => services,
+        Err(refusal) => return refusal.into_response(),
     };
     let served = if parts.method == Method::PUT {
         put(services.home(), &parts.headers, body).await
@@ -139,7 +150,7 @@ async fn put(home: &Path, headers: &HeaderMap, body: Body) -> Result<String, Ref
 
 /// The configured `files_home`, or `None` when the owner has none configured. The bootstrap is
 /// read for each request.
-async fn owned_root(home: &Path) -> Result<Option<PathBuf>, Refused> {
+pub(crate) async fn owned_root(home: &Path) -> Result<Option<PathBuf>, Refused> {
     if home.as_os_str().is_empty() {
         return Err(Refused::Internal("the daemon home is unconfigured".into()));
     }
@@ -156,7 +167,7 @@ async fn owned_root(home: &Path) -> Result<Option<PathBuf>, Refused> {
     .await
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Refused> + Send + 'static,
 ) -> Result<T, Refused> {
     tokio::task::spawn_blocking(work)
@@ -295,7 +306,7 @@ async fn read_body(headers: &HeaderMap, mut body: Body) -> Result<Vec<u8>, Refus
     Ok(raw)
 }
 
-fn reply(status: StatusCode, body: &Value) -> Response<Body> {
+pub(crate) fn reply(status: StatusCode, body: &Value) -> Response<Body> {
     let mut response = Response::new(Body::from(body.to_string()));
     *response.status_mut() = status;
     response

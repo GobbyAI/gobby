@@ -20,11 +20,16 @@ use gobby_core::family::{
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::RouteFamily;
+use gobby_core::project::{PERSONAL_PROJECT_ID, find_project_root, read_project_id};
+use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::schema::SchemaRunner;
 use gobby_projects::ProjectsFamily;
+use gobby_projects::files_owner::FilesOwner;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -45,6 +50,21 @@ struct NoFrames;
 impl FramePublisher for NoFrames {
     fn publish_frames(&self, _: &Value, _: Vec<String>) -> Result<(), PublishRefused> {
         panic!("attachment upload must not publish session frames")
+    }
+}
+
+/// Sends each relayed request to the owner's socket, as the daemon's hub relay does.
+struct SocketOwner {
+    address: SocketAddr,
+    client: Client<HttpConnector, Body>,
+}
+
+impl FilesOwner for SocketOwner {
+    fn forward(&self, mut request: Request<Body>) -> BoxFut<'_, Response<Body>> {
+        let uri = format!("http://{}{}", self.address, request.uri().path());
+        *request.uri_mut() = uri.parse().unwrap();
+        let answer = self.client.request(request);
+        Box::pin(async move { answer.await.unwrap().map(Body::new) })
     }
 }
 
@@ -75,15 +95,18 @@ impl Fixture {
         pool: Option<Arc<Pool>>,
     ) -> ProjectsFamily {
         let path = serde_json::to_string(self.files.to_str().unwrap()).unwrap();
-        let placement = match owner {
+        // A remote bootstrap with a files_home is refused.
+        let bootstrap = match owner {
             Some(address) => format!("datastore_mode: remote\nhub_daemon_url: http://{address}\n"),
-            None => "datastore_mode: local\n".into(),
+            None => format!("datastore_mode: local\nfiles_home: {path}\n"),
         };
-        fs::write(
-            self.home.join("bootstrap.yaml"),
-            format!("{placement}files_home: {path}\n"),
-        )
-        .unwrap();
+        fs::write(self.home.join("bootstrap.yaml"), bootstrap).unwrap();
+        let mut extensions = Extensions::new();
+        if let Some(address) = owner {
+            let client = Client::builder(TokioExecutor::new()).build_http();
+            let owner: Arc<dyn FilesOwner> = Arc::new(SocketOwner { address, client });
+            extensions.insert(owner);
+        }
         let (config_publisher, config) = config_channel(epoch);
         let context = FamilyContext::new(ContextParts {
             publisher: Arc::new(NoFrames),
@@ -96,7 +119,7 @@ impl Fixture {
             degraded: DegradedServices::default(),
             config_publisher,
             startup: None,
-            extensions: Extensions::new(),
+            extensions,
         });
         let family = ProjectsFamily::new();
         let routes: &dyn RouteFamily<()> = &family;
@@ -342,6 +365,62 @@ async fn upload_matches_python() {
 }
 
 #[tokio::test]
+async fn form_fields_choose_the_project() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let family = fixture
+        .start(None, configured_limits(), Some(Arc::clone(&pool)))
+        .await;
+    let form = |project: Option<&str>, file: bool| {
+        let mut body = String::new();
+        let mut field = |disposition: &str, value: &str| {
+            body.push_str(&format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; {disposition}\r\n\r\n{value}\r\n"
+            ));
+        };
+        field("name=\"draft_id\"", "draft-1");
+        if let Some(project) = project {
+            field("name=\"project_id\"", project);
+        }
+        if file {
+            field("name=\"file\"; filename=\"note.txt\"", "note");
+        }
+        body.push_str(&format!("--{BOUNDARY}--\r\n"));
+        upload(Body::from(body), Caller::BreakGlass)
+    };
+    let refused = |detail: &str| (StatusCode::BAD_REQUEST, json!({ "detail": detail }));
+
+    let no_file = reply(&family, form(Some(PROJECT), false)).await;
+    assert_eq!(no_file, refused("file is required"));
+    for unknown in ["not-a-project", MACHINE] {
+        let outcome = reply(&family, form(Some(unknown), true)).await;
+        assert_eq!(outcome, refused("Unknown project_id"));
+    }
+    assert_eq!(attachment_count(&pool).await, 0);
+
+    // The daemon's own project is the default only while the hub holds it.
+    let root = find_project_root(&std::env::current_dir().unwrap()).unwrap();
+    let own = read_project_id(&root).unwrap();
+    for expected in [PERSONAL_PROJECT_ID, own.as_str()] {
+        let (status, body) = reply(&family, form(None, true)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["project_id"], expected);
+        assert_eq!(body["draft_id"], "draft-1");
+        assert_eq!(body["mime_type"], "text/plain");
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "INSERT INTO projects (id, name) VALUES ('{own}', 'Own') ON CONFLICT DO NOTHING"
+            ))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn publication_is_failure_atomic() {
     let Some((database, pool)) = database().await else {
         return;
@@ -480,6 +559,35 @@ async fn remote_upload_preserves_stream_and_requires_object() {
         );
         assert!(stored_files(&fixture.files).is_empty());
         assert_eq!(attachment_count(&pool).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn an_upload_without_its_services_is_refused_unread() {
+    let fixture = Fixture::new();
+    let family = fixture.start(None, configured_limits(), None).await;
+    let polls = Arc::new(AtomicUsize::new(0));
+    for (bootstrap, detail) in [
+        (None, "database unavailable"),
+        (
+            Some("datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:1\n"),
+            "files owner unavailable",
+        ),
+    ] {
+        if let Some(bootstrap) = bootstrap {
+            fs::write(fixture.home.join("bootstrap.yaml"), bootstrap).unwrap();
+        }
+        let body_polls = Arc::clone(&polls);
+        let body = Body::from_stream(stream::once(async move {
+            body_polls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, Infallible>(Bytes::from(multipart("pixel.png", "image/png", PNG)))
+        }));
+        assert_eq!(
+            reply(&family, upload(body, Caller::BreakGlass)).await,
+            (StatusCode::SERVICE_UNAVAILABLE, json!({ "detail": detail }))
+        );
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+        assert!(stored_files(&fixture.files).is_empty());
     }
 }
 

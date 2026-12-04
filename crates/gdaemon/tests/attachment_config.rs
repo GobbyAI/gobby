@@ -57,6 +57,7 @@ impl Fixture {
             home.path().join("bootstrap.yaml"),
             format!("datastore_mode: local\nfiles_home: {}\n", json!(files)),
         )?;
+        fs::write(home.path().join("machine_id"), MACHINE)?;
         let pool = Arc::new(Pool::build(
             database.url(),
             PoolSettings {

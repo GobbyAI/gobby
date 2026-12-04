@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gobby_core::admission::NodeAdmissionAuthority;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::postgres_pool::Pool;
+use gobby_core::project::{find_project_root, read_project_id};
+use uuid::Uuid;
+
+use crate::files_owner::FilesOwner;
 
 /// Handles the Projects family takes from the [`FamilyContext`].
 pub struct ProjectServices {
@@ -13,6 +17,9 @@ pub struct ProjectServices {
     home: PathBuf,
     node_admission: Option<Arc<dyn NodeAdmissionAuthority>>,
     hub_machine_id: Option<String>,
+    files_owner: Option<Arc<dyn FilesOwner>>,
+    working_project: Option<Uuid>,
+    context: FamilyContext,
 }
 
 impl ProjectServices {
@@ -20,7 +27,7 @@ impl ProjectServices {
     /// pool is carried as the context holds it. The node-admission authority is the one
     /// the context carries, when the hub installed one. The hub's machine is read once from
     /// the home; a home without one, or an unconfigured empty home, leaves it unknown, so no
-    /// node question is admitted.
+    /// node question is admitted. The working directory's project is read once too.
     pub fn from_context(ctx: &FamilyContext) -> Self {
         let home = ctx.home();
         let hub_machine_id = if home.as_os_str().is_empty() {
@@ -35,6 +42,11 @@ impl ProjectServices {
                 .extension::<Arc<dyn NodeAdmissionAuthority>>()
                 .map(|authority| (*authority).clone()),
             hub_machine_id,
+            files_owner: ctx
+                .extension::<Arc<dyn FilesOwner>>()
+                .map(|owner| (*owner).clone()),
+            working_project: working_project(),
+            context: ctx.clone(),
         }
     }
 
@@ -46,6 +58,21 @@ impl ProjectServices {
     /// The machine the hub runs on, when the home holds its machine id.
     pub fn hub_machine_id(&self) -> Option<&str> {
         self.hub_machine_id.as_deref()
+    }
+
+    /// The files owner a remote-mode daemon relays attachments to, when the context carries one.
+    pub fn files_owner(&self) -> Option<Arc<dyn FilesOwner>> {
+        self.files_owner.clone()
+    }
+
+    /// The project whose checkout the daemon was started in.
+    pub fn working_project(&self) -> Option<Uuid> {
+        self.working_project
+    }
+
+    /// The configuration epoch now.
+    pub fn config_epoch(&self) -> ConfigEpoch {
+        self.context.config_epoch()
     }
 
     /// True when a serve pool is present.
@@ -62,4 +89,9 @@ impl ProjectServices {
     pub fn home(&self) -> &Path {
         &self.home
     }
+}
+
+fn working_project() -> Option<Uuid> {
+    let root = find_project_root(&std::env::current_dir().ok()?)?;
+    Uuid::parse_str(&read_project_id(&root).ok()?).ok()
 }

@@ -1,6 +1,7 @@
 //! The Projects route family: `/api/projects`, `/api/files` and `/api/chat/attachments`.
 
 pub mod admission_endpoint;
+pub mod attachments;
 pub mod files_owner;
 pub mod inventory;
 pub mod node_admission;
@@ -27,15 +28,22 @@ pub use services::ProjectServices;
 const PREFIXES: &[&str] = &["/api/projects", "/api/files", "/api/chat/attachments"];
 
 /// Every row the family claims.
-static CLAIMS: LazyLock<Vec<RouteClaim>> =
-    LazyLock::new(|| [admission_endpoint::CLAIMS, user_document::CLAIMS].concat());
+static CLAIMS: LazyLock<Vec<RouteClaim>> = LazyLock::new(|| {
+    [
+        admission_endpoint::CLAIMS,
+        user_document::CLAIMS,
+        attachments::CLAIMS,
+    ]
+    .concat()
+});
 
 /// The Projects family and the service state its start hook builds.
 ///
-/// It claims the node-admission row, which sits outside the family's prefixes, and the
-/// USER.md rows. Every other request under its prefixes is proxied unchanged whatever its
-/// backend. Its default backend is Proxy, under which no row is consulted. Its browser scope
-/// governs only claimed requests, so the scope changes no other traffic.
+/// It claims the node-admission row, which sits outside the family's prefixes, the
+/// USER.md rows, and the attachment limits and upload rows. Every other request under its
+/// prefixes is proxied unchanged whatever its backend. Its default backend is Proxy, under
+/// which no row is consulted. Its browser scope governs only claimed requests, so the scope
+/// changes no other traffic.
 pub struct ProjectsFamily {
     services: OnceLock<ProjectServices>,
 }
@@ -96,10 +104,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
-            Err(if request.uri().path() == user_document::PATH {
-                user_document::serve(self.services(), request).await
-            } else {
-                admission_endpoint::serve(self.services(), request).await
+            Err(match request.uri().path() {
+                user_document::PATH => user_document::serve(self.services(), request).await,
+                attachments::PATH | attachments::LIMITS_PATH => {
+                    attachments::serve(self.services(), request).await
+                }
+                _ => admission_endpoint::serve(self.services(), request).await,
             })
         })
     }
