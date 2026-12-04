@@ -69,8 +69,8 @@ fn readonly_query_matches_corpus_and_limits() -> Result<()> {
 
         let answer = query_readonly(
             pool,
-            "SELECT name FROM projects WHERE id = %s::uuid",
-            &[json!(PROJECT)],
+            "SELECT %s::text AS name",
+            &[json!("readonly-fixture")],
             Some(&json!(0)),
         )
         .await?;
@@ -78,6 +78,15 @@ fn readonly_query_matches_corpus_and_limits() -> Result<()> {
             answer,
             json!({"success": true, "rows": [{"name": "readonly-fixture"}], "limit": 1})
         );
+
+        let answer = query_readonly(
+            pool,
+            "SELECT name FROM projects WHERE id = %s::uuid",
+            &[json!(PROJECT)],
+            None,
+        )
+        .await?;
+        assert_eq!(answer, json!({"success": true, "rows": [], "limit": 200}));
 
         let answer = query_readonly(
             pool,
