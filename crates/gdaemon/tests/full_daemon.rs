@@ -661,7 +661,7 @@ fn resource_trackers_in(groups: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// A hard-killed daemon (default gdaemon, Python mode) relaunches on the same home and run
+/// A hard-killed daemon (default gdaemon, Rust mode) relaunches on the same home and run
 /// database: the operator key minted before the kill still authenticates, and the worker is new.
 /// Before any derivation the daemon owns no resource tracker, so the kill leaks no semaphore.
 #[test]
@@ -895,6 +895,11 @@ fn start_sweeps_dead_pid_database() {
 fn dormancy_v2_13_cases_replay_unchanged() {
     let Some(_url) = test_hub() else { return };
     let daemon = start_daemon().expect("the full daemon starts");
+    // The grant handshake is a POST, which the front door refuses until admission opens.
+    assert!(
+        wait_for(|| admission_open(&daemon)),
+        "the generation's admission never opened"
+    );
     let manifest = load_manifest();
     let cases = load_all_cases(&manifest);
     let credentials = Credentials {
@@ -903,16 +908,41 @@ fn dormancy_v2_13_cases_replay_unchanged() {
     };
     let client = agent();
     let mut replayed: Vec<&str> = Vec::new();
+    let mut differences: Vec<String> = Vec::new();
     for case in &cases {
         let name = case["name"].as_str().expect("case name");
         if !DORMANCY_CASES.contains(&name) {
             continue;
         }
-        let captured = send_case(&client, &daemon.front_door(), case, &credentials)
+        let mut captured = send_case(&client, &daemon.front_door(), case, &credentials)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-        classify_response(case, captured).unwrap_or_else(|diff| panic!("{diff}"));
+        if name == "health_ok" {
+            // Rust mode adds this object to the recorded health body
+            // (docs/contracts/worker-protocol.md, the admission report).
+            let added = captured["response"]["body"]
+                .as_object_mut()
+                .and_then(|body| body.remove("gdaemon"));
+            assert_eq!(
+                added,
+                Some(json!({
+                    "admission": {
+                        "generation": 1,
+                        "state": "open",
+                        "failing_slot": null,
+                        "incomplete_generations": 0,
+                        "opened_worker_live": true,
+                    },
+                    "degraded": [],
+                })),
+                "the object Rust mode adds to the health body"
+            );
+        }
+        if let Err(difference) = classify_response(case, captured) {
+            differences.push(difference);
+        }
         replayed.push(name);
     }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
     assert_eq!(
         replayed, DORMANCY_CASES,
         "the 13 cases replay in manifest order"

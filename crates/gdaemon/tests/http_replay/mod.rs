@@ -82,7 +82,6 @@ use corpus::{
 };
 use db_delta::{DeltaError, Row, table_delta};
 use differential::{DifferentialError, Observation, Verdict, compare_legs};
-use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest, is_native_extension};
 use normalize::{NormalizeError, PATTERN, PATTERN_TOKEN, Window, normalize_document};
 use serde_json::{Map, Value, json};
@@ -410,7 +409,7 @@ async fn observe_request(
     let addr = if case.target == "backend" {
         target
     } else {
-        let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
+        let backends = Backends::all_proxied(&case.family);
         let (addr, task) = start_door_task(door, &backends, target, home).await;
         leg.0.push(task);
         addr
@@ -808,6 +807,17 @@ pub(crate) fn no_waivers() -> WaiverManifest {
     WaiverManifest::embedded().expect("embedded waiver manifest")
 }
 
+/// The v2 cases as a proxied leg replays them. A waiver covers only the native answer, so a
+/// proxied leg must still answer the Python recording of a waived case.
+fn v2_proxied_cases() -> Vec<Case> {
+    let mut cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
+    for case in &mut cases {
+        case.waiver = None;
+        case.native_response = None;
+    }
+    cases
+}
+
 fn v3_case(file: &str) -> (Value, Case) {
     let value = read_value(&contracts_dir().join("v3").join(file));
     let case = parse_case(&value).expect("v3 case");
@@ -816,7 +826,7 @@ fn v3_case(file: &str) -> (Value, Case) {
 
 #[tokio::test]
 async fn v2_down_cases_in_process() {
-    let cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
+    let cases = v2_proxied_cases();
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
     assert_eq!(down.len(), 7, "the v2 corpus has seven backend-down cases");
     let home = tempfile::tempdir().expect("home");
@@ -831,7 +841,7 @@ async fn v2_down_cases_in_process() {
 
 #[tokio::test]
 async fn v2_proxy_driver_replay() {
-    let cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
+    let cases = v2_proxied_cases();
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
     assert_eq!(cases.len(), 20, "the v2 corpus has twenty cases");
     let home = tempfile::tempdir().expect("home");

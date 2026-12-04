@@ -221,10 +221,10 @@ def test_v2_corpus_bytes_match_the_digests_taken_at_head() -> None:
 # Each digest is the SHA-256 of that file at the worktree HEAD when this guard was written.
 LEDGER_DIGESTS: dict[str, str] = {
     "docs/contracts/parity-waivers.json": (
-        "1a53dacac2848b1e0f8989f876d8f7b27c1afc641c6fb7fc2348f15d24551c6a"
+        "5289bb21623d60d703dcdfbb7de7743a51452d9553939e68fb3083f9a674a1da"
     ),
     "docs/contracts/parity-ledger.md": (
-        "aa1a2077de0c48983fac1924a5b7c398edba80c5701886f7066e9a1b26743184"
+        "ee9f63aed89b73aeb95e75a10f2f3dabb43194e4edab171d8b129a80f301befb"
     ),
 }
 

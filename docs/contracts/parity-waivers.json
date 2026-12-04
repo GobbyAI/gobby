@@ -1,4 +1,26 @@
 {
   "schema_version": 1,
-  "waivers": []
+  "waivers": [
+    {
+      "id": "admin-lifecycle.restart.worker-down-keyless",
+      "surface": "HTTP POST /api/admin/restart",
+      "behaviour": "With the worker down, a request with no credential gets 401 missing_auth, where the proxied row answered the typed 503. The native row checks the credential before it looks at the worker (D84, ruling 876de85c).",
+      "decision": "#25955",
+      "replacement": "A request with a valid key still gets the typed 503 with retry-after 1. Callers: (1) `gobby restart` from an operator's terminal posts with the managed run token or the api_key, and only after GET /api/health answers 200; health answers 503 while the worker is down, so it takes its fallback and never posts. (2) `gobby restart` from a spawned seat makes the same health check and sends the three signed headers; a signed restart skips key authentication and gets 503 with the worker down. (3) The web UI posts with the session cookie and shows any failure status as an error. Residual: a caller with no api_key whose worker dies between the health check and the POST gets 401 and a refused stop; a second try takes the fallback."
+    },
+    {
+      "id": "admin-lifecycle.shutdown.worker-down-keyless",
+      "surface": "HTTP POST /api/admin/shutdown",
+      "behaviour": "With the worker down, a request with no credential gets 401 missing_auth, where the proxied row answered the typed 503. The native row checks the credential before it looks at the worker (D84, ruling 876de85c).",
+      "decision": "#25955",
+      "replacement": "A request with a valid key still gets the typed 503 with retry-after 1. Callers: `gobby stop`, `gobby restart --full`, `gobby cutover` and `gobby rollback` post with the managed run token or the api_key, and only after GET /api/health answers 200; health answers 503 while the worker is down, so they take their fallback and never post. Residual: a caller with no api_key whose worker dies between the health check and the POST gets 401 and a refused stop; a second try takes the fallback."
+    },
+    {
+      "id": "admin-lifecycle.lease-handoff.worker-down-keyless",
+      "surface": "HTTP POST /api/admin/lease/handoff",
+      "behaviour": "With the worker down, a request with no credential gets 401 missing_auth, where the proxied row answered the typed 503. The native row checks the credential before it looks at the worker (D84, ruling 876de85c).",
+      "decision": "#25955",
+      "replacement": "A request with a valid key still gets the typed 503 with retry-after 1. Callers: none in the product."
+    }
+  ]
 }
