@@ -807,10 +807,10 @@ pub(crate) fn no_waivers() -> WaiverManifest {
     WaiverManifest::embedded().expect("embedded waiver manifest")
 }
 
-/// The v2 cases as a proxied leg replays them. A waiver covers only the native answer, so a
+/// A manifest's cases as a proxied leg replays them. A waiver covers only the native answer, so a
 /// proxied leg must still answer the Python recording of a waived case.
-fn v2_proxied_cases() -> Vec<Case> {
-    let mut cases = corpus::load_manifest(&v2_manifest()).expect("v2 manifest");
+fn proxied_cases(manifest: &Path) -> Vec<Case> {
+    let mut cases = corpus::load_manifest(manifest).expect("manifest");
     for case in &mut cases {
         case.waiver = None;
         case.native_response = None;
@@ -826,7 +826,7 @@ fn v3_case(file: &str) -> (Value, Case) {
 
 #[tokio::test]
 async fn v2_down_cases_in_process() {
-    let cases = v2_proxied_cases();
+    let cases = proxied_cases(&v2_manifest());
     let down: Vec<&Case> = cases.iter().filter(|case| case.backend == "down").collect();
     assert_eq!(down.len(), 7, "the v2 corpus has seven backend-down cases");
     let home = tempfile::tempdir().expect("home");
@@ -841,7 +841,7 @@ async fn v2_down_cases_in_process() {
 
 #[tokio::test]
 async fn v2_proxy_driver_replay() {
-    let cases = v2_proxied_cases();
+    let cases = proxied_cases(&v2_manifest());
     assert_eq!(cases.len(), manifest_len(&v2_manifest()));
     assert_eq!(cases.len(), 20, "the v2 corpus has twenty cases");
     let home = tempfile::tempdir().expect("home");
@@ -881,7 +881,7 @@ async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
 
 #[tokio::test]
 async fn v3_cases_proxy_self_replay() {
-    let cases = corpus::load_manifest(&v3_manifest()).expect("v3 manifest");
+    let cases = proxied_cases(&v3_manifest());
     let listed = manifest_len(&v3_manifest());
     // The stdio MCP cases are not replayed yet: the driver refuses them rather than replay them
     // over another transport, whatever family recorded them, until it drives the stdio
