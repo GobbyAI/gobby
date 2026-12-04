@@ -25,6 +25,7 @@ const ABSENT: &str = "49210000-0000-4000-8000-000000000004";
 const NON_OWNER: &str = "49210000-0000-4000-8000-000000000009";
 const NON_OWNER_MACHINE: &str = "49210000-0000-4000-8000-00000000000a";
 const STAMP: &str = "2026-01-02T03:04:05+00:00";
+const STAMP_Z: &str = "2026-01-02T03:04:05Z";
 const PROJECTS: &str = "/api/projects";
 const FILE_PROJECTS: &str = "/api/files/projects";
 
@@ -113,18 +114,18 @@ impl Inventory {
         json_response(response).await
     }
 
-    fn local_project(&self) -> Value {
+    fn local_project(&self, last_activity: &str) -> Value {
         let mut row = project(PROJECT, "Fixture", checkout(MACHINE, &self.local));
         row["approval_rules"] = json!(["mcp__fixture__local"]);
         row["session_count"] = json!(1);
         row["open_task_count"] = json!(1);
-        row["last_activity_at"] = json!(STAMP);
+        row["last_activity_at"] = json!(last_activity);
         row
     }
 
-    fn all(&self) -> Value {
+    fn all(&self, last_activity: &str) -> Value {
         json!([
-            self.local_project(),
+            self.local_project(last_activity),
             project(OTHER, "Other", Value::Null),
             project(PERSONAL, "_personal", Value::Null),
         ])
@@ -156,7 +157,7 @@ async fn list_matches_python() {
     };
     assert_eq!(
         inventory.get(PROJECTS, Caller::BreakGlass).await,
-        (StatusCode::OK, inventory.all())
+        (StatusCode::OK, inventory.all(STAMP))
     );
 }
 
@@ -169,7 +170,7 @@ async fn detail_matches_python() {
         inventory
             .get(&format!("{PROJECTS}/{PROJECT}"), Caller::BreakGlass)
             .await,
-        (StatusCode::OK, inventory.local_project())
+        (StatusCode::OK, inventory.local_project(STAMP_Z))
     );
 }
 
@@ -198,7 +199,7 @@ async fn file_inventory_matches_python() {
     };
     assert_eq!(
         inventory.get(FILE_PROJECTS, Caller::BreakGlass).await,
-        (StatusCode::OK, inventory.all())
+        (StatusCode::OK, inventory.all(STAMP_Z))
     );
 }
 
@@ -260,10 +261,13 @@ async fn confined_project_lists_filter_by_owner() {
     let Some((_db, inventory)) = fixture().await else {
         return;
     };
-    for route in [PROJECTS, FILE_PROJECTS] {
+    for (route, last_activity) in [(PROJECTS, STAMP), (FILE_PROJECTS, STAMP_Z)] {
         assert_eq!(
             inventory.get(route, confined_caller()).await,
-            (StatusCode::OK, json!([inventory.local_project()]))
+            (
+                StatusCode::OK,
+                json!([inventory.local_project(last_activity)])
+            )
         );
     }
 }
