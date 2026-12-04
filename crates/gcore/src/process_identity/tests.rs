@@ -341,6 +341,14 @@ fn dead_pid_not_alive() {
     }
 }
 
+/// The kernel can refuse the details of another user's process. psutil still reads its
+/// status, so `_is_process_alive` (`src/gobby/cli/utils_process.py:238-244`) is true.
+#[cfg(unix)]
+#[test]
+fn another_users_process_is_alive() {
+    assert!(table::is_alive(1));
+}
+
 /// A recycled pid is told from the recorded process by its start time, so two processes
 /// that start apart read apart by as much, and one process reads the same each time.
 /// `src/gobby/cli/utils_ui.py:57-63` allows 1.0 s between the record and the reading.
