@@ -633,7 +633,8 @@ async fn dispatch(
         let tools = Arc::clone(tools);
         let (server, tool) = (call.server.clone(), call.tool.clone());
         let metrics_pool = metrics_pool.cloned();
-        tokio::spawn(async move {
+        // The call's writes keep the write fence binding its request entered with.
+        tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
             let _effect = effect;
             invoke(
                 tools.registry(),
@@ -644,7 +645,7 @@ async fn dispatch(
                 metrics_pool.as_deref(),
             )
             .await
-        })
+        }))
     };
     match tokio::time::timeout(limit, running).await {
         Ok(Ok(result)) => result,

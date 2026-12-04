@@ -29,6 +29,7 @@ mod drain;
 mod launch;
 mod process;
 mod restart;
+mod srt;
 #[cfg(all(test, unix))]
 mod teardown_tests;
 mod terminal_host;
@@ -215,6 +216,7 @@ pub struct FullDaemonBuilder<'a> {
     serve_binary: Option<PathBuf>,
     backend_script: Option<PathBuf>,
     ready_file: Option<String>,
+    path_prefix: Option<PathBuf>,
 }
 
 impl FullDaemonBuilder<'_> {
@@ -263,6 +265,13 @@ impl FullDaemonBuilder<'_> {
         self
     }
 
+    /// Put `dir` ahead of the fixed PATH gdaemon and its worker run with, such as the host's
+    /// Node.js for a restart proof's sandbox preflight.
+    pub fn path_prefix(mut self, dir: &Path) -> Self {
+        self.path_prefix = Some(dir.to_path_buf());
+        self
+    }
+
     /// Read `DATABASE_URL` and the PG* redirect variables through `lookup` instead of the process.
     pub fn environment(mut self, lookup: impl Fn(&str) -> Option<String> + 'static) -> Self {
         self.lookup = Box::new(lookup);
@@ -302,6 +311,7 @@ impl FullDaemonBuilder<'_> {
             serve_binary,
             backend_script,
             ready_file,
+            path_prefix,
         } = self;
         let base = lookup("DATABASE_URL");
         let guard = check_test_hub(base.as_deref(), &*lookup, profile.as_deref())?;
@@ -388,6 +398,7 @@ impl FullDaemonBuilder<'_> {
         write_home(&home, ports, &database_url)?;
         let gterm = ensure_gterm(gdaemon, repo_root)?;
         install_gterm(&gterm, &home)?;
+        srt::stage_srt(gdaemon, repo_root, &python, &home)?;
         daemon.operator_key = seed(&SeedContext {
             database_url: &database_url,
             home: &home,
@@ -416,6 +427,9 @@ impl FullDaemonBuilder<'_> {
         };
         daemon.relays = relays;
         let mut environment = daemon_environment(repo_root, &python, &home);
+        if let Some(dir) = &path_prefix {
+            prefix_path(&mut environment, dir);
+        }
         environment.extend([
             ("DATABASE_URL".into(), database_url.clone().into()),
             (
@@ -524,6 +538,7 @@ impl FullDaemon {
             serve_binary: None,
             backend_script: None,
             ready_file: None,
+            path_prefix: None,
         }
     }
 
@@ -774,6 +789,18 @@ fn require_file(path: &Path, what: &str) -> Result<(), FullDaemonError> {
             "{what} is not a file: {}",
             path.display()
         )))
+    }
+}
+
+/// Puts `dir` ahead of the PATH in `environment`.
+fn prefix_path(environment: &mut [(OsString, OsString)], dir: &Path) {
+    for (name, value) in environment {
+        if name == "PATH" {
+            let mut path = dir.as_os_str().to_owned();
+            path.push(":");
+            path.push(&*value);
+            *value = path;
+        }
     }
 }
 

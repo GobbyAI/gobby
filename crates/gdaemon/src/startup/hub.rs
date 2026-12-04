@@ -267,6 +267,11 @@ impl PgHubConnector {
     pub fn new(database_url: String) -> Self {
         Self { database_url }
     }
+
+    /// The bootstrap database URL this connector logs in with.
+    pub fn database_url(&self) -> &str {
+        &self.database_url
+    }
 }
 
 impl HubConnector for PgHubConnector {
