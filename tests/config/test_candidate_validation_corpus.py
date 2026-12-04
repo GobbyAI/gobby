@@ -456,23 +456,36 @@ def _mutation_answer(case: MutationCase) -> dict[str, object]:
     return {**answer, "accepted": json.dumps(values), "references": references}
 
 
+def _swapped(value: object, swaps: Mapping[str, str]) -> object:
+    if isinstance(value, str):
+        for old, new in swaps.items():
+            value = value.replace(old, new)
+    return value
+
+
 def _build_root_answers() -> list[object]:
     """The answers over a real folder, with its path and the home named by placeholder."""
     with TemporaryDirectory() as folder:
-        root = Path(folder).resolve()
-        (root / "dir").mkdir()
+        # JSON escapes every special character in this name, so a swap in JSON text misses it.
+        root = Path(folder).resolve() / 'a"\\é'
+        (root / "dir").mkdir(parents=True)
         (root / "file").touch()
         (root / "link").symlink_to(root / "dir")
-        places = {"@root@": str(root), "@home@": str(account_home())}
-        answers = []
+        paths = {"@root@": str(root), "@home@": str(account_home())}
+        placeholders = {path: placeholder for placeholder, path in paths.items()}
+        answers: list[object] = []
         for case in BUILD_ROOTS:
-            values = json.dumps(case.values)
-            for placeholder, path in places.items():
-                values = values.replace(placeholder, path)
-            answer = json.dumps(_mutation_answer(replace(case, values=json.loads(values))))
-            for placeholder, path in places.items():
-                answer = answer.replace(path, placeholder)
-            answers.append(json.loads(answer))
+            values = {key: _swapped(value, paths) for key, value in case.values.items()}
+            answer = _mutation_answer(replace(case, values=values))
+            answer["values"] = json.dumps(case.values)
+            if "accepted" in answer:
+                accepted = json.loads(cast(str, answer["accepted"]))
+                answer["accepted"] = json.dumps(
+                    {key: _swapped(value, placeholders) for key, value in accepted.items()}
+                )
+            else:
+                answer["invalid"] = _swapped(answer["invalid"], placeholders)
+            answers.append(answer)
         return answers
 
 

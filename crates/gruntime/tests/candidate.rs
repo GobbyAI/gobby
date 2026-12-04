@@ -238,15 +238,29 @@ fn mutations_match_python() -> Result<()> {
 #[test]
 fn build_root_refusals_match_python() -> Result<()> {
     let folder = tempfile::tempdir()?;
-    let root = folder.path().canonicalize()?;
-    std::fs::create_dir(root.join("dir"))?;
+    // JSON escapes every special character in this name, so a swap in JSON text breaks on it.
+    let root = folder.path().canonicalize()?.join("a\"\\é");
+    std::fs::create_dir_all(root.join("dir"))?;
     std::fs::write(root.join("file"), "")?;
     std::os::unix::fs::symlink(root.join("dir"), root.join("link"))?;
+    let root = root.to_str().context("a UTF-8 folder")?;
     let home = std::env::home_dir().context("the account has a home")?;
-    let corpus = CORPUS
-        .replace("@root@", root.to_str().context("a UTF-8 folder")?)
-        .replace("@home@", home.to_str().context("a UTF-8 home")?);
-    check_mutations(serde_json::from_str::<Corpus>(&corpus)?.build_roots)
+    let home = home.to_str().context("a UTF-8 home")?;
+    let placed = |text: &str| text.replace("@root@", root).replace("@home@", home);
+    let placed_values = |text: &str| -> Result<String> {
+        let values = pairs(text)?.into_iter().map(|(key, value)| match value {
+            Json::Str(text) => (key, Json::Str(placed(&text))),
+            other => (key, other),
+        });
+        Ok(json::dumps(&Json::Object(values.collect())))
+    };
+    let mut cases = corpus()?.build_roots;
+    for case in &mut cases {
+        case.values = placed_values(&case.values)?;
+        case.accepted = case.accepted.as_deref().map(placed_values).transpose()?;
+        case.invalid = case.invalid.as_deref().map(placed);
+    }
+    check_mutations(cases)
 }
 
 fn check_mutations(cases: Vec<MutationCase>) -> Result<()> {
