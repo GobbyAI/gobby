@@ -156,7 +156,7 @@ impl Directory {
     pub(super) fn project_attachments(&self, name: &str) -> Result<Option<Self>> {
         self.check()?;
         match self.entry_type(name)? {
-            Some(FileType::Directory) => self.child(name)?.directory("attachments"),
+            Some(FileType::Directory) => self.child(name)?.legacy_attachments(),
             Some(FileType::Symlink) => {
                 if let Some(project) = self.resolve_directory_link(name)?
                     && let Some(attachments) = project.probe_directory("attachments")?
@@ -168,6 +168,21 @@ impl Directory {
             }
             _ => Ok(None),
         }
+    }
+
+    pub(super) fn legacy_attachments(&self) -> Result<Option<Self>> {
+        const ATTACHMENTS: &str = "attachments";
+        self.check()?;
+        if self.entry_type(ATTACHMENTS)? != Some(FileType::Symlink) {
+            return self.directory(ATTACHMENTS);
+        }
+        // A link target is only a preflight probe, never a source to publish.
+        if let Some(target) = self.resolve_directory_link(ATTACHMENTS)?
+            && target.has_entries()?
+        {
+            return Err(self.linked_attachments_refusal(ATTACHMENTS, target.path()));
+        }
+        Ok(None)
     }
 
     pub(super) fn entry_type(&self, name: &str) -> Result<Option<FileType>> {
@@ -222,7 +237,7 @@ impl Directory {
         MigrationError::refusal(
             "linked_project_attachments",
             format_args!(
-                "To migrate linked project path {} (target {}), replace the link with the real directory or move the attachments under the Gobby home, then rerun.",
+                "To migrate attachments at linked path {} (target {}), replace the link with the real directory or move the attachments under the Gobby home, then rerun.",
                 self.path().join(name).display(),
                 target.display(),
             ),

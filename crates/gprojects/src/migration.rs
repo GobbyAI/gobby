@@ -443,7 +443,7 @@ mod supported {
                     .ok_or_else(|| personal.refuse("changed", &name))?;
                 pairs.push(pair("leftover", source, format!("{PERSONAL}/{name}")));
             }
-            if let Some(old) = personal.directory(ATTACHMENTS)? {
+            if let Some(old) = personal.legacy_attachments()? {
                 refuse_source_overlap(&old, destination)?;
                 attachment_leaves(&old, ATTACHMENTS, &mut pairs)?;
             }
