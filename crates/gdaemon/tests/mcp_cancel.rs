@@ -207,8 +207,10 @@ impl ToolFamily for FixtureFamily {
                 "refusing_tool",
                 "Fixture tool",
                 move |_ctx: ToolContext, _arguments: Value| {
-                    shared.dispatched.fetch_add(1, Ordering::SeqCst);
-                    async {
+                    let shared = Arc::clone(&shared);
+                    async move {
+                        shared.dispatched.fetch_add(1, Ordering::SeqCst);
+                        shared.native.pass().await;
                         Err(ToolError::InvalidArguments(
                             "fixture refuses its arguments".into(),
                         ))
@@ -892,11 +894,31 @@ async fn another_sessions_cancel_leaves_the_call_running_and_tombstones_its_own_
     assert_eq!(observed, expected);
 }
 
+/// A call whose request goes away is never re-run under its id. A Native call runs on to
+/// its end, its post-dispatch hook and lease included; a call sent upstream ends with its
+/// request. Either way its id is Completed after that.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_call_leaves_a_completed_marker_and_no_running_registration() {
     let mut observed = Vec::new();
     let mut expected = Vec::new();
-    for tool in TOOLS {
+    let rows = [
+        ("native_tool", vec!["hook native_tool".to_owned()]),
+        (
+            "refusing_tool",
+            vec![
+                "hook refusing_tool".to_owned(),
+                format!("lease {CALLER_SESSION} {SERVER}:refusing_tool"),
+            ],
+        ),
+        ("proxy_tool", Vec::new()),
+        ("compare_tool", Vec::new()),
+    ];
+    for (tool, completed_steps) in rows {
+        let still_running = if completed_steps.is_empty() {
+            Ok(())
+        } else {
+            Err(Refused::DuplicateCallId)
+        };
         let fixture = Fixture::new();
         let park = fixture.backend_park(tool);
         park.arm();
@@ -905,17 +927,30 @@ async fn a_dropped_call_leaves_a_completed_marker_and_no_running_registration() 
         call.abort();
         let dropped = call.await.is_err_and(|error| error.is_cancelled());
         let cancel = fixture.registry.cancel(&session_a(), "call-1");
+        let duplicate = fixture.admit(&session_a(), "call-1");
+        // A Completed marker is gone by now; only a Running id still refuses.
+        tokio::time::advance(RETENTION + Duration::from_secs(1)).await;
+        let past_retention = fixture.admit(&session_a(), "call-1");
+        park.open();
+        // The clock is paused, so this ends once every other task has run as far as it can.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let after = fixture.shared.take_after();
         let completed = fixture.admit(&session_a(), "call-1");
         tokio::time::advance(RETENTION + Duration::from_secs(1)).await;
         let expired = fixture.admit(&session_a(), "call-1");
-        observed.push((tool, running, dropped, cancel, completed, expired));
+        observed.push((
+            (tool, running, dropped, cancel),
+            (duplicate, past_retention, after, completed, expired),
+        ));
         expected.push((
-            tool,
-            true,
-            true,
-            false,
-            Err(Refused::DuplicateCallId),
-            Ok(()),
+            (tool, true, true, false),
+            (
+                Err(Refused::DuplicateCallId),
+                still_running,
+                completed_steps,
+                Err(Refused::DuplicateCallId),
+                Ok(()),
+            ),
         ));
     }
     assert_eq!(observed, expected);

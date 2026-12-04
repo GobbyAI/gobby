@@ -11,7 +11,10 @@
 mod before_ready;
 mod late_marker;
 mod python_mode;
+mod sighup;
 mod start_op;
+mod stop_entry;
+mod stop_phases;
 mod stop_restart;
 mod streaming;
 
@@ -180,12 +183,12 @@ fn run_seed(command: &str, database_url: &str, home: &Path, leg: Leg) -> Result<
 /// (`stamp_bytes(probe_identity(gdaemon))`, which `promote_workspace_binary_set` writes too). The
 /// restart's start proof checks the installed set against that stamp, so nothing depends on a
 /// stamp in the shared build directory. The directory is removed when the drain ends.
-struct NativeBin {
+pub(crate) struct NativeBin {
     dir: PathBuf,
 }
 
 impl NativeBin {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn create() -> Result<Self, String> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| format!("the clock: {error}"))?
@@ -231,7 +234,7 @@ impl NativeBin {
         Ok(bin)
     }
 
-    fn gdaemon(&self) -> PathBuf {
+    pub(crate) fn gdaemon(&self) -> PathBuf {
         self.dir.join("gdaemon")
     }
 }
@@ -501,7 +504,7 @@ fn gobby_cli(home: &Path, bin_dir: &Path, args: &[&str]) -> Result<Output, Strin
 }
 
 /// The directory holding the host's `node`, found on the test's own PATH, or `None`.
-fn node_dir() -> Option<PathBuf> {
+pub(crate) fn node_dir() -> Option<PathBuf> {
     let output = Command::new("/usr/bin/which").arg("node").output().ok()?;
     if !output.status.success() {
         return None;
@@ -579,12 +582,14 @@ impl Drain {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut samples = Vec::new();
         loop {
+            // Liveness is read before the state, so a dead sample's state was read after the reap.
+            let worker_alive = pid_alive(worker);
             if let Some(health) = self.health() {
                 samples.push(Sample {
                     state: health["gdaemon"]["admission"]["state"]
                         .as_str()
                         .map(str::to_owned),
-                    worker_alive: pid_alive(worker),
+                    worker_alive,
                 });
             }
             match self.daemon.wait_exit(POLL) {

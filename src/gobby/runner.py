@@ -415,15 +415,20 @@ async def run_gobby(
     from gobby.config.bootstrap import load_bootstrap, node_daemon_refusal, resolve_bootstrap_path
     from gobby.deployment import deployment_token
     from gobby.runner_backend import supervisor_fd, watch_supervisor
-    from gobby.runner_init import StartRefusal
     from gobby.runner_pid_file import SupervisedPidOwnership, claim_pid_file, probe_daemon_lock
     from gobby.runtime_grants.lease_view import RuntimeLeaseView
+    from gobby.start_refusal import StartRefusal
+    from gobby.storage.hub import write_fence
     from gobby.storage.schema_contract import SchemaVerifyRefusal, verify_schema
     from gobby.utils.break_glass import ensure_break_glass_credential
     from gobby.utils.dependency_requirements import unsupported_platform_error
     from gobby.utils.local_token import bind_daemon_bootstrap, daemon_bootstrap_path
     from gobby.utils.machine_id import require_machine_id
 
+    if worker is not None:
+        # Armed first, before any runner pool exists, with the epoch of the lease gdaemon
+        # held at spawn: every runner pool then fences its writes against it.
+        write_fence.arm(worker.fencing_epoch)
     try:
         bootstrap = load_bootstrap(
             str(config_path) if config_path else None, resolve_database_url=True
@@ -452,7 +457,9 @@ async def run_gobby(
             bootstrap.database_url,
             machine_id=require_machine_id(),
             deployment_token=deployment_token(),
+            expected_epoch=worker.fencing_epoch,
         )
+        from gobby.providers.version_gate import probe_and_publish_agy_support
         from gobby.worker.channel import serve_worker
         from gobby.worker.services import listener_lost
 
@@ -465,6 +472,8 @@ async def run_gobby(
             logger.warning("Could not create break-glass credential", exc_info=True)
         try:
             await asyncio.to_thread(worker_lease.bind)
+            # The worker's HTTP startup refuses to run until this has published a record.
+            await probe_and_publish_agy_support()
             await serve_worker(worker, config_path=config_path, verbose=verbose, lease=worker_lease)
         except asyncio.CancelledError:
             # http_serve cancels this task when its bound listener ends unannounced. That
@@ -680,7 +689,7 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
     _raise_fd_limit()
 
     from gobby.runner_backend import take_front_door_secret, take_supervisor_fd
-    from gobby.runner_init import StartRefusal
+    from gobby.start_refusal import StartRefusal
     from gobby.utils.spawn import seal_inherited_descriptors
     from gobby.worker.channel import take_worker_boot
 
@@ -722,8 +731,16 @@ def main(config_path: Path | None = None, verbose: bool = False) -> None:
 
 def _standalone_main(config_path: Path | None = None, verbose: bool = False) -> None:
     """Own process termination only for the module's standalone entry point."""
+    run_standalone(lambda: main(config_path=config_path, verbose=verbose))
+
+
+def run_standalone(body: Callable[[], None]) -> None:
+    """Run ``body`` as the process's whole life, then end it without module finalization.
+
+    Every process ``python -m gobby.runner`` starts, the marked worker included, ends here.
+    """
     try:
-        main(config_path=config_path, verbose=verbose)
+        body()
     except BaseException as exc:
         # Hard exit bypasses the interpreter's usual uncaught-exception report.
         if isinstance(exc, SystemExit):

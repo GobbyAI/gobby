@@ -12,10 +12,11 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use gobby_core::api_key_format;
 use gobby_core::family::IDENTITY_ENTRY_HEADERS;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 
 use super::admission::browser::class_b_candidate;
 use super::admission::cookie::bearer_token;
+use super::admission::is_signed_restart;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -59,6 +60,8 @@ impl KeyResolver for PostgresKeyResolver {
                 ),
             )
             .await??;
+            // The read's checkout goes back before the touch takes its own.
+            drop(client);
             let Some(row) = row else { return Ok(None) };
             let identity = KeyIdentity {
                 user_id: row.try_get(0)?,
@@ -84,10 +87,25 @@ impl KeyResolver for PostgresKeyResolver {
                 }
             };
             if touch {
-                tokio::time::timeout(Duration::from_secs(5), client.execute(
-                    "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = $1::text::uuid AND revoked_at IS NULL",
-                    &[&identity.key_id],
-                )).await??;
+                let touched = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.pool.transaction(None, async |txn| {
+                        txn.execute(
+                            "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP \
+                             WHERE id = $1::text::uuid AND revoked_at IS NULL",
+                            &[&identity.key_id],
+                        )
+                        .await
+                        .map(drop)
+                    }),
+                )
+                .await?;
+                match touched {
+                    // A standby or superseded daemon still authenticates; only the touch,
+                    // a write, waits for the lease.
+                    Ok(()) | Err(TransactionError::Stale(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             Ok(Some(identity))
         })
@@ -147,6 +165,11 @@ impl AuthState {
     /// it looks at Authorization, so only the stamped headers are stripped, and
     /// Authorization reaches Python, or the native class B decision, unchanged.
     ///
+    /// A signed restart skips it too, for a request that is not a class B candidate: Python
+    /// hands any request on the signed restart route with any signed header to its signed
+    /// verifier in place of `authenticate`, so no ordinary credential, and no resolver
+    /// outage, answers it before the signed decision.
+    ///
     /// On a public path a plain request is never refused for its credential: one that does
     /// not resolve goes on with no identity and its `Authorization` unchanged, as Python's
     /// middleware passes public paths before it examines a credential.
@@ -168,10 +191,12 @@ impl AuthState {
         &self,
         request: &mut Request<B>,
     ) -> Result<(), Box<Response<Body>>> {
-        let candidate = class_b_candidate(request.headers(), &super::request_path::of(request));
+        let path = super::request_path::of(request);
+        let candidate = class_b_candidate(request.headers(), &path);
+        let signed = is_signed_restart(request.method(), &path, request.headers());
         let headers = request.headers_mut();
         strip_authenticated(headers);
-        if candidate {
+        if candidate || signed {
             return Ok(());
         }
         let Some(authorization) = headers.get("authorization") else {

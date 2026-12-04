@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "admin_shutdown_bad_bool",
+  "kind": "http",
+  "family": "admin_lifecycle",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/admin/shutdown",
+  "request": {
+    "method": "POST",
+    "path": "/api/admin/shutdown",
+    "query": {
+      "terminals": "maybe"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "bool_parsing",
+          "loc": [
+            "query",
+            "terminals"
+          ],
+          "msg": "Input should be a valid boolean, unable to interpret input",
+          "input": "maybe"
+        }
+      ]
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "shutdown_marker",
+      "match": {
+        "file": "shutdown_source.json"
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

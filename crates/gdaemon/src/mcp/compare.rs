@@ -237,7 +237,7 @@ impl CompareBackend {
         let completion = RestCompletion {
             deadline: proxy.client().call_deadline(leg.proxy.timeout),
             tools,
-            decided: leg.proxy.call,
+            decided: (!leg.proxy.undecided()).then_some(leg.proxy.call),
             intent: leg.intent,
             ledger,
         };
@@ -441,7 +441,9 @@ struct ServedCall<'a> {
 struct RestCompletion<'a> {
     deadline: Instant,
     tools: &'a Arc<NativeTools>,
-    decided: &'a CanonicalCall,
+    /// The call as the policy pass decided it. `None` when no pass ran: Python resolved the
+    /// call, so the read is compared as the endpoint ran it.
+    decided: Option<&'a CanonicalCall>,
     intent: Option<&'a str>,
     ledger: &'static Ledger,
 }
@@ -458,11 +460,15 @@ impl PostDispatch for RestCompletion<'_> {
 
     fn complete<'a>(&'a self, input: CompletionInput<'a>) -> BoxFut<'a, Value> {
         Box::pin(async move {
-            if input.scope.check_dispatched(&input.dispatched_pair).is_ok() {
+            let call = self.decided.unwrap_or(input.fin);
+            // Python may have resolved an undecided call to a tool that is not compared.
+            if self.tools.table().backend(&call.server, &call.tool) == Backend::Compare
+                && input.scope.check_dispatched(&input.dispatched_pair).is_ok()
+            {
                 CompareBackend::shadow(
                     self.tools,
                     input.scope,
-                    self.decided,
+                    call,
                     self.intent,
                     &input.result,
                     self.deadline,

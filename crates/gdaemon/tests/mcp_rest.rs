@@ -1586,6 +1586,104 @@ fn an_unmarked_proxy_call_is_sent_undecided_and_takes_the_endpoints_pair() {
     );
 }
 
+/// A dispatched reply for `server:tool` run with `arguments`, in the caller session and the
+/// dispatch project.
+fn ran_as(server: &str, tool: &str, arguments: Value, result: Value) -> Ep {
+    Ep::Raw(
+        200,
+        json!({
+            "compat": 1, "dispatched": true, "outcome_class": "executed",
+            "server_name": server, "tool_name": tool, "arguments": arguments,
+            "effective_session_id": CALLER_SESSION, "project_id": DISPATCH_PROJECT,
+            "result_type": "dict", "result": result,
+        }),
+    )
+}
+
+/// An unmarked call has no decided tuple: Python resolves a server alias and a short session
+/// reference itself, and the reply names the call as it ran. The caller gets its result, and
+/// a large one is stored under the server that ran it. A reply that does not name the call it
+/// ran answers that the call may have run.
+#[test]
+fn an_unmarked_proxy_call_takes_the_call_the_endpoint_ran() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        fixture.endpoint(ran_as(
+            REMOTE,
+            "remote_tool",
+            json!({"session_id": CALLER_SESSION}),
+            json!({"success": true, "text": "y".repeat(LARGE)}),
+        ));
+        fixture.endpoint(Ep::Raw(
+            200,
+            json!({
+                "compat": 1, "dispatched": true, "outcome_class": "executed",
+                "tool_name": "remote_tool", "arguments": {},
+                "effective_session_id": CALLER_SESSION, "project_id": DISPATCH_PROJECT,
+                "result_type": "dict", "result": {"success": true},
+            }),
+        ));
+        let call = Req::per_tool("fixture-alias", "remote_tool", json!({"session_id": "#7"}));
+        let resolved = fixture.send(&call).await;
+        assert_eq!(
+            (&resolved.body["success"], &resolved.body["offloaded"]),
+            (&json!(true), &json!(true)),
+            "{resolved:?}"
+        );
+        let unnamed = fixture.send(&call).await;
+        assert_eq!(
+            unnamed.body["error_code"],
+            json!("DISPATCH_UNKNOWN"),
+            "{unnamed:?}"
+        );
+        assert_eq!(fixture.log.events(), ["endpoint", "endpoint"]);
+    });
+    assert_eq!(
+        hub.stored(),
+        [vec![
+            DISPATCH_PROJECT.to_owned(),
+            REMOTE.to_owned(),
+            "remote_tool".to_owned()
+        ]]
+    );
+}
+
+/// A marked agent spawn that names no parent session answers its own result: Python fills
+/// the parent in with the effective session, and the after phase gets the call as it ran.
+/// Any other change to a marked call's tuple still answers the mismatch.
+#[test]
+fn a_marked_spawn_accepts_the_parent_session_python_fills_in() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::new(&hub).await;
+        let spawn = |arguments| Req::call("gobby-agents", "spawn_agent", arguments).wrapped();
+        let filled = json!({"prompt": "p", "parent_session_id": CALLER_SESSION});
+        for ran in [filled.clone(), json!({"prompt": "other"})] {
+            fixture.decide(ticketed(
+                "gobby-agents",
+                "spawn_agent",
+                json!({"prompt": "p"}),
+            ));
+            fixture.endpoint(ran_as(
+                "gobby-agents",
+                "spawn_agent",
+                ran,
+                json!({"success": true, "run": 1}),
+            ));
+        }
+        let accepted = fixture.send(&spawn(json!({"prompt": "p"}))).await;
+        assert_eq!(accepted, ok(json!({"success": true, "run": 1})));
+        assert_eq!(fixture.log.ops()[1]["final"]["arguments"], filled);
+        let changed = fixture.send(&spawn(json!({"prompt": "p"}))).await;
+        assert_eq!(
+            changed.body["error_code"],
+            json!("DISPATCH_IDENTITY_MISMATCH"),
+            "{changed:?}"
+        );
+    });
+}
+
 /// A marked call to a Proxy tool takes one context request and one resolving op, then
 /// reaches the endpoint once with the decided pair and the ticket, and the after phase runs.
 #[test]

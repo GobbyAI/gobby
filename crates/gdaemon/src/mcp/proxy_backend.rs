@@ -6,9 +6,13 @@
 //! nothing: it answers the op's unresolved payload when it carried one, and otherwise that
 //! policy evaluation was refused. The call goes to the endpoint once, with the caller's own
 //! session and project references, the decided pair and the ticket. A dispatched reply must
-//! name the decided target and carry every decided argument unchanged; any other reply is an
-//! endpoint fault and answers "dispatch identity mismatch". The pair the endpoint dispatched
-//! in is handed to completion, which checks it against the authorized scope.
+//! name the decided target and carry every decided argument unchanged, apart from the keys
+//! Python fills in; any other reply is an endpoint fault and answers "dispatch identity
+//! mismatch". The pair the endpoint dispatched in is handed to completion, which checks it
+//! against the authorized scope.
+//!
+//! A REST call that no policy pass decided has no decided target. Python resolves its server,
+//! tool and arguments itself, and the reply names the call as it ran.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +22,7 @@ use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
 use super::authority::{AuthorizedScope, DispatchedPair};
-use super::call_tool::failure;
+use super::call_tool::{failure, truthy};
 use super::compat_client::{
     CallReply, CallReq, CompatClient, CompatError, DecidedPair, PreparedTicket, REQUEST_MAX_BYTES,
 };
@@ -27,8 +31,11 @@ use super::dispatch::{CallContext, CanonicalCall, PostDispatch, PreDispatch};
 use super::preflight::Served;
 use super::rest_shapes;
 
-/// The argument keys the endpoint may add to a decided call: its schema injection.
+/// The argument keys the endpoint may add to any decided call: its schema injection.
 const INJECTED: [&str; 2] = ["session_id", "project_id"];
+
+/// The argument Python fills in with the effective session, on the two agent spawn tools only.
+const PARENT_SESSION: &str = "parent_session_id";
 
 /// The Proxy backend: the resolving policy its calls pass, and the endpoint client.
 pub struct ProxyBackend {
@@ -52,6 +59,13 @@ pub struct ProxyCall<'a> {
     pub timeout: Option<f64>,
     /// The surface the call arrived on.
     pub surface: Surface<'a>,
+}
+
+impl ProxyCall<'_> {
+    /// Whether the call arrived on a REST route and no policy pass decided it.
+    pub(super) fn undecided(&self) -> bool {
+        matches!(self.surface, Surface::Rest { .. }) && self.context.policy_stamp.get().is_none()
+    }
 }
 
 /// The surface a Proxy call arrived on.
@@ -116,8 +130,7 @@ impl ProxyBackend {
     async fn send(&self, call: ProxyCall<'_>, request: CallReq) -> Result<Proxied, CompatError> {
         let mut reply = self.client.call(call.inbound, request).await?;
         let body = std::mem::take(&mut reply.reply);
-        let strip_nulls = matches!(call.surface, Surface::Mcp);
-        read_reply(call.call, body, reply, strip_nulls)
+        read_reply(&call, body, reply)
     }
 }
 
@@ -136,22 +149,21 @@ fn request(call: &ProxyCall<'_>) -> Result<CallReq, Value> {
             ("rest", Some(body.clone()), cli_internal, None, None)
         }
     };
-    let (decided, prepared) = match (stamp, call.surface) {
-        (None, Surface::Rest { .. }) => (None, None),
-        _ => {
-            let (Some(ticket), Some(scope)) = (
-                stamp.and_then(|stamp| stamp.ticket.clone()),
-                call.context.authorized_scope.get(),
-            ) else {
-                let unresolved = stamp.and_then(|stamp| stamp.unresolved.clone());
-                return Err(unresolved.unwrap_or_else(|| failure("policy evaluation refused")));
-            };
-            let decided = DecidedPair {
-                session_id: scope.session_id().map(str::to_owned),
-                project_id: scope.project_id().map(str::to_owned),
-            };
-            (Some(decided), Some(PreparedTicket { ticket }))
-        }
+    let (decided, prepared) = if call.undecided() {
+        (None, None)
+    } else {
+        let (Some(ticket), Some(scope)) = (
+            stamp.and_then(|stamp| stamp.ticket.clone()),
+            call.context.authorized_scope.get(),
+        ) else {
+            let unresolved = stamp.and_then(|stamp| stamp.unresolved.clone());
+            return Err(unresolved.unwrap_or_else(|| failure("policy evaluation refused")));
+        };
+        let decided = DecidedPair {
+            session_id: scope.session_id().map(str::to_owned),
+            project_id: scope.project_id().map(str::to_owned),
+        };
+        (Some(decided), Some(PreparedTicket { ticket }))
     };
     Ok(CallReq {
         surface: surface.to_owned(),
@@ -168,14 +180,11 @@ fn request(call: &ProxyCall<'_>) -> Result<CallReq, Value> {
     })
 }
 
-/// What the endpoint's `reply` to `call` answers. An MCP tool result keeps its null fields
-/// on REST, where Python's route serializes the model with them, and loses them on `/mcp`.
-fn read_reply(
-    call: &CanonicalCall,
-    body: Value,
-    held: CallReply,
-    strip_nulls: bool,
-) -> Result<Proxied, CompatError> {
+/// What the endpoint's reply `body` to `sent` answers. An MCP tool result keeps its null
+/// fields on REST, where Python's route serializes the model with them, and loses them on
+/// `/mcp`.
+fn read_reply(sent: &ProxyCall<'_>, body: Value, held: CallReply) -> Result<Proxied, CompatError> {
+    let call = sent.call;
     let Value::Object(mut body) = body else {
         return Err(CompatError::Decode);
     };
@@ -198,7 +207,7 @@ fn read_reply(
     let tool_result = body.get("result_type").and_then(Value::as_str) == Some("call_tool_result");
     let mut result = body.remove("result").ok_or(CompatError::Decode)?;
     if tool_result
-        && strip_nulls
+        && matches!(sent.surface, Surface::Mcp)
         && let Value::Object(map) = &mut result
     {
         map.retain(|_, value| !value.is_null());
@@ -206,7 +215,7 @@ fn read_reply(
     if !dispatched {
         return Ok(Proxied::Answered(result));
     }
-    if !identity_holds(call, &body) {
+    if !sent.undecided() && !identity_holds(call, &body) {
         tracing::warn!(
             server = %call.server,
             tool = %call.tool,
@@ -216,7 +225,7 @@ fn read_reply(
         );
         return Ok(Proxied::Answered(json!({
             "success": false,
-            "error": "dispatch identity mismatch",
+            "error": "the call ran; dispatch identity mismatch",
             "error_code": "DISPATCH_IDENTITY_MISMATCH",
             "server_name": call.server,
             "tool_name": call.tool,
@@ -224,14 +233,18 @@ fn read_reply(
     }
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
     let (session_id, project_id) = (text("effective_session_id"), text("project_id"));
-    // The identity check proved these are the decided arguments plus only injected keys.
+    // The call as it ran. A decided one passed the identity check; an undecided one is known
+    // only from here.
+    let (Some(server), Some(tool)) = (text("server_name"), text("tool_name")) else {
+        return Err(CompatError::Decode);
+    };
     let Some(Value::Object(arguments)) = body.remove("arguments") else {
         return Err(CompatError::Decode);
     };
     Ok(Proxied::Dispatched(Box::new(Dispatched {
         fin: CanonicalCall {
-            server: call.server.clone(),
-            tool: call.tool.clone(),
+            server,
+            tool,
             arguments,
         },
         result,
@@ -243,20 +256,39 @@ fn read_reply(
 }
 
 /// Whether the reply names `call`'s server and tool and carries every decided argument
-/// unchanged, adding only the keys the endpoint injects.
+/// unchanged, apart from the keys the endpoint injects and the parent session Python fills in.
 fn identity_holds(call: &CanonicalCall, body: &Map<String, Value>) -> bool {
     let Some(arguments) = body.get("arguments").and_then(Value::as_object) else {
         return false;
     };
+    let filled = parent_session_filled(call, arguments, body.get("effective_session_id"));
     body.get("server_name").and_then(Value::as_str) == Some(call.server.as_str())
         && body.get("tool_name").and_then(Value::as_str) == Some(call.tool.as_str())
-        && call
-            .arguments
-            .iter()
-            .all(|(key, value)| arguments.get(key) == Some(value))
-        && arguments
-            .keys()
-            .all(|key| call.arguments.contains_key(key) || INJECTED.contains(&key.as_str()))
+        && call.arguments.iter().all(|(key, value)| {
+            arguments.get(key) == Some(value) || (filled && key == PARENT_SESSION)
+        })
+        && arguments.keys().all(|key| {
+            call.arguments.contains_key(key)
+                || INJECTED.contains(&key.as_str())
+                || (filled && key == PARENT_SESSION)
+        })
+}
+
+/// Whether `arguments` differ from `call`'s by the parent session Python fills in: an agent
+/// spawn whose decided parent is absent or falsy runs under the effective session
+/// (`_inject_agent_parent_session_argument` in `tool_execution.py`).
+fn parent_session_filled(
+    call: &CanonicalCall,
+    arguments: &Map<String, Value>,
+    effective_session: Option<&Value>,
+) -> bool {
+    call.server == "gobby-agents"
+        && matches!(call.tool.as_str(), "spawn_agent" | "evaluate_spawn")
+        && !truthy(call.arguments.get(PARENT_SESSION))
+        && effective_session
+            .and_then(Value::as_str)
+            .is_some_and(|session| !session.is_empty())
+        && arguments.get(PARENT_SESSION) == effective_session
 }
 
 /// The answer to a call whose endpoint exchange failed with `error`. Nothing is retried.
@@ -265,11 +297,13 @@ pub fn error_answer(call: &CanonicalCall, error: &CompatError) -> Value {
         CompatError::Unavailable | CompatError::NoOutboundForm => {
             ("the MCP backend is unavailable", "BACKEND_UNAVAILABLE")
         }
-        CompatError::Status(..) => (
+        CompatError::Status(status, _) if *status < 500 => (
             "the compatibility endpoint refused the call",
             "COMPAT_REFUSED",
         ),
-        CompatError::Timeout
+        // The endpoint can fail unexpectedly after it dispatched.
+        CompatError::Status(..)
+        | CompatError::Timeout
         | CompatError::DispatchUnknown
         | CompatError::TooLarge
         | CompatError::Decode => (

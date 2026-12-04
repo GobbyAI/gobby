@@ -144,7 +144,7 @@ async fn concurrent_checkouts_fit_the_share() -> Result<()> {
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "the pool share test requires the protected isolated test hub"
     );
-    let set = build_set(&url, true)?;
+    let set = build_set(&url, true, None)?;
     let writes = set
         .terminal_writes
         .context("an owner builds the terminal writes pool")?;

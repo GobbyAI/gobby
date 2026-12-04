@@ -27,11 +27,13 @@
 //! namespace on `/mcp`, admits every call), the fence commit (a session that died
 //! since the probe gets the SDK's 404 once), the dispatch under the client guard, the
 //! post-dispatch hook for a call past Python's argument check, the schema lease latch, and
-//! the answer in Python's shapes.
+//! the answer in Python's shapes. From the dispatch to the latch a call runs in its own
+//! task, so a request that goes away stops none of it.
 //!
 //! The listener's [`NativeRuntime`] holds the [`NativeTools`] the gateway dispatches to,
 //! with the host policy and the session table, all built once at start.
 
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Instant;
@@ -65,10 +67,10 @@ use super::metrics::Recorder;
 use super::preflight::Served;
 use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyBackend, ProxyCall};
 use super::py_text;
-use super::routing::{BackendTable, Dispatch};
+use super::routing::{Backend, BackendTable, Dispatch};
 use super::runtime::NativeRuntime;
 use super::session::{
-    EffectGuard, OwnerKey, ProbeOutcome, SESSION_HEADER, SessionTable, session_not_found,
+    EffectGuard, OwnerKey, ProbeOutcome, SESSION_HEADER, SessionTable, Ticket, session_not_found,
 };
 use super::surface::{Read, read_capped, resend, too_large};
 
@@ -235,7 +237,7 @@ pub(super) struct Call<'a> {
     pub(super) policy: Option<&'a HostPolicy>,
     metrics_pool: Option<&'a Arc<Pool>>,
     pub(super) tools: &'a Arc<NativeTools>,
-    pub(super) table: &'a SessionTable,
+    pub(super) table: &'a Arc<SessionTable>,
     pub(super) parts: &'a Parts,
     pub(super) session: &'a str,
 }
@@ -379,95 +381,98 @@ impl Call<'_> {
         if !admits_effect(&*policy, &context) {
             return failure("policy evaluation unavailable".into());
         }
-        let hook = &**self.tools.post_dispatch();
-        let result = match (target, proxy) {
-            (Target::Proxy, Some(proxy)) => {
-                let leg = McpLeg {
-                    proxy: ProxyCall {
-                        inbound: self.parts,
-                        context: &context,
-                        call: &call,
-                        session_ref: reference,
-                        project_ref: read.project_id.as_deref(),
-                        timeout: guard.timeout,
-                        surface: proxy_backend::Surface::Mcp,
-                    },
-                    caller: &caller,
-                    intent: read.intent.as_deref(),
-                    limit: guard.limit(),
-                };
-                let compare = self.tools.compare.as_ref().filter(|_| {
-                    self.tools.table().backend(&call.server, &call.tool)
-                        == super::routing::Backend::Compare
-                });
-                let answered = match compare {
-                    Some(compare) => compare.mcp(self.tools, proxy, leg, (effect, running)).await,
-                    None => proxy_backend::dispatch_mcp(proxy, hook, leg, (effect, running)).await,
-                };
-                match answered {
-                    Some(McpAnswer::Shaped(result)) => result,
-                    Some(McpAnswer::ToolResult(result)) => {
-                        return Some(sse(id, self.session, result));
-                    }
-                    None => {
-                        let timeout = guard.timeout.unwrap_or_default();
-                        call_tool::wrapper_timeout(&guard.tool, timeout)
-                    }
-                }
-            }
-            _ => {
-                let pair = handler_pair(&context);
-                let tool_context = ToolContext {
-                    session_id: pair.0.clone(),
-                    project_id: pair.1.clone(),
-                    principal: handler_principal(&context),
-                    intent: read.intent.clone(),
-                    ..ToolContext::default()
-                };
-                let dispatched = dispatch(
-                    self.tools,
-                    tool_context,
-                    &call,
-                    &guard,
-                    (effect, running),
-                    self.metrics_pool,
-                );
-                match dispatched.await {
-                    Invoked::Dispatched(result) => {
-                        let finish = Finish {
-                            served: Served::Mcp,
+        let (tools, table) = (Arc::clone(self.tools), Arc::clone(self.table));
+        let (inbound, proxy) = (self.parts.clone(), proxy.cloned());
+        let metrics_pool = self.metrics_pool.cloned();
+        let session_ref = reference.to_owned();
+        let (server, tool) = (call.server.clone(), call.tool.clone());
+        let capped = guard.capped;
+        let work = async move {
+            let result = match (target, proxy) {
+                (Target::Proxy, Some(proxy)) => {
+                    let leg = McpLeg {
+                        proxy: ProxyCall {
+                            inbound: &inbound,
                             context: &context,
-                            caller: &caller,
-                            fin: &call,
-                            dispatched_pair: DispatchedPair {
-                                session_id: pair.0.as_deref(),
-                                project_id: pair.1.as_deref(),
-                            },
-                            enforce: true,
-                            offload: true,
-                            cli_internal: false,
-                            intent: read.intent.as_deref(),
-                            form: ResultForm::Plain,
-                        };
-                        completion::finish(hook, finish, result).await
+                            call: &call,
+                            session_ref: &session_ref,
+                            project_ref: read.project_id.as_deref(),
+                            timeout: guard.timeout,
+                            surface: proxy_backend::Surface::Mcp,
+                        },
+                        caller: &caller,
+                        intent: read.intent.as_deref(),
+                        limit: guard.limit(),
+                    };
+                    let compared =
+                        tools.table().backend(&call.server, &call.tool) == Backend::Compare;
+                    let effect = (effect, running);
+                    let answered = match tools.compare.as_ref().filter(|_| compared) {
+                        Some(compare) => compare.mcp(&tools, &proxy, leg, effect).await,
+                        None => {
+                            let hook = &**tools.post_dispatch();
+                            proxy_backend::dispatch_mcp(&proxy, hook, leg, effect).await
+                        }
+                    };
+                    match answered {
+                        Some(McpAnswer::Shaped(result)) => result,
+                        Some(tool_result) => return tool_result,
+                        None => {
+                            let timeout = guard.timeout.unwrap_or_default();
+                            call_tool::wrapper_timeout(&guard.tool, timeout)
+                        }
                     }
-                    Invoked::Refused(refusal) => refusal,
                 }
-            }
+                _ => {
+                    let pair = handler_pair(&context);
+                    let tool_context = ToolContext {
+                        session_id: pair.0.clone(),
+                        project_id: pair.1.clone(),
+                        principal: handler_principal(&context),
+                        intent: read.intent.clone(),
+                        ..ToolContext::default()
+                    };
+                    let dispatched = dispatch(
+                        &tools,
+                        tool_context,
+                        &call,
+                        &guard,
+                        (effect, running),
+                        metrics_pool.as_ref(),
+                    );
+                    match dispatched.await {
+                        Invoked::Dispatched(result) => {
+                            let finish = Finish {
+                                served: Served::Mcp,
+                                context: &context,
+                                caller: &caller,
+                                fin: &call,
+                                dispatched_pair: DispatchedPair {
+                                    session_id: pair.0.as_deref(),
+                                    project_id: pair.1.as_deref(),
+                                },
+                                enforce: true,
+                                offload: true,
+                                cli_internal: false,
+                                intent: read.intent.as_deref(),
+                                form: ResultForm::Plain,
+                            };
+                            completion::finish(&**tools.post_dispatch(), finish, result).await
+                        }
+                        Invoked::Refused(refusal) => refusal,
+                    }
+                }
+            };
+            latch_schema_lease(&tools, &table, &ticket, &context, &call, &result).await;
+            McpAnswer::Shaped(result)
         };
-        if let Some(leases) = self.tools.leases()
-            && latches_schema_lease(&result)
+        match detached(&server, &tool, work)
+            .await
+            .unwrap_or_else(McpAnswer::Shaped)
         {
-            match self.table.fence(&ticket).await {
-                Ok(_effect) => {
-                    leases
-                        .record(&context.session_id, &call.server, &call.tool)
-                        .await
-                }
-                Err(_) => leases.skip(&call.server, &call.tool),
-            }
+            McpAnswer::Shaped(result) => answer(call_tool::shape(result, capped)),
+            McpAnswer::ToolResult(result) => Some(sse(id, self.session, result)),
         }
-        answer(call_tool::shape(result, guard.capped))
     }
 }
 
@@ -573,6 +578,56 @@ pub(super) enum Invoked {
     Refused(Value),
 }
 
+/// Records the schema lease `result` unlocks for the caller session, while the MCP session
+/// `ticket` names still lives.
+async fn latch_schema_lease(
+    tools: &NativeTools,
+    table: &SessionTable,
+    ticket: &Ticket,
+    context: &CallContext,
+    call: &CanonicalCall,
+    result: &Value,
+) {
+    if let Some(leases) = tools.leases()
+        && latches_schema_lease(result)
+    {
+        match table.fence(ticket).await {
+            Ok(_effect) => {
+                leases
+                    .record(&context.session_id, &call.server, &call.tool)
+                    .await
+            }
+            Err(_) => leases.skip(&call.server, &call.tool),
+        }
+    }
+}
+
+/// Runs `work`, an admitted call of `server`:`tool` and the steps after its dispatch, in its
+/// own task, so a request that goes away stops none of it. The call's writes keep the write
+/// fence binding its request entered with. A task that ends without a result is the failure
+/// that answers the call.
+pub(super) async fn detached<T: Send + 'static>(
+    server: &str,
+    tool: &str,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T, Value> {
+    let running = tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(work));
+    running
+        .await
+        .map_err(|error| no_result(server, tool, &error))
+}
+
+/// The failure of a call whose task ended without a result.
+fn no_result(server: &str, tool: &str, error: &tokio::task::JoinError) -> Value {
+    tracing::warn!("call to {server}:{tool} ended without a result: {error}");
+    failed(
+        server,
+        tool,
+        "EXECUTION_ERROR",
+        "Tool call ended without a result".to_owned(),
+    )
+}
+
 /// Whether `result` latches the tool's schema lease for the caller session: an
 /// `INVALID_ARGUMENTS` result carrying an object schema, whatever answered it
 /// (tool_execution.py:222-234).
@@ -643,7 +698,8 @@ async fn dispatch(
         let tools = Arc::clone(tools);
         let (server, tool) = (call.server.clone(), call.tool.clone());
         let metrics_pool = metrics_pool.cloned();
-        tokio::spawn(async move {
+        // The call's writes keep the write fence binding its request entered with.
+        tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
             let _effect = effect;
             invoke(
                 tools.registry(),
@@ -654,23 +710,11 @@ async fn dispatch(
                 metrics_pool.as_deref(),
             )
             .await
-        })
+        }))
     };
     match tokio::time::timeout(limit, running).await {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) => {
-            tracing::warn!(
-                "native call to {}:{} ended without a result: {error}",
-                call.server,
-                call.tool
-            );
-            Invoked::Dispatched(failed(
-                &call.server,
-                &call.tool,
-                "EXECUTION_ERROR",
-                "Tool call ended without a result".to_owned(),
-            ))
-        }
+        Ok(Err(error)) => Invoked::Dispatched(no_result(&call.server, &call.tool, &error)),
         Err(_) => Invoked::Dispatched(call_tool::wrapper_timeout(&guard.tool, timeout)),
     }
 }

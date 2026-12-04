@@ -1,0 +1,503 @@
+//! Paused-clock tests for the lifecycle op client over R4's exchange driver.
+//!
+//! The worker is a fake channel that records every frame it reads through a shared handle and
+//! answers each one by its scripted answer. A held answer waits on a gate the test opens, and a
+//! wedged one never answers. Op names are synthetic.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::{JoinHandle, yield_now};
+use tokio::time::Instant;
+
+use super::*;
+use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH};
+use crate::lifecycle::worker_handshake::{ChannelError, WORKER_PROTOCOL_VERSION, WorkerSession};
+
+const GENERATION: u64 = 7;
+const PROBE_OP: &str = "probe.op";
+/// A deadline no test reaches.
+const FAR: Duration = Duration::from_secs(100);
+/// A deadline a test runs past.
+const NEAR: Duration = Duration::from_secs(1);
+/// How many scheduler turns a test gives the driver to reach a point.
+const TURNS: usize = 1000;
+
+/// How the fake answers one frame.
+#[derive(Debug, Clone)]
+pub(crate) enum Answer {
+    /// A result envelope with this payload.
+    Reply(Value),
+    /// An error envelope with this code and message.
+    Error(&'static str, &'static str),
+    /// A result envelope, once the gate gives a permit.
+    Held(Value),
+    /// The frame is read and never answered.
+    Wedged,
+}
+
+#[derive(Default)]
+struct FakeState {
+    frames: Vec<(String, Value)>,
+    answers: VecDeque<Answer>,
+}
+
+#[derive(Clone)]
+pub(crate) struct FakeWorker {
+    state: Arc<Mutex<FakeState>>,
+    gate: Arc<Semaphore>,
+}
+
+impl FakeWorker {
+    pub(crate) fn answering(answers: impl IntoIterator<Item = Answer>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FakeState {
+                frames: Vec::new(),
+                answers: answers.into_iter().collect(),
+            })),
+            gate: Arc::new(Semaphore::new(0)),
+        }
+    }
+
+    pub(crate) fn ops(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        state.frames.iter().map(|(op, _)| op.clone()).collect()
+    }
+
+    pub(crate) fn frames(&self) -> Vec<(String, Value)> {
+        self.state.lock().unwrap().frames.clone()
+    }
+
+    pub(crate) fn release(&self) {
+        self.gate.add_permits(1);
+    }
+}
+
+fn envelope(generation: u64, operation_id: &str, key: &str, payload: Value) -> Vec<u8> {
+    let mut reply = json!({
+        "protocol_version": WORKER_PROTOCOL_VERSION,
+        "generation": generation,
+        "operation_id": operation_id,
+    });
+    reply[key] = payload;
+    reply.to_string().into_bytes()
+}
+
+impl WorkerChannel for FakeWorker {
+    async fn exchange(
+        &mut self,
+        request: &[u8],
+        _reply_limit: usize,
+    ) -> Result<Vec<u8>, ChannelError> {
+        let request: Value = serde_json::from_slice(request).expect("the request frame is JSON");
+        let generation = request["generation"].as_u64().unwrap_or(0);
+        let operation_id = request["operation_id"].as_str().unwrap_or("").to_owned();
+        let op = request["body"]["op"].as_str().unwrap_or("").to_owned();
+        let params = request["body"]["params"].clone();
+        let answer = {
+            let mut state = self.state.lock().unwrap();
+            state.frames.push((op, params));
+            state
+                .answers
+                .pop_front()
+                .unwrap_or(Answer::Reply(Value::Null))
+        };
+        let result = match answer {
+            Answer::Reply(payload) => payload,
+            Answer::Held(payload) => {
+                let permit = self.gate.acquire().await.expect("the gate stays open");
+                permit.forget();
+                payload
+            }
+            Answer::Wedged => return std::future::pending().await,
+            Answer::Error(code, message) => {
+                return Ok(envelope(
+                    generation,
+                    &operation_id,
+                    "error",
+                    json!({"code": code, "message": message}),
+                ));
+            }
+        };
+        Ok(envelope(generation, &operation_id, "result", result))
+    }
+}
+
+pub(crate) struct Rig {
+    pub(crate) worker: FakeWorker,
+    pub(crate) driver: ExchangeDriver,
+    pub(crate) ops: WorkerOpClient<FakeWorker>,
+    pub(crate) stop: StopFlag,
+    pub(crate) retires: mpsc::UnboundedReceiver<Retire>,
+}
+
+pub(crate) fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
+    rig_at(GENERATION, answers)
+}
+
+fn rig_at(generation: u64, answers: impl IntoIterator<Item = Answer>) -> Rig {
+    let worker = FakeWorker::answering(answers);
+    let (retire, retires) = mpsc::unbounded_channel();
+    let session = WorkerSession::new(generation).expect("the generation is nonzero");
+    let (driver, client) = ExchangeDriver::spawn(worker.clone(), session, retire.clone());
+    let stop = StopFlag::new();
+    let ops = WorkerOpClient::new(client, driver.generation(), stop.clone(), retire);
+    Rig {
+        worker,
+        driver,
+        ops,
+        stop,
+        retires,
+    }
+}
+
+fn spawn_invoke(
+    ops: &WorkerOpClient<FakeWorker>,
+    op: &'static str,
+    within: Duration,
+) -> JoinHandle<Result<Value, OpError>> {
+    let ops = ops.clone();
+    let deadline = Instant::now() + within;
+    tokio::spawn(async move { ops.invoke(op, json!({"probe": op}), deadline).await })
+}
+
+/// Gives the driver up to [`TURNS`] scheduler turns for `ready` to hold.
+async fn turns_until(ready: impl Fn() -> bool) -> bool {
+    for _ in 0..TURNS {
+        if ready() {
+            return true;
+        }
+        yield_now().await;
+    }
+    ready()
+}
+
+async fn settle() {
+    for _ in 0..TURNS {
+        yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn invoke_sends_one_invoke_frame_and_returns_its_reply() {
+    let rig = rig([Answer::Reply(json!({"done": true}))]);
+    let reply = rig
+        .ops
+        .invoke(PROBE_OP, json!({"probe": 1}), Instant::now() + FAR)
+        .await;
+    assert_eq!(reply, Ok(json!({"done": true})));
+    assert_eq!(
+        rig.worker.frames(),
+        vec![(PROBE_OP.to_owned(), json!({"probe": 1}))],
+        "one invoke frame carries the op and its params"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn set_stop_flag_refuses_before_queueing_and_writes_no_frame() {
+    let rig = rig([]);
+    rig.stop.set();
+    let reply = rig
+        .ops
+        .invoke(PROBE_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Channel));
+    settle().await;
+    assert!(
+        rig.worker.ops().is_empty(),
+        "no frame is written once the stop began"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_flag_set_while_queued_refuses_at_dispatch_and_writes_no_frame() {
+    let rig = rig([Answer::Held(json!("first")), Answer::Reply(json!("second"))]);
+    let first = spawn_invoke(&rig.ops, "probe.first", FAR);
+    assert!(
+        turns_until(|| rig.worker.ops().len() == 1).await,
+        "the first call is in flight"
+    );
+    let second = spawn_invoke(&rig.ops, "probe.second", FAR);
+    settle().await;
+    rig.stop.set();
+    rig.worker.release();
+    assert_eq!(first.await.unwrap(), Ok(json!("first")));
+    assert_eq!(
+        second.await.unwrap(),
+        Err(OpError::Channel),
+        "a call queued before the stop and dispatched after it is refused"
+    );
+    assert_eq!(
+        rig.worker.ops(),
+        vec!["probe.first"],
+        "no frame follows the stop"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_before_dispatch_answers_unwritten_writes_no_frame_and_sends_no_retire() {
+    let mut rig = rig([
+        Answer::Held(json!("first")),
+        Answer::Reply(json!("late")),
+        Answer::Reply(json!("third")),
+    ]);
+    let first = spawn_invoke(&rig.ops, "probe.first", FAR);
+    assert!(
+        turns_until(|| rig.worker.ops().len() == 1).await,
+        "the first call is in flight"
+    );
+    let late = spawn_invoke(&rig.ops, "probe.late", NEAR);
+    assert_eq!(late.await.unwrap(), Err(OpError::Unwritten));
+    rig.worker.release();
+    assert_eq!(first.await.unwrap(), Ok(json!("first")));
+    let third = rig
+        .ops
+        .invoke("probe.third", json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(
+        third,
+        Ok(json!("late")),
+        "the third call takes the next frame"
+    );
+    assert_eq!(
+        rig.worker.ops(),
+        vec!["probe.first", "probe.third"],
+        "the late call never reached the worker"
+    );
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "an unbegun call that missed its deadline retires nothing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_after_write_answers_deadline_and_sends_one_retire_for_the_generation() {
+    let mut rig = rig([Answer::Wedged]);
+    let reply = rig
+        .ops
+        .invoke(PROBE_OP, json!({}), Instant::now() + NEAR)
+        .await;
+    assert_eq!(reply, Err(OpError::Deadline));
+    assert_eq!(rig.worker.ops(), vec![PROBE_OP], "the call was written");
+    assert_eq!(
+        rig.retires.try_recv(),
+        Ok(Retire {
+            generation: GENERATION
+        }),
+        "a begun call that missed its deadline asks for the worker's replacement"
+    );
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "exactly one Retire is sent"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_passed_at_dispatch_while_the_caller_is_unpolled_writes_no_frame() {
+    let mut rig = rig([
+        Answer::Held(json!("first")),
+        Answer::Reply(json!("expired")),
+    ]);
+    let first = spawn_invoke(&rig.ops, "probe.first", FAR);
+    assert!(
+        turns_until(|| rig.worker.ops().len() == 1).await,
+        "the first call is in flight"
+    );
+    let expired = rig
+        .ops
+        .invoke("probe.expired", json!({}), Instant::now() + NEAR);
+    tokio::pin!(expired);
+    // One poll queues the call; the caller is then left unpolled past its deadline.
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut expired)
+            .await
+            .is_err(),
+        "the call is queued behind the first"
+    );
+    tokio::time::advance(NEAR * 2).await;
+    rig.worker.release();
+    assert_eq!(first.await.unwrap(), Ok(json!("first")));
+    settle().await;
+    assert_eq!(
+        rig.worker.ops(),
+        vec!["probe.first"],
+        "a call whose deadline passed in the queue is not written at dispatch"
+    );
+    assert_eq!(expired.await, Err(OpError::Unwritten));
+    assert!(
+        rig.retires.try_recv().is_err(),
+        "a call refused at dispatch retires nothing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_invoke_before_dispatch_writes_no_frame() {
+    let rig = rig([Answer::Held(json!("first")), Answer::Reply(json!("next"))]);
+    let first = spawn_invoke(&rig.ops, "probe.first", FAR);
+    assert!(
+        turns_until(|| rig.worker.ops().len() == 1).await,
+        "the first call is in flight"
+    );
+    let dropped = spawn_invoke(&rig.ops, "probe.dropped", FAR);
+    settle().await;
+    dropped.abort();
+    let _ = dropped.await;
+    rig.worker.release();
+    assert_eq!(first.await.unwrap(), Ok(json!("first")));
+    let next = rig
+        .ops
+        .invoke("probe.next", json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(next, Ok(json!("next")));
+    assert_eq!(
+        rig.worker.ops(),
+        vec!["probe.first", "probe.next"],
+        "a caller that went away gets no frame written for it"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_exchange_answers_unwritten_and_closed_answers_channel() {
+    let busy = rig([Answer::Held(json!("first"))]);
+    let first = spawn_invoke(&busy.ops, "probe.first", FAR);
+    assert!(
+        turns_until(|| busy.worker.ops().len() == 1).await,
+        "the first call is in flight"
+    );
+    let queued: Vec<_> = (0..QUEUE_DEPTH)
+        .map(|_| spawn_invoke(&busy.ops, "probe.queued", FAR))
+        .collect();
+    settle().await;
+    let over = busy
+        .ops
+        .invoke("probe.over", json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(
+        over,
+        Err(OpError::Unwritten),
+        "a full queue answers Unwritten"
+    );
+    busy.worker.release();
+    let _ = first.await;
+    for call in queued {
+        call.abort();
+    }
+
+    let closed = rig([]);
+    let ops = closed.ops.clone();
+    closed.driver.drain().await;
+    let reply = ops.invoke(PROBE_OP, json!({}), Instant::now() + FAR).await;
+    assert_eq!(
+        reply,
+        Err(OpError::Channel),
+        "a closed exchange answers Channel"
+    );
+    assert!(closed.worker.ops().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusals_and_op_failure_map_to_op_errors() {
+    let rig = rig([
+        Answer::Error("unknown_command", "unknown command"),
+        Answer::Error("not_ready", "worker is not ready"),
+        Answer::Error("op_failed", "probe raised"),
+    ]);
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        replies.push(
+            rig.ops
+                .invoke(PROBE_OP, json!({}), Instant::now() + FAR)
+                .await,
+        );
+    }
+    assert_eq!(
+        replies,
+        vec![
+            Err(OpError::UnknownCommand),
+            Err(OpError::NotServing),
+            Err(OpError::OpFailed("probe raised".to_owned())),
+        ]
+    );
+    assert_eq!(
+        rig.worker.ops().len(),
+        3,
+        "none of these retired the generation"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unattached_ops_answer_not_serving() {
+    let (_current, attached) = watch::channel(None::<WorkerOpClient<FakeWorker>>);
+    let ops = WorkerOps::new(attached);
+    let reply = ops.invoke(PROBE_OP, json!({}), Instant::now() + FAR).await;
+    assert_eq!(reply, Err(OpError::NotServing));
+}
+
+#[tokio::test(start_paused = true)]
+async fn attached_ops_invoke_the_current_generation() {
+    let rig = rig([Answer::Reply(json!("attached"))]);
+    let (_current, attached) = watch::channel(Some(rig.ops.clone()));
+    let ops = WorkerOps::new(attached);
+    let reply = ops.invoke(PROBE_OP, json!({}), Instant::now() + FAR).await;
+    assert_eq!(reply, Ok(json!("attached")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_generation_flag_is_unset_after_the_old_one_stopped() {
+    let old = rig_at(GENERATION, []);
+    old.stop.set();
+    let new = rig_at(GENERATION + 1, [Answer::Reply(json!("fresh"))]);
+    let reply = new
+        .ops
+        .invoke(PROBE_OP, json!({}), Instant::now() + FAR)
+        .await;
+    assert_eq!(
+        reply,
+        Ok(json!("fresh")),
+        "the old generation's stop never refuses the next"
+    );
+    assert_eq!(new.ops.generation(), GENERATION + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fenced_invoke_lend_writes_at_most_its_admitted_frame() {
+    // One flag fences both the exchange task and the op client, as an attached generation's.
+    let worker = FakeWorker::answering([
+        Answer::Held(json!("admitted")),
+        Answer::Reply(json!("late")),
+    ]);
+    let (retire, _retires) = mpsc::unbounded_channel();
+    let session = WorkerSession::new(GENERATION).expect("the generation is nonzero");
+    let fence = StopFlag::new();
+    let (driver, client) =
+        ExchangeDriver::spawn_fenced(worker.clone(), session, retire.clone(), fence.clone());
+    let ops = WorkerOpClient::new(client, driver.generation(), fence.clone(), retire);
+    let admitted = spawn_invoke(&ops, "probe.admitted", FAR);
+    assert!(
+        turns_until(|| worker.ops().len() == 1).await,
+        "the admitted lend wrote its frame"
+    );
+    let queued = spawn_invoke(&ops, "probe.queued", FAR);
+    settle().await;
+    fence.set();
+    worker.release();
+    assert_eq!(
+        admitted.await.expect("the admitted caller finishes"),
+        Ok(json!("admitted")),
+        "the lend admitted before the fence completes its one frame"
+    );
+    assert_eq!(
+        queued.await.expect("the queued caller finishes"),
+        Err(OpError::Channel),
+        "the lend dispatched after the fence is refused"
+    );
+    settle().await;
+    assert_eq!(
+        worker.ops(),
+        vec!["probe.admitted"],
+        "the admitted lend wrote exactly one frame and the fenced one wrote none"
+    );
+}

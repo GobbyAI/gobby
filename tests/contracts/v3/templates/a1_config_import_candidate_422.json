@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_import_candidate_422",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/config/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/import",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "content": "code_index:\n  enabled: synthetic-not-bool\n"
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

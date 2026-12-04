@@ -16,6 +16,8 @@
 //!   after phase runs, nothing is stored and no lease is written.
 //! - A call that is never dispatched completes nothing, and an after phase that fails keeps
 //!   the result with no second dispatch.
+//! - A store whose lease epoch the hub has moved past writes nothing and answers the
+//!   store-failure envelope.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -33,6 +35,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::SchemaRunner;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire};
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use gobby_daemon::mcp::authority::{
@@ -60,6 +63,8 @@ const DISPATCH_PROJECT: &str = "4e000000-0000-4000-8000-0000000000cc";
 /// A session and a project no scope names.
 const OTHER_SESSION: &str = "4e000000-0000-4000-8000-0000000000dd";
 const OTHER_PROJECT: &str = "4e000000-0000-4000-8000-0000000000ee";
+/// The deployment whose lease epoch the fenced case rotates.
+const DEPLOYMENT: &str = "4e4e4e4e4e4e4e4e";
 /// Characters in a large fixture result: over the default offload threshold of 15,000.
 const LARGE: usize = 20_000;
 
@@ -575,6 +580,21 @@ impl Hub {
         }
     }
 
+    /// Sets the epoch the hub holds for the fixture deployment.
+    fn hold_epoch(&self, epoch: i64) {
+        let mut client =
+            connect_readwrite_without_grant(self.run.url()).expect("connect the run database");
+        client
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, \
+                 grant_signing_secret) VALUES ($1, $2, 'fixture') \
+                 ON CONFLICT (deployment_token) DO UPDATE \
+                 SET fencing_epoch = EXCLUDED.fencing_epoch",
+                &[&DEPLOYMENT, &epoch],
+            )
+            .expect("set the deployment epoch");
+    }
+
     /// Every stored result: its project, session, server and tool.
     fn stored(&self) -> Vec<(String, Option<String>, String, String)> {
         let mut client =
@@ -911,5 +931,40 @@ fn an_after_phase_or_tracker_failure_keeps_the_result_with_no_redispatch() {
     assert_eq!(
         (observed, hub.stored().len()),
         (vec![kept.clone(), kept.clone(), kept], 3)
+    );
+}
+
+/// A pool bound to a lease epoch stores a large result while the hub holds that epoch. Once the
+/// hub holds a later one the same call stores nothing and answers the store-failure envelope:
+/// offloaded, with no stored characters and no retrieval.
+#[test]
+fn a_store_under_a_stale_epoch_writes_nothing_and_answers_the_store_failure_envelope() {
+    let hub = Hub::start();
+    hub.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+    let observed: Vec<_> = [1, 2]
+        .into_iter()
+        .map(|held| {
+            hub.hold_epoch(held);
+            let result = hub.runtime.block_on(async {
+                let worker = Worker::new([allow("large_tool"), after_ran()]);
+                let gateway = Gateway::new(&worker, &hub.pool, None);
+                gateway.call("large_tool").await
+            });
+            let result = result.expect("the caller session resolves");
+            (
+                result["offloaded"].clone(),
+                result["retrieval_available"].clone(),
+                result["stored_chars"] == json!(0),
+                result.get("result_id").is_some(),
+                hub.stored().len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (json!(true), json!(true), false, true, 1),
+            (json!(true), json!(false), true, false, 1),
+        ]
     );
 }
