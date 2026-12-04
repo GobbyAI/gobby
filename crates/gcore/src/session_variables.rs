@@ -41,13 +41,15 @@ impl LockTarget for SessionVariableMutation {
     }
 }
 
-/// A lease write that did not commit.
+/// A session variable write that did not commit.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionVariableError {
     #[error(transparent)]
     Transaction(#[from] TransactionError),
     #[error("a stored session variable payload is not JSON")]
     Decode(#[from] serde_json::Error),
+    #[error("mutation wrote undeclared variable keys: {0:?}")]
+    Undeclared(Vec<String>),
 }
 
 /// The scoped read of `_SELECT_SCOPED_VARIABLES_TEXT`: the stored keys of the
@@ -113,7 +115,7 @@ pub async fn append_unlocked_tool(
 
 /// Python's `_mutate_variables` in the caller's transaction. `mutator` sees the stored `keys`
 /// and the two selection keys, over their defaults when `apply_defaults`, and returns its
-/// result and whether to write.
+/// result and whether to write. A write that holds any other key is refused.
 ///
 /// It takes the session's variable lock before it reads, so a second call for the session
 /// waits for the first transaction to end and then reads what that one committed.
@@ -169,6 +171,14 @@ pub async fn mutate_in<T>(
         None => variables.remove(TASK_SELECTION_HISTORY),
     };
     record_task_selection(&mut variables, previous_task_id, &now);
+    let undeclared: Vec<String> = variables
+        .keys()
+        .filter(|key| !scope.contains(&key.replace('\0', "\u{FFFD}")))
+        .cloned()
+        .collect();
+    if !undeclared.is_empty() {
+        return Err(SessionVariableError::Undeclared(undeclared));
+    }
 
     let encoded = sanitize(Value::Object(variables)).to_string();
     let encoded_defaults = sanitize(Value::Object(defaults)).to_string();

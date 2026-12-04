@@ -6738,6 +6738,9 @@ The exception covers the deletions and the rewrites they required, with no other
 ### SES-2
 
 <!-- gport:kept found:SES-2 -->
+- Accepted differences from Python, ruled by the port coordinator on 2026-12-03:
+  - `resolve_path` (crates/gsessions/src/http.rs) answers none for a path that needs more than 40 rounds of link following, and for a loop of links. Python's `Path.resolve()` may still resolve such a path. `resolve_path_follows_dangling_links_and_stops_at_a_loop` pins a loop and a chain of dangling links.
+  - A session variable set to a number in other than ASCII digits, such as `"١٢"`, is stored as text. Python's `int()` and `float()` read it as a number (`_coerce_value`, src/gobby/mcp_proxy/tools/workflows/_variables.py line 43). `only_ascii_digits_become_a_number` pins it.
 <!-- gport:end found:SES-2 -->
 
 ### SES-3A

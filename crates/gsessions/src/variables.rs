@@ -347,6 +347,7 @@ fn is_skill_list(value: &Value) -> bool {
 }
 
 /// Python's `_coerce_value`: a string spelling a boolean, null or number becomes that value.
+/// A number in other than ASCII digits stays text, where Python reads it.
 fn coerce(value: Value) -> Result<Value, DomainError> {
     let Value::String(text) = &value else {
         return Ok(value);
@@ -564,4 +565,22 @@ async fn acknowledge(
         true
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::coerce;
+
+    #[test]
+    fn only_ascii_digits_become_a_number() {
+        for (given, stored) in [
+            ("12", json!(12)),
+            ("\u{661}\u{662}", json!("\u{661}\u{662}")),
+            ("\u{661}.\u{662}", json!("\u{661}.\u{662}")),
+        ] {
+            assert_eq!(coerce(json!(given)).expect("coerced"), stored, "{given}");
+        }
+    }
 }

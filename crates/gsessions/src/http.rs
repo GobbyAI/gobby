@@ -269,7 +269,8 @@ fn project_from_cwd(cwd: &Path) -> Option<String> {
 
 /// `Path.resolve()` without `strict`: absolute, with the longest existing prefix
 /// canonicalized and any missing tail kept. A link whose target is missing is followed, and
-/// a `..` in the tail is applied. None for a loop of links.
+/// a `..` in the tail is applied. None for a loop of links, and for a path that needs more
+/// than 40 rounds.
 pub(crate) fn resolve_path(path: &Path) -> Option<PathBuf> {
     let mut next = std::path::absolute(path).ok()?;
     // As many links as the platforms follow before they report a loop.
@@ -303,4 +304,45 @@ pub(crate) fn resolve_path(path: &Path) -> Option<PathBuf> {
         };
     }
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::resolve_path;
+
+    #[test]
+    fn resolve_path_follows_dangling_links_and_stops_at_a_loop() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).expect("create the directory");
+        let root = dir.canonicalize().expect("canonical directory");
+        for (target, link) in [
+            ("second", "first"),
+            ("third", "second"),
+            ("missing", "third"),
+            ("loop-b", "loop-a"),
+            ("loop-a", "loop-b"),
+            ("inside/next", "inside"),
+        ] {
+            symlink(target, root.join(link)).expect("create a link");
+        }
+        let resolved = ["", "first", "first/", "first/tail", "loop-a", "inside"]
+            .map(|name| resolve_path(&root.join(name)));
+        std::fs::remove_dir_all(&root).expect("remove the directory");
+        // Compared as text, because path equality ignores a trailing slash.
+        let resolved = resolved.map(|path| path.map(|path| path.display().to_string()));
+        let expected = |name: &str| Some(format!("{}{name}", root.display()));
+        assert_eq!(
+            resolved,
+            [
+                expected(""),
+                expected("/missing"),
+                expected("/missing"),
+                expected("/missing/tail"),
+                None,
+                None,
+            ]
+        );
+    }
 }
