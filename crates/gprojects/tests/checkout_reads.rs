@@ -5,11 +5,13 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
 use gobby_core::admission::{Caller, ObjectScope};
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::RouteFamily;
 use gobby_projects::ProjectsFamily;
 use gobby_test_support::database::RunDatabase;
@@ -30,6 +32,7 @@ const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>void 0</s
 
 struct Checkout {
     family: ProjectsFamily,
+    pool: Arc<Pool>,
     local: PathBuf,
     foreign: PathBuf,
     _home: Fixture,
@@ -69,9 +72,12 @@ impl Checkout {
         .unwrap();
         drop(db);
         let home = Fixture::new();
-        let family = home.start(None, configured_limits(), Some(pool)).await;
+        let family = home
+            .start(None, configured_limits(), Some(pool.clone()))
+            .await;
         Some(Self {
             family,
+            pool,
             local,
             foreign,
             _home: home,
@@ -424,6 +430,62 @@ async fn domain_errors_use_shared_adapters() {
             "Session manager not available"
         ))
     );
+}
+
+/// `src/gobby/storage/project_checkouts.py:299-303` and the sentinel ids it refuses.
+#[tokio::test]
+async fn sentinel_projects_own_no_checkout() {
+    let Some(checkout) = Checkout::new().await else {
+        return;
+    };
+    let db = checkout.pool.get().await.unwrap();
+    for (last, name) in [
+        ("000000", "Orphaned"),
+        ("000001", "Migrated"),
+        ("000002", "Global"),
+        ("060887", "Personal"),
+    ] {
+        let sentinel = format!("00000000-0000-0000-0000-000000{last}");
+        db.execute(
+            "INSERT INTO projects (id, name) VALUES ($1::text::uuid, $2) ON CONFLICT DO NOTHING",
+            &[&sentinel, &name],
+        )
+        .await
+        .unwrap();
+        let message = format!("checkout-free sentinel project {sentinel} cannot own a checkout");
+        assert_eq!(
+            checkout
+                .json(&format!("{TREE}?project_id={sentinel}"))
+                .await,
+            (
+                StatusCode::CONFLICT,
+                json!({"detail": {"error": "CheckoutSentinelRejectedError", "message": message}})
+            )
+        );
+    }
+}
+
+/// `LocalProjectManager.get` reads deleted rows too (`src/gobby/storage/projects.py:393-398`).
+#[tokio::test]
+async fn a_deleted_project_keeps_its_checkout() {
+    let Some(checkout) = Checkout::new().await else {
+        return;
+    };
+    fs::write(checkout.local.join("kept.txt"), b"kept").unwrap();
+    let db = checkout.pool.get().await.unwrap();
+    let deleted = db
+        .execute(
+            "UPDATE projects SET deleted_at = now() WHERE id = $1::text::uuid",
+            &[&PROJECT],
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let (status, body) = checkout
+        .json(&format!("{READ}?project_id={PROJECT}&path=kept.txt"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["content"], "kept");
 }
 
 #[tokio::test]
