@@ -15,6 +15,17 @@ use crate::terminal_kill::ExpiryTerminal;
 
 type Read<'a, T> = BoxFut<'a, Result<T, DomainError>>;
 
+/// The terminal owner verifies and binds a manually selected native pane.
+pub trait NativeTerminalRepair: Send + Sync {
+    fn repair(
+        &self,
+        session_id: Uuid,
+        terminal_id: Uuid,
+    ) -> BoxFut<'_, Result<serde_json::Value, DomainError>>;
+}
+
+pub struct NativeTerminalRepairPort(pub std::sync::Arc<dyn NativeTerminalRepair>);
+
 pub trait DefinitionCapabilities: Send + Sync {
     /// Whether the session's enabled installed definition grants the capability.
     fn holds<'a>(&'a self, session_id: Uuid, capability: &'a str) -> Read<'a, bool>;

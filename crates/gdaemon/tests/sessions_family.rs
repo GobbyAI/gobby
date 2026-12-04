@@ -273,9 +273,15 @@ async fn elected_request(
 
 /// The front door's status and body for one request.
 async fn answer(door: &FrontDoor, request: Request<Body>) -> (u16, Value) {
-    let response = door
-        .handle(request, "127.0.0.1:4000".parse().unwrap(), false)
-        .await;
+    answer_from_peer(door, request, "127.0.0.1:4000".parse().unwrap()).await
+}
+
+async fn answer_from_peer(
+    door: &FrontDoor,
+    request: Request<Body>,
+    peer: std::net::SocketAddr,
+) -> (u16, Value) {
+    let response = door.handle(request, peer, false).await;
     let status = response.status().as_u16();
     let bytes = response
         .into_body()
@@ -293,7 +299,7 @@ async fn answer(door: &FrontDoor, request: Request<Body>) -> (u16, Value) {
     (status, body)
 }
 
-fn context(home: &Path, pool: Arc<Pool>) -> Arc<FamilyContext> {
+fn context(home: &Path, pool: Arc<Pool>, extensions: Extensions) -> Arc<FamilyContext> {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Arc::new(FamilyContext::new(ContextParts {
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
@@ -306,12 +312,21 @@ fn context(home: &Path, pool: Arc<Pool>) -> Arc<FamilyContext> {
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     }))
 }
 
 fn with_sessions_hub(
     test: impl AsyncFnOnce(&FrontDoor, &Arc<Pool>, &str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_sessions_hub_and_repair(false, async |door, pool, agent, cookie, _| {
+        test(door, pool, agent, cookie).await
+    })
+}
+
+fn with_sessions_hub_and_repair(
+    repair: bool,
+    test: impl AsyncFnOnce(&FrontDoor, &Arc<Pool>, &str, &str, Option<&str>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let Some(run) = crate::fixture_database::ready_database() else {
         return Ok(());
@@ -364,17 +379,174 @@ fn with_sessions_hub(
                         browser_testing,
                         Arc::new(FixtureCapability),
                     );
-            state.context = context(home.path(), Arc::clone(&pool));
+            let mut extensions = Extensions::new();
+            let credential = if repair {
+                gobby_core::break_glass::ensure_credential(home.path())?;
+                extensions.insert(gobby_sessions::ports::NativeTerminalRepairPort(Arc::new(
+                    FixtureRepair(Arc::clone(&pool)),
+                )));
+                gobby_core::break_glass::credential(&gobby_core::break_glass::path(home.path()))
+            } else {
+                None
+            };
+            state.context = context(home.path(), Arc::clone(&pool), extensions);
             let table = RouteTable::new(
                 FAMILIES,
                 &BTreeMap::from([("sessions".into(), RouteBackend::Native)]),
                 &state,
             );
             let door = FrontDoor::new(state, table);
-            test(&door, &pool, &agent, &confined).await
+            test(&door, &pool, &agent, &confined, credential.as_deref()).await
         })?;
     run.teardown()?;
     Ok(())
+}
+
+struct FixtureRepair(Arc<Pool>);
+
+impl gobby_sessions::ports::NativeTerminalRepair for FixtureRepair {
+    fn repair(
+        &self,
+        session_id: uuid::Uuid,
+        terminal_id: uuid::Uuid,
+    ) -> gobby_core::route_family::BoxFut<'_, Result<Value, gobby_core::domain_error::DomainError>>
+    {
+        Box::pin(async move {
+            self.0.transaction(None, async |tx| -> Result<_, gobby_core::postgres_pool::TransactionError> {
+                tx.execute("UPDATE terminals SET session_id = $2 WHERE id = $1", &[&terminal_id, &session_id]).await?;
+                tx.execute("UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+                    &[&session_id, &json!({"gobby_terminal_id": terminal_id, "gobby_host_epoch": "fixture-epoch"})]).await?;
+                Ok(json!({"status": "bound", "reason": "fixture verified native pane", "terminal_id": terminal_id}))
+            }).await.map_err(gobby_core::domain_error::DomainError::internal)
+        })
+    }
+}
+
+#[test]
+fn terminal_binding_requires_local_break_glass_and_codex() -> anyhow::Result<()> {
+    with_sessions_hub_and_repair(true, async |door, pool, _, _, key| {
+        use uuid::Uuid;
+
+        let key = key.expect("isolated recovery credential");
+        let codex = Uuid::parse_str(SESSION)?;
+        let other = Uuid::from_u128(0x32000000000040008000000000000051);
+        let terminal = Uuid::from_u128(0x32000000000040008000000000000052);
+        let client = pool.get().await?;
+        client.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status, session_type)
+             VALUES ($1, 'repair-codex', $3::text::uuid, 'codex', $4::text::uuid, 51, 'active', 'terminal'),
+                    ($2, 'repair-droid', $3::text::uuid, 'droid', $4::text::uuid, 52, 'active', 'terminal')",
+            &[&codex, &other, &MACHINE, &PROJECT],
+        ).await?;
+        client.execute(
+            "INSERT INTO terminals (id, backend, ownership, state, machine_id, project_id, host_epoch,
+                spawn_key, locator, locator_key)
+             VALUES ($1, 'native', 'gobby', 'live', $2::text::uuid, $3::text::uuid, 'fixture-epoch',
+                'fixture-spawn', '{\"host_terminal_id\": \"fixture-pane\"}', 'native:fixture-epoch:fixture-pane')",
+            &[&terminal, &MACHINE, &PROJECT],
+        ).await?;
+        drop(client);
+
+        let request = |session, credential, peer, with_api_key| async move {
+            let mut builder =
+                Request::post(format!("/api/sessions/{session}/native-terminal-binding"))
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", "127.0.0.1");
+            if let Some(candidate) = credential {
+                builder = builder.header("x-gobby-break-glass", candidate);
+            }
+            if with_api_key {
+                builder = builder.header("authorization", API_KEY);
+            }
+            let request = builder
+                .body(Body::from(json!({"terminal_id": terminal}).to_string()))
+                .expect("repair request");
+            answer_from_peer(door, request, peer).await
+        };
+        let loopback = "127.0.0.1:4000".parse()?;
+        let remote = "192.0.2.1:4000".parse()?;
+        let snapshot = || async {
+            let row = pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT (SELECT terminal_context FROM sessions WHERE id = $1),
+                        (SELECT terminal_context FROM sessions WHERE id = $2),
+                        (SELECT session_id FROM terminals WHERE id = $3)",
+                    &[&codex, &other, &terminal],
+                )
+                .await?;
+            Ok::<_, anyhow::Error>((
+                row.get::<_, Option<Value>>(0),
+                row.get::<_, Option<Value>>(1),
+                row.get::<_, Option<Uuid>>(2),
+            ))
+        };
+        let before = snapshot().await?;
+        for (candidate, peer) in [
+            (None, loopback),
+            (Some("wrong"), loopback),
+            (Some(""), loopback),
+            (Some(key), remote),
+        ] {
+            assert_eq!(
+                request(codex, candidate, peer, true).await,
+                (
+                    403,
+                    json!({"detail": "Local operator recovery key required"})
+                )
+            );
+            assert_eq!(snapshot().await?, before);
+        }
+        assert_eq!(
+            request(other, Some(key), loopback, false).await,
+            (
+                400,
+                json!({"detail": "Native repair requires a Codex session"})
+            )
+        );
+        assert_eq!(snapshot().await?, before);
+        assert_eq!(
+            request(codex, Some(key), loopback, false).await,
+            (
+                200,
+                json!({"session_id": codex, "terminal_binding": {
+                    "status": "bound", "reason": "fixture verified native pane", "terminal_id": terminal
+                }})
+            )
+        );
+        assert_eq!(
+            snapshot().await?,
+            (
+                Some(json!({"gobby_terminal_id": terminal, "gobby_host_epoch": "fixture-epoch"})),
+                before.1,
+                Some(codex)
+            )
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn registered_handoff_tools_default_to_proxy_before_their_cuts() -> anyhow::Result<()> {
+    use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
+    use gobby_daemon::mcp::routing::{Backend, BackendTable};
+
+    with_sessions_hub(async |_, pool, _, _| {
+        let registry = production_registry(&ServeDeps {
+            pool: Arc::clone(pool),
+        })?;
+        let table = BackendTable::compiled_default(&registry);
+        for tool in ["get_handoff", "set_handoff"] {
+            assert!(
+                registry.tool("gobby-sessions", tool).is_some(),
+                "missing {tool}"
+            );
+            assert_eq!(table.backend("gobby-sessions", tool), Backend::Proxy);
+        }
+        Ok(())
+    })
 }
 
 #[test]
