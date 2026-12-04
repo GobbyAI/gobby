@@ -20,6 +20,7 @@ pub enum OperatorWriteOutcome {
 /// inline, so an implementation must not block.
 pub trait TerminalTurnObserver: Send + Sync {
     /// One admission completed. Replays and joined duplicates do not report again.
+    /// The payload is the input text, or an empty string for paste.
     fn admitted_write(
         &self,
         _terminal_id: Uuid,
