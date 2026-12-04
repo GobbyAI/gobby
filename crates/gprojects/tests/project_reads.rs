@@ -22,6 +22,8 @@ const OTHER: &str = "49210000-0000-4000-8000-000000000001";
 const DELETED: &str = "49210000-0000-4000-8000-000000000002";
 const REMOTE: &str = "49210000-0000-4000-8000-000000000003";
 const ABSENT: &str = "49210000-0000-4000-8000-000000000004";
+const NON_OWNER: &str = "49210000-0000-4000-8000-000000000009";
+const NON_OWNER_MACHINE: &str = "49210000-0000-4000-8000-00000000000a";
 const STAMP: &str = "2026-01-02T03:04:05+00:00";
 const PROJECTS: &str = "/api/projects";
 const FILE_PROJECTS: &str = "/api/files/projects";
@@ -55,6 +57,9 @@ impl Inventory {
         let db = pool.get().await.unwrap();
         db.batch_execute(&format!(
             "INSERT INTO machines (id, owner_user_id) VALUES ('{REMOTE}', '{MACHINE}');
+             INSERT INTO users (id, email, name, password_hash) VALUES
+                ('{NON_OWNER}', 'inventory-non-owner@example.test', 'Non-owner', 'unused');
+             INSERT INTO machines (id, owner_user_id) VALUES ('{NON_OWNER_MACHINE}', '{NON_OWNER}');
              INSERT INTO projects (id, name, deleted_at) VALUES
                 ('{OTHER}', 'Other', NULL), ('{DELETED}', 'Archived', now());
              UPDATE projects SET created_at = '{STAMP}', updated_at = '{STAMP}';
@@ -199,19 +204,44 @@ async fn file_inventory_matches_python() {
 
 #[tokio::test]
 async fn machine_scope_blocks_foreign_filesystem_access() {
+    let owner = Caller::ApiKey {
+        user_id: MACHINE.into(),
+        machine_id: MACHINE.into(),
+        key_id: "fixture-owner".into(),
+    };
+    let non_owner = Caller::ApiKey {
+        user_id: NON_OWNER.into(),
+        machine_id: NON_OWNER_MACHINE.into(),
+        key_id: "fixture-non-owner".into(),
+    };
     let Some((_db, inventory)) = fixture().await else {
         return;
     };
     assert_eq!(
         inventory
-            .get(
-                &format!("{PROJECTS}?machine_id={REMOTE}"),
-                Caller::BreakGlass
-            )
+            .get(&format!("{PROJECTS}?machine_id={REMOTE}"), owner.clone())
             .await,
         (
             StatusCode::OK,
             json!([project(OTHER, "Other", checkout(REMOTE, &inventory.remote))])
+        )
+    );
+    assert_eq!(
+        inventory
+            .get(&format!("{PROJECTS}?machine_id={ABSENT}"), owner)
+            .await,
+        (
+            StatusCode::FORBIDDEN,
+            json!({"success": false, "error": "machine_not_found", "error_code": "machine_not_found", "stage": "none"})
+        )
+    );
+    assert_eq!(
+        inventory
+            .get(&format!("{PROJECTS}?machine_id={REMOTE}"), non_owner)
+            .await,
+        (
+            StatusCode::FORBIDDEN,
+            json!({"success": false, "error": "machine_not_owned", "error_code": "machine_not_owned", "stage": "none"})
         )
     );
     assert_eq!(
@@ -221,10 +251,7 @@ async fn machine_scope_blocks_foreign_filesystem_access() {
                 Caller::BreakGlass
             )
             .await,
-        (
-            StatusCode::FORBIDDEN,
-            json!({"success": false, "error": "machine_not_found", "error_code": "machine_not_found", "stage": "none"})
-        )
+        (StatusCode::OK, json!([]))
     );
 }
 
