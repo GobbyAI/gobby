@@ -2687,6 +2687,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "chrono",
  "gobby-core",
  "gobby-tasks",

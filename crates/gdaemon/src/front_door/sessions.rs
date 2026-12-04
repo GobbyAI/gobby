@@ -9,6 +9,7 @@ use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::git_views::{CheckoutRead, CheckoutSession, Workspace};
+use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{ProjectScope, TaskRead, Worktree};
@@ -28,6 +29,11 @@ pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
         pool: Arc::clone(pool),
     });
     SessionsTools::new(Arc::clone(pool), tasks, checkouts, read_local_machine_id)
+}
+
+/// The Sessions tool of the hub server over the serve pool.
+pub fn hub_tools(pool: &Arc<Pool>) -> HubSessions {
+    HubSessions::new(Arc::clone(pool))
 }
 
 /// Interim checkout reads over the serve pool. Only the primary checkout is bound, the

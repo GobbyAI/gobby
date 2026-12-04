@@ -8,7 +8,7 @@ use gobby_sessions::readonly_guard::{StatementDecision, classify_statement};
 use gobby_sessions::readonly_query::query_readonly;
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const PROJECT: &str = "50000000-0000-4000-8000-000000000074";
 
@@ -34,7 +34,11 @@ fn with_fixture(test: impl AsyncFnOnce(&Pool) -> Result<()>) -> Result<()> {
     fixture.batch_execute(
         "CREATE TABLE readonly_fixture_ungranted (marker integer NOT NULL);
          INSERT INTO readonly_fixture_ungranted VALUES (7);
-         GRANT SELECT ON readonly_fixture_ungranted TO gobby_daemon_runtime;",
+         GRANT SELECT ON readonly_fixture_ungranted TO gobby_daemon_runtime;
+         CREATE FUNCTION readonly_fixture_text(statement text) RETURNS text LANGUAGE plpgsql
+             AS $body$ DECLARE answer text; BEGIN EXECUTE statement INTO answer; RETURN answer; END $body$;
+         CREATE SEQUENCE readonly_fixture_sequence;
+         GRANT USAGE ON SEQUENCE readonly_fixture_sequence TO gobby_query_readonly;",
     )?;
     drop(fixture);
     let pool = Pool::build(
@@ -122,16 +126,13 @@ fn readonly_guard_refuses_unsafe_statements() -> Result<()> {
     const WRITE_MESSAGE: &str = "Only a single SELECT or WITH statement is accepted.";
     assert_eq!(
         classify_statement(WRITE),
-        Some(StatementDecision::Refused(WRITE_MESSAGE))
+        StatementDecision::Refused(WRITE_MESSAGE)
     );
     assert_eq!(
         classify_statement("SELECT 1; SELECT 2"),
-        Some(StatementDecision::Refused("Send one statement per call.")),
+        StatementDecision::Refused("Send one statement per call."),
     );
-    assert_eq!(
-        classify_statement("SELECT 1;"),
-        Some(StatementDecision::Allowed)
-    );
+    assert_eq!(classify_statement("SELECT 1;"), StatementDecision::Allowed);
 
     with_fixture(async |pool| {
         let answer = query_readonly(pool, WRITE, &[], None).await?;
@@ -224,6 +225,142 @@ fn readonly_role_and_timeout_fail_closed() -> Result<()> {
         drop(client);
         let reused = query_readonly(pool, "SELECT 1 AS one", &[], None).await?;
         assert_eq!(reused.get("rows"), Some(&json!([{"one": 1}])));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_placeholder_cannot_hide_a_call_from_the_guard() -> Result<()> {
+    // Bound, `$%s$` becomes `$$1$`, which opens a dollar quote.
+    const HIDDEN: &str =
+        "SELECT $%s$ ' $$ || readonly_fixture_text('SELECT current_user::text') AS v";
+    with_fixture(async |pool| {
+        let answer = query_readonly(pool, HIDDEN, &[json!(1)], None).await?;
+        assert_eq!(answer["error_code"], json!("query_refused"), "{answer}");
+        Ok(())
+    })
+}
+
+#[test]
+fn the_database_refuses_a_write_the_guard_lets_through() -> Result<()> {
+    const ADVANCE: &str = "SELECT nextval('readonly_fixture_sequence')";
+    assert_eq!(classify_statement(ADVANCE), StatementDecision::Allowed);
+    with_fixture(async |pool| {
+        let answer = query_readonly(pool, ADVANCE, &[], None).await?;
+        assert_eq!(
+            answer,
+            json!({
+                "success": false,
+                "error": "Query failed: cannot execute nextval() in a read-only transaction",
+                "error_code": "query_failed",
+            })
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_dropped_call_leaves_no_role_or_transaction_behind() -> Result<()> {
+    const PROBE: &str = "SELECT pg_backend_pid(), current_user::text, now()::text";
+    with_fixture(async |pool| {
+        let client = pool.get().await?;
+        let pid: i32 = client.query_one(PROBE, &[]).await?.try_get(0)?;
+        drop(client);
+
+        let call = query_readonly(pool, "SELECT 1 AS one FROM pg_sleep(0.8)", &[], None);
+        let dropped = tokio::time::timeout(Duration::from_millis(400), call).await;
+        assert!(
+            dropped.is_err(),
+            "the call must still be running: {dropped:?}"
+        );
+
+        let client = pool.get().await?;
+        let first = client.query_one(PROBE, &[]).await?;
+        let second = client.query_one(PROBE, &[]).await?;
+        for row in [&first, &second] {
+            assert_eq!(row.try_get::<_, i32>(0)?, pid, "the same connection");
+            assert_eq!(row.try_get::<_, String>(1)?, "gobby_daemon_runtime");
+        }
+        // Inside one transaction now() stands still.
+        assert_ne!(
+            first.try_get::<_, String>(2)?,
+            second.try_get::<_, String>(2)?
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn withheld_credentials_are_refused() -> Result<()> {
+    with_fixture(async |pool| {
+        for sql in [
+            "SELECT env FROM mcp_servers",
+            "SELECT * FROM secrets",
+            "SELECT row_to_json(s) FROM mcp_servers AS s",
+        ] {
+            let answer = query_readonly(pool, sql, &[], None).await?;
+            assert_eq!(answer["success"], json!(false), "{sql}: {answer}");
+            assert_eq!(answer.get("rows"), None, "{sql}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn values_and_parameters_cross_the_database_as_python_sends_them() -> Result<()> {
+    with_fixture(async |pool| {
+        let rows = async |sql: &str, params: &[Value]| -> Result<Value> {
+            let mut answer = query_readonly(pool, sql, params, None).await?;
+            assert_eq!(answer["success"], json!(true), "{sql}: {answer}");
+            Ok(answer["rows"].take())
+        };
+        assert_eq!(
+            rows(
+                "SELECT 1.50::numeric AS price, 'ab'::char(4) AS padded, NULL::text AS missing,
+                        '{\"b\": 1, \"a\": [2]}'::jsonb AS document, '\"plain\"'::jsonb AS scalar,
+                        ARRAY[1, 2] AS numbers, true AS flag, 0.5::float8 AS half,
+                        '2024-01-01 00:00:00.12+00'::timestamptz AS at",
+                &[],
+            )
+            .await?,
+            json!([{
+                "price": "1.50",
+                "padded": "ab  ",
+                "missing": null,
+                "document": "{\"a\":[2],\"b\":1}",
+                "scalar": "plain",
+                "numbers": "[1,2]",
+                "flag": true,
+                "half": 0.5,
+                "at": "2024-01-01 00:00:00.120000+00:00",
+            }])
+        );
+        assert_eq!(
+            rows(
+                "SELECT %s::int AS n, %s::text AS t, %s::bool AS b, %s::float8 AS f,
+                        %s::text AS missing, 2 = ANY(%s) AS found, 5 %% 3 AS rest",
+                &[
+                    json!(7),
+                    json!("it's"),
+                    json!(false),
+                    json!(1.25),
+                    json!(null),
+                    json!([1, 2])
+                ],
+            )
+            .await?,
+            json!([{
+                "n": 7, "t": "it's", "b": false, "f": 1.25, "missing": null, "found": true, "rest": 2,
+            }])
+        );
+        assert_eq!(
+            rows("SELECT 1 AS a, 2 AS b, 3 AS a", &[]).await?,
+            json!([{"a": 3, "b": 2}])
+        );
+        assert_eq!(
+            rows("SELECT FROM generate_series(1, 2) AS s(n)", &[]).await?,
+            json!([{}, {}])
+        );
         Ok(())
     })
 }

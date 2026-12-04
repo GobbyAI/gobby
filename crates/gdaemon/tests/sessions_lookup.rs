@@ -431,15 +431,18 @@ async fn native_schemas_match_the_recorded_hashes() {
             .expect("recorded schema hashes"),
     )
     .expect("valid schema hashes");
-    for name in [
-        "get_session",
-        "get_current_session",
-        "list_sessions",
-        "session_stats",
-        "get_usage_breakdown",
-        "get_session_commits",
+    // Python marks every one of these read-only except the SQL query.
+    for (server, name, read_only) in [
+        (MCP_SERVER, "get_session", true),
+        (MCP_SERVER, "get_current_session", true),
+        (MCP_SERVER, "list_sessions", true),
+        (MCP_SERVER, "session_stats", true),
+        (MCP_SERVER, "get_usage_breakdown", true),
+        (MCP_SERVER, "get_session_commits", true),
+        (MCP_SERVER, "query_readonly", false),
+        ("gobby-hub", "list_cross_project_sessions", true),
     ] {
-        let tool = registry.tool(MCP_SERVER, name).expect("registered tool");
+        let tool = registry.tool(server, name).expect("registered tool");
         let definition = json!({
             "name": tool.name(),
             "description": tool.description(),
@@ -447,7 +450,7 @@ async fn native_schemas_match_the_recorded_hashes() {
         });
         let text = dumps(&Json::from(&definition), RAW_CANONICAL).expect("canonical schema");
         let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
-        let key = format!("{MCP_SERVER}:{name}");
+        let key = format!("{server}:{name}");
         let expected = recorded
             .as_array()
             .expect("hash list")
@@ -455,7 +458,7 @@ async fn native_schemas_match_the_recorded_hashes() {
             .find(|entry| entry["tool"] == key)
             .expect("recorded tool hash");
         assert_eq!(expected["sha256"], hash, "{name}");
-        assert!(tool.read_only(), "{name}");
+        assert_eq!(tool.read_only(), read_only, "{name}");
     }
 }
 

@@ -21,6 +21,7 @@ use crate::list::{self, McpListFilters, list_mcp_sessions};
 use crate::lookup::find_current;
 use crate::model::McpSession;
 use crate::ports::{ProjectScope, TaskRead};
+use crate::readonly_query::{self, DEFAULT_ROW_LIMIT};
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::store::session_row;
 use crate::usage::usage_breakdown;
@@ -49,6 +50,7 @@ const SESSION_STATS: &str = "Get session statistics for a project.";
 const GET_USAGE_BREAKDOWN: &str =
     "Get token usage breakdown by source (CLI adapter) and model over a time period.";
 const GET_SESSION_COMMITS: &str = "Get git commits made during a session timeframe. Accepts <project>#N, local #N/N, UUID, or prefix for session_id.";
+const QUERY_READONLY: &str = "Run one read-only SELECT or WITH on the daemon database. Postgres enforces READ ONLY and a 5-second statement timeout. Rows are capped at `limit` (default 200, max 2000). Credential tables and columns (secrets, API keys, auth sessions, password hashes, webhook and signing secrets) are refused. Bind values through `params` with %s.";
 
 /// Reads this daemon's machine ID, at the call that needs it.
 pub type LocalMachine = fn() -> Result<String, MachineIdError>;
@@ -157,16 +159,37 @@ struct GetSessionCommitsArgs {
     max_commits: i64,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct QueryReadonlyArgs {
+    sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "array")]
+    params: Option<Vec<Value>>,
+    // Any JSON value: the tool itself refuses one that is not an integer.
+    #[serde(default = "default_row_limit")]
+    #[schemars(schema_with = "integer")]
+    limit: Value,
+}
+
+fn default_row_limit() -> Value {
+    json!(DEFAULT_ROW_LIMIT)
+}
+
+/// Python's schema for a list of any values.
+fn array(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "array"})
+}
+
 fn one() -> i64 {
     1
 }
 
-fn twenty() -> i64 {
+pub(crate) fn twenty() -> i64 {
     20
 }
 
 /// Python's integer schema, which names no width.
-fn integer(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn integer(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "integer"})
 }
 
@@ -194,6 +217,24 @@ impl ToolFamily for SessionsTools {
                     GET_SESSION_COMMITS,
                     get_session_commits,
                 ),
+                // Python registers this one without the read-only mark.
+                ToolDefinition::new("query_readonly", QUERY_READONLY, {
+                    let pool = Arc::clone(&self.pool);
+                    move |_: ToolContext, args: QueryReadonlyArgs| {
+                        let pool = Arc::clone(&pool);
+                        async move {
+                            let params = args.params.unwrap_or_default();
+                            readonly_query::query_readonly(
+                                &pool,
+                                &args.sql,
+                                &params,
+                                Some(&args.limit),
+                            )
+                            .await
+                            .map_err(domain_failed)
+                        }
+                    }
+                }),
             ],
         )
     }

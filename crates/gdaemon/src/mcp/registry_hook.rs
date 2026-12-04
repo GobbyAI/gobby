@@ -21,7 +21,10 @@ pub struct ServeDeps {
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &ServeDeps) -> Vec<Box<dyn ToolFamily>> {
-    vec![Box::new(sessions::tools(&deps.pool))]
+    vec![
+        Box::new(sessions::tools(&deps.pool)),
+        Box::new(sessions::hub_tools(&deps.pool)),
+    ]
 }
 
 /// The production registry: `production_families` compiled by `ToolRegistry::new`.
