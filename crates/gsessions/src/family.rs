@@ -14,7 +14,7 @@ use crate::events::StatusEffects;
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
-use crate::ports::DefinitionCapabilities;
+use crate::ports::{DefinitionCapabilities, NativeTerminalRepairPort};
 
 /// Hands one op and its parameters to the Python worker. The daemon inserts it as a
 /// context extension.
@@ -26,6 +26,7 @@ pub struct SessionServices {
     pool: Arc<Pool>,
     home: PathBuf,
     sink: StatusSink,
+    repair: Option<Arc<NativeTerminalRepairPort>>,
 }
 
 impl SessionServices {
@@ -42,6 +43,7 @@ impl SessionServices {
             pool,
             home: ctx.home().to_path_buf(),
             sink,
+            repair: ctx.extension::<NativeTerminalRepairPort>(),
         })
     }
 
@@ -55,6 +57,11 @@ impl SessionServices {
 
     pub(crate) fn sink(&self) -> StatusSink {
         Arc::clone(&self.sink)
+    }
+
+    /// `None` until the terminal owner publishes it.
+    pub(crate) fn terminal_repair(&self) -> Option<&NativeTerminalRepairPort> {
+        self.repair.as_deref()
     }
 }
 
@@ -82,6 +89,10 @@ pub trait SessionsHost: Clone + Send + Sync + 'static {
 
     /// The installed agent definitions, `None` without a serve pool.
     fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>>;
+
+    /// Whether the request carries the operator's recovery key from this machine, whatever
+    /// other credential it also carries.
+    fn presents_recovery_key(&self, parts: &Parts) -> bool;
 }
 
 /// Process-local binding, initialized by the family startup hook.

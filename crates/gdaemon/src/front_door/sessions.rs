@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use axum::http::request::Parts;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -16,7 +17,9 @@ use serde_json::Value;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::FrontDoorState;
+use super::admission::local::{BreakGlassRequest, break_glass_admits};
+use super::browser_testing::ObservedPeer;
+use super::{FrontDoorState, ws};
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
 use crate::periodic::driver::Backoff;
 
@@ -32,6 +35,23 @@ impl SessionsHost for FrontDoorState {
     fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>> {
         let pool = self.context.serve_pool()?;
         Some(Arc::new(InstalledDefinitions { pool }))
+    }
+
+    /// Admission names an API key before a recovery key, so the caller class cannot answer.
+    fn presents_recovery_key(&self, parts: &Parts) -> bool {
+        self.credential_home.as_deref().is_some_and(|home| {
+            break_glass_admits(
+                home,
+                &BreakGlassRequest {
+                    peer: parts
+                        .extensions
+                        .get::<ObservedPeer>()
+                        .map(|ObservedPeer(peer)| peer.ip()),
+                    websocket: ws::is_upgrade(&parts.headers),
+                    headers: &parts.headers,
+                },
+            )
+        })
     }
 }
 

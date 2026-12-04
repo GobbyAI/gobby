@@ -44,7 +44,7 @@ const FEEDBACK: &str = "Store zero or more structured Gobby feedback observation
 
 /// Python records an optional argument as its plain type, so its proxy refuses an explicit
 /// null, and an integer carries no format.
-fn plain_types(schema: &mut Schema) {
+pub(super) fn plain_types(schema: &mut Schema) {
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
         return;
     };
@@ -332,7 +332,10 @@ async fn register_session(
 }
 
 /// The calling session. Python resolves it without a project, so a bare `#N` names nobody.
-async fn resolved_caller(pool: &Pool, ctx: &ToolContext) -> Result<Option<Uuid>, ToolError> {
+pub(super) async fn resolved_caller(
+    pool: &Pool,
+    ctx: &ToolContext,
+) -> Result<Option<Uuid>, ToolError> {
     match caller_ref(ctx) {
         Some(reference) => resolve(pool, reference, None).await.map_err(failed),
         None => Ok(None),

@@ -5,6 +5,8 @@ pub mod events;
 mod family;
 mod feedback;
 pub mod handoff_read;
+mod handoff_reconcile;
+mod handoff_records;
 pub mod handoff_stage;
 pub mod handoff_state;
 pub mod http;

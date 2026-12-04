@@ -20,6 +20,7 @@ use crate::refs::{SessionReference, resolve_session_ref};
 use crate::status_line::{TranscriptFlush, TranscriptFlusher};
 use crate::store::session_row;
 
+mod handoff;
 mod writes;
 
 pub const SERVER: &str = "gobby-sessions";
@@ -86,6 +87,7 @@ impl ToolFamily for SessionsTools {
         .read_only(true);
         let mut tools = vec![get_session, get_current_session];
         tools.extend(writes::tools(&self.pool, &self.flusher));
+        tools.extend(handoff::tools(&self.pool));
         ToolServer::new(SERVER, SERVER_DESCRIPTION, tools)
     }
 }

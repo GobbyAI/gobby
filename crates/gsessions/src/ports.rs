@@ -7,9 +7,10 @@ use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::process_identity::terminate_matching_process;
 use gobby_core::route_family::BoxFut;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::handoff_stage::{HandoffStageHost, HandoffTerminal, WebChatHandoff};
 use crate::model::{SessionRow, TaskRefs};
 use crate::terminal_kill::ExpiryTerminal;
 
@@ -118,6 +119,46 @@ impl ExpiryTerminal for UnboundTerminals<'_> {
 
     /// No native activity tracker exists yet.
     fn clear_trackers(&self, _session_id: Uuid) {}
+}
+
+/// The handoff host until the terminal and web chat owners publish theirs. It reaches no
+/// live terminal and no web chat, so nothing is staged, and every later answer refuses.
+pub(crate) struct UnboundHandoffHost;
+
+const NO_HANDOFF_OWNER: &str = "no terminal owner is bound";
+
+impl HandoffStageHost for UnboundHandoffHost {
+    fn terminal_target(&self, session_id: Uuid) -> BoxFut<'_, Result<HandoffTerminal, String>> {
+        Box::pin(async move { Err(format!("No live managed terminal for session {session_id}")) })
+    }
+
+    fn interrupt_observer_error(&self, _session_id: Uuid, _source: &str) -> Option<String> {
+        Some(NO_HANDOFF_OWNER.to_owned())
+    }
+
+    fn revive_expired(&self, _session_id: Uuid) -> BoxFut<'_, Result<(), Value>> {
+        Box::pin(async {
+            Err(json!({"error_code": "terminal_unavailable", "error": NO_HANDOFF_OWNER}))
+        })
+    }
+
+    fn staging_closed(&self, _machine_id: Uuid) -> bool {
+        true
+    }
+
+    fn web_chat_target(&self, _session_id: Uuid) -> Option<WebChatHandoff> {
+        None
+    }
+
+    fn dispatch_web_chat<'a>(
+        &'a self,
+        _target: Uuid,
+        _session_id: Uuid,
+        _attempt_id: &'a str,
+        _handoff_id: Uuid,
+    ) -> BoxFut<'a, Result<Value, String>> {
+        Box::pin(async { Err(NO_HANDOFF_OWNER.to_owned()) })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

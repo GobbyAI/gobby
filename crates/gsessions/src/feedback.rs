@@ -68,7 +68,7 @@ pub(crate) struct Observation {
     disposition: Option<String>,
 }
 
-enum Invalid {
+pub(crate) enum Invalid {
     /// The submission breaks a rule, in Python's words.
     Refused(String),
     Failed(DomainError),
@@ -154,7 +154,8 @@ async fn normalize(
     }
     strip(&mut observation.evidence, field, "evidence")?;
     if let Some(disposition) = &observation.disposition {
-        check_disposition(pool, session_id, field, disposition, &observation.evidence).await?;
+        let proof = Proof::in_evidence(&observation.evidence);
+        check_disposition(pool, session_id, field, disposition, proof).await?;
     }
     strip(&mut observation.source, field, "source")?;
     if !names_surface(&observation.source) {
@@ -212,13 +213,40 @@ fn names_surface(source: &str) -> bool {
         .any(|prefix| source.len() > prefix.len() && source.starts_with(prefix))
 }
 
+/// The references offered as proof of a disposition, and where they were given.
+pub(crate) struct Proof<'a> {
+    task: Option<&'a str>,
+    names_session: bool,
+    given: &'static str,
+}
+
+impl<'a> Proof<'a> {
+    /// References anywhere in a text.
+    fn in_evidence(evidence: &'a str) -> Self {
+        Self {
+            task: task_reference(evidence),
+            names_session: names_session(evidence),
+            given: "in evidence",
+        }
+    }
+
+    /// A text that is the reference and nothing else.
+    pub(crate) fn as_ref(reference: &'a str) -> Self {
+        Self {
+            task: task_reference(reference).filter(|task| *task == reference),
+            names_session: is_session_reference(reference),
+            given: "as ref",
+        }
+    }
+}
+
 /// Holds a disposition to the proof the found-work ladder asks of it.
-async fn check_disposition(
+pub(crate) async fn check_disposition(
     pool: &Pool,
     session_id: Uuid,
     field: &str,
     disposition: &str,
-    evidence: &str,
+    proof: Proof<'_>,
 ) -> Result<(), Invalid> {
     let refused = |problem: &str| {
         Invalid::Refused(format!(
@@ -232,17 +260,19 @@ async fn check_disposition(
     let filed = match disposition {
         "filed-task" => true,
         "fixed" => false,
-        "escalated" if !names_session(evidence) => {
-            return Err(refused(
+        "escalated" if !proof.names_session => {
+            return Err(refused(&format!(
                 "'escalated' requires the active owner session ref \
-                 (#N, UUID, or <project>#N) in evidence",
-            ));
+                 (#N, UUID, or <project>#N) {}",
+                proof.given
+            )));
         }
         _ => return Ok(()),
     };
-    let Some(reference) = task_reference(evidence) else {
+    let Some(reference) = proof.task else {
         return Err(refused(&format!(
-            "'{disposition}' requires a #N task ref in evidence"
+            "'{disposition}' requires a #N task ref {}",
+            proof.given
         )));
     };
     match proven(pool, session_id, reference, filed).await {
@@ -338,6 +368,17 @@ fn names_session(text: &str) -> bool {
         })
 }
 
+/// Whether the whole text is one `#N`, `<project>#N` or session UUID.
+fn is_session_reference(text: &str) -> bool {
+    let sequence = text.rsplit_once('#').is_some_and(|(project, digits)| {
+        !digits.is_empty()
+            && digits.chars().all(is_digit)
+            && project.chars().all(|c| is_word(c) || c == '.' || c == '-')
+            && (project.is_empty() || project.starts_with(is_word))
+    });
+    sequence || (text.len() == 36 && is_session_uuid(text))
+}
+
 /// A hyphenated UUID of version 1 to 5 in the standard variant.
 fn is_session_uuid(text: &str) -> bool {
     Uuid::try_parse(text).is_ok()
@@ -397,5 +438,27 @@ pub(crate) fn published_schema(schema: &mut Schema) {
     });
     if let Value::Object(published) = published {
         *schema = published.into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Proof;
+
+    #[test]
+    fn a_handoff_reference_is_the_whole_text() {
+        let session = "8dfe4c3d-d4db-4adb-9856-9d7190190f44";
+        for (text, task, names_session) in [
+            ("#22", Some("#22"), true),
+            ("gobby#22", None, true),
+            (session, None, true),
+            ("see #22", None, false),
+            ("#22 closed", None, false),
+            ("#", None, false),
+        ] {
+            let proof = Proof::as_ref(text);
+            let found = (proof.task, proof.names_session);
+            assert_eq!(found, (task, names_session), "{text}");
+        }
     }
 }

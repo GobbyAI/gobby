@@ -36,22 +36,17 @@ use crate::terminal_kill;
 pub(super) const PREFIX: &str = "/api/sessions/";
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Routes served here only to refuse a caller. Their other requests stay Python's until
-/// each route is ported.
-const REFUSALS: [&str; 2] = ["release-composer", "native-terminal-binding"];
-
 pub(super) fn router<S: SessionsHost>() -> Router<S> {
-    let mut router = Router::new()
+    // The last two are served here only to refuse a caller. Their other requests stay
+    // Python's until each route is ported.
+    Router::new()
         .route("/api/sessions/register", post(register::<S>))
         .route("/api/sessions/update_status", post(update_status::<S>))
         .route("/api/sessions/bulk-move", post(bulk_move::<S>))
         .route("/api/sessions/statusline", post(retired_statusline))
         .route("/api/sessions/{session_id}/expire", post(expire::<S>))
-        .route("/api/sessions/{session_id}/stop", any(refuse));
-    for suffix in REFUSALS {
-        router = router.route(&format!("{PREFIX}{{session_id}}/{suffix}"), post(refuse));
-    }
-    router
+        .route("/api/sessions/{session_id}/stop", any(refuse))
+        .route("/api/sessions/{session_id}/release-composer", post(refuse))
 }
 
 pub(super) fn claims(parts: &Parts) -> bool {
@@ -75,11 +70,10 @@ pub(super) fn claims(parts: &Parts) -> bool {
             [Method::POST, Method::GET, Method::DELETE].contains(&parts.method)
                 && refusal(admission::of(parts)).is_some()
         }
-        _ => {
-            parts.method == Method::POST
-                && REFUSALS.contains(&action)
-                && refusal(admission::of(parts)).is_some()
+        "release-composer" => {
+            parts.method == Method::POST && refusal(admission::of(parts)).is_some()
         }
+        _ => false,
     }
 }
 
