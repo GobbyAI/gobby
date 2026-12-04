@@ -58,7 +58,7 @@ use crate::conninfo::Conninfo;
 use crate::handshake::random_password;
 
 const BOOTSTRAP_FILE: &str = "bootstrap.json";
-const GRANT_FILE: &str = "grant.json";
+pub(super) const GRANT_FILE: &str = "grant.json";
 const ROTATION_ROLLBACK: &str = "rotation-rollback";
 /// The drain window `_rotation_owner_is_live` accepts (:725), Python's constant.
 const DRAIN_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -674,17 +674,20 @@ impl ManagedCredentials {
         let execution = request.managed_execution_id;
         if self.live_binding_generation(execution).await?.is_none() {
             return Ok(self
-                .issue(IssueRequest {
-                    managed_execution_id: execution,
-                    owner_kind: request.owner_kind,
-                    session_id: request.session_id,
-                    agent_run_id: match request.owner_kind {
-                        OwnerKind::AgentRun => Some(execution),
-                        OwnerKind::ToolChat => None,
+                .issue_rewriting(
+                    IssueRequest {
+                        managed_execution_id: execution,
+                        owner_kind: request.owner_kind,
+                        session_id: request.session_id,
+                        agent_run_id: match request.owner_kind {
+                            OwnerKind::AgentRun => Some(execution),
+                            OwnerKind::ToolChat => None,
+                        },
+                        expires_at,
+                        requested_project_path: None,
                     },
-                    expires_at,
-                    requested_project_path: None,
-                })
+                    Some(context),
+                )
                 .await?);
         }
         if let Some(reused) = self
@@ -792,7 +795,7 @@ async fn status(
 /// signing context refuses, else `rewrite_managed_grant_file` at the bootstrap's `grant.json`.
 /// The native directory sync after its rename follows (R4 item 4): its failure is logged and the
 /// rewrite counts as done.
-async fn rewrite_launch_grant(
+pub(super) async fn rewrite_launch_grant(
     credential: &ManagedCredential,
     scoped_dsn: &str,
     context: &RotationContext<'_>,

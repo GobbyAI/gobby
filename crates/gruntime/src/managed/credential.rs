@@ -20,6 +20,7 @@ use super::bootstrap::{
     Bootstrap, delete_bootstrap, delete_retry_record, materialize_bootstrap, write_retry_record,
 };
 use super::launch::resolve;
+use super::rotation::{GRANT_FILE, RotationContext, rewrite_launch_grant};
 use crate::conninfo::Conninfo;
 use crate::handshake::random_password;
 
@@ -280,9 +281,21 @@ impl ManagedCredentials {
     /// (tool_chat, the path as given), the scoped DSN and the bootstrap. Any failure after the
     /// role exists revokes that generation (`issuance-rollback`). The hub's `23505` and `42501`
     /// refuse as `Authorization`; every other failure is `Issuance`.
+    ///
+    /// No launch-grant rewriter is bound, so a later generation over a `grant.json` refuses.
     pub async fn issue(
         &self,
         request: IssueRequest<'_>,
+    ) -> Result<ManagedCredential, CredentialError> {
+        self.issue_rewriting(request, None).await
+    }
+
+    /// [`Self::issue`] with Python's bound launch-grant rewriter: a later generation rewrites the
+    /// `grant.json` it finds (:198-203).
+    pub(super) async fn issue_rewriting(
+        &self,
+        request: IssueRequest<'_>,
+        rewriter: Option<&RotationContext<'_>>,
     ) -> Result<ManagedCredential, CredentialError> {
         let issued_at = SystemTime::now();
         let expires_at = validate_expiry(issued_at, request.expires_at)?;
@@ -290,7 +303,13 @@ impl ManagedCredentials {
         let password = random_password();
         let mut minted = None;
         let issued = self
-            .issue_minting(&request, issued_at, expires_at, &password, &mut minted)
+            .issue_minting(
+                &request,
+                (issued_at, expires_at),
+                &password,
+                rewriter,
+                &mut minted,
+            )
             .await;
         drop(password);
         match issued {
@@ -306,9 +325,9 @@ impl ManagedCredentials {
     async fn issue_minting(
         &self,
         request: &IssueRequest<'_>,
-        issued_at: SystemTime,
-        expires_at: SystemTime,
+        (issued_at, expires_at): (SystemTime, SystemTime),
         password: &str,
+        rewriter: Option<&RotationContext<'_>>,
         minted: &mut Option<i32>,
     ) -> Result<ManagedCredential, Failure> {
         let execution = request.managed_execution_id;
@@ -375,23 +394,25 @@ impl ManagedCredentials {
             },
         )
         .map_err(|_| Failure::Issuance)?;
-        // A later generation over a launch grant needs the grant rewriter (:198-201). None is
-        // bound here, so this is Python's unbound arm: "rewriter is unavailable".
-        if generation > 1
-            && bootstrap_path
-                .parent()
-                .is_some_and(|directory| directory.join("grant.json").exists())
-        {
-            return Err(Failure::Issuance);
-        }
-        Ok(ManagedCredential {
+        let credential = ManagedCredential {
             managed_execution_id: execution,
             role_name,
             credential_generation: generation,
             issued_at,
             expires_at,
             bootstrap_path,
-        })
+        };
+        if generation > 1
+            && credential
+                .bootstrap_path
+                .with_file_name(GRANT_FILE)
+                .exists()
+        {
+            rewrite_launch_grant(&credential, &scoped, rewriter.ok_or(Failure::Issuance)?)
+                .await
+                .map_err(|()| Failure::Issuance)?;
+        }
+        Ok(credential)
     }
 
     /// `issue_maintenance` (:226-288): the expiry check and the heartbeat, then
