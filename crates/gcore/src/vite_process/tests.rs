@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use super::processes::Found;
 use super::windows::{creation_flags, resolve_program};
 use super::*;
 use crate::process_identity::table;
@@ -185,18 +187,24 @@ impl Processes for FakeProcesses {
     }
 }
 
-/// The operating system's processes, of which only those running in `directory` may be
-/// signalled. A test that makes that directory owns everything in it, so a wrong start or
-/// stop fails its test and reaches no process the test did not start.
+/// The operating system's processes, of which only the `known` ones may be signalled, and
+/// only while they run in `directory`. A test names those it started there, so a wrong
+/// start or stop fails its test and reaches no other process. By default that is none.
 #[cfg(unix)]
 #[derive(Default)]
 struct OwnProcesses {
     directory: Option<PathBuf>,
+    known: Vec<Found>,
 }
 
 #[cfg(unix)]
 impl OwnProcesses {
+    /// Panics unless `pid` is ours. One of ours that has exited is `NotFound`.
     fn check(&self, pid: u32) -> io::Result<()> {
+        let known = self.known.iter().find(|known| known.pid == pid);
+        let known = known.unwrap_or_else(|| panic!("{pid} is not ours"));
+        let started = table::start_time(pid).ok_or(io::ErrorKind::NotFound)?;
+        assert_eq!(known.started, Some(started), "{pid} is not ours any more");
         let cwd = table::cwd(pid).ok_or(io::ErrorKind::NotFound)?;
         assert_eq!(Some(&cwd), self.directory.as_ref(), "{pid} is not ours");
         Ok(())
@@ -730,8 +738,8 @@ fn listeners_are_found_by_port() {
     drop(accepted);
 }
 
-/// Shell processes that run while a file exists. Dropping this removes the file and waits
-/// for them, so a failed test leaves none behind and no test signals one by pid.
+/// Shell processes that run while a file exists, or that [`Server`] ends. Dropping this
+/// removes the file and waits for them, so a failed test leaves none behind.
 #[cfg(unix)]
 struct Running {
     directory: tempfile::TempDir,
@@ -779,20 +787,25 @@ impl Drop for Running {
 }
 
 /// A server and a child of its own that ignores SIGTERM. The server does too when `$2` is
-/// `ignore`. Its `$0` is `vite`, so its command line reads as a web UI server's.
+/// `ignore`. Its `$0` is `vite`, so its command line reads as a web UI server's. Both run
+/// until the server's stdin is closed, and once both pids are written they start nothing
+/// more, so a stop finds no process but these two.
 #[cfg(unix)]
 const SERVER: &str = r#"
 [ "$2" = ignore ] && trap '' TERM
-sh -c 'trap "" TERM; echo $$ >>"$1/pids"; while [ -e "$1/running" ]; do sleep 0.05; done' child "$1" &
+exec 3<&0
+sh -c 'trap "" TERM; echo $$ >>"$1/pids"; read -r _' child "$1" <&3 &
 while [ -e "$1/running" ] && [ ! -s "$1/pids" ]; do sleep 0.01; done
 echo $$ >>"$1/pids"
-while [ -e "$1/running" ]; do sleep 0.05; done
+read -r _
 "#;
 
 #[cfg(unix)]
 struct Server {
     process: std::process::Child,
     running: Running,
+    /// The server and its child, as they were when both had started.
+    known: Vec<Found>,
 }
 
 #[cfg(unix)]
@@ -808,14 +821,24 @@ impl Server {
             .arg(running.path())
             .arg(on_terminate)
             .current_dir(web_dir)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("sh starts");
-        let server = Self { process, running };
+        let mut server = Self {
+            process,
+            running,
+            known: Vec::new(),
+        };
         assert!(wait_until(|| server.running.pids().len() == 2));
-        assert_eq!(server.running.pids()[1], server.process.id());
+        let pids = server.running.pids();
+        assert_eq!(pids[1], server.process.id());
+        // Both run until stdin is closed, so these are their own start times.
+        server.known = pids
+            .into_iter()
+            .map(|pid| Found::new(&SystemProcesses, pid))
+            .collect();
         server
     }
 }
@@ -823,6 +846,7 @@ impl Server {
 #[cfg(unix)]
 impl Drop for Server {
     fn drop(&mut self) {
+        drop(self.process.stdin.take());
         self.running.end();
         let _ = self.process.wait();
     }
@@ -847,6 +871,7 @@ fn stop_real_server(on_terminate: &str) -> (Server, bool, Duration, bool, Option
 
     let processes = OwnProcesses {
         directory: Some(web.canonicalize().expect("web exists")),
+        known: server.known.clone(),
     };
     let request = StopRequest {
         home: root.path(),
@@ -863,6 +888,56 @@ fn stop_real_server(on_terminate: &str) -> (Server, bool, Duration, bool, Option
     let status = server.process.try_wait().expect("the server is our child");
     let signal = status.and_then(|status| status.signal());
     (server, returned, took, pid_file.exists(), signal)
+}
+
+/// The guard of every real stop: it lets no signal through to a process in its folder that
+/// it was not given, nor to one that started at another time than the one it was given.
+#[cfg(unix)]
+#[test]
+fn own_processes_refuse_a_stranger_in_their_folder() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::{Command, Stdio};
+
+    let folder = tempfile::tempdir().expect("temp dir");
+    // `cat` runs until its stdin is closed, which dropping its `Child` does too.
+    let start = || {
+        Command::new("cat")
+            .current_dir(folder.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("cat starts")
+    };
+    let mut ours = start();
+    let mut stranger = start();
+    let recycled = Found {
+        pid: stranger.id(),
+        started: table::start_time(stranger.id()).map(|started| started - 0.5),
+    };
+    let refuses = |known: Found| {
+        let processes = OwnProcesses {
+            directory: Some(folder.path().canonicalize().expect("the folder exists")),
+            known: vec![known],
+        };
+        let signals = [OwnProcesses::terminate, OwnProcesses::kill];
+        signals.map(|signal| {
+            catch_unwind(AssertUnwindSafe(|| signal(&processes, stranger.id()))).is_err()
+        })
+    };
+
+    let refused = [
+        refuses(Found::new(&SystemProcesses, ours.id())),
+        refuses(recycled),
+    ];
+    let alive = table::is_alive(stranger.id());
+    // Waiting closes stdin first. A signal sent above would be the status here.
+    let status = stranger.wait().expect("the stranger is our child");
+    ours.wait().expect("cat is our child");
+
+    assert!(alive, "the stranger ended: {status}");
+    assert!(status.success(), "the stranger was signalled: {status}");
+    assert_eq!(refused, [[true; 2]; 2], "terminate and kill");
 }
 
 /// `src/gobby/cli/utils_ui.py:400-419`: the server gets SIGTERM and its children do not.
