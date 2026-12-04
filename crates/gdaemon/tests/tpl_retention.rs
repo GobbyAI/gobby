@@ -9,6 +9,7 @@ use crate::fixture_database;
 
 const GROUP: &str = "session-expire";
 const PURGE: &str = "soft-deleted-definition-purge";
+const SURVIVORS: &[&str] = &["synth-live", "synth-young"];
 const DOMAINS: [&str; 5] = [
     "rules",
     "agents",
@@ -85,18 +86,24 @@ fn tpl_retention_binds_once_on_native_hub_and_preserves_python_fallback() {
 async fn seed(client: &Client) {
     client
         .batch_execute(
-            "INSERT INTO agent_definitions (id, name, definition_json, deleted_at)
-         VALUES (gen_random_uuid(), 'synth-old', '{}', now() - interval '30 days 1 hour'),
-                (gen_random_uuid(), 'synth-young', '{}', now() - interval '29 days 23 hours'),
-                (gen_random_uuid(), 'synth-live', '{}', NULL);
+            "INSERT INTO projects (id, name)
+         VALUES ('039b96c9-9301-4e96-b044-5b1f5ced210f', 'retention fixture project');
+         CREATE TEMP TABLE synth_retention_seed (name text, project_id uuid, deleted_at timestamptz);
+         INSERT INTO synth_retention_seed VALUES
+             ('synth-old', NULL, now() - interval '30 days 1 hour'),
+             ('synth-project-old', '039b96c9-9301-4e96-b044-5b1f5ced210f', now() - interval '30 days 1 hour'),
+             ('synth-young', NULL, now() - interval '29 days 23 hours'),
+             ('synth-live', NULL, NULL);
+         INSERT INTO agent_definitions (id, name, project_id, definition_json, deleted_at)
+         SELECT gen_random_uuid(), name, project_id, '{}', deleted_at FROM synth_retention_seed;
          INSERT INTO agent_step_workflows (id, agent_definition_id, steps_json)
          SELECT gen_random_uuid(), id, '[]' FROM agent_definitions WHERE name LIKE 'synth-%';
-         INSERT INTO rule_definitions (id, name, definition_json, deleted_at)
-         VALUES (gen_random_uuid(), 'synth-old', '{}', now() - interval '31 days');
-         INSERT INTO session_variable_defaults (id, name, default_value, deleted_at)
-         VALUES (gen_random_uuid(), 'synth-old', 'true', now() - interval '31 days');
-         INSERT INTO pipeline_definitions (id, name, definition_json, deleted_at)
-         VALUES (gen_random_uuid(), 'synth-old', '{}', now() - interval '31 days');",
+         INSERT INTO rule_definitions (id, name, project_id, definition_json, deleted_at)
+         SELECT gen_random_uuid(), name, project_id, '{}', deleted_at FROM synth_retention_seed;
+         INSERT INTO session_variable_defaults (id, name, project_id, default_value, deleted_at)
+         SELECT gen_random_uuid(), name, project_id, 'true', deleted_at FROM synth_retention_seed;
+         INSERT INTO pipeline_definitions (id, name, project_id, definition_json, deleted_at)
+         SELECT gen_random_uuid(), name, project_id, '{}', deleted_at FROM synth_retention_seed;",
         )
         .await
         .unwrap();
@@ -110,32 +117,20 @@ async fn revisions(client: &Client) -> Vec<i64> {
     ).await.unwrap().into_iter().map(|row| row.get(0)).collect()
 }
 
-async fn remaining(client: &Client) -> (Vec<String>, Vec<String>, Vec<i64>) {
-    let agents = client
-        .query(
-            "SELECT name FROM agent_definitions WHERE name LIKE 'synth-%' ORDER BY name",
-            &[],
-        )
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.get(0))
-        .collect();
-    let steps = client.query(
-        "SELECT a.name FROM agent_step_workflows s JOIN agent_definitions a ON a.id = s.agent_definition_id
-         WHERE a.name LIKE 'synth-%' ORDER BY a.name", &[],
-    ).await.unwrap().into_iter().map(|row| row.get(0)).collect();
-    let other = client
-        .query_one(
-            "SELECT ARRAY[(SELECT count(*) FROM rule_definitions WHERE name = 'synth-old'),
-                      (SELECT count(*) FROM session_variable_defaults WHERE name = 'synth-old'),
-                      (SELECT count(*) FROM pipeline_definitions WHERE name = 'synth-old')]",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    (agents, steps, other)
+async fn assert_survivors(client: &Client, rules: &[&str]) {
+    let row = client.query_one(
+        "SELECT ARRAY(SELECT name FROM rule_definitions WHERE name LIKE 'synth-%' ORDER BY name),
+                ARRAY(SELECT name FROM agent_definitions WHERE name LIKE 'synth-%' ORDER BY name),
+                ARRAY(SELECT a.name FROM agent_step_workflows s JOIN agent_definitions a ON a.id = s.agent_definition_id
+                      WHERE a.name LIKE 'synth-%' ORDER BY a.name),
+                ARRAY(SELECT name FROM session_variable_defaults WHERE name LIKE 'synth-%' ORDER BY name),
+                ARRAY(SELECT name FROM pipeline_definitions WHERE name LIKE 'synth-%' ORDER BY name)",
+        &[],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, Vec<String>>(0), rules, "rules");
+    for (index, domain) in DOMAINS.iter().enumerate().skip(1) {
+        assert_eq!(row.get::<_, Vec<String>>(index), SURVIVORS, "{domain}");
+    }
 }
 
 async fn purge(database_url: &str) -> NativeOutcome {
@@ -156,21 +151,19 @@ async fn tpl_retention_purges_only_expired_rows_and_touches_changed_revisions_on
     let task = tokio::spawn(connection);
     seed(&client).await;
     let before = revisions(&client).await;
-    let old_child: String = client.query_one(
-        "SELECT s.id::text FROM agent_step_workflows s JOIN agent_definitions a ON a.id = s.agent_definition_id
-         WHERE a.name = 'synth-old'", &[],
+    let old_children: Vec<String> = client.query_one(
+        "SELECT ARRAY(SELECT s.id::text FROM agent_step_workflows s JOIN agent_definitions a ON a.id = s.agent_definition_id
+         WHERE a.name IN ('synth-old', 'synth-project-old'))", &[],
     ).await.unwrap().get(0);
+    assert_eq!(old_children.len(), 2);
 
     let outcome = purge(database.url()).await;
     assert!(outcome.ok, "{:?}", outcome.error);
-    let (agents, steps, other) = remaining(&client).await;
-    assert_eq!(agents, ["synth-live", "synth-young"]);
-    assert_eq!(steps, agents);
-    assert_eq!(other, [0, 0, 0]);
+    assert_survivors(&client, SURVIVORS).await;
     let old_child_exists: bool = client
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM agent_step_workflows WHERE id = $1::text::uuid)",
-            &[&old_child],
+            "SELECT EXISTS (SELECT 1 FROM agent_step_workflows WHERE id::text = ANY($1::text[]))",
+            &[&old_children],
         )
         .await
         .unwrap()
@@ -202,17 +195,57 @@ async fn tpl_retention_keeps_processing_definitions_after_one_kind_fails() {
     let before = revisions(&client).await;
 
     let outcome = purge(database.url()).await;
-    assert!(!outcome.ok, "the failed rule purge must be reported");
-    let (agents, steps, other) = remaining(&client).await;
-    assert_eq!(agents, ["synth-live", "synth-young"]);
-    assert_eq!(steps, agents);
-    assert_eq!(other, [1, 0, 0]);
+    assert!(
+        outcome.ok,
+        "a single kind's failure leaves the periodic step successful"
+    );
+    assert_survivors(
+        &client,
+        &[
+            "synth-live",
+            "synth-old",
+            "synth-project-old",
+            "synth-young",
+        ],
+    )
+    .await;
     let after = revisions(&client).await;
     assert_eq!(after[0], before[0]);
     assert_eq!(
         after[1..],
         before[1..].iter().map(|n| n + 1).collect::<Vec<_>>()
     );
+    drop(client);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tpl_retention_leaves_the_step_revision_when_expired_agents_have_no_children() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        .await
+        .unwrap();
+    let task = tokio::spawn(connection);
+    seed(&client).await;
+    let detached = client
+        .execute(
+            "DELETE FROM agent_step_workflows s USING agent_definitions a
+         WHERE s.agent_definition_id = a.id AND a.name IN ('synth-old', 'synth-project-old')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(detached, 2);
+    let before = revisions(&client).await;
+
+    let outcome = purge(database.url()).await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_survivors(&client, SURVIVORS).await;
+    let after = revisions(&client).await;
+    assert_eq!(after[1], before[1] + 1, "the agent revision advanced");
+    assert_eq!(after[2], before[2], "no child was purged");
     drop(client);
     task.await.unwrap().unwrap();
 }
