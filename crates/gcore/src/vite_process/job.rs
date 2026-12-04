@@ -7,8 +7,9 @@ use std::ptr;
 
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 
 /// A job whose processes end when its last handle is closed, also by this process's end.
@@ -46,6 +47,23 @@ pub(super) fn assign(job: &OwnedHandle, child: &tokio::process::Child) -> io::Re
 pub(super) fn end(job: &OwnedHandle) -> io::Result<()> {
     // SAFETY: the job is open.
     succeeded(unsafe { TerminateJobObject(job.as_raw_handle(), 1) })
+}
+
+/// How many processes in `job` have not ended.
+pub(super) fn active_processes(job: &OwnedHandle) -> io::Result<u32> {
+    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: the job is open, this class writes a JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    // which `accounting` is, and the pointer to the written length may be null.
+    succeeded(unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            (&raw mut accounting).cast::<c_void>(),
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            ptr::null_mut(),
+        )
+    })?;
+    Ok(accounting.ActiveProcesses)
 }
 
 fn succeeded(result: windows_sys::core::BOOL) -> io::Result<()> {

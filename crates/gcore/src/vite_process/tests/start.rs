@@ -1053,3 +1053,77 @@ fn tree_kill_takes_the_whole_group() {
         "the child outlived its group"
     );
 }
+
+/// The end of `npm` alone is not the end of the server it started. Nobody but `init` can
+/// reap that one, so the tree's end comes some time after the kill.
+#[test]
+fn tree_is_gone_only_after_its_last_member() {
+    let fixture = Fixture::new();
+    fixture.body("run", WITH_CHILD);
+    let mut started = fixture.start();
+    let server = started.server.as_mut().expect("the server runs");
+    assert!(
+        wait_until(|| fixture.npm.pids().len() == 2),
+        "npm and its child run"
+    );
+    started
+        .runtime
+        .block_on(server.child.kill())
+        .expect("npm is killed and reaped");
+
+    let gone = server.tree.is_gone();
+
+    let running = fixture.npm.pids().into_iter().map(table::is_alive);
+    assert_eq!(running.collect::<Vec<_>>(), [false, true]);
+    assert!(!gone, "gone, though npm's child runs");
+
+    // The group's id is still its own, because npm's child is in it.
+    server.tree.kill().expect("the group is signalled");
+    assert!(wait_until(|| server.tree.is_gone()), "not gone after 10 s");
+    assert!(fixture.npm.all_gone());
+}
+
+/// A zombie holds the group's id. Linux can signal a group of zombies, and macOS answers that
+/// it may not.
+#[test]
+fn tree_of_a_zombie_is_not_gone() {
+    let fixture = Fixture::new();
+    let mut started = fixture.start();
+    let server = started.server.as_mut().expect("the server runs");
+    let leader = server.child.id().expect("npm is not reaped");
+    server.tree.kill().expect("the group is signalled");
+    assert!(wait_until(|| !table::is_alive(leader)), "npm runs on");
+
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        server.tree.kill().map_err(|error| error.kind()),
+        Err(io::ErrorKind::PermissionDenied)
+    );
+    assert!(!server.tree.is_gone(), "gone, though npm is not reaped");
+
+    started
+        .runtime
+        .block_on(server.child.wait())
+        .expect("npm is our child");
+    assert!(wait_until(|| server.tree.is_gone()), "not gone after 10 s");
+}
+
+#[test]
+fn pid_file_is_removed() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.pid_file(), RECORD).expect("write ui.pid");
+
+    let removed = remove_pid_file(&fixture.home());
+
+    assert!(removed.is_ok(), "{removed:?}");
+    assert!(!fixture.pid_file().exists());
+}
+
+#[test]
+fn missing_pid_file_counts_as_removed() {
+    let fixture = Fixture::new();
+
+    let removed = remove_pid_file(&fixture.home());
+
+    assert!(removed.is_ok(), "{removed:?}");
+}

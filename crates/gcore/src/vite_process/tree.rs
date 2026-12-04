@@ -32,6 +32,26 @@ impl ProcessTree {
         super::job::end(&self.job)
     }
 
+    /// Whether no process of the tree is left. An error counts as no. This only looks, and
+    /// sends no signal.
+    ///
+    /// On Unix a zombie is still left, so this is true only once the tree's child has been
+    /// waited for and `init` has reaped what that one left behind, which can be a little
+    /// later. Who polls for it must do so soon after the wait: the group's id is free once the
+    /// group is empty, and could then name another program's group.
+    pub fn is_gone(&self) -> bool {
+        #[cfg(unix)]
+        {
+            // macOS answers `PermissionDenied` for a group of zombies.
+            super::processes::send_signal(-self.group, 0)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        }
+        #[cfg(windows)]
+        {
+            super::job::active_processes(&self.job).is_ok_and(|count| count == 0)
+        }
+    }
+
     /// Start `command` as the first process of a tree of its own. On Unix that is also a
     /// session of its own, as `start_new_session` (`src/gobby/cli/utils_ui.py:322`) gives.
     pub(super) fn start(command: &mut Command) -> io::Result<(Child, Self)> {

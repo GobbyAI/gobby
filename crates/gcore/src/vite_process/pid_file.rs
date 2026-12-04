@@ -69,8 +69,9 @@ pub(super) fn write(home: &Path, server: Found) -> io::Result<()> {
     std::fs::write(path(home), text)
 }
 
-/// `unlink(missing_ok=True)`.
-pub(super) fn remove(home: &Path) -> io::Result<()> {
+/// Remove `ui.pid` from the Gobby home. It may be missing, as in `unlink(missing_ok=True)`
+/// (`src/gobby/cli/utils_ui.py:428`).
+pub fn remove(home: &Path) -> io::Result<()> {
     match std::fs::remove_file(path(home)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,

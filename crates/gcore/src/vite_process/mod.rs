@@ -26,6 +26,7 @@ mod windows;
 #[cfg(test)]
 mod tests;
 
+pub use pid_file::remove as remove_pid_file;
 pub use processes::{Processes, SystemProcesses};
 pub use spawn::{SpawnRequest, StartGate, UiServer, spawn, spawn_with};
 pub use stop::{StopRequest, stop, stop_with};
