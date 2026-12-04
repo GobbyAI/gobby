@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::*;
 use crate::front_door::auth::{KeyIdentity, ResolveFuture};
@@ -332,42 +334,39 @@ async fn stopped_by(stop: Stop) -> Result<(Vec<Step>, Message)> {
     Ok((shutdown, last))
 }
 
-/// However a stop arrives, the families deactivate first. The sockets then close with 1001 and
-/// run their disconnect hooks, and their durable work drains. All of it ends before the runtime
-/// owner does.
-async fn assert_order(stop: Stop) -> Result<()> {
-    let (steps, last) = stopped_by(stop).await?;
-    assert_eq!(
-        steps,
-        [
-            Step::Deactivated { owner: true },
-            Step::Disconnected(WsDisconnectReason::DaemonShutdown, true),
-            Step::DurableFinished { owner: true },
-        ],
-        "{stop:?}"
-    );
-    let Message::Close(Some(close)) = last else {
-        panic!("{stop:?}: expected a close frame, got {last}");
+/// What [`stopped_by`] returns however the stop arrives. The families deactivate first. The
+/// sockets then close with 1001 and run their disconnect hooks, and their durable work drains.
+/// All of it ends before the runtime owner does.
+fn in_order() -> (Vec<Step>, Message) {
+    let steps = vec![
+        Step::Deactivated { owner: true },
+        Step::Disconnected(WsDisconnectReason::DaemonShutdown, true),
+        Step::DurableFinished { owner: true },
+    ];
+    let close = CloseFrame {
+        code: CloseCode::Away,
+        reason: "Server shutting down".into(),
     };
-    assert_eq!(
-        (u16::from(close.code), close.reason.as_str()),
-        (1001, "Server shutting down"),
-        "{stop:?}"
-    );
-    Ok(())
+    (steps, Message::Close(Some(close)))
 }
 
 #[tokio::test]
 async fn a_signal_stop_deactivates_families_before_sockets_disconnect() -> Result<()> {
-    assert_order(Stop::Signal(RunnerMode::Python)).await
+    let stopped = stopped_by(Stop::Signal(RunnerMode::Python)).await?;
+    assert_eq!(stopped, in_order());
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_rust_runner_signal_stop_deactivates_families_before_sockets_disconnect() -> Result<()> {
-    assert_order(Stop::Signal(RunnerMode::Rust)).await
+    let stopped = stopped_by(Stop::Signal(RunnerMode::Rust)).await?;
+    assert_eq!(stopped, in_order());
+    Ok(())
 }
 
 #[tokio::test]
 async fn an_http_stop_drains_sockets_before_the_owner_ends() -> Result<()> {
-    assert_order(Stop::Http).await
+    let stopped = stopped_by(Stop::Http).await?;
+    assert_eq!(stopped, in_order());
+    Ok(())
 }
