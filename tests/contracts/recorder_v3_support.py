@@ -208,8 +208,10 @@ def _named_daemon_pid(home: Path) -> int | None:
 def _awaited_auth_status(client: httpx.Client, wait_seconds: float) -> int:
     """200 once the daemon answers it within ``wait_seconds``, else its last other status.
 
-    Each request may take only the time that is left, and a 200 that arrives later does not
-    count. A daemon that answered nothing else in that time is status 0.
+    The time that is left is the httpx timeout of each phase of a request (connect, read), so one
+    request can end later than the deadline, but a 200 that arrives late is not accepted. The last
+    sleep can pass the deadline by one poll interval, and no GET follows it. A daemon that
+    answered nothing else in that time is status 0.
     """
     from tests.contracts.recorder_admin import POLL_SECONDS
 
