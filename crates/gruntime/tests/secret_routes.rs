@@ -7,10 +7,13 @@
 //! Every key, home and value here is synthetic. Fernet tokens are random, so a stored
 //! value is checked by reading its plaintext back.
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use anyhow::Result;
 use axum::body::Body;
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope, Refusal};
 use gobby_core::postgres_pool::Pool;
@@ -49,15 +52,21 @@ struct Hub {
     pool: Arc<Pool>,
     store: SecretStore,
     admin: Client,
-    _home: TempDir,
+    home: TempDir,
 }
 
 impl Hub {
     async fn new(db: &TestDb) -> Result<Self> {
+        let hub = Self::without_key_material(db).await?;
+        hub.store.ensure_ready().await?;
+        Ok(hub)
+    }
+
+    /// A hub that has never held a secret.
+    async fn without_key_material(db: &TestDb) -> Result<Self> {
         let home = TempDir::new()?;
         let pool = pool(&db.url)?;
         let store = SecretStore::new(pool.clone(), home.path().to_path_buf());
-        store.ensure_ready().await?;
         let (admin, connection) = tokio_postgres::connect(&db.url, NoTls).await?;
         tokio::spawn(connection);
         admin
@@ -68,7 +77,7 @@ impl Hub {
             pool,
             store,
             admin,
-            _home: home,
+            home,
         })
     }
 
@@ -229,6 +238,26 @@ impl Hub {
                 .body(Body::from(body))?,
             None => builder.body(Body::empty())?,
         };
+        self.answer(request).await
+    }
+
+    /// Saves `body` as it is, declared as `content_type`.
+    async fn save_raw(
+        &self,
+        content_type: Option<&str>,
+        body: &'static [u8],
+    ) -> Result<(StatusCode, Value)> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(SECRETS)
+            .extension(api_key_admission());
+        if let Some(content_type) = content_type {
+            builder = builder.header(CONTENT_TYPE, content_type);
+        }
+        self.answer(builder.body(Body::from(body))?).await
+    }
+
+    async fn answer(&self, request: Request<Body>) -> Result<(StatusCode, Value)> {
         let response = call(&self.family, request).await;
         let status = response.status();
         Ok((status, json_body(response).await))
@@ -573,6 +602,8 @@ async fn save_validates_canonical_reference_secret() -> Result<()> {
     .await
 }
 
+/// Covers database state. `failed_first_save_leaves_only_a_reusable_key_file` covers the
+/// key file.
 #[tokio::test]
 async fn save_failure_writes_nothing() -> Result<()> {
     database_case(async |db| {
@@ -620,6 +651,53 @@ async fn save_failure_writes_nothing() -> Result<()> {
             .await?;
         assert_eq!(hub.save(&save).await?.0, StatusCode::OK);
         assert_eq!(hub.store.secret("bound").await?.as_deref(), Some("after"));
+        Ok(())
+    })
+    .await
+}
+
+/// As in Python, the key file is created before the rows that need it, and stays when they
+/// roll back: another process may already use it.
+#[tokio::test]
+async fn failed_first_save_leaves_only_a_reusable_key_file() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::without_key_material(db).await?;
+        let key_file = hub.home.path().join(".secret_kek");
+        let key_rows = async || -> Result<i64> {
+            let row = hub
+                .admin
+                .query_one("SELECT count(*) FROM secret_key_material", &[])
+                .await?;
+            Ok(row.try_get(0)?)
+        };
+        let before = hub.state().await?;
+        assert!(!key_file.exists());
+        assert_eq!(key_rows().await?, 0);
+
+        // The secret is written after the key material.
+        hub.admin
+            .batch_execute("ALTER TABLE secrets ADD CONSTRAINT held CHECK (name <> 'first')")
+            .await?;
+        let save = json!({"name": "first", "value": "kept"});
+        assert_eq!(hub.save(&save).await?, internal());
+        assert_eq!(hub.state().await?, before);
+        assert_eq!(key_rows().await?, 0);
+        let left = fs::read(&key_file)?;
+        assert_eq!(fs::metadata(&key_file)?.permissions().mode() & 0o777, 0o600);
+
+        hub.admin
+            .batch_execute("ALTER TABLE secrets DROP CONSTRAINT held")
+            .await?;
+        assert_eq!(
+            saved_as(&hub.save(&save).await?),
+            saved("first", "general", None)
+        );
+        assert!(
+            fs::read(&key_file)? == left,
+            "the retry replaced the key file"
+        );
+        assert_eq!(key_rows().await?, 1);
+        assert_eq!(hub.store.secret("first").await?.as_deref(), Some("kept"));
         Ok(())
     })
     .await
@@ -931,6 +1009,53 @@ async fn invalid_bodies_are_422() -> Result<()> {
             .await?;
         assert_eq!(saved_as(&extra), saved("mine", "general", None));
         assert_eq!(hub.store.secret("mine").await?.as_deref(), Some("kept"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unreadable_bodies_write_nothing() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::new(db).await?;
+        let before = hub.state().await?;
+        let json_type = Some("application/json");
+
+        let unencodable = detail(StatusCode::BAD_REQUEST, "Secret text must be valid Unicode");
+        for body in [
+            br#"{"name": "mine", "value": "ab\ud800cd"}"#.as_slice(),
+            br#"{"name": "mine", "value": "lost", "category": "\ud800"}"#,
+            br#"{"name": "mine", "value": "lost", "description": "\udfff"}"#,
+        ] {
+            assert_eq!(
+                hub.save_raw(json_type, body).await?,
+                unencodable,
+                "{}",
+                body.escape_ascii()
+            );
+        }
+        assert_eq!(
+            hub.save_raw(json_type, br#"{"name": "mine\ud800", "value": "lost"}"#)
+                .await?,
+            detail(StatusCode::BAD_REQUEST, BAD_NAME)
+        );
+        assert_eq!(
+            hub.save_raw(json_type, b"{\"name\": \"mine\", \"value\": \"\xff\"}")
+                .await?,
+            detail(
+                StatusCode::BAD_REQUEST,
+                "There was an error parsing the body"
+            )
+        );
+        for content_type in [None, Some("text/plain")] {
+            assert_eq!(
+                hub.save_raw(content_type, br#"{"name": "mine", "value": "lost"}"#)
+                    .await?,
+                detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid secret request"),
+                "{content_type:?}"
+            );
+        }
+        assert_eq!(hub.state().await?, before);
         Ok(())
     })
     .await
