@@ -185,7 +185,8 @@ where
         if let Err(error) = create_signing_key(prepare.home.clone()).await {
             tracing::warn!(
                 target: TARGET,
-                "gdaemon serve: no capability signing key, so agent tokens are refused: {error:#}"
+                "gdaemon serve: could not create or check the capability signing key; agent tokens \
+                 are refused unless it can be read: {error:#}"
             );
         }
     }
