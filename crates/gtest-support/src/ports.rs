@@ -82,8 +82,9 @@ pub fn daemon_ports(attempts: usize) -> std::io::Result<Option<DaemonPorts>> {
 }
 
 /// The public ports of one slot's slice. Two tests of a run never share a slot at the same time,
-/// so neither can take a port the other has probed and not yet bound. The run's id rotates the
-/// slices, so that runs in two checkouts seldom start on the same one.
+/// so in a run of at most 40 test threads neither can take a port the other has probed and not
+/// yet bound. Slots 40 apart share a slice, so a run of more threads has no such guarantee. The
+/// run's id rotates the slices, so that runs in two checkouts seldom start on the same one.
 fn slice_public_ports(slot: usize, run: &str) -> Range<u16> {
     let mut hasher = DefaultHasher::new();
     run.hash(&mut hasher);
@@ -142,9 +143,9 @@ mod tests {
         }
     }
 
-    /// Backends included, the slices of one run's slots are disjoint and stay in the range.
+    /// Backends included, the slices of a run's first 40 slots are disjoint and fill the range.
     #[test]
-    fn slots_of_one_run_never_share_a_port() {
+    fn forty_slots_of_one_run_never_share_a_port() {
         for run in ["run-a", "run-b"] {
             let mut slices: Vec<_> = (0..40)
                 .map(|slot| slice_public_ports(slot, run))
