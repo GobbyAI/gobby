@@ -57,6 +57,7 @@ SESSION_COOKIE = "gobby_session"
 SIGN_IN_LINK_PATH = "/api/auth/sign-in-link"
 NONCE_PATH = "/api/runtime/signed-request/nonce"
 PROTECTED_RUNS_PATH = "/api/admin/cron/protected-runs"
+SHUTDOWN_PATH = "/api/admin/shutdown"
 # A well-formed break-glass value that is not the run's: 43 URL-safe characters, as the file holds.
 WRONG_BREAK_GLASS = "corpus-wrong-break-glass-value-000000000000"
 # The marker Python's route writes with the active one; it is never consumed, so it is still on
@@ -93,6 +94,14 @@ class Seat:
 
 
 @dataclass
+class PrimingMarker:
+    """The marker a seed's own restart owes: the digest before it, and its own once it is seen."""
+
+    before: str | None
+    digest: str | None = None
+
+
+@dataclass
 class AdminContext:
     """One case's recipe and fixture state over its run: home, database and client.
 
@@ -107,6 +116,7 @@ class AdminContext:
     request: Mapping[str, Any] = field(default_factory=dict)
     cached: dict[str, dict[str, str]] = field(default_factory=dict)
     seats: dict[str, Seat] = field(default_factory=dict)
+    priming: PrimingMarker | None = None
 
     def headers_for(self, credential: str) -> dict[str, str]:
         """The headers one recipe sends for this case's request."""
@@ -440,7 +450,13 @@ def _stub_schema_plan_refusal(context: AdminContext) -> None:
 
 
 def _prime_restart(context: AdminContext) -> None:
-    """A first admitted restart, so the case's request finds the restart already initiated."""
+    """A first admitted restart, so the case's request finds the restart already initiated.
+
+    This returns at once, because the case's request must arrive while the restart is in
+    progress. gdaemon may write this restart's marker at any later step of the case, so the
+    context keeps the digest from before it (``case_marker_captures``).
+    """
+    context.priming = PrimingMarker(before=marker_digest(context.home))
     answer = context.client.post(
         "/api/admin/restart",
         params={"force": "true"},
@@ -529,11 +545,72 @@ def marker_digest(home: Path) -> str | None:
         return None
 
 
-def marker_captures(home: Path, before: str | None) -> list[dict[str, Any]]:
-    """The marker the request wrote, as one capture, or none when the marker is unchanged."""
-    if marker_digest(home) == before:
-        return []
+def marker_captures(
+    home: Path, before: str | None, *, expected: bool = False
+) -> list[dict[str, Any]]:
+    """The marker the request wrote, as one capture, or none when the marker is unchanged.
+
+    With ``expected``, the case's recording holds a marker, and this waits for one: Python writes
+    it before it answers, and gdaemon's stop driver writes it just after.
+    """
+    deadline = time.monotonic() + PROTECTED_RUN_WAIT_SECONDS
+    while marker_digest(home) == before:
+        if not expected or time.monotonic() >= deadline:
+            return []
+        time.sleep(POLL_SECONDS)
     document = json.loads((home / SHUTDOWN_SOURCE_FILE).read_text())
     if not isinstance(document, dict):
         raise RecorderError("the shutdown marker is not a JSON object")
     return [document]
+
+
+def case_marker_captures(
+    context: AdminContext | None,
+    home: Path,
+    before: str | None,
+    *,
+    expected: bool = False,
+    final: bool = False,
+) -> list[dict[str, Any]]:
+    """The marker the case's own request wrote, as ``marker_captures`` reads it.
+
+    After a priming restart the first new marker belongs to that restart, and only a later one
+    counts as the case's. The ``final`` read waits for the priming marker, and one that never
+    arrives fails the case.
+    """
+    priming = None if context is None else context.priming
+    if priming is not None:
+        if priming.digest is None and before != priming.before:
+            priming.digest = before
+        if priming.digest is None:
+            if not marker_captures(home, priming.before, expected=final):
+                if final:
+                    raise RecorderError("the priming restart wrote no shutdown marker")
+                return []
+            priming.digest = marker_digest(home)
+        before = priming.digest
+    return marker_captures(home, before, expected=expected)
+
+
+def activation_probe_wait(case: Mapping[str, Any]) -> float | None:
+    """How long the liveness probe after ``case`` may wait for the daemon, or None for no probe.
+
+    Only the case file decides, never the live answer:
+
+    - A recorded restart marker on the shutdown route is a supervisor restart. gdaemon exits by
+      request and with no grace, so no probe can be ordered before its exit.
+    - Any other recorded restart, or a priming one, replaces the worker in the same gdaemon, so
+      the probe waits for an answer.
+    - Every other case is probed once. A plain shutdown's worker keeps its listener open for a
+      fixed 5 s grace (``runner_lifecycle_shutdown.py``).
+    """
+    restarts = any(
+        marker.get("intent") == "restart"
+        for effect in case.get("side_effects", [])
+        if effect["channel"] == "shutdown_marker"
+        for marker in effect.get("recorded", [])
+    )
+    if restarts and case["request"]["path"] == SHUTDOWN_PATH:
+        return None
+    primed = any(step.get("fixture") == "prime_restart" for step in case.get("seed") or ())
+    return PROTECTED_RUN_WAIT_SECONDS if restarts or primed else 0.0

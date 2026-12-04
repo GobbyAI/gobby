@@ -1294,6 +1294,16 @@ fn serve_drops_the_pane_identity_it_inherits() {
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
+    // The run has no Qdrant or FalkorDB, so the stored `test_mode` skips the readiness gate that
+    // the Rust runner passes before it starts the worker.
+    gobby_core::postgres::connect_readwrite_without_grant(run.url())
+        .expect("connect to the run database")
+        .execute(
+            "INSERT INTO config_store (key, value) VALUES ('test_mode', 'true') \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[],
+        )
+        .expect("store test_mode");
     let root = FixtureRoot::new(run.url());
     let mut command = fixture_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), root.path());
     command

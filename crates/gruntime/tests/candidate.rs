@@ -19,6 +19,8 @@ struct Corpus {
     candidates: Vec<CandidateCase>,
     lax_only: Vec<LaxOnlyCase>,
     mutations: Vec<MutationCase>,
+    #[cfg(unix)]
+    build_roots: Vec<MutationCase>,
     secret_names: Vec<(String, String)>,
 }
 
@@ -228,8 +230,42 @@ fn mutate(case: &MutationCase) -> Result<Result<Accepted, CandidateError>> {
 
 #[test]
 fn mutations_match_python() -> Result<()> {
+    check_mutations(corpus()?.mutations)
+}
+
+/// The corpus names the folder and the home by placeholder; its docstring gives the layout.
+#[cfg(unix)]
+#[test]
+fn build_root_refusals_match_python() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    // JSON escapes every special character in this name, so a swap in JSON text breaks on it.
+    let root = folder.path().canonicalize()?.join("a\"\\é");
+    std::fs::create_dir_all(root.join("dir"))?;
+    std::fs::write(root.join("file"), "")?;
+    std::os::unix::fs::symlink(root.join("dir"), root.join("link"))?;
+    let root = root.to_str().context("a UTF-8 folder")?;
+    let home = std::env::home_dir().context("the account has a home")?;
+    let home = home.to_str().context("a UTF-8 home")?;
+    let placed = |text: &str| text.replace("@root@", root).replace("@home@", home);
+    let placed_values = |text: &str| -> Result<String> {
+        let values = pairs(text)?.into_iter().map(|(key, value)| match value {
+            Json::Str(text) => (key, Json::Str(placed(&text))),
+            other => (key, other),
+        });
+        Ok(json::dumps(&Json::Object(values.collect())))
+    };
+    let mut cases = corpus()?.build_roots;
+    for case in &mut cases {
+        case.values = placed_values(&case.values)?;
+        case.accepted = case.accepted.as_deref().map(placed_values).transpose()?;
+        case.invalid = case.invalid.as_deref().map(placed);
+    }
+    check_mutations(cases)
+}
+
+fn check_mutations(cases: Vec<MutationCase>) -> Result<()> {
     let mut differences = Vec::new();
-    for case in corpus()?.mutations {
+    for case in cases {
         let matches = match mutate(&case)? {
             Ok(Accepted { values, references }) => {
                 case.accepted == Some(json::dumps(&Json::Object(values)))

@@ -1534,6 +1534,8 @@ async fn clean_order(mode: RunMode) -> (Vec<RecoverySlot>, Vec<RecoverySlot>, bo
         mode,
         BIND_MS,
     );
+    // This order runs with no periodic registry, which a Rust-mode readiness slot refuses.
+    driver.monitor_readiness.set_runner_mode(RunnerMode::Python);
     let mut channel = clean_order_channel(GENERATION, mode);
     let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
     let round = Round {
