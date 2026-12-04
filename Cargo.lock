@@ -2653,6 +2653,7 @@ dependencies = [
  "gobby-test-support",
  "hyper-util",
  "log",
+ "md-5",
  "rustix",
  "serde_json",
  "tempfile",

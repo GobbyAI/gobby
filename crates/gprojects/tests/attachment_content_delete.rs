@@ -1,6 +1,6 @@
 use std::fs::{self, FileTimes};
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -458,8 +458,8 @@ async fn delete_leaves_the_replacement_and_releases_the_claim() {
             observations.tick().await;
             let waiting: bool = blocker
                 .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                   WHERE datname = current_database() AND wait_event = 'advisory'
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                   WHERE locktype = 'advisory' AND NOT granted
                      AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
                     &[],
                 )
@@ -538,6 +538,104 @@ async fn linked_attachment_bytes_are_refused_and_retained() {
         assert_eq!(fs::read(&attachment.path).unwrap(), BYTES, "{name} entry");
         assert_eq!(fs::read(&target).unwrap(), BYTES, "{name} target");
     }
+}
+
+#[tokio::test]
+async fn several_ranges_answer_one_multipart_body() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let attachment = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let content: Vec<u8> = (0..200_000_u32).map(|index| index as u8).collect();
+    fs::write(&attachment.path, &content).unwrap();
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE chat_attachments SET mime_type = 'text/plain' WHERE id = $1",
+            &[&attachment.id],
+        )
+        .await
+        .unwrap();
+    let family = fixture.start(None, configured_limits(), Some(pool)).await;
+
+    let mut several = attachment.content(Caller::BreakGlass);
+    several
+        .headers_mut()
+        .insert(header::RANGE, "bytes=100-199999,0-3".parse().unwrap());
+    let response = serve(&family, several).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(response.headers().get(header::CONTENT_RANGE).is_none());
+    let content_type = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+    let boundary = content_type
+        .strip_prefix("multipart/byteranges; boundary=")
+        .unwrap()
+        .to_owned();
+    assert_eq!(boundary.len(), 26);
+    let length = response.headers()[header::CONTENT_LENGTH].clone();
+    let body = to_bytes(response.into_body(), 300_000).await.unwrap();
+    let part = |range: &str| {
+        format!(
+            "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Range: bytes {range}/200000\r\n\r\n"
+        )
+    };
+    let expected = [
+        part("0-3").as_bytes(),
+        &content[..4],
+        b"\r\n",
+        part("100-199999").as_bytes(),
+        &content[100..],
+        format!("\r\n--{boundary}--").as_bytes(),
+    ]
+    .concat();
+    assert!(body == expected, "the multipart body differs");
+    assert_eq!(length.to_str().unwrap(), expected.len().to_string());
+
+    let whole = serve(&family, attachment.content(Caller::BreakGlass)).await;
+    assert_eq!(
+        whole.headers()[header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        whole.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"pixel.png\""
+    );
+    assert!(to_bytes(whole.into_body(), 300_000).await.unwrap() == content);
+}
+
+/// Nothing is removed unless the file and a leftover `.tmp` beside it can both be opened.
+#[tokio::test]
+async fn delete_keeps_every_file_when_one_cannot_be_opened() {
+    let Some((_database, pool)) = database().await else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let family = fixture
+        .start(None, configured_limits(), Some(Arc::clone(&pool)))
+        .await;
+
+    let unreadable = Attachment::seed(&fixture, &pool, PROJECT).await;
+    fs::set_permissions(&unreadable.path, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        json_response(serve(&family, unreadable.delete(Caller::BreakGlass)).await).await,
+        (StatusCode::OK, json!({"ok": false}))
+    );
+    assert_eq!(unreadable.claim(&pool).await, Some(None));
+    fs::set_permissions(&unreadable.path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read(&unreadable.path).unwrap(), BYTES);
+
+    let leftover = Attachment::seed(&fixture, &pool, PROJECT).await;
+    let temporary = leftover.path.with_file_name("pixel.png.tmp");
+    symlink(&unreadable.path, &temporary).unwrap();
+    assert_eq!(
+        json_response(serve(&family, leftover.delete(Caller::BreakGlass)).await).await,
+        (StatusCode::OK, json!({"ok": false}))
+    );
+    assert_eq!(leftover.claim(&pool).await, Some(None));
+    assert_eq!(fs::read(&leftover.path).unwrap(), BYTES);
+    assert!(temporary.is_symlink());
 }
 
 #[tokio::test]

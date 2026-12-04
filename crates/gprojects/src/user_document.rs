@@ -24,7 +24,10 @@ use crate::services::ProjectServices;
 pub const PATH: &str = "/api/files/user-md";
 
 /// The document's two rows, answered after the refusal gate and the credential check.
-pub const CLAIMS: &[RouteClaim] = &[claim(Method::GET, PATH), claim(Method::PUT, PATH)];
+pub const CLAIMS: &[RouteClaim] = &[
+    claim(Method::GET, PathMatch::Exact(PATH)),
+    claim(Method::PUT, PathMatch::Exact(PATH)),
+];
 
 /// The document's name below `files_home`.
 const FILE_NAME: &str = "USER.md";
@@ -34,10 +37,10 @@ const CONTENT_LIMIT: usize = 1_048_576;
 const WIRE_LIMIT: usize = 6_291_470;
 
 /// A row answered after the refusal gate and the credential check.
-pub(crate) const fn claim(method: Method, path: &'static str) -> RouteClaim {
+pub(crate) const fn claim(method: Method, path: PathMatch) -> RouteClaim {
     RouteClaim {
         method: Some(method),
-        path: PathMatch::Exact(path),
+        path,
         gate: Gate::AfterRefusal,
         credential: Credential::AfterAuthenticate,
         peer: PeerRule::Any,

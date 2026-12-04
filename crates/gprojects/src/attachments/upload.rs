@@ -13,42 +13,31 @@ use axum::http::{Request, Response, StatusCode};
 use gobby_core::files_home::{
     Cancel, Durability, FilesHome, FilesHomeError, Identity, Published, RelPath, Unlinked,
 };
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::repository::{self, NewAttachment};
-use super::{DEFAULT_NAME, form, is_text, matches_declared, max_file_bytes, mime_type};
-use super::{safe_name, sniffed_type};
-use crate::files_owner::{AttachmentRoute, relay};
+use super::{DEFAULT_NAME, database, form, is_text, matches_declared, max_file_bytes};
+use super::{mime_type, safe_name, serve_pool, sniffed_type};
 use crate::services::ProjectServices;
-use crate::user_document::{Refused, blocking, owned_root, reply};
+use crate::user_document::{Refused, blocking, reply};
 
 /// How much of a file its type is read from.
 const SAMPLE_BYTES: u64 = 512;
 const CHUNK: usize = 64 * 1024;
 
-/// Answers an admitted upload. A remote-mode daemon relays it before its body is read.
-pub async fn serve(services: &ProjectServices, request: Request<Body>) -> Response<Body> {
-    let root = match owned_root(services.home()).await {
-        Ok(root) => root,
-        Err(Refused::RemoteTarget) => {
-            return match services.files_owner() {
-                Some(owner) => relay(&*owner, AttachmentRoute::Upload, request).await,
-                None => unavailable("files owner unavailable").into_response(),
-            };
-        }
-        Err(refused) => return refused.into_response(),
-    };
+/// Answers an admitted upload.
+pub async fn serve(
+    services: &ProjectServices,
+    root: Option<PathBuf>,
+    request: Request<Body>,
+) -> Response<Body> {
     match store(services, root, request).await {
         Ok(record) => reply(StatusCode::OK, &record),
         Err(refused) => refused.into_response(),
     }
-}
-
-fn unavailable(detail: &str) -> Refused {
-    Refused::detail(StatusCode::SERVICE_UNAVAILABLE, detail)
 }
 
 fn storage_unavailable() -> Refused {
@@ -56,15 +45,6 @@ fn storage_unavailable() -> Refused {
         StatusCode::INSUFFICIENT_STORAGE,
         "Attachment storage unavailable",
     )
-}
-
-/// A database failure, with its SQLSTATE and without the statement's values.
-fn database(error: TransactionError) -> Refused {
-    let state = match &error {
-        TransactionError::Server(source) => source.code().map(|code| code.code().to_owned()),
-        _ => None,
-    };
-    Refused::Internal(format!("{error} (SQLSTATE {state:?})"))
 }
 
 fn parsed(record: &str) -> Result<Value, Refused> {
@@ -76,10 +56,7 @@ async fn store(
     root: Option<PathBuf>,
     request: Request<Body>,
 ) -> Result<Value, Refused> {
-    let pool = services
-        .serve_pool()
-        .cloned()
-        .ok_or_else(|| unavailable("database unavailable"))?;
+    let pool = serve_pool(services)?;
     let (parts, body) = request.into_parts();
     let form = form::read(&parts.headers, body).await?;
     let file = form

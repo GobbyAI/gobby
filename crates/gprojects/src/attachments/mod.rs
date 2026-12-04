@@ -1,28 +1,47 @@
-//! Chat attachments: `GET /api/chat/attachments/limits` and `POST /api/chat/attachments`.
+//! Chat attachments: the routes under `/api/chat/attachments`.
 //!
 //! The bytes live in the files owner's `files_home` and the rows in the hub database. A
-//! remote-mode daemon relays an upload to the owner and answers the limits itself.
+//! remote-mode daemon answers the limits itself and relays every other route to the owner.
 
+mod content;
+mod delete;
 mod form;
 mod repository;
 mod upload;
 
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::http::{Method, Request, Response, StatusCode};
 use gobby_core::family::ConfigEpoch;
-use gobby_core::route_family::RouteClaim;
+use gobby_core::files_home::{FilesHome, FilesHomeError};
+use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::route_family::{PathMatch, RouteClaim};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
+use crate::files_owner::{AttachmentRoute, relay};
 use crate::services::ProjectServices;
-use crate::user_document::{admitted, claim, reply};
+use crate::user_document::{Refused, admitted, claim, owned_root, reply};
 
 /// The upload route.
 pub const PATH: &str = "/api/chat/attachments";
 /// The limits route.
 pub const LIMITS_PATH: &str = "/api/chat/attachments/limits";
 
+/// What the content and delete paths start with. A claim cannot match an id in a path, so
+/// [`serve`] passes on every other path below it.
+const BELOW: &str = "/api/chat/attachments/";
+
 /// The attachment rows, answered after the refusal gate and the credential check.
-pub const CLAIMS: &[RouteClaim] = &[claim(Method::GET, LIMITS_PATH), claim(Method::POST, PATH)];
+pub const CLAIMS: &[RouteClaim] = &[
+    claim(Method::GET, PathMatch::Exact(LIMITS_PATH)),
+    claim(Method::POST, PathMatch::Exact(PATH)),
+    claim(Method::GET, PathMatch::RawPrefix(BELOW)),
+    claim(Method::DELETE, PathMatch::RawPrefix(BELOW)),
+];
 
 const MAX_FILE_BYTES_KEY: &str = "chat.attachment_max_file_bytes";
 const DEFAULT_MAX_FILE_BYTES: u64 = 100_000_000;
@@ -31,18 +50,81 @@ const DEFAULT_MAX_FILE_BYTES: u64 = 100_000_000;
 const MAX_NAME_BYTES: usize = 255;
 const DEFAULT_NAME: &str = "attachment";
 
-/// Answers the claimed request. The caller is checked first.
-pub async fn serve(services: Option<&ProjectServices>, request: Request<Body>) -> Response<Body> {
-    let (parts, body) = request.into_parts();
-    let services = match admitted(services, &parts) {
-        Ok(services) => services,
-        Err(refusal) => return refusal.into_response(),
-    };
-    if parts.method == Method::GET {
-        let limit = max_file_bytes(&services.config_epoch());
-        return reply(StatusCode::OK, &json!({ "max_file_bytes": limit }));
+/// Answers the claimed request, or returns one that names no attachment route. The caller is
+/// checked first. A remote-mode daemon relays the request before it reads its id or body.
+pub async fn serve(
+    services: Option<&ProjectServices>,
+    request: Request<Body>,
+) -> Result<Request<Body>, Response<Body>> {
+    let route = AttachmentRoute::of(request.method(), request.uri().path());
+    let is_limits = request.method() == Method::GET && request.uri().path() == LIMITS_PATH;
+    if route.is_none() && !is_limits {
+        return Ok(request);
     }
-    upload::serve(services, Request::from_parts(parts, body)).await
+    let (parts, body) = request.into_parts();
+    let services = admitted(services, &parts).map_err(|refusal| refusal.into_response())?;
+    let Some(route) = route else {
+        let limit = max_file_bytes(&services.config_epoch());
+        return Err(reply(StatusCode::OK, &json!({ "max_file_bytes": limit })));
+    };
+    let request = Request::from_parts(parts, body);
+    let root = match owned_root(services.home()).await {
+        Ok(root) => root,
+        Err(Refused::RemoteTarget) => {
+            return Err(match services.files_owner() {
+                Some(owner) => relay(&*owner, route, request).await,
+                None => unavailable("files owner unavailable").into_response(),
+            });
+        }
+        Err(refused) => return Err(refused.into_response()),
+    };
+    Err(match route {
+        AttachmentRoute::Upload => upload::serve(services, root, request).await,
+        AttachmentRoute::Content => content::serve(services, root, request).await,
+        AttachmentRoute::Delete => delete::serve(services, root, request).await,
+    })
+}
+
+fn unavailable(detail: &str) -> Refused {
+    Refused::detail(StatusCode::SERVICE_UNAVAILABLE, detail)
+}
+
+/// A database failure, with its SQLSTATE and without the statement's values.
+fn database(error: TransactionError) -> Refused {
+    let state = match &error {
+        TransactionError::Server(source) => source.code().map(|code| code.code().to_owned()),
+        _ => None,
+    };
+    Refused::Internal(format!("{error} (SQLSTATE {state:?})"))
+}
+
+fn serve_pool(services: &ProjectServices) -> Result<Arc<Pool>, Refused> {
+    services
+        .serve_pool()
+        .cloned()
+        .ok_or_else(|| unavailable("database unavailable"))
+}
+
+/// The id a content or delete path names.
+fn addressed(path: &str) -> Result<Uuid, Refused> {
+    path.strip_prefix(BELOW)
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(|| Refused::detail(StatusCode::NOT_FOUND, "Invalid attachment_id"))
+}
+
+fn not_found() -> Refused {
+    Refused::detail(StatusCode::NOT_FOUND, "Attachment not found")
+}
+
+fn hold(root: Option<&Path>) -> Result<FilesHome, FilesHomeError> {
+    let root = root.ok_or_else(|| io::Error::other("files_home is not configured"))?;
+    FilesHome::hold(root)
+}
+
+/// Whether opening a file failed because nothing holds its name.
+fn is_missing(error: &FilesHomeError) -> bool {
+    matches!(error, FilesHomeError::Io(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
 /// The largest upload `epoch` allows. Python's fallback covers a value that is no positive
@@ -59,6 +141,11 @@ fn max_file_bytes(epoch: &ConfigEpoch) -> u64 {
 /// `name` as one path component of at most [`MAX_NAME_BYTES`] ASCII bytes. A name cut to that
 /// length keeps its extension.
 fn safe_name(name: &str) -> String {
+    safe_part(name, DEFAULT_NAME)
+}
+
+/// [`safe_name`], with `fallback` for a name that has no safe part.
+fn safe_part(name: &str, fallback: &str) -> String {
     let safe: String = name
         .replace('\0', "")
         .replace(['/', '\\'], "_")
@@ -70,7 +157,7 @@ fn safe_name(name: &str) -> String {
         })
         .collect();
     if safe.is_empty() {
-        return DEFAULT_NAME.to_owned();
+        return fallback.to_owned();
     }
     if safe.len() <= MAX_NAME_BYTES {
         return safe;
@@ -79,7 +166,7 @@ fn safe_name(name: &str) -> String {
     let extension = &extension[..extension.len().min(MAX_NAME_BYTES - 1)];
     let stem = &stem[..stem.len().min(MAX_NAME_BYTES - extension.len())];
     match stem.trim_end_matches(['.', '_', '-']) {
-        "" => DEFAULT_NAME.to_owned(),
+        "" => fallback.to_owned(),
         stem => format!("{stem}{extension}"),
     }
 }
@@ -340,9 +427,37 @@ const MIME_TYPES: &[(&str, &str)] = &[
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use gobby_core::admission::BrowserScope as _;
 
     use super::*;
+    use crate::scope::ProjectsScope;
+
+    #[tokio::test]
+    async fn paths_that_name_no_route_are_passed_on() {
+        for (method, path) in [
+            (Method::GET, "/api/chat/attachments/a"),
+            (Method::GET, "/api/chat/attachments/a/content/b"),
+            (Method::GET, "/api/chat/attachments//content"),
+            (Method::DELETE, "/api/chat/attachments/a/content"),
+            (Method::DELETE, "/api/chat/attachments/"),
+        ] {
+            assert!(
+                CLAIMS.iter().any(|row| row.matches(&method, path, false)),
+                "{method} {path} is claimed"
+            );
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .body(Body::from("kept"))
+                .unwrap();
+            let passed = serve(None, request).await.expect("it is passed on");
+            assert_eq!((passed.method(), passed.uri().path()), (&method, path));
+            let body = axum::body::to_bytes(passed.into_body(), 16).await.unwrap();
+            assert_eq!(&body[..], b"kept");
+            // The front door refuses a confined caller a route the scope does not name.
+            assert_eq!(ProjectsScope.object_scope(&method, path), None, "{path}");
+        }
+    }
 
     #[test]
     fn a_limit_that_is_no_positive_integer_falls_back() {
