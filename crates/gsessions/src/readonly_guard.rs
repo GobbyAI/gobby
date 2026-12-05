@@ -563,6 +563,44 @@ mod tests {
         assert_eq!(bound(json!("run_text('x')")), None);
     }
 
+    /// A READ ONLY transaction allows these effects.
+    #[test]
+    fn lock_and_notify_functions_are_refused_by_name() {
+        for name in [
+            "pg_advisory_lock",
+            "pg_advisory_lock_shared",
+            "pg_advisory_xact_lock",
+            "pg_advisory_xact_lock_shared",
+            "pg_try_advisory_lock",
+            "pg_try_advisory_lock_shared",
+            "pg_try_advisory_xact_lock",
+            "pg_try_advisory_xact_lock_shared",
+            "pg_advisory_unlock",
+            "pg_advisory_unlock_shared",
+            "pg_advisory_unlock_all",
+            "pg_notify",
+        ] {
+            let expected = match name {
+                "pg_notify" => "That names a credential table or column, or a catalog that \
+                     holds one. Those are never readable through query_readonly."
+                    .to_owned(),
+                _ => format!(
+                    "{name} reads files, signals backends, runs SQL from text, or takes an \
+                     advisory lock; it is refused."
+                ),
+            };
+            for spelling in [
+                name.to_owned(),
+                format!("pg_catalog.{name}"),
+                format!("\"{name}\""),
+                format!("pg_catalog.\"{name}\""),
+            ] {
+                let sql = format!("SELECT {spelling}(1) AS v");
+                assert_eq!(refusal(&sql).as_ref(), Some(&expected), "{sql}");
+            }
+        }
+    }
+
     #[test]
     fn denied_families_are_refused_by_name() {
         for name in [
@@ -579,7 +617,8 @@ mod tests {
             assert_eq!(
                 refusal(&format!("SELECT {name}('x')")),
                 Some(format!(
-                    "{name} reads files, signals backends, or runs SQL from text; it is refused."
+                    "{name} reads files, signals backends, runs SQL from text, or takes an \
+                     advisory lock; it is refused."
                 ))
             );
         }
